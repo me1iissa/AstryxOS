@@ -18969,6 +18969,10 @@ fn test_unix_blocking_connect_waits_for_room() -> bool {
         test_fail!(NAME, "blocking connect returned 0 while the queue was still full \
                           (it did not wait for accept)");
         ok = false;
+    } else if BLKC_PARKED_SEEN.load(Ordering::SeqCst) == 0 {
+        test_fail!(NAME, "blocking connect returned 0 but the connecting thread was \
+                          never seen parked on the poll bell");
+        ok = false;
     }
     if helper_done == 0 {
         test_fail!(NAME, "helper did not finish");

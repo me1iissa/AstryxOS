@@ -336,18 +336,21 @@ fn release_slot(t: &mut Table, i: usize) {
 
 /// Test hook: while set, [`new_recv_buf`] fails as if the heap were
 /// exhausted.  Lets the test suite check that a full table is reported as
-/// `ENFILE`, not `ENOMEM`, without exhausting the real heap.  Never set
-/// outside the test suite.
+/// `ENFILE`, not `ENOMEM`, without exhausting the real heap.  Compiled only
+/// into test-suite kernels: no other build has the switch or the check.
+#[cfg(feature = "test-mode")]
 static FAIL_RING_ALLOC: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Make every receive-ring allocation fail (`true`) or behave normally
-/// (`false`).  Test-suite use only; see [`FAIL_RING_ALLOC`].
+/// (`false`).  Test-suite kernels only; see [`FAIL_RING_ALLOC`].
+#[cfg(feature = "test-mode")]
 pub fn set_fail_ring_alloc(fail: bool) { FAIL_RING_ALLOC.store(fail, Ordering::Relaxed); }
 
 /// Allocate one zeroed receive ring on the heap (never on the stack: 32 KiB
 /// would not fit a kernel stack).  `None` if the heap cannot satisfy it.
 fn new_recv_buf() -> Option<Box<[u8]>> {
+    #[cfg(feature = "test-mode")]
     if FAIL_RING_ALLOC.load(Ordering::Relaxed) { return None; }
     let mut v: Vec<u8> = Vec::new();
     if v.try_reserve_exact(RECV_BUF_CAP).is_err() { return None; }
