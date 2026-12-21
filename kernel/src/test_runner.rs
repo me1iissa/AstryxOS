@@ -53235,9 +53235,12 @@ fn wp_private_file_store_check(name: &str, cpu: u8) -> bool {
     let result = run_wp_probe_on(name, "wp_file", &w::WP_FILE_PROBE, cpu);
 
     // The page-cache frame for file page 0, read directly, and the file as
-    // read through the VFS — both before any cleanup.
-    let cache_bytes: Option<[u8; 16]> = key
-        .and_then(|(m, i)| crate::mm::cache::lookup(m, i, 0))
+    // read through the VFS — both before any cleanup.  The frame is read
+    // under a page reference taken with the cache lock held, so an eviction
+    // and reuse of the frame on another CPU cannot change what is read.
+    let cache_ref: Option<u64> = key
+        .and_then(|(m, i)| crate::mm::cache::lookup_and_acquire(m, i, 0));
+    let cache_bytes: Option<[u8; 16]> = cache_ref
         .map(|phys| unsafe { core::ptr::read_volatile((PHYS_OFF + phys) as *const [u8; 16]) });
     let file_bytes: Option<alloc::vec::Vec<u8>> = crate::vfs::read_file(w::FILE_PROBE_PATH)
         .ok()
@@ -53247,6 +53250,12 @@ fn wp_private_file_store_check(name: &str, cpu: u8) -> bool {
             if crate::mm::refcount::page_ref_count(phys) == 0 {
                 crate::mm::tlb::quarantine_free(phys);
             }
+        }
+    }
+    // Drop the reference taken above; free the frame if it was the last.
+    if let Some(phys) = cache_ref {
+        if crate::mm::refcount::page_ref_dec(phys) == 0 {
+            crate::mm::tlb::quarantine_free(phys);
         }
     }
     let _ = crate::vfs::remove(w::FILE_PROBE_PATH);
