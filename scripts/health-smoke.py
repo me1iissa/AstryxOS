@@ -256,6 +256,14 @@ def run_e2e_tests(tmp_dir):
     import signal as _sig
     live_a = subprocess.Popen(["sleep", "30"])
     live_b = subprocess.Popen(["sleep", "30"])
+
+    def _start_time(pid):
+        # Record the stand-in's identity the way `start` records QEMU's
+        # (field 22 of /proc/<pid>/stat, see proc(5)); without it the harness
+        # cannot prove the pid is the session's own process and reads it as
+        # not running.
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rfind(")") + 1:].split()[19])
     try:
         # STALLED session: frozen sc, frozen gate, futex churn, high "cpu" is
         # irrelevant here (sleep is idle) so we lean on the frozen-sc rule via a
@@ -265,6 +273,7 @@ def run_e2e_tests(tmp_dir):
         _write_stalled_serial(tmp_dir / f"{sid_s}.serial.log")
         (tmp_dir / f"{sid_s}.json").write_text(json.dumps({
             "sid": sid_s, "pid": live_a.pid,
+            "pid_start_time": _start_time(live_a.pid),
             "serial_log": str(tmp_dir / f"{sid_s}.serial.log"),
             "features": "firefox-test", "started_at": time.time() - 600,
         }))
@@ -285,6 +294,7 @@ def run_e2e_tests(tmp_dir):
         (tmp_dir / f"{sid_h}.serial.log").write_text("\n".join(healthy_lines) + "\n")
         (tmp_dir / f"{sid_h}.json").write_text(json.dumps({
             "sid": sid_h, "pid": live_b.pid,
+            "pid_start_time": _start_time(live_b.pid),
             "serial_log": str(tmp_dir / f"{sid_h}.serial.log"),
             "features": "firefox-test", "started_at": time.time() - 600,
         }))
