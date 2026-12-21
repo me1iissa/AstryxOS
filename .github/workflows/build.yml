@@ -21,9 +21,12 @@ on:
         options: ["1", "2"]
         default: "1"
 
-# Cancel in-flight runs on the same PR when a new push lands
+# Cancel in-flight runs on the same PR when a new push lands.  A manual
+# dispatch (e.g. a calibration run) gets a group of its own: otherwise a
+# dispatch on master would cancel master's push CI, and the next merge to
+# master would cancel a running calibration.
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'ci' }}
   cancel-in-progress: true
 
 jobs:
@@ -803,12 +806,13 @@ jobs:
     timeout-minutes: 2
     outputs:
       runs: ${{ steps.plan.outputs.runs }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - id: plan
         env:
           N: ${{ inputs.calibrate_runs }}
         run: |
-          python3 -c 'import json,os; n=max(1,min(40,int(float(os.environ["N"])))); print("runs="+json.dumps(list(range(1,n+1))))' >> "$GITHUB_OUTPUT"
+          python3 -c 'import json,os; n=max(1,min(40,int(float(os.environ["N"])))); print("runs="+json.dumps(list(range(1,n+1)))); print(f"count={n}")' >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
   calibrate:
@@ -922,16 +926,27 @@ jobs:
 
   calibrate-report:
     name: calibrate (report)
-    needs: [calibrate]
+    needs: [calibrate-plan, calibrate]
     if: always() && github.event_name == 'workflow_dispatch' && inputs.calibrate_runs > 0
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
+        # No matching artifact (every leg failed early) must still print the
+        # table below, with every run as NO-VERDICT.
+        continue-on-error: true
         with:
           pattern: calibrate-run-*
           path: calibrate
+      # --expected: a leg that failed before the suite step (apt, cache,
+      # build, data disk) or was cancelled uploads no verdict; it is counted
+      # as NO-VERDICT instead of silently dropping out of the table.
       - name: Tabulate outcomes
+        env:
+          EXPECTED: ${{ needs.calibrate-plan.outputs.count }}
+          CAL_RESULT: ${{ needs.calibrate.result }}
         run: |
-          python3 scripts/ci_verdict.py tabulate calibrate | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p calibrate
+          echo "calibrate matrix result: $CAL_RESULT" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci_verdict.py tabulate --expected "${EXPECTED:-0}" calibrate | tee -a "$GITHUB_STEP_SUMMARY"

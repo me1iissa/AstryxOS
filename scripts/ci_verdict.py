@@ -17,7 +17,9 @@ must hold:
   3. the ``[TEST SUITE/AUDIT]`` page-cache invariant line is present and is
      not a violation;
   4. T is at least the committed floor (``ci/test-floor.json``);
-  5. every ``[FAIL]`` line matches the allow regex, and the number of
+  5. every ``[FAIL]`` name is allow-listed (the allow regex must match the
+     WHOLE name, so ``vdso_map`` does not cover ``vdso_mapping_broken``;
+     see ``allow_matches``), and the number of
      failures the kernel counted (T - P) equals the number of distinct
      failing test names the log shows — a test that returns false without
      printing ``[FAIL]`` cannot be allow-listed, so it can never be hidden;
@@ -89,15 +91,25 @@ DEFAULT_FLOOR_FILE = Path(__file__).resolve().parent.parent / "ci" / "test-floor
 
 
 def load_min_total(path: Union[str, Path, None] = None) -> int:
-    """Read ``min_total`` from the floor file; 0 if the file is absent."""
+    """Read ``min_total`` from the floor file (default ``ci/test-floor.json``).
+
+    Raises ``ValueError`` if the file is missing or unreadable, has no
+    ``min_total`` key, or the value is not a non-negative integer (a bool is
+    rejected).  A missing or mistyped floor must never quietly become 0 on
+    the CI path; the only way to disable the floor is an explicit
+    ``--min-total 0``."""
     p = Path(path) if path else DEFAULT_FLOOR_FILE
     try:
         data = json.loads(p.read_text())
-    except FileNotFoundError:
-        return 0
-    v = data.get("min_total", 0)
-    if not isinstance(v, int) or v < 0:
-        raise ValueError(f"{p}: min_total must be a non-negative integer")
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{p}: cannot read the test-count floor ({e}); "
+                         "pass --min-total N to set it explicitly") from None
+    if not isinstance(data, dict) or "min_total" not in data:
+        raise ValueError(f"{p}: no 'min_total' key")
+    v = data["min_total"]
+    if type(v) is not int or v < 0:
+        raise ValueError(f"{p}: min_total must be a non-negative integer, "
+                         f"got {v!r}")
     return v
 
 
@@ -115,6 +127,20 @@ def _compile(allow: Union[str, Pattern, None]) -> Optional[Pattern]:
     if isinstance(allow, str):
         return re.compile(allow)   # re.error propagates to the caller
     return allow
+
+
+def allow_matches(allow_re: Optional[Pattern], name: str) -> bool:
+    """True if ``allow_re`` covers the failing test ``name`` exactly.
+
+    The pattern must match the WHOLE name, either bare (``pie_elf``) or in
+    the ``[FAIL] name`` form CI renders (``\\[FAIL\\] (A|B)``).  An
+    allow-listed name therefore never covers a different test whose name
+    merely starts with it, and text in the failure reason can never
+    satisfy the pattern."""
+    if allow_re is None:
+        return False
+    return bool(allow_re.fullmatch(name)
+                or allow_re.fullmatch(f"[FAIL] {name}"))
 
 
 def _scan_marked(text: str, marker: str, name_re: Pattern):
@@ -178,10 +204,10 @@ def decide(serial_text: str,
 
     fail_order: list[str] = []
     unexpected_set: set[str] = set()
-    for name, seg in _scan_marked(text, "[FAIL]", _FAIL_NAME_RE):
+    for name, _seg in _scan_marked(text, "[FAIL]", _FAIL_NAME_RE):
         if name not in fail_order:
             fail_order.append(name)
-        if allow_re is None or not allow_re.search(seg):
+        if not allow_matches(allow_re, name):
             unexpected_set.add(name)
     unexpected = [n for n in fail_order if n in unexpected_set]
     allow_listed = [n for n in fail_order if n not in unexpected_set]
@@ -287,7 +313,10 @@ def decide(serial_text: str,
         reasons.append(f"failure count mismatch: kernel counted {k_failed} "
                        f"failed, log names {len(fail_order)} failing tests")
     if unexpected:
-        reasons.append(f"{len(unexpected)} failure(s) not allow-listed")
+        shown = ", ".join(unexpected[:5]) + (", ..." if len(unexpected) > 5
+                                             else "")
+        reasons.append(f"{len(unexpected)} failure(s) not allow-listed: "
+                       f"{shown}")
     if reasons:
         return _out(EXIT_FAIL)
     if allow_listed:
@@ -302,10 +331,20 @@ def tagged_line(verdict: dict) -> str:
                                         ensure_ascii=False)
 
 
-def tabulate(verdicts: list) -> str:
+def tabulate(verdicts: list, expected: Optional[int] = None) -> str:
     """Markdown summary of many single-attempt verdicts (calibration runs):
-    outcome counts, then how often each test failed."""
+    outcome counts, then how often each test failed.
+
+    ``expected`` is the number of runs requested.  Runs that left no verdict
+    (a leg that failed before the suite step, or was cancelled) are counted
+    as NO-VERDICT so they cannot silently drop out of the table."""
     from collections import Counter
+    found = len(verdicts)
+    verdicts = list(verdicts)
+    if expected is not None and expected > found:
+        verdicts += [{"verdict": "NO-VERDICT",
+                      "reason": "run left no verdict (failed before the "
+                                "suite step, or cancelled)"}] * (expected - found)
     outcome = Counter(v.get("verdict", "NO-VERDICT") for v in verdicts)
     fails: Counter = Counter()
     unexpected: Counter = Counter()
@@ -315,7 +354,10 @@ def tabulate(verdicts: list) -> str:
     totals = sorted({v.get("total") for v in verdicts
                      if v.get("total") is not None})
     n = len(verdicts)
+    req = (f"requested {expected}, verdicts found {found}"
+           if expected is not None else f"verdicts found {found}")
     out = [f"### Calibration: {n} run(s), one attempt each, no retry", "",
+           f"Runs: {req}", "",
            "| outcome | runs |", "|---|---|"]
     for label in ("PASS", "FAIL", "HUNG", "TIMEOUT", "CRASH", "INCOMPLETE",
                   "BUILD_FAIL", "NO-VERDICT"):
@@ -340,19 +382,26 @@ def tabulate(verdicts: list) -> str:
 
 def main(argv=None) -> int:
     """Offline re-judge of a saved serial log (debug aid, one-shot), or
-    ``tabulate DIR...`` to summarise every *.verdict.json under DIRs."""
+    ``tabulate [--expected N] DIR...`` to summarise every *.verdict.json
+    under DIRs."""
     import argparse
     import sys
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["tabulate"]:
+        tp = argparse.ArgumentParser(prog="ci_verdict.py tabulate")
+        tp.add_argument("--expected", type=int, default=None,
+                        help="runs requested; missing verdicts count as "
+                             "NO-VERDICT")
+        tp.add_argument("dirs", nargs="+")
+        ta = tp.parse_args(argv[1:])
         vs = []
-        for d in argv[1:]:
+        for d in ta.dirs:
             for f in sorted(Path(d).rglob("*.verdict.json")):
                 try:
                     vs.append(json.loads(f.read_text()))
                 except (OSError, ValueError):
                     vs.append({"verdict": "NO-VERDICT", "reason": f"unreadable {f.name}"})
-        print(tabulate(vs), end="")
+        print(tabulate(vs, ta.expected), end="")
         return 0
     ap = argparse.ArgumentParser(
         description="Re-judge a saved test-mode serial log; prints the "
@@ -365,7 +414,10 @@ def main(argv=None) -> int:
     ap.add_argument("--min-total", type=int, default=None,
                     help="default: ci/test-floor.json")
     a = ap.parse_args(argv)
-    mt = load_min_total() if a.min_total is None else a.min_total
+    try:
+        mt = load_min_total() if a.min_total is None else a.min_total
+    except ValueError as e:
+        ap.error(str(e))
     v = decide(read_log_text(a.serial_log), a.qemu_rc, a.watcher_class,
                a.allow_fail, mt)
     print(json.dumps(v, indent=2, ensure_ascii=False))

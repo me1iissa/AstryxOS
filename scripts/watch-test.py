@@ -298,19 +298,25 @@ def watch(
             # Allow up to 2 s for QEMU to self-terminate via isa-debug-exit.
             grace_deadline = time.monotonic() + 2.0
             result_rc = None
+            exited = False
             while time.monotonic() < grace_deadline:
                 rc = qemu.poll()
                 if rc is not None:
-                    result_rc = rc
+                    result_rc = _observed_status(qemu, rc)
+                    exited = True
                     break
                 time.sleep(0.1)
             klass = ci_verdict.CLASS_EXITED
-            if result_rc is None:
+            if not exited:
                 # QEMU didn't exit during the grace period (kdb builds keep
                 # the guest alive on purpose); kill it.  Its status is then
                 # meaningless, so report None: ci_verdict only accepts this
                 # when the complete end-of-suite evidence is in the log.
                 _kill(qemu)
+                klass = ci_verdict.CLASS_END_KILL
+            elif result_rc is None:
+                # Attached (--qemu-pid) QEMU: it exited, but its status is
+                # not observable.  Treat it like a kill after the marker.
                 klass = ci_verdict.CLASS_END_KILL
 
             # Drain any final log output.
@@ -350,6 +356,12 @@ def watch(
             except FileNotFoundError:
                 pass
 
+            rc = _observed_status(qemu, rc)
+            if rc is None:
+                # Attached (--qemu-pid) QEMU exited with a status we cannot
+                # observe: ci_verdict accepts that only on complete evidence.
+                return (ci_verdict.CLASS_END_KILL, None,
+                        time.monotonic() - start_time)
             if rc not in (1, 3):
                 print(_c(RED + BOLD,
                          f"[WATCH] ✗ QEMU exited (code={rc}, "
@@ -439,8 +451,15 @@ def main():
     except re.error as e:
         print(_c(RED, f"[WATCH] --allow-fail is not a valid regex: {e}"))
         sys.exit(1)
-    min_total = (ci_verdict.load_min_total() if args.min_total is None
-                 else args.min_total)
+    try:
+        min_total = (ci_verdict.load_min_total() if args.min_total is None
+                     else args.min_total)
+    except ValueError as e:
+        print(_c(RED, f"[WATCH] test-count floor: {e}"))
+        sys.exit(1)
+    if min_total < 0:
+        print(_c(RED, "[WATCH] --min-total must be >= 0"))
+        sys.exit(1)
 
     # ── Build ─────────────────────────────────────────────────────────────────
     SERIAL_LOG = Path(args.log)
@@ -503,6 +522,8 @@ def main():
                              f"elapsed {elapsed:.1f}s)"))
     print(_c(CYAN if exit_code == 0 else RED,
              f"[WATCH] reason: {verdict['reason']}"))
+    print(_c(CYAN, f"[WATCH] test-count floor applied: {min_total}"
+                   + (" (disabled)" if min_total == 0 else "")))
     if verdict["allow_listed"]:
         print(_c(YELLOW, f"[WATCH] allow-listed failures: "
                          f"{', '.join(verdict['allow_listed'])}"))
@@ -527,9 +548,20 @@ def _emit_verdict(verdict: dict, path: Optional[str]):
             print(_c(YELLOW, f"[WATCH] could not write {path}: {e}"))
 
 
+def _observed_status(qemu, rc: int) -> Optional[int]:
+    """QEMU's exit status, or None when it is not observable (an attached
+    --qemu-pid process is not our child, so waitpid cannot read it)."""
+    return None if getattr(qemu, "status_unobservable", False) else rc
+
+
 def _attach_pid(pid: int) -> subprocess.Popen:
     """Create a minimal Popen-like wrapper around an existing PID."""
     class ExistingProcess:
+        # Not our child: waitpid cannot read the exit status, so poll()
+        # returns -1 once the process is gone and watch() reports the
+        # status as unobserved (None) instead of as a real status of -1.
+        status_unobservable = True
+
         def __init__(self, pid):
             self.pid = pid
         def poll(self):

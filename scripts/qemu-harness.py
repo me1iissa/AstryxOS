@@ -3070,7 +3070,12 @@ def cmd_ci_run(args):
     no_kvm = getattr(args, "no_kvm", False)
     min_total = getattr(args, "min_total", None)
     if min_total is None:
-        min_total = ci_verdict.load_min_total()
+        try:
+            min_total = ci_verdict.load_min_total()
+        except ValueError as e:
+            _err(f"test-count floor: {e}")
+    elif min_total < 0:
+        _err("--min-total must be >= 0")
     t_start = time.monotonic()
 
     # Compile the allow-fail regex once so a bad pattern is caught up front.
@@ -3250,7 +3255,8 @@ def cmd_ci_run(args):
     real_failures = []
     for t in failed_tests:
         name = t.get("name", "")
-        if allow_re and allow_re.search(name):
+        # Same whole-name rule as the verdict (ci_verdict.allow_matches).
+        if ci_verdict.allow_matches(allow_re, name):
             allowed_failures.append(name)
         else:
             real_failures.append(name)

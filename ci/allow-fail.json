@@ -16,9 +16,10 @@
     "When you REMOVE an entry, the change should be visible in `git log -- ci/`",
     "so we can audit drift — see `allowlist drift` in the harness.",
     "",
-    "Note: names are matched as substrings (regex-quoted), so 'Musl hello'",
-    "matches [FAIL] Musl hello. If a test name contains regex metacharacters,",
-    "set 'regex': true and write the entry as a regex; otherwise it is escaped."
+    "Note: an entry must match the WHOLE failing test name (the text between",
+    "'[FAIL] ' and ' — '), so 'vdso_map' covers [FAIL] vdso_map but not a",
+    "different test named vdso_mapping_broken. Names are regex-quoted unless",
+    "'regex': true is set, in which case the regex must match the whole name."
   ],
   "entries": [
     {

@@ -327,7 +327,108 @@ class DecideTests(unittest.TestCase):
             p = Path(d) / "floor.json"
             p.write_text('{"min_total": 12}')
             self.assertEqual(cv.load_min_total(p), 12)
-            self.assertEqual(cv.load_min_total(Path(d) / "absent.json"), 0)
+
+    def test_floor_file_never_silently_zero(self):
+        # A missing file, a missing key, a bool or a bad value must raise,
+        # not quietly disable the floor on the CI path.
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                cv.load_min_total(Path(d) / "absent.json")
+            for body in ('{}', '{"min_total": true}', '{"min_total": -1}',
+                         '{"min_total": "480"}', '[480]', 'not json'):
+                p = Path(d) / "floor.json"
+                p.write_text(body)
+                with self.assertRaises(ValueError, msg=body):
+                    cv.load_min_total(p)
+
+    # ── allow regex: whole-name match only ──────────────────────────────────
+
+    def test_allow_listed_name_does_not_cover_a_longer_name(self):
+        allow = r"\[FAIL\] (vdso_map|TCC\ compile)"
+        v = decide(suite(fails=["vdso_mapping_broken"]), rc=3,
+                   klass=cv.CLASS_EXITED, allow=allow)
+        self.assertEqual(v["exit_code"], 1, v["reason"])
+        self.assertEqual(v["unexpected"], ["vdso_mapping_broken"])
+        self.assertIn("vdso_mapping_broken", v["reason"])
+        v = decide(suite(fails=["vdso_map"]), rc=3, klass=cv.CLASS_EXITED,
+                   allow=allow)
+        self.assertEqual(v["exit_code"], 0, v["reason"])
+
+    def test_allow_regex_never_matches_the_reason_text(self):
+        # The reason mentions an allow-listed name; the test itself is not.
+        text = suite(fails=["glibc_hello"]).replace(
+            f"[FAIL] glibc_hello {DASH} boom",
+            f"[FAIL] glibc_hello {DASH} same root cause as TCC compile")
+        v = decide(text, rc=3, klass=cv.CLASS_EXITED)
+        self.assertEqual(v["unexpected"], ["glibc_hello"])
+
+    def test_bare_name_regex_ci_run_style(self):
+        # ci-run passes bare names (no "[FAIL] " prefix); anchors work too.
+        m = cv.allow_matches
+        import re
+        self.assertTrue(m(re.compile("Musl hello|pie_elf"), "pie_elf"))
+        self.assertTrue(m(re.compile("^pie_elf$"), "pie_elf"))
+        self.assertFalse(m(re.compile("pie_elf"), "pie_elf_v2"))
+        self.assertFalse(m(re.compile("elf"), "pie_elf"))
+        self.assertFalse(m(None, "pie_elf"))
+
+    def test_prop_test_failure_is_named(self):
+        # kernel/src/prop_test.rs prints [PROP-RESULT] ... FAIL and then the
+        # suite-wide [FAIL] line, so the count matches and the name shows.
+        text = suite(fails=["pmm_alloc_free_roundtrip"]).replace(
+            f"[FAIL] pmm_alloc_free_roundtrip {DASH} boom",
+            "[PROP-RESULT] pmm_alloc_free_roundtrip iterations=200 "
+            f"failures=3 FAIL\n[FAIL] pmm_alloc_free_roundtrip {DASH} "
+            "3 of 200 iterations failed")
+        v = decide(text, rc=3, klass=cv.CLASS_EXITED)
+        self.assertEqual(v["exit_code"], 1)
+        self.assertEqual(v["unnamed_failures"], 0)
+        self.assertIn("pmm_alloc_free_roundtrip", v["reason"])
+        self.assertNotIn("mismatch", v["reason"])
+
+    # ── end-of-suite evidence ordering and consistency ──────────────────────
+
+    def test_qemu_exit_marker_contradicts_pass_marker(self):
+        text = suite().replace("[QEMU-EXIT] code=0", "[QEMU-EXIT] code=1")
+        v = decide(text, rc=None, klass=cv.CLASS_END_KILL)
+        self.assertEqual(v["exit_code"], 6, v["reason"])
+        self.assertIn("[QEMU-EXIT]", v["reason"])
+
+    def test_end_marker_before_results_line(self):
+        # A stray final marker, then the results + audit: not end evidence.
+        text = (partial(486) + "[TEST SUITE] \u2713 ALL TESTS PASSED\n"
+                + _summary(486, 486, end=False))
+        v = decide(text, rc=None, klass=cv.CLASS_END_KILL)
+        self.assertEqual(v["exit_code"], 6, v["reason"])
+        self.assertIn("precedes", v["reason"])
+
+    def test_last_results_line_is_the_one_judged(self):
+        # An earlier (e.g. nested) results line disagrees; the last agrees.
+        text = suite().replace(
+            "\n╔═", "\n║     Test Results: 480/486 passed  ║\n╔═", 1)
+        self.assertEqual(text.count("Test Results:"), 2)
+        v = decide(text, rc=1, klass=cv.CLASS_EXITED)
+        self.assertEqual(v["exit_code"], 0, v["reason"])
+        self.assertEqual(v["passed"], 486)
+        # ...and the reverse: only the earlier line is consistent.
+        bad = suite() + "║     Test Results: 480/486 passed  ║\n"
+        v = decide(bad, rc=1, klass=cv.CLASS_EXITED)
+        self.assertEqual(v["exit_code"], 6, v["reason"])
+
+    def test_tabulate_counts_missing_runs(self):
+        vs = [decide(suite(), rc=1, klass=cv.CLASS_EXITED)] * 8
+        md = cv.tabulate(vs, expected=10)
+        self.assertIn("requested 10, verdicts found 8", md)
+        self.assertIn("| PASS | 8 |", md)
+        self.assertIn("| NO-VERDICT | 2 |", md)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "run1").mkdir()
+            (Path(d) / "run1" / "attempt1.verdict.json").write_text(
+                json.dumps(vs[0]))
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                cv.main(["tabulate", "--expected", "3", d])
+            self.assertIn("| NO-VERDICT | 2 |", out.getvalue())
 
 
 # ── watch-test.py end to end, with a fake QEMU process ──────────────────────
@@ -342,11 +443,13 @@ def _load_watch_test():
 
 class FakeQemu:
     """Writes ``text`` to the serial log on first poll, then either exits
-    with ``rc`` or stays alive until killed (rc=None)."""
+    with ``rc`` or stays alive until killed (rc=None).  ``attached`` mimics
+    a --qemu-pid process whose exit status cannot be observed."""
     pid = 424242
 
-    def __init__(self, log, text, rc):
+    def __init__(self, log, text, rc, attached=False):
         self.log, self.text, self.rc = log, text, rc
+        self.status_unobservable = attached
         self.polls, self.killed = 0, False
 
     def poll(self):
@@ -371,12 +474,12 @@ class FakeQemu:
 class WatchTestCliTests(unittest.TestCase):
     """Run main() exactly as CI does, minus the boot."""
 
-    def _run(self, text, rc, extra=()):
+    def _run(self, text, rc, extra=(), attached=False):
         wt = _load_watch_test()
         with tempfile.TemporaryDirectory() as d:
             log, vj = os.path.join(d, "serial.log"), os.path.join(d, "v.json")
             Path(log).write_text("")
-            fake = FakeQemu(log, text, rc)
+            fake = FakeQemu(log, text, rc, attached=attached)
             argv = ["watch-test.py", "--no-build", "--quiet", "--hard-timeout",
                     "20", "--idle-timeout", "2", "--log", log,
                     "--allow-fail", ALLOW, "--verdict-json", vj, *extra]
@@ -412,6 +515,107 @@ class WatchTestCliTests(unittest.TestCase):
         self.assertEqual(code, 0, v["reason"])
         code, v = self._run(suite(total=20), rc=1)
         self.assertEqual(code, 1)
+
+    def test_cli_attached_qemu_status_unobservable(self):
+        # --qemu-pid: not our child, poll() reports -1 once it is gone.
+        code, v = self._run(suite(), rc=-1, attached=True)
+        self.assertEqual(code, 0, v["reason"])
+        self.assertIsNone(v["qemu_rc"])
+        code, v = self._run(partial(30) + BUGCHECK, rc=-1, attached=True)
+        self.assertEqual(code, 6, v["reason"])
+
+    def test_attach_pid_marks_status_unobservable(self):
+        import subprocess
+        wt = _load_watch_test()
+        # A grandchild (reparented away from us), so waitpid cannot reap it.
+        pid = int(subprocess.run(["sh", "-c", "sleep 0.3 >/dev/null & echo $!"],
+                                 capture_output=True, text=True).stdout)
+        proc = wt._attach_pid(pid)
+        self.assertTrue(proc.status_unobservable)
+        import time
+        deadline = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(wt._observed_status(proc, proc.poll()), None)
+
+    def test_cli_missing_floor_file_fails_before_boot(self):
+        wt = _load_watch_test()
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["watch-test.py", "--no-build", "--quiet",
+                    "--log", os.path.join(d, "s.log")]
+            launch = mock.Mock()
+            with mock.patch.object(wt.ci_verdict, "DEFAULT_FLOOR_FILE",
+                                   Path(d) / "absent.json"), \
+                    mock.patch.object(wt, "launch_qemu", launch), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as cm:
+                    wt.main()
+            self.assertEqual(cm.exception.code, 1)
+            launch.assert_not_called()
+
+
+# ── qemu-harness.py ci-run: its 'ok' must follow the verdict ────────────────
+
+class CiRunTests(unittest.TestCase):
+    """cmd_ci_run with the build, boot and stop mocked out."""
+
+    def _run(self, text, allow="TCC compile|pie_elf", min_total=None):
+        import types
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {"ASTRYX_HARNESS_DIR": d}):
+                spec = importlib.util.spec_from_file_location(
+                    "qemu_harness_under_test", SCRIPTS / "qemu-harness.py")
+                qh = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(qh)
+            log = Path(d) / "sid1.serial.log"
+
+            def fake_start(_args):
+                log.write_text(text)
+                (Path(d) / "sid1.json").write_text("{}")
+
+            args = types.SimpleNamespace(
+                features="test-mode", timeout_ms=1500, allow_fail=allow,
+                no_build=True, no_kvm=True, min_total=min_total)
+            out = io.StringIO()
+            with mock.patch.object(qh, "cmd_start", fake_start), \
+                    mock.patch.object(qh, "cmd_stop", lambda a: None), \
+                    mock.patch.object(qh, "_load_session", lambda sid: {
+                        "pid": 999999, "serial_log": str(log)}), \
+                    mock.patch.object(qh, "_pid_running", lambda pid: False), \
+                    mock.patch.object(qh, "_classify_exit_cause",
+                                      lambda *a: "test"), \
+                    mock.patch("sys.stdout", out), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                rc = qh.cmd_ci_run(args)
+            return rc, json.loads(out.getvalue())
+
+    def test_clean_suite_ok(self):
+        rc, r = self._run(suite(fails=["TCC compile"]))
+        self.assertEqual((rc, r["ok"]), (0, True), r["verdict"]["reason"])
+
+    def test_silent_failure_not_ok(self):
+        # Every [TEST-JSON] failure is allow-listed, so the legacy lists are
+        # clean; the verdict sees the unnamed failure and must win.
+        rc, r = self._run(suite(fails=["TCC compile"], silent=1))
+        self.assertEqual(r["real_failures"], [])
+        self.assertFalse(r["ok"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(r["verdict"]["exit_code"], 1)
+
+    def test_short_suite_not_ok(self):
+        rc, r = self._run(suite(total=20))
+        self.assertFalse(r["ok"])
+
+    def test_bugcheck_without_results_not_ok(self):
+        rc, r = self._run(partial(30) + BUGCHECK)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["verdict"]["exit_code"], 6)
+
+    def test_legacy_lists_use_whole_name_rule(self):
+        rc, r = self._run(suite(fails=["pie_elf_v2"]))
+        self.assertEqual(r["real_failures"], ["pie_elf_v2"])
+        self.assertFalse(r["ok"])
 
 
 # ── scripts/ci-kernel-smoke.sh retry accounting, with a stub watcher ────────
