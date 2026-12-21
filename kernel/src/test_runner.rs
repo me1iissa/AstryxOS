@@ -21232,8 +21232,8 @@ fn test_kernel32_stubs() -> bool {
 /// kernel buffer, while the user-mode path refuses kernel-half, straddling
 /// and null pointers with STATUS_ACCESS_VIOLATION without touching memory.
 fn test_nt_dispatch_previous_mode() -> bool {
-    test_header!("NT dispatch: kernel path trusted, user path probed");
-    const NAME: &str = "NT PreviousMode";
+    const NAME: &str = "NT dispatch: kernel path trusted, user path probed";
+    test_header!(NAME);
     use crate::nt::{dispatch_nt, dispatch_nt_kernel, PreviousMode, NT_QUERY_SYSTEM_TIME,
                     STATUS_SUCCESS, STATUS_ACCESS_VIOLATION};
     let mut ok = true;
@@ -21291,7 +21291,7 @@ fn test_nt_dispatch_previous_mode() -> bool {
         ok = false;
     }
     if ok {
-        test_pass!("NT dispatch: kernel path trusted, user path probed");
+        test_pass!(NAME);
     }
     ok
 }
@@ -21339,8 +21339,8 @@ fn run_int2e_probe(label: &str, name: &str, image: &[u8], nt: bool, stdin_pipe: 
 ///     time is written.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_nt_int2e_gate() -> bool {
-    test_header!("INT 0x2E: NT personality only, pointers probed");
-    const NAME: &str = "INT 0x2E gate";
+    const NAME: &str = "INT 0x2E: non-NT callers get SIGSEGV, NT pointers are probed";
+    test_header!(NAME);
     const PATTERN: u64 = 0x5EC0_DE2E_5EC0_DE2E;
     let word = alloc::boxed::Box::new(PATTERN);
     let target = &*word as *const u64 as u64;
@@ -21416,7 +21416,7 @@ fn test_nt_int2e_gate() -> bool {
     }
 
     if ok {
-        test_pass!("INT 0x2E: non-NT callers get SIGSEGV, NT pointers are probed");
+        test_pass!(NAME);
     }
     ok
 }
