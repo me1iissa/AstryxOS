@@ -2730,10 +2730,20 @@ pub fn exit_thread(exit_code: i64) -> ! {
 /// enabled so the CPU still takes timer and inter-processor interrupts.
 ///
 /// Contract: the caller holds no lock.  The thread stays current on this CPU,
-/// on its own kernel stack and on the kernel address space; while it is
-/// current the dead-thread reaper skips it (`is_tid_current_on_any_cpu`), and
-/// the exit paths leave `ctx_rsp_valid == false` until `switch_context_asm`
-/// has saved this stack, so the stack is never freed underneath it.
+/// on its own kernel stack and on the kernel address space.  Why that stack
+/// is never freed underneath it depends on how the thread got here:
+///
+/// * Every parked thread: `sched::reap_dead_threads_sched` reaps a Dead
+///   thread only when it is neither current (`is_tid_current_on_any_cpu`)
+///   nor on its stack (`is_tid_on_stack_any_cpu`) on any CPU, and when
+///   `schedule()` finally switches it away it clears `ctx_rsp_valid` for the
+///   non-Running outgoing thread before `switch_context_asm`, which sets it
+///   again only after saving this stack's RSP.  This is the guarantee.
+/// * A thread that exits itself (`exit_thread`, `exit_group`): those paths
+///   also store `ctx_rsp_valid = false` before parking, a second gate.
+/// * A thread a sibling killed while it was Running, parked here by
+///   `park_if_killed`: its `ctx_rsp_valid` is still `true` from when it was
+///   switched in, so only the first point protects it.
 pub fn park_exited_thread() -> ! {
     // Leave the process address space (idempotent: the exit paths normally
     // did this already).  Same set-new / write / clear-old bracket as there.
