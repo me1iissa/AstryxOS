@@ -443,6 +443,11 @@ def main():
     parser.add_argument("--min-total", type=int, default=None, metavar="N",
                         help="Minimum test count T for a pass (default: "
                              "min_total from ci/test-floor.json; 0 disables)")
+    parser.add_argument("--expected-skip", default=None, metavar="PATH",
+                        help="Expected-skip list: a [SKIP] whose name is not "
+                             "on it fails the run; a listed skip that did not "
+                             "occur is a warning (default: "
+                             "ci/expected-skip.json)")
     args = parser.parse_args()
 
     # Validate the allow regex and floor up front, before any build or boot.
@@ -459,6 +464,11 @@ def main():
         sys.exit(1)
     if min_total < 0:
         print(_c(RED, "[WATCH] --min-total must be >= 0"))
+        sys.exit(1)
+    try:
+        expected_skips = ci_verdict.load_expected_skips(args.expected_skip)
+    except ValueError as e:
+        print(_c(RED, f"[WATCH] expected-skip list: {e}"))
         sys.exit(1)
 
     # ── Build ─────────────────────────────────────────────────────────────────
@@ -507,7 +517,8 @@ def main():
 
     verdict = ci_verdict.decide(
         ci_verdict.read_log_text(SERIAL_LOG), qemu_rc, watcher_class,
-        allow_re, min_total=min_total, elapsed_s=elapsed)
+        allow_re, min_total=min_total, elapsed_s=elapsed,
+        expected_skips=expected_skips)
     exit_code = verdict["exit_code"]
 
     print()
@@ -530,6 +541,14 @@ def main():
     if verdict["unexpected"]:
         print(_c(RED, f"[WATCH] {len(verdict['unexpected'])} unexpected "
                       f"failure(s): {', '.join(verdict['unexpected'])}"))
+    if verdict.get("skipped_names"):
+        print(_c(YELLOW, f"[WATCH] skipped: "
+                         f"{', '.join(verdict['skipped_names'])}"))
+    if verdict.get("unexpected_skips"):
+        print(_c(RED, f"[WATCH] {len(verdict['unexpected_skips'])} unexpected "
+                      f"skip(s): {', '.join(verdict['unexpected_skips'])}"))
+    for w in verdict.get("warnings") or []:
+        print(_c(YELLOW, f"[WATCH] warning: {w}"))
     _emit_verdict(verdict, args.verdict_json)
 
     print(_c(CYAN, f"[WATCH] Exit: {verdict['verdict']} (code {exit_code})"))

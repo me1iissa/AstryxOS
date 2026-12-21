@@ -4,7 +4,11 @@
 # calibrate jobs in .github/workflows/build.yml.
 #
 #   scripts/ci-kernel-smoke.sh --attempts N --allow-fail REGEX --out-dir DIR \
-#                              [--label TEXT]
+#                              [--expected-skip PATH] [--label TEXT]
+#
+# --expected-skip (default ci/expected-skip.json) is passed to the watcher: a
+# [SKIP] whose name is not on the list fails the attempt (rc=1); a listed
+# skip that did not occur is reported as a '::warning::' annotation.
 #
 # Retry policy (exit codes from scripts/ci_verdict.py):
 #   0         pass                      -> stop, exit 0
@@ -21,13 +25,15 @@
 set -uo pipefail
 
 ATTEMPTS=1 ALLOW="" OUT="build/ci-smoke" LABEL="kernel smoke"
+SKIPS="ci/expected-skip.json"
 while [ $# -gt 0 ]; do
   case "$1" in
     --attempts)   ATTEMPTS="$2"; shift 2 ;;
     --allow-fail) ALLOW="$2"; shift 2 ;;
     --out-dir)    OUT="$2"; shift 2 ;;
     --label)      LABEL="$2"; shift 2 ;;
-    *) echo "usage: $0 --attempts N --allow-fail REGEX --out-dir DIR [--label TEXT]" >&2
+    --expected-skip) SKIPS="$2"; shift 2 ;;
+    *) echo "usage: $0 --attempts N --allow-fail REGEX --out-dir DIR [--expected-skip PATH] [--label TEXT]" >&2
        exit 64 ;;
   esac
 done
@@ -53,7 +59,7 @@ for a in $(seq 1 "$ATTEMPTS"); do
   vj="$OUT/attempt$a.verdict.json"
   rm -f "$vj" build/test-serial.log
   python3 scripts/watch-test.py --no-build --hard-timeout 900 \
-    --allow-fail "$ALLOW" --verdict-json "$vj"
+    --allow-fail "$ALLOW" --expected-skip "$SKIPS" --verdict-json "$vj"
   rc=$?
   [ -f build/test-serial.log ] && cp build/test-serial.log "$OUT/attempt$a.serial.log"
 
@@ -72,6 +78,8 @@ rec = {"attempt": a, "exit_code": rc, "verdict": v.get("verdict"),
        "unexpected": v.get("unexpected", []), "reason": v.get("reason")}
 print(json.dumps(rec))
 reason = str(v.get("reason", "")).replace("|", "/")[:160]
+for w in v.get("warnings") or []:
+    print(f"::warning title=attempt {a}::{w}", file=sys.stderr)
 print(f"| {a} | {rc} | {v.get('verdict')} | {pt} | {reason} |")
 PY
 )

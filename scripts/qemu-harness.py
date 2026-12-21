@@ -3076,6 +3076,11 @@ def cmd_ci_run(args):
             _err(f"test-count floor: {e}")
     elif min_total < 0:
         _err("--min-total must be >= 0")
+    try:
+        expected_skips = ci_verdict.load_expected_skips(
+            getattr(args, "expected_skip", None))
+    except ValueError as e:
+        _err(f"expected-skip list: {e}")
     t_start = time.monotonic()
 
     # Compile the allow-fail regex once so a bad pattern is caught up front.
@@ -3207,7 +3212,8 @@ def cmd_ci_run(args):
     verdict = ci_verdict.decide(
         ci_verdict.read_log_text(serial_log), None, watcher_class,
         allow_re, min_total=min_total,
-        elapsed_s=time.monotonic() - t_start)
+        elapsed_s=time.monotonic() - t_start,
+        expected_skips=expected_skips)
 
     if not suite_found:
         # QEMU died or timed out before printing the suite banner.
@@ -3250,6 +3256,7 @@ def cmd_ci_run(args):
     # --- Step 6: apply --allow-fail filtering ---
     passed_tests = [t for t in tests if t.get("result") == "pass"]
     failed_tests = [t for t in tests if t.get("result") == "fail"]
+    skipped_tests = [t for t in tests if t.get("result") == "skip"]
 
     allowed_failures = []
     real_failures = []
@@ -3277,6 +3284,7 @@ def cmd_ci_run(args):
         "allowed_failures": allowed_failures,
         "real_failures": real_failures,
         "total_tests": len(tests),
+        "skipped": [t.get("name", "") for t in skipped_tests],
         "verdict": verdict,
     }
     print(json.dumps(result, indent=2))
@@ -12076,7 +12084,7 @@ def cmd_results(args):
     Scan the session's serial log and summarise test-runner + Firefox state.
 
     The kernel test_runner emits one `[TEST-JSON] {...}` line per
-    test_pass! / test_fail!. When `firefox-test` / `syscall-trace` features
+    test_pass! / test_fail! / test_skip! (result pass|fail|skip). When `firefox-test` / `syscall-trace` features
     are enabled, additional `[FF/*]` and `[SC]` / `[SC-RET]` markers are
     rolled up into the `firefox` sub-object. Missing lines (session still
     running, or a crash before emission) result in a partial report — we
@@ -12144,6 +12152,7 @@ def cmd_results(args):
 
     passed = sum(1 for t in tests if t.get("result") == "pass")
     failed = sum(1 for t in tests if t.get("result") == "fail")
+    skipped = sum(1 for t in tests if t.get("result") == "skip")
     duration = sum(int(t.get("elapsed_ticks") or 0) for t in tests)
 
     # Determine exit cause from same heuristics as `status`.
@@ -12169,6 +12178,7 @@ def cmd_results(args):
             "total":          len(tests),
             "passed":         passed,
             "failed":         failed,
+            "skipped":        skipped,
             "duration_ticks": duration,
             "tests":          tests,
         },
@@ -15837,6 +15847,10 @@ def main():
     p_ci.add_argument("--min-total", type=int, default=None, dest="min_total",
                       help="Minimum test count for a pass (default: "
                            "ci/test-floor.json min_total; 0 disables)")
+    p_ci.add_argument("--expected-skip", default=None, dest="expected_skip",
+                      metavar="PATH",
+                      help="Expected-skip list; an unlisted [SKIP] fails the "
+                           "run (default: ci/expected-skip.json)")
 
     # allowlist — manage ci/allow-fail.json (structured CI expected-fail list)
     p_al = sub.add_parser(
