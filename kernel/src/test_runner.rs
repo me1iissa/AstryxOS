@@ -2812,6 +2812,10 @@ pub fn run() -> ! {
     total += 1;
     if test_killed_thread_not_resurrected_by_sleep() { passed += 1; }
 
+    // ── the vfork parent's park commit never overwrites Dead ──
+    total += 1;
+    if test_vfork_parent_commit_keeps_dead() { passed += 1; }
+
     // ── Test 211: get_user_rsp_rbp rejects a stale per-CPU frame (W86) ────
     // Regression guard for the kernel bugcheck observed when the IDT
     // user-mode fatal-exception path called proc::exit_group and the
@@ -49685,6 +49689,96 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     }
     if reaped != Some(pid) || procs_after != procs_before {
         test_fail!(NAME, "worker process record not reaped: waitpid={:?}, process table {} -> {}",
+            reaped, procs_before, procs_after);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The vfork(2) parent's park commit (both clone paths) follows the same rule
+/// as every other block site: a parent another thread has already marked
+/// Dead (a sibling's group exit) is neither made Ready by the "child already
+/// done" arm nor Blocked with a timeout that would make it runnable again.
+/// For a live parent the commit is unchanged: Ready with no deadline, or
+/// Blocked with the 500-tick backstop.
+///
+/// Exercised on a real, never-run thread record under one THREAD_TABLE hold,
+/// so no CPU can pick the thread mid-check.  Deterministic on any CPU count.
+fn test_vfork_parent_commit_keeps_dead() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::proc::{ThreadState, VFORK_PARENT_TIMEOUT_TICKS};
+    const NAME: &str = "vfork parent park commit never overwrites Dead";
+    test_header!(NAME);
+
+    static RAN: AtomicBool = AtomicBool::new(false);
+    RAN.store(false, Ordering::SeqCst);
+    fn never_runs() {
+        RAN.store(true, Ordering::SeqCst);
+        crate::proc::exit_thread(0);
+    }
+
+    let procs_before = crate::proc::PROCESS_TABLE.lock().len();
+    let pid = crate::proc::create_kernel_process_suspended("vfork_commit", never_runs as u64);
+    let tid = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+    let now = 1_000u64;
+    let mut live = [(ThreadState::Dead, 0u64); 2];
+    let mut dead = [ThreadState::Ready; 2];
+    let found = {
+        let mut threads = crate::proc::THREAD_TABLE.lock();
+        match threads.iter_mut().find(|t| t.tid == tid) {
+            None => false,
+            Some(t) => {
+                // Live parent (the thread is the caller, so Running).
+                for (i, completed) in [true, false].into_iter().enumerate() {
+                    t.state = ThreadState::Running;
+                    t.wake_tick = 7;
+                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    live[i] = (t.state, t.wake_tick);
+                }
+                // Parent already killed by a sibling's group exit.
+                for (i, completed) in [true, false].into_iter().enumerate() {
+                    t.state = ThreadState::Dead;
+                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    dead[i] = t.state;
+                }
+                // Leave it Dead (and never run) for the reap below.
+                t.state = ThreadState::Dead;
+                true
+            }
+        }
+    };
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.state = crate::proc::ProcessState::Zombie;
+    }
+    let reaped = crate::proc::waitpid(0, pid as i64).map(|(p, _)| p);
+    let procs_after = crate::proc::PROCESS_TABLE.lock().len();
+    test_println!("  pid={} tid={} live={:?} dead={:?} ran={} reaped={:?} procs {}->{}",
+        pid, tid, live, dead, RAN.load(Ordering::SeqCst), reaped, procs_before, procs_after);
+
+    if !found {
+        test_fail!(NAME, "no thread record for the fixture process (tid={})", tid);
+        return false;
+    }
+    if live[0] != (ThreadState::Ready, u64::MAX)
+        || live[1] != (ThreadState::Blocked, now + VFORK_PARENT_TIMEOUT_TICKS)
+    {
+        test_fail!(NAME, "live parent commit changed: completed={:?} waiting={:?}",
+            live[0], live[1]);
+        return false;
+    }
+    if dead != [ThreadState::Dead, ThreadState::Dead] {
+        test_fail!(NAME, "Dead parent overwritten: completed->{:?} waiting->{:?}",
+            dead[0], dead[1]);
+        return false;
+    }
+    if RAN.load(Ordering::SeqCst) {
+        test_fail!(NAME, "fixture thread ran");
+        return false;
+    }
+    if reaped != Some(pid) || procs_after != procs_before {
+        test_fail!(NAME, "fixture process record not reaped: waitpid={:?}, process table {} -> {}",
             reaped, procs_before, procs_after);
         return false;
     }

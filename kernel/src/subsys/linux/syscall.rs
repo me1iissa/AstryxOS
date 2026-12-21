@@ -3702,18 +3702,15 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 .map(|t| t.vfork_parent_tid.is_none())
                                 .unwrap_or(true); // child gone (exited+reaped) ⇒ completed
                             if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-                                if child_completed {
-                                    // Race detected: wake already happened (or
-                                    // child is gone).  Do not park.
-                                    t.state = crate::proc::ThreadState::Ready;
-                                    t.wake_tick = u64::MAX;
-                                } else {
-                                    t.state = crate::proc::ThreadState::Blocked;
-                                    // Timeout backstop: wake after 500 ticks (~5s)
-                                    // even if the child never signals.
-                                    let now = crate::arch::x86_64::irq::get_ticks();
-                                    t.wake_tick = now.saturating_add(500);
-                                }
+                                // child_completed: race detected, the wake
+                                // already happened (or the child is gone), so
+                                // do not park.  Otherwise park Blocked with a
+                                // 500-tick (~5 s) timeout backstop in case the
+                                // child never signals.  A parent already
+                                // marked Dead by a sibling's group exit stays
+                                // Dead either way.
+                                crate::proc::commit_vfork_parent_wait(
+                                    t, child_completed, crate::arch::x86_64::irq::get_ticks());
                             }
                             drop(threads);
                             if child_completed {
@@ -4833,14 +4830,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 .map(|t| t.vfork_parent_tid.is_none())
                                 .unwrap_or(true); // child gone (exited+reaped) ⇒ completed
                             if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-                                if child_completed {
-                                    t.state = crate::proc::ThreadState::Ready;
-                                    t.wake_tick = u64::MAX;
-                                } else {
-                                    t.state = crate::proc::ThreadState::Blocked;
-                                    let now = crate::arch::x86_64::irq::get_ticks();
-                                    t.wake_tick = now.saturating_add(500);
-                                }
+                                crate::proc::commit_vfork_parent_wait(
+                                    t, child_completed, crate::arch::x86_64::irq::get_ticks());
                             }
                             drop(threads);
                             if child_completed {

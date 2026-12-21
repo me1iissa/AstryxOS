@@ -2845,6 +2845,31 @@ pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64
     true
 }
 
+/// `wake_tick` backstop of a vfork(2) parent waiting for its child: 500 ticks
+/// (~5 s at `TICK_HZ = 100`), in case the child never execs or exits.
+pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
+
+/// Commit the park decision of a vfork(2) parent `t` (the calling thread),
+/// under the THREAD_TABLE hold in which it rechecked the child's completion
+/// token.  `child_completed`: the child already execed or exited, so the
+/// parent does not park and stays runnable; otherwise it waits `Blocked`
+/// with the [`VFORK_PARENT_TIMEOUT_TICKS`] backstop from `now`.  Either way a
+/// parent that a sibling's group exit has already marked `Dead` stays Dead
+/// (same rule as [`enter_wait_unless_dead`]): it is switched away for good
+/// by its `schedule()`, or parked at the system-call return.  THREAD_TABLE
+/// held.
+pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, now: u64) {
+    if child_completed {
+        if t.state != ThreadState::Dead {
+            t.state = ThreadState::Ready;
+            t.wake_tick = u64::MAX;
+        }
+    } else {
+        enter_wait_unless_dead(
+            t, ThreadState::Blocked, now.saturating_add(VFORK_PARENT_TIMEOUT_TICKS));
+    }
+}
+
 /// Return-to-user check for a thread killed by a sibling's group exit while
 /// it was executing in the kernel: if the current thread is `Dead`, park it
 /// instead of returning to ring 3 (POSIX `_exit(2)`: every thread of the
