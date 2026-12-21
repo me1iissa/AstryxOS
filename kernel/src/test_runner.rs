@@ -19221,6 +19221,13 @@ fn test_unix_churn_no_leak() -> bool {
     const NAME: &str = "AF_UNIX socketpair and connect/accept churn leaves no slot behind";
     test_header!(NAME);
     let base = unix_live();
+    // The exact counter behind kdb `unix-table in_use` must agree with a
+    // scan of the table.
+    let counted = crate::net::unix::in_use();
+    if counted != base {
+        test_fail!(NAME, "in_use()={} but {} slots are live at the start", counted, base);
+        return false;
+    }
     let addr = unix_path_addr(b"/tmp/nde-churn.sock");
     let srv = match unix_listener(&addr, 1) {
         Ok(f) => f,
@@ -19253,8 +19260,14 @@ fn test_unix_churn_no_leak() -> bool {
         }
     }
     sc(3, srv as u64, 0, 0, 0, 0, 0);
-    if unix_live() != base {
-        test_fail!(NAME, "live count {} after 600 cycles (baseline {})", unix_live(), base);
+    let end = unix_live();
+    if end != base {
+        test_fail!(NAME, "live count {} after 600 cycles (baseline {})", end, base);
+        ok = false;
+    }
+    let counted = crate::net::unix::in_use();
+    if counted != end {
+        test_fail!(NAME, "in_use()={} but {} slots are live after 600 cycles", counted, end);
         ok = false;
     }
     if ok { test_pass!(NAME); }
