@@ -9,8 +9,10 @@
 //! # INT 0x2E Support
 //! Windows NT originally used `INT 0x2E` for system calls.  AstryxOS supports
 //! this gate for Win32 compatibility.  The IDT handler calls
-//! `dispatch_nt_int2e`, which extracts the NT-ABI registers and routes to
-//! `dispatch_nt`.
+//! `dispatch_nt_int2e`, which admits only Win32-personality processes (any
+//! other caller gets SIGSEGV, as for `#GP`) and routes to `dispatch_nt` with
+//! `PreviousMode::User`, so every pointer argument is probed.  Kernel code
+//! calls services through `dispatch_nt_kernel` or the stub table instead.
 //!
 //! # NT Syscall ABI  (INT 0x2E / SYSCALL variant)
 //! - RAX = service number
@@ -98,6 +100,95 @@ pub const STATUS_END_OF_FILE:           i64 = 0xC000_0011_u32 as i32 as i64;
 pub const STATUS_PENDING:               i64 = 0x0000_0103;
 pub const STATUS_WAIT_0:                i64 = 0x0000_0000;
 pub const STATUS_TIMEOUT:               i64 = 0x0000_0102;
+pub const STATUS_ACCESS_VIOLATION:      i64 = 0xC000_0005_u32 as i32 as i64;
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Caller origin and pointer-argument access
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Where the arguments of a service call came from — the NT `PreviousMode`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/kernel/previousmode>).
+///
+/// `User` arguments arrived through the INT 0x2E gate and are untrusted: every
+/// pointer is probed before use.  `Kernel` arguments come from kernel code
+/// (the stub table's direct-call entries, [`dispatch_nt_kernel`], tests) that
+/// owns its buffers, so they are used as given — the `Zw*` contract in
+/// <https://learn.microsoft.com/windows-hardware/drivers/kernel/using-nt-and-zw-versions-of-the-native-system-services-routines>.
+/// Ring 3 can only ever produce `User`: the gate hard-codes it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreviousMode {
+    Kernel,
+    User,
+}
+
+/// A pointer argument failed its probe.  NT services report it as
+/// `STATUS_ACCESS_VIOLATION`; BOOL-returning kernel32 services as FALSE.
+struct BadPtr;
+
+/// Probe `[ptr, ptr+len)` for an access on behalf of `mode`.  Null is never a
+/// valid buffer.  For `User` the whole object must lie in the user half with
+/// no wrap (the `ProbeForRead`/`ProbeForWrite` contract,
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-probeforwrite>).
+/// A user-half page that is simply unmapped is not caught here: the access
+/// faults in kernel mode, as every other unrecoverable kernel user-access does
+/// until a fault-recovering user-copy primitive exists.
+fn probe(mode: PreviousMode, ptr: u64, len: usize) -> Result<(), BadPtr> {
+    if ptr == 0 {
+        return Err(BadPtr);
+    }
+    if mode == PreviousMode::User && !crate::syscall::validate_user_ptr(ptr, len) {
+        return Err(BadPtr);
+    }
+    Ok(())
+}
+
+/// Read a `T` through a probed caller pointer.  A user-half access runs inside
+/// the SMAP user-access window (Intel SDM Vol. 3A §4.6).
+fn read_arg<T: Copy>(mode: PreviousMode, ptr: u64) -> Result<T, BadPtr> {
+    probe(mode, ptr, core::mem::size_of::<T>())?;
+    let v = if ptr < crate::syscall::USER_VA_LIMIT {
+        // SAFETY: probed above; the guard opens the SMAP window only for this read.
+        unsafe {
+            let _g = crate::arch::x86_64::smap::UserGuard::new();
+            core::ptr::read_unaligned(ptr as *const T)
+        }
+    } else {
+        // SAFETY: kernel-mode caller owns this kernel buffer.
+        unsafe { core::ptr::read_unaligned(ptr as *const T) }
+    };
+    Ok(v)
+}
+
+/// Write a `T` through a probed caller pointer (see [`read_arg`]).
+fn write_arg<T: Copy>(mode: PreviousMode, ptr: u64, val: T) -> Result<(), BadPtr> {
+    probe(mode, ptr, core::mem::size_of::<T>())?;
+    if ptr < crate::syscall::USER_VA_LIMIT {
+        // SAFETY: probed above; the guard opens the SMAP window only for this write.
+        unsafe {
+            let _g = crate::arch::x86_64::smap::UserGuard::new();
+            core::ptr::write_unaligned(ptr as *mut T, val);
+        }
+    } else {
+        // SAFETY: kernel-mode caller owns this kernel buffer.
+        unsafe { core::ptr::write_unaligned(ptr as *mut T, val) }
+    }
+    Ok(())
+}
+
+/// Copy a NUL-terminated string of `T` units (at most `out.len()`) from a
+/// caller pointer, one probed unit at a time so the copy never reads past the
+/// terminator.  Returns the number of units before the NUL.
+fn read_cstr<T: Copy + PartialEq + Default>(mode: PreviousMode, ptr: u64, out: &mut [T]) -> Result<usize, BadPtr> {
+    let unit = core::mem::size_of::<T>() as u64;
+    for i in 0..out.len() {
+        let c: T = read_arg(mode, ptr.checked_add(i as u64 * unit).ok_or(BadPtr)?)?;
+        if c == T::default() {
+            return Ok(i);
+        }
+        out[i] = c;
+    }
+    Ok(out.len())
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // kernel32.dll AstryxOS service numbers (0x100-0x11F range)
@@ -365,20 +456,89 @@ pub fn lookup_stub_ordinal(dll: &str, ordinal: u16) -> Option<u64> {
     None
 }
 
-/// NT system service dispatch — INT 0x2E C-thunk entry point.
+/// Saved-register slots of the INT 0x2E frame, in u64 units from the lowest
+/// address (`isr_syscall_int2e` pushes the exception-stub layout: error code,
+/// RAX..R11, RBX, RBP, R12..R15, so R15 is at slot 0).
+const INT2E_R9: usize = 8;
+const INT2E_R8: usize = 9;
+const INT2E_RDX: usize = 12;
+const INT2E_RCX: usize = 13;
+const INT2E_RAX: usize = 14;
+const INT2E_ERR: usize = 15;
+const INT2E_IRET_FRAME: usize = 16;
+
+/// `#GP` error code for `INT 0x2E` through a gate ring 3 may not use:
+/// vector × 8 with the IDT bit (bit 1) set (Intel SDM Vol. 3A §6.13).
+pub const INT2E_GP_ERROR_CODE: u64 = (0x2E << 3) | 2;
+
+/// `siginfo_t.si_code` for a signal raised by the kernel for a fault with no
+/// faulting address, as a general-protection fault is reported (`sigaction(2)`).
+const SI_KERNEL: i32 = 0x80;
+
+/// Whether the current process has the NT/Win32 personality and may use the
+/// INT 0x2E gate.  Only `Win32` qualifies: `Native` is the personality of the
+/// kernel process and of not-yet-exec'd vfork children, and no NT-native image
+/// loader exists, so admitting it would open the gate to non-NT programs.
+fn caller_is_nt_personality() -> bool {
+    let pid = crate::proc::current_pid_lockless();
+    if pid == 0 {
+        return false;
+    }
+    let procs = crate::proc::PROCESS_TABLE.lock();
+    procs.iter().find(|p| p.pid == pid)
+        .map(|p| p.subsystem == crate::win32::SubsystemType::Win32)
+        .unwrap_or(false)
+}
+
+/// INT 0x2E entry, called by `isr_syscall_int2e` with a pointer to the saved
+/// registers (NT ABI: RAX = service, RCX/RDX/R8/R9 = arguments; the NTSTATUS
+/// is returned in RAX).
 ///
-/// Called from `isr_syscall_int2e` with the NT ABI register mapping already
-/// translated to the standard 6-arg Rust calling convention.
-/// (`num`=RAX, `a1`=RCX, `a2`=RDX, `a3`=R8, `a4`=R9).
-#[no_mangle]
-pub extern "C" fn dispatch_nt_int2e(
-    num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-) -> i64 {
-    dispatch_nt(num, a1, a2, a3, a4, a5)
+/// The IDT gate is DPL 3 so NT processes can reach it, which makes it
+/// reachable from every ring-3 process.  For any process without the NT
+/// personality the gate behaves as one ring 3 may not use: the CPU would raise
+/// `#GP(0x2E*8+2)` (Intel SDM Vol. 3A §6.12.1.1), so the caller gets SIGSEGV
+/// with `si_code = SI_KERNEL` delivered to its handler, or is terminated by
+/// SIGSEGV if it has none — and no service code runs.
+///
+/// # Safety
+/// `gprs` must point at the frame `isr_syscall_int2e` built.
+pub unsafe extern "C" fn dispatch_nt_int2e(gprs: *mut u64) {
+    let frame = gprs.add(INT2E_IRET_FRAME) as *mut crate::arch::x86_64::idt::InterruptFrame;
+    if !caller_is_nt_personality() {
+        crate::serial_println!(
+            "[NT] INT 0x2E from non-NT pid {} rip={:#x} refused: SIGSEGV",
+            crate::proc::current_pid_lockless(), (*frame).rip,
+        );
+        *gprs.add(INT2E_ERR) = INT2E_GP_ERROR_CODE;
+        if crate::signal::deliver_trap_signal_from_isr(
+            crate::signal::SIGSEGV, SI_KERNEL, 0, INT2E_GP_ERROR_CODE, 13, frame,
+        ) {
+            return;
+        }
+        crate::syscall::invalidate_syscall_frame();
+        crate::proc::exit_group_signaled(crate::signal::SIGSEGV, -13);
+        return;
+    }
+    let status = dispatch_nt(
+        PreviousMode::User,
+        *gprs.add(INT2E_RAX),
+        *gprs.add(INT2E_RCX), *gprs.add(INT2E_RDX),
+        *gprs.add(INT2E_R8), *gprs.add(INT2E_R9), 0,
+    );
+    *gprs.add(INT2E_RAX) = status as u64;
+}
+
+/// Kernel-originated NT service call: arguments are trusted kernel values and
+/// pointers are used without probing (`PreviousMode::Kernel`).  Not reachable
+/// from ring 3 — the INT 0x2E gate always dispatches as `PreviousMode::User`.
+pub fn dispatch_nt_kernel(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    dispatch_nt(PreviousMode::Kernel, num, a1, a2, a3, a4, a5)
 }
 
 /// Core NT SSDT dispatch.  Routes service number to the appropriate stub.
-pub fn dispatch_nt(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+/// Every pointer argument is accessed according to `mode`.
+pub fn dispatch_nt(mode: PreviousMode, num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     crate::perf::record_syscall(num | 0x8000_0000_0000_0000); // tag NT syscalls
     match num {
         NT_CLOSE                     => nt_fn_close(a1, a2, a3, a4, a5),
@@ -390,18 +550,18 @@ pub fn dispatch_nt(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
         NT_SET_INFO_FILE             => nt_fn_set_info_file(a1, a2, a3, a4, a5),
         NT_TERMINATE_PROCESS         => nt_fn_terminate_process(a1, a2, a3, a4, a5),
         NT_TERMINATE_THREAD          => nt_fn_terminate_thread(a1, a2, a3, a4, a5),
-        NT_ALLOC_VIRTUAL_MEMORY      => nt_fn_alloc_virtual_memory(a1, a2, a3, a4, a5),
-        NT_FREE_VIRTUAL_MEMORY       => nt_fn_free_virtual_memory(a1, a2, a3, a4, a5),
-        NT_PROTECT_VIRTUAL_MEMORY    => nt_fn_protect_virtual_memory(a1, a2, a3, a4, a5),
+        NT_ALLOC_VIRTUAL_MEMORY      => svc_alloc_virtual_memory(mode, a1, a2, a3, a4, a5),
+        NT_FREE_VIRTUAL_MEMORY       => svc_free_virtual_memory(mode, a1, a2, a3, a4, a5),
+        NT_PROTECT_VIRTUAL_MEMORY    => svc_protect_virtual_memory(mode, a1, a2, a3, a4, a5),
         NT_QUERY_VIRTUAL_MEMORY      => nt_fn_query_virtual_memory(a1, a2, a3, a4, a5),
         NT_CREATE_SECTION            => nt_fn_create_section(a1, a2, a3, a4, a5),
         NT_MAP_VIEW_OF_SECTION       => nt_fn_map_view_of_section(a1, a2, a3, a4, a5),
         NT_UNMAP_VIEW_OF_SECTION     => nt_fn_unmap_view_of_section(a1, a2, a3, a4, a5),
         NT_CREATE_THREAD             => nt_fn_create_thread(a1, a2, a3, a4, a5),
         NT_CREATE_PROCESS            => nt_fn_create_process(a1, a2, a3, a4, a5),
-        NT_QUERY_SYSTEM_INFORMATION  => nt_fn_query_system_info(a1, a2, a3, a4, a5),
+        NT_QUERY_SYSTEM_INFORMATION  => svc_query_system_info(mode, a1, a2, a3, a4, a5),
         NT_QUERY_INFO_PROCESS        => nt_fn_query_info_process(a1, a2, a3, a4, a5),
-        NT_WAIT_FOR_SINGLE_OBJECT    => nt_fn_wait_for_single_object(a1, a2, a3, a4, a5),
+        NT_WAIT_FOR_SINGLE_OBJECT    => svc_wait_for_single_object(mode, a1, a2, a3, a4, a5),
         NT_WAIT_FOR_MULTIPLE_OBJECTS => nt_fn_wait_for_multiple_objects(a1, a2, a3, a4, a5),
         NT_DUPLICATE_OBJECT          => nt_fn_duplicate_object(a1, a2, a3, a4, a5),
         NT_SET_INFO_PROCESS          => nt_fn_set_info_process(a1, a2, a3, a4, a5),
@@ -411,7 +571,7 @@ pub fn dispatch_nt(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
         NT_RESET_EVENT               => nt_fn_reset_event(a1, a2, a3, a4, a5),
         NT_CREATE_MUTANT             => nt_fn_create_mutant(a1, a2, a3, a4, a5),
         NT_RELEASE_MUTANT            => nt_fn_release_mutant(a1, a2, a3, a4, a5),
-        NT_QUERY_SYSTEM_TIME         => nt_fn_query_system_time(a1, a2, a3, a4, a5),
+        NT_QUERY_SYSTEM_TIME         => svc_query_system_time(mode, a1, a2, a3, a4, a5),
         NT_FLUSH_BUFFERS_FILE        => nt_fn_flush_buffers_file(a1, a2, a3, a4, a5),
         NT_DEVICE_IO_CONTROL_FILE    => nt_fn_device_io_control_file(a1, a2, a3, a4, a5),
         NT_FS_CONTROL_FILE           => nt_fn_fs_control_file(a1, a2, a3, a4, a5),
@@ -426,11 +586,11 @@ pub fn dispatch_nt(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
         NT_SET_SYSTEM_TIME           => STATUS_NOT_IMPLEMENTED,
         // ── kernel32.dll services (0x100–0x11F) ─────────────────────────────
         K32_EXIT_PROCESS        => { crate::proc::exit_thread(a1 as i64); 0 }
-        K32_READ_FILE           => nt_fn_k32_read_file(a1, a2, a3, a4, a5),
-        K32_WRITE_FILE          => nt_fn_k32_write_file(a1, a2, a3, a4, a5),
+        K32_READ_FILE           => svc_k32_read_file(mode, a1, a2, a3, a4, a5),
+        K32_WRITE_FILE          => svc_k32_write_file(mode, a1, a2, a3, a4, a5),
         K32_GET_STD_HANDLE      => nt_fn_get_std_handle(a1, a2, a3, a4, a5),
-        K32_WRITE_CONSOLE_A     => nt_fn_write_console_a(a1, a2, a3, a4, a5),
-        K32_WRITE_CONSOLE_W     => nt_fn_write_console_w(a1, a2, a3, a4, a5),
+        K32_WRITE_CONSOLE_A     => svc_write_console_a(mode, a1, a2, a3, a4, a5),
+        K32_WRITE_CONSOLE_W     => svc_write_console_w(mode, a1, a2, a3, a4, a5),
         K32_GET_CMDLINE_A       => nt_fn_get_cmdline_a(a1, a2, a3, a4, a5),
         K32_GET_CMDLINE_W       => nt_fn_get_cmdline_w(a1, a2, a3, a4, a5),
         K32_GET_PROCESS_HEAP    => nt_fn_get_process_heap(a1, a2, a3, a4, a5),
@@ -443,19 +603,19 @@ pub fn dispatch_nt(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64
         K32_VIRTUAL_QUERY       => nt_fn_virtual_query(a1, a2, a3, a4, a5),
         K32_GET_LAST_ERROR      => nt_fn_get_last_error(a1, a2, a3, a4, a5),
         K32_SET_LAST_ERROR      => nt_fn_set_last_error(a1, a2, a3, a4, a5),
-        K32_OUTPUT_DEBUG_A      => nt_fn_output_debug_string_a(a1, a2, a3, a4, a5),
-        K32_OUTPUT_DEBUG_W      => nt_fn_output_debug_string_w(a1, a2, a3, a4, a5),
+        K32_OUTPUT_DEBUG_A      => svc_output_debug_string_a(mode, a1, a2, a3, a4, a5),
+        K32_OUTPUT_DEBUG_W      => svc_output_debug_string_w(mode, a1, a2, a3, a4, a5),
         K32_IS_DEBUGGER_PRESENT => nt_fn_is_debugger_present(a1, a2, a3, a4, a5),
         K32_GET_PID             => nt_fn_get_current_process_id(a1, a2, a3, a4, a5),
         K32_GET_TID             => nt_fn_get_current_thread_id(a1, a2, a3, a4, a5),
         K32_GET_PROCESS_HANDLE  => nt_fn_get_current_process(a1, a2, a3, a4, a5),
         K32_GET_THREAD_HANDLE   => nt_fn_get_current_thread(a1, a2, a3, a4, a5),
-        K32_GET_SYSTEM_INFO     => nt_fn_get_system_info(a1, a2, a3, a4, a5),
-        K32_QPC                 => nt_fn_query_perf_counter(a1, a2, a3, a4, a5),
-        K32_QPF                 => nt_fn_query_perf_freq(a1, a2, a3, a4, a5),
+        K32_GET_SYSTEM_INFO     => svc_get_system_info(mode, a1, a2, a3, a4, a5),
+        K32_QPC                 => svc_query_perf_counter(mode, a1, a2, a3, a4, a5),
+        K32_QPF                 => svc_query_perf_freq(mode, a1, a2, a3, a4, a5),
         K32_SLEEP               => nt_fn_sleep(a1, a2, a3, a4, a5),
         K32_SET_CONSOLE_CTRL    => nt_fn_set_console_ctrl_handler(a1, a2, a3, a4, a5),
-        K32_GET_CONSOLE_MODE    => nt_fn_get_console_mode(a1, a2, a3, a4, a5),
+        K32_GET_CONSOLE_MODE    => svc_get_console_mode(mode, a1, a2, a3, a4, a5),
         K32_SET_CONSOLE_MODE    => nt_fn_set_console_mode(a1, a2, a3, a4, a5),
         _ => {
             crate::serial_println!("[NT] unknown service 0x{:X}", num);
@@ -507,45 +667,32 @@ extern "C" fn nt_fn_terminate_thread(_handle: u64, exit_status: u64, _a3: u64, _
 
 /// NtAllocateVirtualMemory(ProcessHandle, BaseAddress*, ZeroBits,
 ///                          RegionSize*, AllocationType, Protect)
-/// For now: map to mmap_anon(addr_hint, *size, prot)
-extern "C" fn nt_fn_alloc_virtual_memory(_handle: u64, base_addr_ptr: u64, _zero_bits: u64, size_ptr: u64, _alloc_type: u64) -> i64 {
-    let size = if size_ptr != 0 {
-        unsafe { core::ptr::read_volatile(size_ptr as *const u64) }
-    } else {
-        0x1000
-    };
-    let addr_hint = if base_addr_ptr != 0 {
-        unsafe { core::ptr::read_volatile(base_addr_ptr as *const u64) }
-    } else {
-        0
-    };
+/// For now: map to mmap_anon(*base, *size, prot).  Both pointers are required.
+fn svc_alloc_virtual_memory(mode: PreviousMode, _handle: u64, base_addr_ptr: u64, _zero_bits: u64, size_ptr: u64, _alloc_type: u64) -> i64 {
+    let (Ok(size), Ok(addr_hint)) = (read_arg::<u64>(mode, size_ptr), read_arg::<u64>(mode, base_addr_ptr))
+        else { return STATUS_ACCESS_VIOLATION; };
     // Linux mmap(addr, size, PROT_READ|WRITE, MAP_PRIVATE|ANON, -1, 0)
     let r = crate::syscall::dispatch_linux(9, addr_hint, size, 3, 0x22, u64::MAX, 0);
-    if r < 0 { map_errno(r) } else {
-        // Write allocated address back through BaseAddress pointer
-        if base_addr_ptr != 0 {
-            unsafe { core::ptr::write_volatile(base_addr_ptr as *mut u64, r as u64); }
-        }
-        STATUS_SUCCESS
-    }
+    if r < 0 { return map_errno(r); }
+    // Write allocated address back through BaseAddress pointer
+    if write_arg(mode, base_addr_ptr, r as u64).is_err() { return STATUS_ACCESS_VIOLATION; }
+    STATUS_SUCCESS
 }
 
 /// NtFreeVirtualMemory(ProcessHandle, BaseAddress*, RegionSize*, FreeType)
-extern "C" fn nt_fn_free_virtual_memory(_handle: u64, base_addr_ptr: u64, size_ptr: u64, _free_type: u64, _a5: u64) -> i64 {
-    let addr = if base_addr_ptr != 0 {
-        unsafe { core::ptr::read_volatile(base_addr_ptr as *const u64) }
-    } else { return STATUS_INVALID_PARAMETER; };
-    let size = if size_ptr != 0 {
-        unsafe { core::ptr::read_volatile(size_ptr as *const u64) }
-    } else { 0 };
+/// Both pointers are required.
+fn svc_free_virtual_memory(mode: PreviousMode, _handle: u64, base_addr_ptr: u64, size_ptr: u64, _free_type: u64, _a5: u64) -> i64 {
+    let (Ok(addr), Ok(size)) = (read_arg::<u64>(mode, base_addr_ptr), read_arg::<u64>(mode, size_ptr))
+        else { return STATUS_ACCESS_VIOLATION; };
     let r = crate::syscall::dispatch_linux(11, addr, size, 0, 0, 0, 0); // munmap
     if r < 0 { map_errno(r) } else { STATUS_SUCCESS }
 }
 
 /// NtProtectVirtualMemory(ProcessHandle, BaseAddress*, RegionSize*, NewProtect, OldProtect*)
-extern "C" fn nt_fn_protect_virtual_memory(_handle: u64, base_ptr: u64, size_ptr: u64, prot: u64, _old_prot: u64) -> i64 {
-    let addr = if base_ptr != 0 { unsafe { core::ptr::read_volatile(base_ptr as *const u64) } } else { return STATUS_INVALID_PARAMETER; };
-    let size = if size_ptr != 0 { unsafe { core::ptr::read_volatile(size_ptr as *const u64) } } else { 0x1000 };
+/// BaseAddress and RegionSize are required.
+fn svc_protect_virtual_memory(mode: PreviousMode, _handle: u64, base_ptr: u64, size_ptr: u64, prot: u64, _old_prot: u64) -> i64 {
+    let (Ok(addr), Ok(size)) = (read_arg::<u64>(mode, base_ptr), read_arg::<u64>(mode, size_ptr))
+        else { return STATUS_ACCESS_VIOLATION; };
     let linux_prot = nt_prot_to_posix(prot as u32);
     let r = crate::syscall::dispatch_linux(10, addr, size, linux_prot, 0, 0, 0); // mprotect
     if r < 0 { map_errno(r) } else { STATUS_SUCCESS }
@@ -585,13 +732,13 @@ extern "C" fn nt_fn_flush_buffers_file(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _
 }
 
 /// NtQuerySystemInformation(SystemInformationClass, Buffer, Length, ResultLen*)
-extern "C" fn nt_fn_query_system_info(info_class: u64, buf: u64, buf_len: u64, _result_len: u64, _a5: u64) -> i64 {
+fn svc_query_system_info(mode: PreviousMode, info_class: u64, buf: u64, buf_len: u64, _result_len: u64, _a5: u64) -> i64 {
     match info_class {
         // SystemBasicInformation (0)
         0 => {
-            if buf != 0 && buf_len >= 8 {
-                // Write number of CPUs at offset 0
-                unsafe { core::ptr::write_volatile(buf as *mut u32, 1); }
+            // Write number of CPUs at offset 0
+            if buf_len >= 8 && write_arg(mode, buf, 1u32).is_err() {
+                return STATUS_ACCESS_VIOLATION;
             }
             STATUS_SUCCESS
         }
@@ -612,12 +759,13 @@ extern "C" fn nt_fn_set_info_process(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5
 }
 
 /// NtWaitForSingleObject(Handle, Alertable, Timeout*)
-extern "C" fn nt_fn_wait_for_single_object(handle: u64, _alertable: u64, timeout_ptr: u64, _a4: u64, _a5: u64) -> i64 {
+/// Timeout is optional: NULL waits forever.
+fn svc_wait_for_single_object(mode: PreviousMode, handle: u64, _alertable: u64, timeout_ptr: u64, _a4: u64, _a5: u64) -> i64 {
     let timeout_ms: u64 = if timeout_ptr == 0 {
         u64::MAX // infinite
     } else {
         // NT timeout is in 100ns units, negative = relative
-        let nt_ticks = unsafe { core::ptr::read_volatile(timeout_ptr as *const i64) };
+        let Ok(nt_ticks) = read_arg::<i64>(mode, timeout_ptr) else { return STATUS_ACCESS_VIOLATION; };
         if nt_ticks == i64::MIN { u64::MAX }
         else if nt_ticks < 0 { ((-nt_ticks) / 10_000) as u64 } // relative
         else { 0 } // absolute — simplify to no-wait
@@ -674,13 +822,13 @@ extern "C" fn nt_fn_release_mutant(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: 
 /// reference at
 /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-kuser_shared_data>)
 /// so user-mode readers of `0x7FFE_0000+SystemTime` and callers of
-/// `NtQuerySystemTime` see a single, consistent value.
-extern "C" fn nt_fn_query_system_time(time_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
-    if time_ptr != 0 {
-        let nt_time: i64 = kuser_shared::current_system_time();
-        unsafe { core::ptr::write_volatile(time_ptr as *mut i64, nt_time); }
+/// `NtQuerySystemTime` see a single, consistent value.  `SystemTime` is
+/// required: a pointer that cannot be written returns STATUS_ACCESS_VIOLATION.
+fn svc_query_system_time(mode: PreviousMode, time_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
+    match write_arg(mode, time_ptr, kuser_shared::current_system_time()) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(BadPtr) => STATUS_ACCESS_VIOLATION,
     }
-    STATUS_SUCCESS
 }
 
 /// NtDeviceIoControlFile — stub.
@@ -735,27 +883,29 @@ extern "C" fn nt_fn_delete_key(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64)
 // ─── kernel32.dll kernel-mode stubs ─────────────────────────────────────────
 
 /// kernel32!ReadFile(hFile, lpBuffer, nBytesToRead, lpBytesRead, lpOverlapped)
-extern "C" fn nt_fn_k32_read_file(handle: u64, buf: u64, count: u64, bytes_read: u64, _overlapped: u64) -> i64 {
+/// `lpNumberOfBytesRead` is optional; one that cannot be written fails the call.
+fn svc_k32_read_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, bytes_read: u64, _overlapped: u64) -> i64 {
     let r = crate::syscall::dispatch_linux(0, handle, buf, count, 0, 0, 0);
     if r < 0 {
         // Indicate failure via BOOL return
         0
     } else {
-        if bytes_read != 0 {
-            unsafe { core::ptr::write_volatile(bytes_read as *mut u32, r as u32); }
+        if bytes_read != 0 && write_arg(mode, bytes_read, r as u32).is_err() {
+            return 0; // FALSE
         }
         1 // TRUE
     }
 }
 
 /// kernel32!WriteFile(hFile, lpBuffer, nBytesToWrite, lpBytesWritten, lpOverlapped)
-extern "C" fn nt_fn_k32_write_file(handle: u64, buf: u64, count: u64, bytes_written: u64, _overlapped: u64) -> i64 {
+/// `lpNumberOfBytesWritten` is optional; one that cannot be written fails the call.
+fn svc_k32_write_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, bytes_written: u64, _overlapped: u64) -> i64 {
     let r = crate::syscall::dispatch_linux(1, handle, buf, count, 0, 0, 0);
     if r < 0 {
         0  // FALSE
     } else {
-        if bytes_written != 0 {
-            unsafe { core::ptr::write_volatile(bytes_written as *mut u32, r as u32); }
+        if bytes_written != 0 && write_arg(mode, bytes_written, r as u32).is_err() {
+            return 0; // FALSE
         }
         1 // TRUE
     }
@@ -777,13 +927,13 @@ extern "C" fn nt_fn_get_std_handle(n: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u6
 }
 
 /// kernel32!WriteConsoleA(hConsole, lpBuffer, nChars, lpCharsWritten, lpReserved)
-extern "C" fn nt_fn_write_console_a(handle: u64, buf: u64, count: u64, chars_written: u64, _reserved: u64) -> i64 {
+fn svc_write_console_a(mode: PreviousMode, handle: u64, buf: u64, count: u64, chars_written: u64, _reserved: u64) -> i64 {
     let r = crate::syscall::dispatch_linux(1, handle, buf, count, 0, 0, 0);
     if r < 0 {
         0 // FALSE
     } else {
-        if chars_written != 0 {
-            unsafe { core::ptr::write_volatile(chars_written as *mut u32, r as u32); }
+        if chars_written != 0 && write_arg(mode, chars_written, r as u32).is_err() {
+            return 0; // FALSE
         }
         1 // TRUE
     }
@@ -792,20 +942,22 @@ extern "C" fn nt_fn_write_console_a(handle: u64, buf: u64, count: u64, chars_wri
 /// kernel32!WriteConsoleW(hConsole, lpBuffer, nChars, lpCharsWritten, lpReserved)
 /// lpBuffer is UTF-16LE; nChars is number of WCHARs.
 /// We extract the low byte of each code unit for a simple ASCII passthrough.
-extern "C" fn nt_fn_write_console_w(handle: u64, buf: u64, count: u64, chars_written: u64, _reserved: u64) -> i64 {
-    // Safety: caller guarantees buf is valid for count u16 values.
+fn svc_write_console_w(mode: PreviousMode, handle: u64, buf: u64, count: u64, chars_written: u64, _reserved: u64) -> i64 {
     let n = (count as usize).min(512);
+    if n != 0 && probe(mode, buf, n * 2).is_err() {
+        return 0; // FALSE
+    }
     let mut ascii_buf = [0u8; 512];
     for i in 0..n {
-        let wc: u16 = unsafe { core::ptr::read_unaligned((buf as *const u16).add(i)) };
+        let Ok(wc) = read_arg::<u16>(mode, buf + 2 * i as u64) else { return 0; };
         ascii_buf[i] = wc as u8;
     }
     let r = crate::syscall::dispatch_linux(1, handle, ascii_buf.as_ptr() as u64, n as u64, 0, 0, 0);
     if r < 0 {
         0
     } else {
-        if chars_written != 0 {
-            unsafe { core::ptr::write_volatile(chars_written as *mut u32, r as u32); }
+        if chars_written != 0 && write_arg(mode, chars_written, r as u32).is_err() {
+            return 0;
         }
         1
     }
@@ -886,21 +1038,21 @@ extern "C" fn nt_fn_set_last_error(_code: u64, _a2: u64, _a3: u64, _a4: u64, _a5
 }
 
 /// kernel32!OutputDebugStringA(lpOutputString) — emit to serial console.
-extern "C" fn nt_fn_output_debug_string_a(ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
+fn svc_output_debug_string_a(mode: PreviousMode, ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
     if ptr == 0 { return 0; }
     // Read up to 256 bytes as a C string and emit to serial.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, 256) };
-    let len = bytes.iter().position(|&b| b == 0).unwrap_or(256);
+    let mut bytes = [0u8; 256];
+    let Ok(len) = read_cstr(mode, ptr, &mut bytes) else { return 0; };
     let s = core::str::from_utf8(&bytes[..len]).unwrap_or("<invalid utf8>");
     crate::serial_println!("[ODS] {}", s);
     0
 }
 
 /// kernel32!OutputDebugStringW(lpOutputString) — emit low-byte of UTF-16 to serial.
-extern "C" fn nt_fn_output_debug_string_w(ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
+fn svc_output_debug_string_w(mode: PreviousMode, ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
     if ptr == 0 { return 0; }
-    let wchars = unsafe { core::slice::from_raw_parts(ptr as *const u16, 256) };
-    let n = wchars.iter().position(|&c| c == 0).unwrap_or(256);
+    let mut wchars = [0u16; 256];
+    let Ok(n) = read_cstr(mode, ptr, &mut wchars) else { return 0; };
     let mut buf = [0u8; 256];
     for (i, &wc) in wchars[..n].iter().enumerate() { buf[i] = wc as u8; }
     let s = core::str::from_utf8(&buf[..n]).unwrap_or("<invalid utf8>");
@@ -946,42 +1098,33 @@ extern "C" fn nt_fn_get_current_thread(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _
 ///   DWORD dwAllocationGranularity (40) = 0x10000
 ///   WORD  wProcessorLevel (44) = 6
 ///   WORD  wProcessorRevision (46) = 0
-extern "C" fn nt_fn_get_system_info(buf: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
-    if buf == 0 { return 0; }
-    let p = buf as *mut u8;
-    unsafe {
-        core::ptr::write_bytes(p, 0, 48);                           // zero struct
-        core::ptr::write_unaligned(p.add(0) as *mut u16, 9u16);     // AMD64
-        core::ptr::write_unaligned(p.add(4) as *mut u32, 0x1000);   // page size
-        core::ptr::write_unaligned(p.add(8) as *mut u64, 0x10000u64); // min addr
-        core::ptr::write_unaligned(p.add(16) as *mut u64, 0x0000_7FFF_FFFF_0000u64); // max addr
-        core::ptr::write_unaligned(p.add(24) as *mut u64, 1u64);    // proc mask
-        core::ptr::write_unaligned(p.add(32) as *mut u32, 1u32);    // num procs
-        core::ptr::write_unaligned(p.add(36) as *mut u32, 8664u32); // proc type
-        core::ptr::write_unaligned(p.add(40) as *mut u32, 0x10000); // granularity
-        core::ptr::write_unaligned(p.add(44) as *mut u16, 6u16);    // proc level
-    }
+fn svc_get_system_info(mode: PreviousMode, buf: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
+    let mut si = [0u8; 48];
+    si[0..2].copy_from_slice(&9u16.to_le_bytes());                    // AMD64
+    si[4..8].copy_from_slice(&0x1000u32.to_le_bytes());               // page size
+    si[8..16].copy_from_slice(&0x10000u64.to_le_bytes());             // min addr
+    si[16..24].copy_from_slice(&0x0000_7FFF_FFFF_0000u64.to_le_bytes()); // max addr
+    si[24..32].copy_from_slice(&1u64.to_le_bytes());                  // proc mask
+    si[32..36].copy_from_slice(&1u32.to_le_bytes());                  // num procs
+    si[36..40].copy_from_slice(&8664u32.to_le_bytes());               // proc type
+    si[40..44].copy_from_slice(&0x10000u32.to_le_bytes());            // granularity
+    si[44..46].copy_from_slice(&6u16.to_le_bytes());                  // proc level
+    let _ = write_arg(mode, buf, si); // void API: an unwritable buffer is left untouched
     0
 }
 
 /// kernel32!QueryPerformanceCounter(lpPerformanceCount*) -> BOOL
-extern "C" fn nt_fn_query_perf_counter(ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
-    if ptr != 0 {
-        // Return a plausible monotonic counter (use NT time as base)
-        let t: i64 = 132_000_000_000_000_000i64;
-        unsafe { core::ptr::write_volatile(ptr as *mut i64, t); }
-    }
-    1 // TRUE
+fn svc_query_perf_counter(mode: PreviousMode, ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
+    // Return a plausible monotonic counter (use NT time as base)
+    let t: i64 = 132_000_000_000_000_000i64;
+    if write_arg(mode, ptr, t).is_err() { 0 } else { 1 } // FALSE / TRUE
 }
 
 /// kernel32!QueryPerformanceFrequency(lpFrequency*) -> BOOL
-extern "C" fn nt_fn_query_perf_freq(ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
-    if ptr != 0 {
-        // 10_000_000 = NT FILETIME units per second (100ns ticks)
-        let f: i64 = 10_000_000i64;
-        unsafe { core::ptr::write_volatile(ptr as *mut i64, f); }
-    }
-    1 // TRUE
+fn svc_query_perf_freq(mode: PreviousMode, ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
+    // 10_000_000 = NT FILETIME units per second (100ns ticks)
+    let f: i64 = 10_000_000i64;
+    if write_arg(mode, ptr, f).is_err() { 0 } else { 1 } // FALSE / TRUE
 }
 
 /// kernel32!Sleep(dwMilliseconds) — real sleep via nanosleep syscall.
@@ -998,12 +1141,41 @@ extern "C" fn nt_fn_set_console_ctrl_handler(_handler: u64, _add: u64, _a3: u64,
 }
 
 /// kernel32!GetConsoleMode(hConsole, lpMode*) -> BOOL
-extern "C" fn nt_fn_get_console_mode(_handle: u64, mode_ptr: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
-    if mode_ptr != 0 {
-        // ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT
-        unsafe { core::ptr::write_volatile(mode_ptr as *mut u32, 0x0003); }
-    }
-    1 // TRUE
+fn svc_get_console_mode(mode: PreviousMode, _handle: u64, mode_ptr: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
+    // ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT
+    if write_arg(mode, mode_ptr, 0x0003u32).is_err() { 0 } else { 1 } // FALSE / TRUE
+}
+
+// ─── Kernel-mode direct-call entries for the stub table ─────────────────────
+//
+// `lookup_stub` hands out these addresses for kernel callers that invoke a
+// service as a plain function.  A direct call can only come from kernel code,
+// so each entry runs its service with `PreviousMode::Kernel`; ring 3 reaches
+// the same services only through INT 0x2E, which uses `PreviousMode::User`.
+macro_rules! kernel_mode_entries {
+    ($($entry:ident => $svc:ident),* $(,)?) => {$(
+        extern "C" fn $entry(a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+            $svc(PreviousMode::Kernel, a1, a2, a3, a4, a5)
+        }
+    )*};
+}
+kernel_mode_entries! {
+    nt_fn_alloc_virtual_memory   => svc_alloc_virtual_memory,
+    nt_fn_free_virtual_memory    => svc_free_virtual_memory,
+    nt_fn_protect_virtual_memory => svc_protect_virtual_memory,
+    nt_fn_query_system_info      => svc_query_system_info,
+    nt_fn_wait_for_single_object => svc_wait_for_single_object,
+    nt_fn_query_system_time      => svc_query_system_time,
+    nt_fn_k32_read_file          => svc_k32_read_file,
+    nt_fn_k32_write_file         => svc_k32_write_file,
+    nt_fn_write_console_a        => svc_write_console_a,
+    nt_fn_write_console_w        => svc_write_console_w,
+    nt_fn_output_debug_string_a  => svc_output_debug_string_a,
+    nt_fn_output_debug_string_w  => svc_output_debug_string_w,
+    nt_fn_get_system_info        => svc_get_system_info,
+    nt_fn_query_perf_counter     => svc_query_perf_counter,
+    nt_fn_query_perf_freq        => svc_query_perf_freq,
+    nt_fn_get_console_mode       => svc_get_console_mode,
 }
 
 /// kernel32!SetConsoleMode(hConsole, dwMode) -> BOOL  — accept silently.
