@@ -4094,15 +4094,15 @@ pub fn run() -> ! {
 
     // ── Summary ─────────────────────────────────────────────────────────
 
-    // Post-suite page-cache invariant audit, run last so any rc=0 orphan
-    // introduced under load by any test above is caught.  It is a counted
-    // test: a violation is a named [FAIL], makes the suite end with the
-    // failure marker and exit status, and keeps failed == T - P - S.
     // Post-suite: no thread/CPU state hand-off broke anywhere in the run.  A
     // genuine break otherwise only prints a `[THREAD-CPU-STATE]` line.
     total += 1;
     if test_thread_cpu_state_no_violations() { passed += 1; }
 
+    // Post-suite page-cache invariant audit, run last so any rc=0 orphan
+    // introduced under load by any test above is caught.  It is a counted
+    // test: a violation is a named [FAIL], makes the suite end with the
+    // failure marker and exit status, and keeps failed == T - P - S.
     total += 1;
     if test_page_cache_invariant_audit() { passed += 1; }
 
