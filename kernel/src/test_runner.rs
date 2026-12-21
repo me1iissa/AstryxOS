@@ -46047,9 +46047,12 @@ fn test_irq_wake_skips_held_locks() -> bool {
 poll_bell={}", r_list, r_threads, r_bell);
         return false;
     }
-    if parked_after_skips != 1 || d_skipped != 3 {
+    // The counter is global and interrupts are masked only on this CPU, so
+    // an interrupt-context caller on another CPU may add skips of its own
+    // while this test runs: the three skips made here are a lower bound.
+    if parked_after_skips != 1 || d_skipped < 3 {
         test_fail!(NAME, "skipped wakes changed the list or the count: parked={} \
-(want 1), deferred={} (want 3)", parked_after_skips, d_skipped);
+(want 1), deferred={} (want at least 3)", parked_after_skips, d_skipped);
         return false;
     }
     if !r_free || parked_after_free != 0 {

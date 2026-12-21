@@ -478,7 +478,10 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
     // re-evaluate and return ready, and because we never enqueued there
     // is nothing to clean up.  A writer racing here is serialized on
     // `POLL_BELL` — it either ran before us (we observe ready) or after
-    // us (we are enqueued and it drains us).
+    // us (we are enqueued and it drains us).  The one exception is an
+    // interrupt-context ringer (`try_ring_poll_bell_from_irq`), which
+    // skips the ring when it finds the bell held; the poller's resync
+    // deadline then bounds how long that readiness goes unnoticed.
     if ready_now() {
         drop(bell);
         return true;
