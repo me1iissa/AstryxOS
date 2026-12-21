@@ -734,7 +734,20 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
             }
         }
 
+        // Fault at a user-access instruction (arch::x86_64::uaccess)?  Decided
+        // AFTER the SMAP triage above, so a routine that forgot its STAC is
+        // still reported with its RIP, and before the resolver, which runs
+        // exactly as for any other fault.  A fault the resolver cannot satisfy
+        // resumes at the routine's landing pad (EFAULT) instead of bugchecking.
+        let uaccess_action = crate::arch::x86_64::uaccess::classify_kernel_fault(
+            crate::arch::x86_64::uaccess::fixup_for(frame.rip).is_some(), error_code, cr2);
+        let uaccess_recoverable =
+            uaccess_action == crate::arch::x86_64::uaccess::KernelFaultAction::ResolveOrRedirect;
+
         if handle_page_fault(cr2, error_code, frame) {
+            if uaccess_recoverable {
+                crate::arch::x86_64::uaccess::note_resolved();
+            }
             // Deferred preemption: check if a reschedule is pending.
             // This is a safe point — all locks released, returning to user mode.
             // This replaces the broken ISR-direct schedule() approach.
@@ -742,6 +755,12 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
                 crate::sched::check_reschedule();
             }
             return; // Fault resolved
+        }
+
+        if uaccess_recoverable
+            && crate::arch::x86_64::uaccess::on_unresolved(&mut frame.rip, &mut frame.rflags, cr2)
+        {
+            return; // retried once, or resumed at the landing pad
         }
 
         // Unresolvable — print diagnostics
@@ -1360,7 +1379,10 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
         return;
     }
 
-    // Fatal kernel exception → bugcheck
+    // Fatal kernel exception → bugcheck.  Deliberately no exception-table
+    // lookup for #GP: the user-access API range-checks the user operand to
+    // the canonical user half first, so a #GP at a user-access instruction
+    // can only come from its kernel operand (see `arch::x86_64::uaccess`).
     let bugcode = if vector == 8 {
         crate::ke::bugcheck::BUGCHECK_DOUBLE_FAULT
     } else if vector == 13 {

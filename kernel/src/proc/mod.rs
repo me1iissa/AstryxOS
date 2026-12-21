@@ -36,6 +36,7 @@ pub mod fpu_init_elf;
 // Ring-3 fork/clone/vfork probe for the large-thread-ID test; test-only.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 pub mod large_tid_elf;
+pub mod uaccess_probe_elf;
 pub mod proc_metrics;
 #[cfg(feature = "qga")]
 pub mod qga_elf;

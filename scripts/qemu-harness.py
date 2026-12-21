@@ -8567,6 +8567,9 @@ def _kdb_build_request(op: str, rest: list[str]) -> dict:
               "bell-stats", "compose-stats", "mouse-state", "x11-windows", "cache-audit", "cache-aliasing",
               "fault-cache-keys", "w215-cache-residency",
               "tlb-stats", "heap-stats", "oom-candidates", "w215-diag",
+              # uaccess-stats: fault-recoverable user-access counters
+              # (redirects / resolved / retries / range_rejects).
+              "uaccess-stats",
               # cpu-state: per-CPU scheduler/timer survey + TID-0 reactor
               # placement.  Diagnoses SMP "de-facto single core" imbalance.
               "cpu-state",
@@ -15111,6 +15114,7 @@ def main():
         "cache-lookup",
         "fault-cache-keys",
         "w215-cache-residency", "tlb-stats", "heap-stats", "oom-candidates", "w215-diag",
+        "uaccess-stats",
         "arm-phys",
         # cpu-state: per-CPU scheduler/timer survey (timer_isr, current_tid,
         # watchdog, nr_running) + the TID-0 poll-reactor placement (last_cpu,

@@ -25,6 +25,13 @@ SECTIONS
     {
         __text_start = .;
         *(.text.boot)    /* Boot entry point first */
+        /* Fault-recoverable user-access routines (arch/x86_64/uaccess.rs).
+         * Placed before the generic match so the bounds enclose exactly them;
+         * the #PF handler tests a RIP against these two symbols first. */
+        . = ALIGN(16);
+        __astryx_uaccess_text_start = .;
+        KEEP(*(.text.astryx_uaccess))
+        __astryx_uaccess_text_end = .;
         *(.text .text.*)
         __text_end = .;
     }
@@ -34,6 +41,16 @@ SECTIONS
         __rodata_start = .;
         *(.rodata .rodata.*)
         __rodata_end = .;
+    }
+
+    /* Exception table for the user-access routines: pairs of self-relative
+     * i32 offsets (faulting instruction, landing pad).  Referenced only via
+     * these symbols, hence KEEP; uaccess::self_check verifies it at boot. */
+    .astryx_uaccess_extable ALIGN(8) : AT(ADDR(.astryx_uaccess_extable) - KERNEL_VIRT_BASE)
+    {
+        __astryx_uaccess_extable_start = .;
+        KEEP(*(.astryx_uaccess_extable))
+        __astryx_uaccess_extable_end = .;
     }
 
     /* LLVM source-based coverage sections (kernel `coverage` feature).

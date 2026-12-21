@@ -11,6 +11,7 @@ pub mod pmm;
 pub mod refcount;
 pub mod rss;
 pub mod tlb;
+pub mod uaccess;
 pub mod vma;
 pub mod vmm;
 // File-struct buffer corruption witness for the B-1 gate (musl
