@@ -59,7 +59,9 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::hal;
-use crate::ipc::waitlist::{ring_poll_bell, wake_tids, WaitList};
+use crate::ipc::waitlist::{
+    try_ring_poll_bell_from_irq, try_wake_all_from_irq, PollBellSource, WaitList,
+};
 use crate::mm::pmm;
 
 // ── Virtio PCI Constants ────────────────────────────────────────────────────
@@ -353,7 +355,7 @@ static VIRTIO_SERIAL_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static IRQS_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Wait list of threads parked in `read_blocking()` waiting for the ISR
-/// to deposit bytes into `rx_ring`.  Woken via `wake_tids` from the IRQ
+/// to deposit bytes into `rx_ring`.  Woken via `try_wake_all_from_irq` from the IRQ
 /// path; the global poll bell is also rung so any `poll`/`epoll_wait`
 /// caller watching the vport re-evaluates.
 static RX_WAITERS: Mutex<WaitList> = Mutex::new(WaitList::new());
@@ -938,7 +940,10 @@ fn disable_msix(bus: u8, device: u8, function: u8) {
 /// and the wake is deferred to the next ISR entry.  The bounded
 /// re-arm interval is one timer tick because `read_blocking()`'s wake
 /// fires whenever new bytes land — a single missed wake is harmless
-/// (the next host write or replenish kick re-fires the IRQ).
+/// (the next host write or replenish kick re-fires the IRQ).  Every lock
+/// this handler takes is tried, never spun on: the wait-list and thread
+/// table locks are held with interrupts enabled by system calls on this
+/// same CPU.
 pub(crate) fn handle_irq() {
     service_irq();
     eoi();
@@ -1006,11 +1011,14 @@ pub(crate) fn service_irq() {
         SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
     }
 
-    // 3. Wake parked readers if we deposited bytes.
+    // 3. Wake parked readers if we deposited bytes.  Locks are only tried:
+    //    `read_blocking` holds RX_WAITERS (and THREAD_TABLE inside it) and
+    //    `wait_poll_event` holds POLL_BELL with interrupts enabled, so on
+    //    this CPU the holder may be the context this interrupt preempted.
+    //    A skipped wake is recovered by the waiter's own deadline.
     if woke_any {
-        let drained = RX_WAITERS.lock().drain_all();
-        wake_tids(&drained);
-        ring_poll_bell();
+        try_wake_all_from_irq(&RX_WAITERS);
+        try_ring_poll_bell_from_irq(PollBellSource::Other);
     }
 }
 
@@ -1188,7 +1196,7 @@ pub fn read_blocking(out: &mut [u8]) -> usize {
             continue;
         }
         // Park ourselves on the wait list.  Wake source is the ISR's
-        // `wake_tids` call after it deposits into `rx_ring`; a 10-tick
+        // `try_wake_all_from_irq` call after it deposits into `rx_ring`; a 10-tick
         // ceiling matches the global poll-bell resync interval so a
         // hypothetical missed wake recovers within 100 ms.
         let tid = crate::proc::current_tid();
@@ -1200,7 +1208,7 @@ pub fn read_blocking(out: &mut [u8]) -> usize {
         }
         crate::sched::schedule();
         // Drop any stale entry — we may have been woken via the
-        // scheduler tick rather than via the ISR's `wake_tids`.
+        // scheduler tick rather than via the ISR's wake.
         RX_WAITERS.lock().remove_tid(tid);
     }
 }

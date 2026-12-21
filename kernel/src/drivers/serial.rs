@@ -276,19 +276,25 @@ pub fn init() {
 /// Try to read a byte from the serial port (non-blocking).
 /// Returns `Some(byte)` if data is available, `None` otherwise.
 pub fn try_read_byte() -> Option<u8> {
-    // Hold the port with interrupts off.  Otherwise an interrupt handler that
-    // prints on this CPU spins forever on the lock its own interrupted
-    // context holds (the shell polls this in a loop).
+    // The shell polls this in a loop.
+    with_port_irqs_off(|port| if port.has_data() { Some(port.read_byte()) } else { None })
+}
+
+/// Run `f` on the locked port with interrupts off, restoring IF afterwards.
+/// Every path that takes `SERIAL` without the per-CPU re-entry guard must
+/// use this: otherwise an interrupt handler that prints on this CPU spins
+/// forever on the lock its own interrupted context holds.
+pub(crate) fn with_port_irqs_off<R>(f: impl FnOnce(&SerialPort) -> R) -> R {
     let if_was_set = crate::hal::interrupts_enabled();
     crate::hal::disable_interrupts();
-    let byte = {
+    let r = {
         let port = SERIAL.lock();
-        if port.has_data() { Some(port.read_byte()) } else { None }
+        f(&port)
     };
     if if_was_set {
         crate::hal::enable_interrupts();
     }
-    byte
+    r
 }
 
 /// Wait for the transmitter to fully drain, then release the port.
@@ -301,16 +307,15 @@ pub fn try_read_byte() -> Option<u8> {
 /// is wedged.
 pub fn stop() {
     crate::serial_println!("[SERIAL] stop: flushing TX...");
-    let port = SERIAL.lock();
     // SAFETY: LSR read is side-effect-free.
-    unsafe {
+    with_port_irqs_off(|port| unsafe {
         let mut n = 0u32;
         while crate::hal::inb(port.base + LSR) & LSR_TEMT == 0 {
             core::hint::spin_loop();
             n += 1;
             if n >= 100_000 { break; }
         }
-    }
+    });
     // We intentionally do NOT print after this point — the caller
     // (po::shutdown) has already emitted a "stopping" banner before
     // invoking us.
