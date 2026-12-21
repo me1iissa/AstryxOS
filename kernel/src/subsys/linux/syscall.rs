@@ -6244,13 +6244,19 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
     const MADV_DONTNEED: u64 = 4;
     const MADV_FREE:     u64 = 8;
     if len == 0 { return 0; }
-    // madvise(2): EINVAL for a negative (wrapping) length, ENOMEM for
+    // madvise(2): EINVAL when "size is negative" — a length with the sign bit
+    // set, or one whose page-rounded end wraps past 2^64 — and ENOMEM for
     // "addresses ... outside the address space of the process".  Checked for
     // every advice value, before any lock or page-table access.
+    let rounded_end_wraps = addr.checked_add(len)
+        .and_then(|e| e.checked_add(0xFFF))
+        .is_none();
+    if (len as i64) < 0 || rounded_end_wraps {
+        return -22; // EINVAL
+    }
     let (start, end) = match crate::syscall::user_page_range(addr, len) {
         Ok(r) => r,
-        Err(crate::syscall::UserRangeError::Wraps) => return -22, // EINVAL
-        Err(crate::syscall::UserRangeError::OutsideUserHalf) => return -12, // ENOMEM
+        Err(_) => return -12, // ENOMEM
     };
     if advice != MADV_DONTNEED && advice != MADV_FREE { return 0; }
 

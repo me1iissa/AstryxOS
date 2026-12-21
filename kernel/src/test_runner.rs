@@ -51820,8 +51820,9 @@ fn run_mm_range_cases(
 ///
 /// Error codes: POSIX mmap ENOMEM (MAP_FIXED range not allowed / no room),
 /// munmap EINVAL, mprotect ENOMEM, msync ENOMEM, mlock ENOMEM, shmat EINVAL;
-/// madvise(2) EINVAL for a negative length else ENOMEM; mincore(2) ENOMEM;
-/// mremap(2) EFAULT for the old range, EINVAL for the MREMAP_FIXED target;
+/// madvise(2) EINVAL for a negative length (sign bit set, or a page-rounded
+/// end that wraps) else ENOMEM; mincore(2) ENOMEM; mremap(2) EFAULT for the
+/// old range, EINVAL for the MREMAP_FIXED target;
 /// brk(2) leaves the break unchanged.
 ///
 /// Phase 1 (kernel-half munmap / mprotect / madvise / mremap) is safe on a
@@ -51905,12 +51906,14 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         crate::ipc::sysv_shm::IPC_PRIVATE, 0x2000, crate::ipc::sysv_shm::IPC_CREAT | 0o600);
     let shm = if shmid >= 0 { shmid as u64 } else { u64::MAX };
     // Phase 2 — only once phase 1 has shown the check is present.
-    let phase2: [(&str, u64, [u64; 6], i32); 37] = [
+    let phase2: [(&str, u64, [u64; 6], i32); 39] = [
         // Wrapping lengths.
         ("munmap wrapping length", MUNMAP, [W, WLEN, 0, 0, 0, 0], EINVAL),
         ("munmap length u64::MAX", MUNMAP, [W, u64::MAX, 0, 0, 0, 0], EINVAL),
         ("mprotect wrapping length", MPROTECT, [W, WLEN, 1, 0, 0, 0], ENOMEM),
         ("madvise wrapping length", MADVISE, [W, WLEN, MADV_DONTNEED, 0, 0, 0], EINVAL),
+        ("madvise negative length that does not wrap", MADVISE, [0, 1 << 63, MADV_DONTNEED, 0, 0, 0], EINVAL),
+        ("madvise whose page-rounded end wraps", MADVISE, [u64::MAX - 0xFFF, 0x800, MADV_DONTNEED, 0, 0, 0], EINVAL),
         ("mmap length u64::MAX", MMAP, [0, u64::MAX, RW, ANON, NONE, 0], ENOMEM),
         ("mmap MAP_FIXED wrapping length", MMAP, [W, WLEN, RW, ANON_FIXED, NONE, 0], ENOMEM),
         ("mremap wrapping source", MREMAP, [CODE, WLEN, 0x1000, 0, 0, 0], EFAULT),
