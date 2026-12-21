@@ -557,6 +557,13 @@ pub fn run() -> ! {
     total += 1;
     if test_smp_online_count_matches_started_flags() { passed += 1; }
 
+    // ── Test R0c2: every CPU runs with the control bits the kernel needs ────
+    // Pure kernel state.  Each CPU's CR0/CR4/EFER/XCR0 and system-call MSRs as
+    // recorded at bring-up: CR0.WP/NE set and CD/NW clear on every CPU, and
+    // every application processor equal to the boot CPU in the required bits.
+    total += 1;
+    if test_cpu_ctrl_required_bits_every_cpu() { passed += 1; }
+
     // ── Test R0d: XSAVE/AVX enabled + YMM state survives a context switch ─────
     // Pure kernel state (no userspace/data.img dependency).  Guards the
     // XSAVE/AVX enablement: FXSAVE dropped the AVX YMM upper 128 bits across
@@ -3065,6 +3072,23 @@ pub fn run() -> ! {
     {
         total += 1;
         if test_220c_smap_userguard_nesting() { passed += 1; }
+    }
+
+    // ── Test 220d: CR0.WP — a kernel store into a read-only user page ─────
+    // A system call that stores into a page shared copy-on-write, or into a
+    // private file mapping, must not write the frame behind it, on the boot
+    // CPU and on an application processor (Intel SDM Vol. 3A §4.6.1).  The
+    // application-processor cases skip when only one CPU is online.
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_wp_cow_kernel_store_boot_cpu() { passed += 1; }
+        total += 1;
+        if test_wp_cow_kernel_store_ap() { passed += 1; }
+        total += 1;
+        if test_wp_private_file_kernel_store_boot_cpu() { passed += 1; }
+        total += 1;
+        if test_wp_private_file_kernel_store_ap() { passed += 1; }
     }
 
     // ── Test 221: cache::audit_invariant meta-test ───────────────────────
@@ -38825,6 +38849,125 @@ fn test_fpu_initial_state_image_and_load() -> bool {
     true
 }
 
+/// Every online CPU recorded a CR0/CR4/EFER/XCR0 baseline at bring-up that
+/// has each bit the kernel requires (`arch::x86_64::cpu_ctrl::required`) and
+/// none it forbids, and every application processor matches the boot CPU in
+/// those bits and in the system-call MSRs and PAT.  An application processor
+/// starts from the INIT state (CR0 = 6000_0010H: WP = NE = 0, CD = NW = 1;
+/// Intel SDM Vol. 3A §10.1.1), so anything it lacks here it never set.  Runs
+/// in every configuration; with one CPU it checks the boot CPU alone.
+fn test_cpu_ctrl_required_bits_every_cpu() -> bool {
+    use crate::arch::x86_64::cpu_ctrl as cc;
+    const NAME: &str = "CPU control registers: required bits on every CPU";
+    test_header!(NAME);
+
+    let req = cc::required();
+    test_println!("  required: CR0 set {:#x} clear {:#x} | CR4 set {:#x} clear {:#x} | EFER set {:#x} | XCR0 {:#x}",
+        req.cr0_set, req.cr0_clear, req.cr4_set, req.cr4_clear, req.efer_set, req.xcr0);
+    let bsp = match cc::snapshot(0) {
+        Some(s) => s,
+        None => {
+            test_fail!(NAME, "the boot CPU recorded no control-register state");
+            return false;
+        }
+    };
+    // A CPU that failed its baseline must have stopped the boot; one that
+    // started bring-up but never came online was lost.  Either way the
+    // AP cases below would skip as if the machine had one CPU fewer.
+    if let Some((cpu, reg, value, bits)) = cc::ap_failure() {
+        test_fail!(NAME, "cpu {} recorded a control-register failure (register {}, value {:#x}, \
+            bits {:#x}) and the boot did not stop", cpu, reg, value, bits);
+        return false;
+    }
+    let mut ncpus = 0usize;
+    for cpu in 0..crate::arch::x86_64::apic::MAX_CPUS {
+        if !crate::arch::x86_64::apic::is_cpu_online(cpu) {
+            if cc::entered(cpu) {
+                test_fail!(NAME, "cpu {} started its control-register setup but never came online", cpu);
+                return false;
+            }
+            continue;
+        }
+        ncpus += 1;
+        let s = match cc::snapshot(cpu) {
+            Some(s) => s,
+            None => {
+                test_fail!(NAME, "cpu {} is online but recorded no control-register state", cpu);
+                return false;
+            }
+        };
+        test_println!("  cpu {}: CR0={:#x} CR4={:#x} EFER={:#x} XCR0={:#x} STAR={:#x} LSTAR={:#x} FMASK={:#x} TSC_AUX={} PAT={:#x}",
+            cpu, s.cr0, s.cr4, s.efer, s.xcr0, s.star, s.lstar, s.fmask, s.tsc_aux, s.pat);
+        let regs = [
+            ("CR0", s.cr0, bsp.cr0, req.cr0_set, req.cr0_clear),
+            ("CR4", s.cr4, bsp.cr4, req.cr4_set, req.cr4_clear),
+            ("EFER", s.efer, bsp.efer, req.efer_set, 0),
+        ];
+        for (reg, v, boot, set, clear) in regs {
+            if v & set != set || v & clear != 0 {
+                test_fail!(NAME, "cpu {} {}={:#x}: missing {:#x}, forbidden {:#x}",
+                    cpu, reg, v, set & !v, v & clear);
+                return false;
+            }
+            if (v ^ boot) & (set | clear) != 0 {
+                test_fail!(NAME, "cpu {} {}={:#x} differs from the boot CPU's {:#x} in required bits",
+                    cpu, reg, v, boot);
+                return false;
+            }
+        }
+        if s.cr0 & cc::CR0_WP == 0 {
+            // Covered by the loop above; kept explicit because it is the bit
+            // this test exists for.
+            test_fail!(NAME, "cpu {} runs with CR0.WP clear", cpu);
+            return false;
+        }
+        if s.xcr0 != req.xcr0 {
+            test_fail!(NAME, "cpu {} XCR0={:#x}, required {:#x}", cpu, s.xcr0, req.xcr0);
+            return false;
+        }
+        if !s.msrs_valid {
+            test_fail!(NAME, "cpu {} never recorded its system-call MSRs", cpu);
+            return false;
+        }
+        if s.tsc_aux != cpu as u64 {
+            test_fail!(NAME, "cpu {} IA32_TSC_AUX={} (must be its CPU index)", cpu, s.tsc_aux);
+            return false;
+        }
+        if (s.star, s.lstar, s.fmask, s.pat) != (bsp.star, bsp.lstar, bsp.fmask, bsp.pat) {
+            test_fail!(NAME, "cpu {} STAR/LSTAR/FMASK/PAT differ from the boot CPU's", cpu);
+            return false;
+        }
+    }
+
+    // The CPU running this test still holds what it recorded.
+    let here = crate::arch::x86_64::apic::cpu_index();
+    let live_cr0 = cc::read_cr0();
+    let live_cr4 = cc::read_cr4();
+    if let Some(s) = cc::snapshot(here) {
+        if live_cr0 != s.cr0 || live_cr4 != s.cr4 {
+            test_fail!(NAME, "cpu {} live CR0={:#x} CR4={:#x} differ from its record CR0={:#x} CR4={:#x}",
+                here, live_cr0, live_cr4, s.cr0, s.cr4);
+            return false;
+        }
+    }
+    // The boot CPU is identified by the APIC ID it recorded, which must be
+    // the one the local-APIC setup found, and a CR4.LA57 value is refused.
+    if cc::boot_apic_id() != Some(crate::arch::x86_64::apic::bsp_apic_id() as u32) {
+        test_fail!(NAME, "recorded boot-CPU APIC ID {:?} differs from the local APIC's {}",
+            cc::boot_apic_id(), crate::arch::x86_64::apic::bsp_apic_id());
+        return false;
+    }
+    if req.cr4_clear & cc::CR4_LA57 == 0 || cc::unclearable_cr4_bits(cc::CR4_LA57 | cc::CR4_PAE) != cc::CR4_LA57
+        || cc::unclearable_cr4_bits(bsp.cr4) != 0
+    {
+        test_fail!(NAME, "CR4.LA57 is not refused (required clear {:#x})", req.cr4_clear);
+        return false;
+    }
+    test_println!("  {} CPU(s): CR0.WP/NE set, CD/NW clear, required CR4/EFER/XCR0 bits and MSRs match the boot CPU", ncpus);
+    test_pass!(NAME);
+    true
+}
+
 fn test_smp_online_count_matches_started_flags() -> bool {
     test_header!("SMP online-count reflects every onlined AP");
 
@@ -52935,6 +53078,249 @@ fn test_pf_fork_cow_write_control() -> bool {
     }
     test_pass!("fork CoW: child and parent stores land privately");
     true
+}
+
+/// The first online application processor, if any.
+#[cfg(feature = "test-mode")]
+fn first_online_ap() -> Option<u8> {
+    (1..crate::arch::x86_64::apic::MAX_CPUS)
+        .find(|&c| crate::arch::x86_64::apic::is_cpu_online(c))
+        .map(|c| c as u8)
+}
+
+/// Run a `proc::wp_probe_elf` image under the Linux personality with its
+/// thread pinned to `cpu`, and return (verdict, CPU before the system call,
+/// CPU after it) as the probe reported them, or an error string.
+///
+/// Like `run_pf_probe_with`, except that the wait is bounded by time (20 s of
+/// ticks) rather than by a count of yields: when the probe runs on another
+/// CPU this thread's yields return at once, so a yield count says nothing
+/// about how long the probe has had.
+#[cfg(feature = "test-mode")]
+fn run_wp_probe_on(label: &str, name: &str, elf: &[u8], cpu: u8) -> Result<(u8, u8, u8), alloc::string::String> {
+    let pid = crate::proc::usermode::create_user_process_with_args_blocked(
+        name, elf, &[name], &["HOME=/", "PATH=/bin:/disk/bin"],
+    ).map_err(|e| alloc::format!("create_user_process failed: {:?}", e))?;
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let mut pinned = 0;
+    for t in crate::proc::THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) {
+        t.cpu_affinity = Some(cpu);
+        pinned += 1;
+    }
+    if pinned == 0 {
+        crate::proc::exit_group_pid(pid, -9);
+        return Err(alloc::format!("pid {} has no thread to pin", pid));
+    }
+    crate::proc::unblock_process(pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active {
+        crate::sched::enable();
+    }
+    let deadline = crate::arch::x86_64::irq::get_ticks() + 2000;
+    let mut exit_code: Option<i32> = None;
+    while exit_code.is_none() && crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            match procs.iter().find(|p| p.pid == pid) {
+                Some(p) if p.state == crate::proc::ProcessState::Zombie => exit_code = Some(p.exit_code),
+                None => exit_code = Some(i32::MIN),
+                Some(_) => {}
+            }
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..1000 { core::hint::spin_loop(); }
+    }
+    if exit_code.is_none() {
+        test_println!("  {}: pid {} still running after 20 s — terminating it", label, pid);
+        crate::proc::exit_group_pid(pid, -9);
+    }
+    if !was_active {
+        crate::sched::disable();
+    }
+    match exit_code {
+        None => Err(alloc::string::String::from("the probe did not exit within 20 s")),
+        Some(c) if c < 0 || c > 0x00FF_FFFF => Err(alloc::format!(
+            "the probe was killed or reaped before inspection (exit {:#x})", c)),
+        Some(c) => Ok(((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8)),
+    }
+}
+
+/// `WP_COW_PROBE` on `cpu`: the parent's kernel store into a page shared
+/// copy-on-write must stay out of the child's copy.
+#[cfg(feature = "test-mode")]
+fn wp_cow_store_check(name: &str, cpu: u8) -> bool {
+    use crate::proc::wp_probe_elf as w;
+    let (verdict, before, after) = match run_wp_probe_on(name, "wp_cow", &w::WP_COW_PROBE, cpu) {
+        Ok(r) => r,
+        Err(e) => {
+            test_fail!(name, "{}", e);
+            return false;
+        }
+    };
+    test_println!("  pinned to cpu {}; the store ran on cpu {} (before) / {} (after); verdict={:#x}",
+        cpu, before, after, verdict);
+    if before != cpu || after != cpu {
+        test_fail!(name, "the system call ran on cpu {}/{}, not the pinned cpu {}", before, after, cpu);
+        return false;
+    }
+    match verdict {
+        w::COW_OK => {
+            test_pass!(name);
+            true
+        }
+        w::COW_LEAKED => {
+            test_fail!(name, "the child's copy-on-write page shows the parent's kernel store: \
+                the kernel wrote the shared frame on cpu {} (CR0.WP clear?)", cpu);
+            false
+        }
+        v => {
+            test_fail!(name, "probe verdict {:#x} (9: no go-ahead; 0x20-0x25: mmap/pipe/fork/\
+                clock_gettime/write/read failed)", v);
+            false
+        }
+    }
+}
+
+/// Test 220d (boot CPU) — positive control for the application-processor case.
+#[cfg(feature = "test-mode")]
+fn test_wp_cow_kernel_store_boot_cpu() -> bool {
+    const NAME: &str = "CR0.WP: kernel store into a copy-on-write page (boot CPU)";
+    test_header!(NAME);
+    wp_cow_store_check(NAME, 0)
+}
+
+/// Test 220d (application processor).
+#[cfg(feature = "test-mode")]
+fn test_wp_cow_kernel_store_ap() -> bool {
+    const NAME: &str = "CR0.WP: kernel store into a copy-on-write page (AP)";
+    test_header!(NAME);
+    match first_online_ap() {
+        Some(cpu) => wp_cow_store_check(NAME, cpu),
+        None => {
+            test_skip!(NAME, "one CPU online; the application-processor case needs two or more");
+            true
+        }
+    }
+}
+
+/// `WP_FILE_PROBE` on `cpu`: a kernel store into a MAP_PRIVATE file mapping
+/// lands in the mapping and changes neither the page-cache copy nor the file.
+/// The file is created here for this run only and removed afterwards.
+///
+/// This guards the private-copy invariant on every CPU; it is NOT a CR0.WP
+/// test.  The mapping is read/write, and the page-fault handler gives a
+/// writable private file mapping its own copy on the first fault, even a
+/// read fault, so the PTE is already writable when the kernel stores and WP
+/// plays no part (the test passes with WP clear as well).
+#[cfg(feature = "test-mode")]
+fn wp_private_file_store_check(name: &str, cpu: u8) -> bool {
+    use crate::proc::wp_probe_elf as w;
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    let _ = crate::vfs::mkdir("/tmp");
+    let _ = crate::vfs::remove(w::FILE_PROBE_PATH);
+    let _ = crate::vfs::create_file(w::FILE_PROBE_PATH);
+    if let Err(e) = crate::vfs::write_file(w::FILE_PROBE_PATH, &[w::FILE_PROBE_BYTE; 4096]) {
+        test_fail!(name, "could not create {}: {:?}", w::FILE_PROBE_PATH, e);
+        return false;
+    }
+    let key = crate::vfs::resolve_path(w::FILE_PROBE_PATH).ok();
+    let result = run_wp_probe_on(name, "wp_file", &w::WP_FILE_PROBE, cpu);
+
+    // The page-cache frame for file page 0, read directly, and the file as
+    // read through the VFS — both before any cleanup.  The frame is read
+    // under a page reference taken with the cache lock held, so an eviction
+    // and reuse of the frame on another CPU cannot change what is read.
+    let cache_ref: Option<u64> = key
+        .and_then(|(m, i)| crate::mm::cache::lookup_and_acquire(m, i, 0));
+    let cache_bytes: Option<[u8; 16]> = cache_ref
+        .map(|phys| unsafe { core::ptr::read_volatile((PHYS_OFF + phys) as *const [u8; 16]) });
+    let file_bytes: Option<alloc::vec::Vec<u8>> = crate::vfs::read_file(w::FILE_PROBE_PATH)
+        .ok()
+        .map(|v| v.into_iter().take(16).collect());
+    if let Some((m, i)) = key {
+        if let Some(phys) = crate::mm::cache::evict(m, i, 0) {
+            if crate::mm::refcount::page_ref_count(phys) == 0 {
+                crate::mm::tlb::quarantine_free(phys);
+            }
+        }
+    }
+    // Drop the reference taken above; free the frame if it was the last.
+    if let Some(phys) = cache_ref {
+        if crate::mm::refcount::page_ref_dec(phys) == 0 {
+            crate::mm::tlb::quarantine_free(phys);
+        }
+    }
+    let _ = crate::vfs::remove(w::FILE_PROBE_PATH);
+
+    test_println!("  page-cache frame bytes[0..16] = {:02x?}", cache_bytes);
+    test_println!("  read_file bytes[0..16]        = {:02x?}", file_bytes);
+    let (flags, before, after) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            test_fail!(name, "{}", e);
+            return false;
+        }
+    };
+    test_println!("  pinned to cpu {}; the store ran on cpu {} (before) / {} (after); flags={:#x} \
+        (1 store missing, 2 page-cache copy changed, 4 read(2) changed)", cpu, before, after, flags);
+    if before != cpu || after != cpu {
+        test_fail!(name, "the system call ran on cpu {}/{}, not the pinned cpu {}", before, after, cpu);
+        return false;
+    }
+    if flags >= 0x10 {
+        test_fail!(name, "probe system call failed: {:#x} (0x10 open, 0x11 mmap, 0x12 clock_gettime, \
+            0x13 second mmap, 0x14 pread64)", flags);
+        return false;
+    }
+    let pristine = |b: &[u8]| b.iter().all(|&x| x == w::FILE_PROBE_BYTE);
+    // A missing page-cache frame means the comparison was not made; that is
+    // not a pass.
+    if cache_bytes.is_none() {
+        test_fail!(name, "no page-cache frame for {} page 0 after the probe: the page-cache \
+            copy was not measured", w::FILE_PROBE_PATH);
+        return false;
+    }
+    let cache_ok = cache_bytes.map_or(false, |b| pristine(&b));
+    let file_ok = file_bytes.as_deref().map_or(false, |b| b.len() == 16 && pristine(b));
+    if flags != 0 || !cache_ok || !file_ok {
+        test_fail!(name, "flags={:#x}, page-cache copy {}, file {} — a kernel store into a private \
+            file mapping on cpu {} reached shared state",
+            flags, if cache_ok { "unchanged" } else { "CHANGED" },
+            if file_ok { "unchanged" } else { "CHANGED or unreadable" }, cpu);
+        return false;
+    }
+    test_pass!(name);
+    true
+}
+
+/// Test 220d (boot CPU) — private-copy invariant, boot CPU.
+#[cfg(feature = "test-mode")]
+fn test_wp_private_file_kernel_store_boot_cpu() -> bool {
+    const NAME: &str = "Private file mapping: a kernel store stays out of the page cache (boot CPU)";
+    test_header!(NAME);
+    wp_private_file_store_check(NAME, 0)
+}
+
+/// Test 220d (application processor).
+#[cfg(feature = "test-mode")]
+fn test_wp_private_file_kernel_store_ap() -> bool {
+    const NAME: &str = "Private file mapping: a kernel store stays out of the page cache (AP)";
+    test_header!(NAME);
+    match first_online_ap() {
+        Some(cpu) => wp_private_file_store_check(NAME, cpu),
+        None => {
+            test_skip!(NAME, "one CPU online; the application-processor case needs two or more");
+            true
+        }
+    }
 }
 
 /// Spawn `proc::fpu_init_elf` in the role selected by `argv.len()`.

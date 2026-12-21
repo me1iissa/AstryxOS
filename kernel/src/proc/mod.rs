@@ -32,6 +32,9 @@ pub mod pf_probe_elf;
 // Ring-3 probe for the in-kernel test dispatch bypass scope; test-only.
 #[cfg(feature = "test-mode")]
 pub mod kdispatch_probe_elf;
+// Ring-3 probes for the CR0.WP (kernel store into a read-only page) tests.
+#[cfg(feature = "test-mode")]
+pub mod wp_probe_elf;
 // Ring-3 probe for the FPU/SSE state new threads and images start with;
 // test-only.
 #[cfg(feature = "test-mode")]

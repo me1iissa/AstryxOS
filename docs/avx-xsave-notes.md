@@ -146,7 +146,8 @@ requirements — a misaligned operand is `#GP` for either.
 
 ## 4. Enablement: OSXSAVE, XSETBV/XCR0, and the CPUID sizing assert
 
-`arch::x86_64::enable_sse()` (BSP `init()`; **each AP** via `apic.rs`) does,
+`arch::x86_64::enable_sse()` (called from `cpu_ctrl::init_this_cpu`, which the
+BSP runs in `init()` and **each AP** in `ap_rust_entry`) does,
 after the legacy SSE setup:
 
 1. `CPUID.1:ECX` — check bit 26 (XSAVE) and bit 28 (AVX). If either is absent,
@@ -165,8 +166,9 @@ after the legacy SSE setup:
 
 > **`CR4` and `XCR0` are per-logical-processor and do not propagate.** Enabling
 > them on the BSP only would leave every AP running with AVX disabled — a
-> classic bug. AstryxOS runs `enable_sse()` on the BSP and on each AP; verify
-> both paths whenever you touch this code.
+> classic bug. AstryxOS runs `enable_sse()` on the BSP and on each AP through
+> the one routine `cpu_ctrl::init_this_cpu`, which reads XCR0 back on every CPU
+> and compares each AP with the BSP.
 
 ### CPUID.(EAX=0Dh) reference — SDM Vol. 1 §13.2, Vol. 2A (CPUID)
 

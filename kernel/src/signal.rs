@@ -203,12 +203,12 @@ const _SIGNAL_FRAME_SIZE_CHECK: () = {
 /// is essentially never taken in practice (glibc / musl pthread stacks
 /// use anonymous 4 KiB pages per the NPTL design).
 ///
-/// Per Intel SDM Vol. 3A §4.6: a supervisor write to a present,
-/// not-writable page raises #PF with error code `P | W` (bits 0+1 set),
-/// regardless of `CR0.WP` for ring 0 — but `CR0.WP = 1` (set in
-/// `arch/x86_64/init`) makes the fault unconditional, which is the
-/// expected hardening posture for a kernel that maps user pages
-/// read-only on CoW and ELF-RO segments.
+/// Per Intel SDM Vol. 3A §4.6.1: with `CR0.WP = 1` a supervisor write to a
+/// present, not-writable page raises #PF with error code `P | W` (bits 0+1
+/// set); with `CR0.WP = 0` the write would succeed silently.  Every CPU runs
+/// with `CR0.WP = 1` (`arch::x86_64::cpu_ctrl::init_this_cpu`, verified at
+/// bring-up), which is what a kernel that maps user pages read-only on CoW
+/// and ELF-RO segments needs.
 ///
 /// Threat model — CWE-754 (Improper Check for Unusual or Exceptional
 /// Conditions), cross-referenced with CWE-20 (Improper Input Validation

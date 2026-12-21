@@ -2046,7 +2046,19 @@ fn op_cpu_state(out: &mut String) {
             if i > 0 { out.push(','); }
             let _ = write!(out, "{}", t);
         }
-        out.push_str("]}");
+        out.push(']');
+        // Control registers + per-CPU MSRs recorded at bring-up
+        // (arch::x86_64::cpu_ctrl); "ctrl":null if this CPU never recorded.
+        match crate::arch::x86_64::cpu_ctrl::snapshot(cpu) {
+            Some(c) => {
+                let _ = write!(
+                    out,
+                    r#","ctrl":{{"cr0":"{:#x}","cr4":"{:#x}","efer":"{:#x}","xcr0":"{:#x}","msrs_valid":{},"star":"{:#x}","lstar":"{:#x}","fmask":"{:#x}","tsc_aux":"{:#x}","pat":"{:#x}"}}"#,
+                    c.cr0, c.cr4, c.efer, c.xcr0, c.msrs_valid, c.star, c.lstar, c.fmask, c.tsc_aux, c.pat);
+            }
+            None => out.push_str(r#","ctrl":null"#),
+        }
+        out.push('}');
     }
     out.push(']');
 

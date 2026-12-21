@@ -100,6 +100,13 @@ pub const BUGCHECK_W215_INSERT_WRONG_CONTENT: u32 = 0xDEAD_0008;
 /// (P3/P4 give the at-failure occupancy without re-locking the allocator).
 /// See the Rust `core::alloc::{GlobalAlloc, Layout}` allocation-error contract.
 pub const BUGCHECK_HEAP_EXHAUSTED: u32 = 0xDEAD_0009;
+/// AstryxOS: an application processor could not establish a control-register
+/// bit the kernel requires (`arch::x86_64::cpu_ctrl`), or differs from the
+/// boot CPU in one.  Raised on the boot CPU from `apic::start_aps`, because
+/// the failing AP halts itself before it is online.  P1 = CPU index,
+/// P2 = register (0 CR0, 1 CR4, 2 EFER, 3 XCR0), P3 = the value read back,
+/// P4 = the offending bits (missing required | set forbidden | differing).
+pub const BUGCHECK_CPU_CTRL_MISMATCH: u32 = 0xDEAD_000A;
 
 /// Human-readable bug-check name, returned as a `&'static str` from a
 /// match against rodata literals.  This MUST NOT allocate — the
@@ -119,6 +126,7 @@ pub fn bugcheck_name(code: u32) -> &'static str {
         BUGCHECK_KERNEL_GPF          => "KERNEL_GPF",
         BUGCHECK_W215_INSERT_WRONG_CONTENT => "W215_INSERT_WRONG_CONTENT",
         BUGCHECK_HEAP_EXHAUSTED      => "HEAP_EXHAUSTED",
+        BUGCHECK_CPU_CTRL_MISMATCH   => "CPU_CTRL_MISMATCH",
         _                            => "UNKNOWN_BUGCHECK",
     }
 }

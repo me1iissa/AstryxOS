@@ -183,6 +183,9 @@ Tier 1 — session management:
 
 Tier 2 — GDB stub integration (requires --gdb-port on start):
     python3 scripts/qemu-harness.py regs <sid>
+    python3 scripts/qemu-harness.py vcpu-ctrl <sid>
+        Every vCPU's CR0/CR4/EFER, decoded, plus the bits that differ from
+        CPU 0 (QMP `info registers -a`; no --gdb-port needed).
     python3 scripts/qemu-harness.py mem <sid> <addr> <len>
     python3 scripts/qemu-harness.py sym <sid> <name>
     python3 scripts/qemu-harness.py bp <sid> add|del|list <addr>
@@ -7149,6 +7152,65 @@ def cmd_vcpu_cr3(args):
     if cur is not None:
         cpus.append(cur)
     _out({"ok": True, "n_cpus": len(cpus), "cpus": cpus, "raw": txt})
+
+
+def cmd_vcpu_ctrl(args):
+    """Dump every vCPU's hardware CR0 / CR4 / EFER via QMP `info registers -a`.
+
+    Pure read of the architectural state QEMU holds for each vCPU (works with
+    and without a GDB stub, under KVM and TCG).  Each register is returned as
+    hex plus a list of the named bits that are set, and `differs_from_cpu0`
+    lists, per register, the bits in which a CPU differs from CPU 0 — the
+    per-CPU parity question (every CPU must run with the control bits the
+    kernel relies on, e.g. CR0.WP).  Compare with the kernel's own record via
+    `kdb <sid> cpu-state` (per-CPU "ctrl" object).
+    """
+    cr0_bits = {0: "PE", 1: "MP", 2: "EM", 3: "TS", 4: "ET", 5: "NE",
+                16: "WP", 18: "AM", 29: "NW", 30: "CD", 31: "PG"}
+    cr4_bits = {0: "VME", 1: "PVI", 2: "TSD", 3: "DE", 4: "PSE", 5: "PAE",
+                6: "MCE", 7: "PGE", 8: "PCE", 9: "OSFXSR", 10: "OSXMMEXCPT",
+                11: "UMIP", 12: "LA57", 16: "FSGSBASE", 17: "PCIDE",
+                18: "OSXSAVE", 20: "SMEP", 21: "SMAP", 22: "PKE", 23: "CET"}
+    efer_bits = {0: "SCE", 8: "LME", 10: "LMA", 11: "NXE"}
+    names = {"cr0": cr0_bits, "cr4": cr4_bits, "efer": efer_bits}
+
+    def decode(v, table):
+        return [n for b, n in sorted(table.items()) if v >> b & 1]
+
+    sess = _load_session(args.sid)
+    qmp_sock = sess.get("qmp_sock", "")
+    if not qmp_sock:
+        _err("session has no qmp_sock")
+    reply = _hmp(qmp_sock, "info registers -a")
+    txt = reply.get("return", "") if isinstance(reply, dict) else ""
+    if not txt:
+        _err(f"empty info-registers reply: {reply!r}")
+    cpus = []
+    for blk in re.split(r"(?=CPU#\d+)", txt):
+        m = re.match(r"CPU#(\d+)", blk)
+        if not m:
+            continue
+        cpu = {"cpu": int(m.group(1))}
+        for key, label in (("cr0", "CR0"), ("cr4", "CR4"), ("efer", "EFER")):
+            mv = re.search(r"\b" + label + r"=([0-9a-fA-F]+)", blk)
+            if mv:
+                v = int(mv.group(1), 16)
+                cpu[key] = hex(v)
+                cpu[key + "_bits"] = decode(v, names[key])
+            else:
+                cpu[key] = None
+        cpus.append(cpu)
+    base = cpus[0] if cpus else {}
+    for c in cpus:
+        diff = {}
+        for key in ("cr0", "cr4", "efer"):
+            if c.get(key) and base.get(key):
+                d = int(c[key], 16) ^ int(base[key], 16)
+                if d:
+                    diff[key] = decode(d, names[key]) or [hex(d)]
+        c["differs_from_cpu0"] = diff
+    _out({"ok": True, "n_cpus": len(cpus), "cpus": cpus,
+          "all_match_cpu0": all(not c["differs_from_cpu0"] for c in cpus)})
 
 
 def cmd_cr3_drain_catch(args):
@@ -15650,6 +15712,13 @@ def main():
         help="[Tier2] Dump every vCPU's real hardware CR3 (QMP info registers -a)")
     p_vcpu_cr3.add_argument("sid")
 
+    # vcpu-ctrl — every vCPU's CR0/CR4/EFER (decoded) + parity vs CPU 0
+    p_vcpu_ctrl = sub.add_parser(
+        "vcpu-ctrl",
+        help="[Tier2] Dump every vCPU's CR0/CR4/EFER, decoded, with the bits "
+             "that differ from CPU 0 (QMP info registers -a)")
+    p_vcpu_ctrl.add_argument("sid")
+
     # cr3-drain-catch — catch the CR3-drain WARN and settle A vs B
     p_cr3_catch = sub.add_parser(
         "cr3-drain-catch",
@@ -16799,6 +16868,7 @@ def main():
         "regs":   cmd_regs,
         "dual-regs": cmd_dual_regs,
         "vcpu-cr3": cmd_vcpu_cr3,
+        "vcpu-ctrl": cmd_vcpu_ctrl,
         "cr3-drain-catch": cmd_cr3_drain_catch,
         "mem":    cmd_mem,
         "sym":    cmd_sym,

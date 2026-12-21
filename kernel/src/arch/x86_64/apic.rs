@@ -886,6 +886,16 @@ pub fn cpu_count() -> u32 {
     CPU_COUNT.load(Ordering::Relaxed)
 }
 
+/// `true` if logical CPU `cpu` is running the scheduler: the boot CPU
+/// always, an application processor once it has published itself in
+/// [`AP_STARTED`].
+pub fn is_cpu_online(cpu: usize) -> bool {
+    if cpu == BSP_APIC_ID.load(Ordering::Relaxed) as usize {
+        return true;
+    }
+    AP_STARTED.get(cpu).map_or(false, |s| s.load(Ordering::Acquire))
+}
+
 /// Recompute the online-CPU count from the authoritative [`AP_STARTED`]
 /// online flags and republish it into the [`CPU_COUNT`] cache.
 ///
@@ -1215,11 +1225,12 @@ pub fn start_aps() {
         // Wait for the AP to publish its online flag.
         //
         // The AP marks itself online (`AP_STARTED[ap_id]`) from
-        // `ap_rust_entry()` only after a substantial init sequence: enabling
-        // EFER.NXE/SSE/SMEP/SMAP, reading its LAPIC ID, programming its LAPIC
-        // timer, allocating its idle thread (a heap allocation plus a
-        // `THREAD_TABLE` lock that may be contended), and configuring its
-        // per-CPU syscall MSRs.  Under KVM that work can take far longer than
+        // `ap_rust_entry()` only after a substantial init sequence: reading
+        // its LAPIC ID, establishing and verifying its CR0/CR4/EFER/XCR0
+        // baseline (`cpu_ctrl::init_this_cpu`), programming its LAPIC timer,
+        // allocating its idle thread (a heap allocation plus a `THREAD_TABLE`
+        // lock that may be contended), and configuring its per-CPU syscall
+        // MSRs.  Under KVM that work can take far longer than
         // a handful of milliseconds — and if the host briefly deschedules the
         // vCPU it is longer still.  The previous ~5 ms ceiling routinely
         // expired before a perfectly healthy AP reported, so the BSP declared
@@ -1240,6 +1251,11 @@ pub fn start_aps() {
             }
         }
 
+        // An AP that could not establish its control-register baseline
+        // halts itself before it is online; stop the machine here rather
+        // than carrying on with one CPU fewer.
+        stop_if_ap_ctrl_failed();
+
         if AP_STARTED[ap_id as usize].load(Ordering::Acquire) {
             let total = recount_online_cpus();
             crate::serial_println!(
@@ -1253,6 +1269,8 @@ pub fn start_aps() {
             consecutive_fails += 1;
         }
     }
+
+    stop_if_ap_ctrl_failed();
 
     // Final reconciliation: publish the count from the authoritative online
     // flags so that even an AP that set its flag between our last poll and
@@ -1268,6 +1286,16 @@ pub fn start_aps() {
     // Until this point only the BSP exists, so local invlpg was sufficient.
     if total > 1 {
         crate::mm::tlb::mark_smp_active();
+    }
+}
+
+/// Bugcheck the machine if an application processor recorded a
+/// control-register failure (`cpu_ctrl::ap_failure`).  The AP has already
+/// printed a `[CPU-CTRL] FATAL` line naming the register and halted.
+fn stop_if_ap_ctrl_failed() {
+    if let Some((cpu, reg, value, bits)) = crate::arch::x86_64::cpu_ctrl::ap_failure() {
+        crate::ke::bugcheck::ke_bugcheck(
+            crate::ke::bugcheck::BUGCHECK_CPU_CTRL_MISMATCH, cpu, reg, value, bits);
     }
 }
 
@@ -1537,8 +1565,8 @@ pub extern "C" fn ap_rust_entry() -> ! {
     // Enable EFER.NXE (bit 11) before ANY memory access through the kernel
     // higher-half page tables. Without NXE=1, bit 63 in a PTE is a reserved bit
     // and triggers #PF(error=0x9, PRESENT|RSVD) on every access (data or code).
-    // The BSP enables NXE inside syscall::init_ap(), but APs cannot call that
-    // until after lapic_read() below, so we set the bit here directly.
+    // `cpu_ctrl::init_this_cpu` sets (and verifies) NXE on every CPU, but on an
+    // AP it needs the APIC ID read below, so set the bit here directly first.
     unsafe {
         let efer = rdmsr(0xC000_0080);
         wrmsr(0xC000_0080, efer | (1 << 11)); // EFER.NXE
@@ -1547,12 +1575,13 @@ pub extern "C" fn ap_rust_entry() -> ! {
     // Read our APIC ID
     let apic_id = (lapic_read(LAPIC_ID) >> 24) as u8;
 
-    // Enable SSE on this AP (BSP does it in arch::x86_64::init)
-    crate::arch::x86_64::enable_sse();
-    // Enable CR4.SMEP and CR4.SMAP on this AP.  Each CPU has its own CR4,
-    // so the BSP's setting does not propagate.  Per Intel SDM Vol. 3A
-    // §2.5 (CR4 fields) and §4.6 (SMAP semantics).
-    crate::arch::x86_64::enable_cpu_security_features();
+    // Establish this AP's CR0/CR4/EFER/XCR0 baseline — CR0.WP/NE, caching
+    // on, SSE/XSAVE, SMEP/SMAP/UMIP — with the same routine the boot CPU
+    // runs, then verify it and compare it with the boot CPU's record.  INIT
+    // leaves CR0 = 6000_0010H (WP = NE = 0, CD = NW = 1) and CR4 = 0, and
+    // nothing the boot CPU wrote applies here (Intel SDM Vol. 3A §2.5,
+    // §10.1.1).  Interrupts are still disabled (the trampoline's `cli`).
+    crate::arch::x86_64::cpu_ctrl::init_this_cpu(apic_id as usize);
 
     // Enable local APIC
     let apic_base_msr = unsafe { rdmsr(IA32_APIC_BASE_MSR) };
@@ -1663,6 +1692,13 @@ pub extern "C" fn ap_rust_entry() -> ! {
     crate::proc::set_current_tid(ap_idle_tid);
     crate::proc::set_current_pid(0); // AP idle is on PID 0 (the idle process).
 
+    // Set up syscall/sysret MSRs for this AP — these are per-CPU and must be
+    // configured before any user thread runs on this CPU.  The BSP does this
+    // in syscall::init() (Phase 6), but APs bypass that path.  Done before
+    // the AP publishes itself online, so no observer of AP_STARTED can see
+    // an online CPU whose system-call MSRs are unprogrammed or unrecorded.
+    crate::syscall::init_ap();
+
     // Mark ourselves as started
     AP_STARTED[apic_id as usize].store(true, Ordering::Release);
 
@@ -1671,11 +1707,6 @@ pub extern "C" fn ap_rust_entry() -> ! {
         apic_id,
         ap_idle_tid
     );
-
-    // Set up syscall/sysret MSRs for this AP — these are per-CPU and must be
-    // configured before any user thread runs on this CPU.  The BSP does this
-    // in syscall::init() (Phase 6), but APs bypass that path.
-    crate::syscall::init_ap();
 
     // Publish ourselves as a viable TLB-shootdown target BEFORE enabling
     // interrupts.  IDT, GDT, per-CPU TSC_AUX, idle-thread bookkeeping, and
