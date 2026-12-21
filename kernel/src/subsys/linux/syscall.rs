@@ -1266,8 +1266,6 @@ pub fn dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64,
                 }
             }
             crate::proc::exit_thread(0);
-            // exit_thread() calls schedule() which never returns to this thread.
-            unreachable!();
         }
     }
 
@@ -3704,18 +3702,15 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 .map(|t| t.vfork_parent_tid.is_none())
                                 .unwrap_or(true); // child gone (exited+reaped) ⇒ completed
                             if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-                                if child_completed {
-                                    // Race detected: wake already happened (or
-                                    // child is gone).  Do not park.
-                                    t.state = crate::proc::ThreadState::Ready;
-                                    t.wake_tick = u64::MAX;
-                                } else {
-                                    t.state = crate::proc::ThreadState::Blocked;
-                                    // Timeout backstop: wake after 500 ticks (~5s)
-                                    // even if the child never signals.
-                                    let now = crate::arch::x86_64::irq::get_ticks();
-                                    t.wake_tick = now.saturating_add(500);
-                                }
+                                // child_completed: race detected, the wake
+                                // already happened (or the child is gone), so
+                                // do not park.  Otherwise park Blocked with a
+                                // 500-tick (~5 s) timeout backstop in case the
+                                // child never signals.  A parent already
+                                // marked Dead by a sibling's group exit stays
+                                // Dead either way.
+                                crate::proc::commit_vfork_parent_wait(
+                                    t, child_completed, crate::arch::x86_64::irq::get_ticks());
                             }
                             drop(threads);
                             if child_completed {
@@ -4305,13 +4300,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             crate::syscall::sys_exec(arg1, path_bytes.len() as u64, arg2, arg3)
         }
         // 60: exit(status)
-        // exit_thread() loops on schedule() until this thread is switched
-        // away permanently; it never returns.  The trailing `0` satisfies
-        // the type-checker (dispatch_body returns i64) but is dead code —
-        // POSIX exit(2): "The exit() function shall not return."
+        // exit_thread() diverges (`-> !`): this thread is parked until it is
+        // switched away for good.  POSIX exit(2): "The exit() function shall
+        // not return."
         60 => {
-            crate::proc::exit_thread(arg1 as i64);
-            0 // dead — exit_thread diverges
+            crate::proc::exit_thread(arg1 as i64)
         }
         // 61: wait4(pid, wstatus, options, rusage) — pid and options are C
         // `int`s, so only the low 32 bits of their registers are meaningful.
@@ -4518,8 +4511,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let urip = unsafe { crate::syscall::get_user_rip() };
             crate::serial_println!("[SYSCALL/Linux] exit_group({}) from user_rip={:#x}",
                 arg1 as i32, urip);
-            crate::proc::exit_group(arg1 as i64);
-            0 // dead — exit_group diverges
+            crate::proc::exit_group(arg1 as i64)
         }
         // 234: tgkill(tgid, tid, sig)
         // Sends signal `sig` to thread `tid` in thread group `tgid`.
@@ -4838,14 +4830,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 .map(|t| t.vfork_parent_tid.is_none())
                                 .unwrap_or(true); // child gone (exited+reaped) ⇒ completed
                             if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-                                if child_completed {
-                                    t.state = crate::proc::ThreadState::Ready;
-                                    t.wake_tick = u64::MAX;
-                                } else {
-                                    t.state = crate::proc::ThreadState::Blocked;
-                                    let now = crate::arch::x86_64::irq::get_ticks();
-                                    t.wake_tick = now.saturating_add(500);
-                                }
+                                crate::proc::commit_vfork_parent_wait(
+                                    t, child_completed, crate::arch::x86_64::irq::get_ticks());
                             }
                             drop(threads);
                             if child_completed {

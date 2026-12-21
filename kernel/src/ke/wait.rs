@@ -89,8 +89,8 @@ pub fn wait_for_single_object(
             // the schedule() call must not see ctx_rsp_valid==true and pick up a
             // stale user-space RSP as the kernel stack pointer.
             t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-            t.state = crate::proc::ThreadState::Blocked;
-            t.wake_tick = deadline.unwrap_or(u64::MAX);
+            crate::proc::enter_wait_unless_dead(
+                t, crate::proc::ThreadState::Blocked, deadline.unwrap_or(u64::MAX));
         }
     }
 
@@ -190,8 +190,8 @@ pub fn wait_for_multiple_objects(
                 if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
                     // INVARIANT: Release-store ctx_rsp_valid=false BEFORE Blocked.
                     t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-                    t.state = crate::proc::ThreadState::Blocked;
-                    t.wake_tick = deadline.unwrap_or(u64::MAX);
+                    crate::proc::enter_wait_unless_dead(
+                        t, crate::proc::ThreadState::Blocked, deadline.unwrap_or(u64::MAX));
                 }
             }
 
@@ -254,8 +254,8 @@ pub fn wait_for_multiple_objects(
                     if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
                         // INVARIANT: Release-store ctx_rsp_valid=false BEFORE Blocked.
                         t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-                        t.state = crate::proc::ThreadState::Blocked;
-                        t.wake_tick = short_deadline;
+                        crate::proc::enter_wait_unless_dead(
+                            t, crate::proc::ThreadState::Blocked, short_deadline);
                     }
                 }
 

@@ -1140,6 +1140,10 @@ pub fn run() -> ! {
     total += 1;
     if test_musl_hello() { passed += 1; }
 
+    // ── exit_group never returns to user mode (scheduler disabled mid-exit) ──
+    total += 1;
+    if test_exit_never_returns_to_user() { passed += 1; }
+
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
 
     total += 1;
@@ -2803,6 +2807,14 @@ pub fn run() -> ! {
     // firefox-test after PR #164.
     total += 1;
     if test_exit_group_wakes_siblings() { passed += 1; }
+
+    // ── a thread killed by another thread stays Dead across a later wait ──
+    total += 1;
+    if test_killed_thread_not_resurrected_by_sleep() { passed += 1; }
+
+    // ── the vfork parent's park commit never overwrites Dead ──
+    total += 1;
+    if test_vfork_parent_commit_keeps_dead() { passed += 1; }
 
     // ── Test 211: get_user_rsp_rbp rejects a stale per-CPU frame (W86) ────
     // Regression guard for the kernel bugcheck observed when the IDT
@@ -15627,6 +15639,136 @@ fn test_musl_hello() -> bool {
 
     test_println!("  Process exited with code 0 ✓");
     test_pass!("Musl libc hello (static ELF from disk)");
+    true
+}
+
+/// An exiting thread must never return to user mode, even when the scheduler
+/// is disabled at the moment it tries to switch away for good.
+///
+/// Runs the static musl hello program and injects a globally disabled
+/// scheduler right after its `exit_group(2)` teardown (the state another CPU
+/// creates by calling `sched::disable()` while the thread is mid-exit); the
+/// timer interrupt re-enables it 3 ticks later.  Contract (POSIX `_exit(2)`):
+/// the process exits exactly once, with status 0, and its thread takes no
+/// user-mode fault afterwards.  Before the fix `schedule()` returned at once,
+/// the dead thread resumed ring 3 on the kernel page tables, faulted, and was
+/// "killed" again (status rewritten to SIGSEGV) until the scheduler came back.
+fn test_exit_never_returns_to_user() -> bool {
+    use crate::proc::exit_test_hook as hook;
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "exit_group never returns to user mode (scheduler disabled mid-exit)";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/hello") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "Cannot read /disk/bin/hello: {:?}", e); return false; }
+    };
+    let was_active = crate::sched::is_active();
+    // Create and arm while the scheduler is off so the child cannot exit
+    // before the injection is armed, on any CPU.
+    crate::sched::disable();
+    let pid = match crate::proc::usermode::create_user_process("exit_noreturn", &elf_data) {
+        Ok(p) => p,
+        Err(e) => {
+            if was_active { crate::sched::enable(); }
+            test_fail!(NAME, "create_user_process failed: {:?}", e);
+            return false;
+        }
+    };
+    let parent = {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter_mut().find(|p| p.pid == pid).map(|p| {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+            p.parent_pid
+        }).unwrap_or(0)
+    };
+    let tid = crate::proc::THREAD_TABLE.lock().iter()
+        .find(|t| t.pid == pid).map(|t| t.tid).unwrap_or(0);
+    hook::arm(pid);
+    crate::sched::enable();
+
+    // Wait until the injection has fired and healed and the thread is Dead,
+    // then observe for 20 more ticks: an escaped thread faults and re-exits
+    // within microseconds, so a quiet window that long is conclusive.  (The
+    // dead thread may legitimately stay current on its CPU while that CPU has
+    // nothing else to run, so "off every CPU" is not required.)  Bounded by
+    // wall-clock ticks (10 s), not yields.
+    let ticks = crate::arch::x86_64::irq::get_ticks;
+    let start = ticks();
+    let mut quiet_since = 0u64;
+    let mut settled = false;
+    while ticks().wrapping_sub(start) < 1000 {
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        if hook::FIRED.load(Ordering::SeqCst) == 0 || crate::sched::test_reenable_pending() {
+            continue;
+        }
+        let dead = crate::proc::THREAD_TABLE.lock().iter()
+            .find(|t| t.tid == tid)
+            .map_or(true, |t| t.state == crate::proc::ThreadState::Dead);
+        if !dead {
+            continue;
+        }
+        if quiet_since == 0 {
+            quiet_since = ticks().max(1);
+        } else if ticks().wrapping_sub(quiet_since) >= 20 {
+            settled = true;
+            break;
+        }
+    }
+    hook::disarm();
+    // disarm() must also cancel a re-enable the injection left pending, or
+    // the timer could turn the scheduler back on under a later test that
+    // disabled it on purpose.
+    let stale_reenable = crate::sched::test_reenable_pending();
+    // The injection re-enables itself; restore the caller's state regardless.
+    if was_active { crate::sched::enable(); } else { crate::sched::disable(); }
+
+    let fired = hook::FIRED.load(Ordering::SeqCst);
+    let exits = hook::EXIT_ENTRIES.load(Ordering::SeqCst);
+    let kills = hook::FAULT_KILLS.load(Ordering::SeqCst);
+    let status = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).map(|p| (p.state, p.exit_code, p.term_signal));
+    test_println!("  pid={} tid={} fired={} exit_entries={} fault_kills={} settled={} status={:?}",
+        pid, tid, fired, exits, kills, settled, status);
+    let _ = crate::proc::waitpid(parent, pid as i64);
+
+    if stale_reenable {
+        test_fail!(NAME, "disarm left a timer re-enable of the scheduler pending");
+        return false;
+    }
+    if fired != 1 {
+        test_fail!(NAME, "injection did not fire (fired={}) — exit path not exercised", fired);
+        return false;
+    }
+    if !settled {
+        test_fail!(NAME, "injection did not heal or thread not Dead within 10 s");
+        return false;
+    }
+    if exits != 1 || kills != 0 {
+        test_fail!(NAME, "dead thread returned to user mode: exit_group entries={} fault kills={}",
+            exits, kills);
+        return false;
+    }
+    match status {
+        Some((crate::proc::ProcessState::Zombie, 0, 0)) => {}
+        other => {
+            test_fail!(NAME, "expected Zombie with status 0 / no signal, got {:?}", other);
+            return false;
+        }
+    }
+    // disarm() cancels a pending re-enable however far off it is
+    // (deterministic form of the stale-re-enable check above).
+    crate::sched::test_disable_for_ticks(1_000_000);
+    hook::disarm();
+    let still_pending = crate::sched::test_reenable_pending();
+    if was_active { crate::sched::enable(); } else { crate::sched::disable(); }
+    if still_pending {
+        test_fail!(NAME, "disarm did not cancel a pending timer re-enable");
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 
@@ -49354,7 +49496,22 @@ fn test_exit_group_wakes_siblings() -> bool {
     // calling exit_group(-13).  Using exit_group_pid lets us drive that
     // teardown from the test runner thread without taking down the runner.
     const FAULT_EXIT_CODE: i64 = -13; // SIGSEGV-vector style
+    // This CPU has "seen" every kill so far, as after its last return to user.
+    crate::proc::test_kill_check_sync();
     crate::proc::exit_group_pid(target_pid, FAULT_EXIT_CODE);
+
+    // (0) The kill of a Blocked sibling must be visible to the return-to-user
+    //     check: a Blocked thread can still be current on a CPU (halted in
+    //     schedule() with nothing else to run) and unwind to the system-call
+    //     return if schedule() comes back.  The check on its CPU must look
+    //     it up and find it Dead, or it re-enters ring 3 after the kill.
+    if !crate::proc::test_kill_check_would_park(sib_a_tid) {
+        test_fail!("exit_group_wakes_siblings",
+            "return-to-user check would not park Blocked sibling tid={} killed by group exit",
+            sib_a_tid);
+        return false;
+    }
+    test_println!("  return-to-user check parks the killed Blocked sibling ✓");
 
     // ── 3. Post-conditions ────────────────────────────────────────────────
     // (a) All three threads transitioned to Dead.
@@ -49447,6 +49604,231 @@ fn test_exit_group_wakes_siblings() -> bool {
     test_println!("  THREAD_TABLE swept for all {} dying-process tids ✓", 3);
 
     test_pass!("exit_group wakes parked sibling threads (W59)");
+    true
+}
+
+/// A thread another thread has marked Dead (a sibling's group exit, a reap)
+/// must stay Dead when it next tries to wait: the block sites must not
+/// overwrite Dead with Blocked/Sleeping, or the timeout/wake path makes it
+/// Ready again and it runs on in a process that has been torn down (POSIX
+/// `_exit(2)`: every thread of the process is terminated).
+///
+/// A kernel worker is marked Dead exactly as a group exit marks a running
+/// sibling, then calls `sleep_ticks(2)`.  Correct behaviour: the sleep does
+/// not resurrect it, and while the scheduler is active `schedule()` switches
+/// the Dead thread away for good, so the code after the sleep never runs.
+///
+/// What is guaranteed is "no run-on as a live thread": the verdict is taken
+/// while the scheduler is still enabled, and the worker classifies its own
+/// state if the sleep ever returns.  A later `sched::disable()` (the runner's
+/// restore) lets a Dead thread that is still current, halted inside
+/// `schedule()` on another CPU, return from it and run kernel code up to
+/// `exit_thread`; that is the documented inactive-scheduler limit, not a
+/// resurrection, and the worker counts it separately.  Bounded by ticks; the
+/// result does not depend on the number of CPUs.
+fn test_killed_thread_not_resurrected_by_sleep() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    const NAME: &str = "killed thread is not resurrected by a later sleep";
+    test_header!(NAME);
+
+    static MARKED: AtomicBool = AtomicBool::new(false);
+    static RESURRECTED: AtomicBool = AtomicBool::new(false);
+    static LATE_RETURN: AtomicBool = AtomicBool::new(false);
+    MARKED.store(false, Ordering::SeqCst);
+    RESURRECTED.store(false, Ordering::SeqCst);
+    LATE_RETURN.store(false, Ordering::SeqCst);
+
+    fn worker_entry() {
+        crate::hal::enable_interrupts();
+        let me = crate::proc::current_tid();
+        crate::proc::test_mark_dead_by_other(me);
+        MARKED.store(true, Ordering::SeqCst);
+        crate::proc::sleep_ticks(2);
+        // The sleep returned.  Still Dead (or already reaped): `schedule()`
+        // came back only because the scheduler was switched off while this
+        // thread was halted as current, so it is a late return of a Dead
+        // thread, not a resurrection.  Anything else means the sleep turned
+        // the Dead thread back into a live, scheduled one.
+        let still_dead = crate::proc::THREAD_TABLE.lock().iter()
+            .find(|t| t.tid == me)
+            .map_or(true, |t| t.state == crate::proc::ThreadState::Dead);
+        if still_dead {
+            LATE_RETURN.store(true, Ordering::SeqCst);
+        } else {
+            RESURRECTED.store(true, Ordering::SeqCst);
+        }
+        crate::proc::exit_thread(0);
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let procs_before = crate::proc::PROCESS_TABLE.lock().len();
+    let pid = crate::proc::create_kernel_process("kill_resurrect", worker_entry as u64);
+    let tid = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+
+    // Let the worker mark itself, sleep, and (if resurrected) run past its
+    // 2-tick deadline: 30 ticks of margin, bounded by wall-clock ticks.
+    let ticks = crate::arch::x86_64::irq::get_ticks;
+    let start = ticks();
+    let mut marked_at = 0u64;
+    while ticks().wrapping_sub(start) < 1000 {
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        if RESURRECTED.load(Ordering::SeqCst) { break; }
+        if marked_at == 0 {
+            if MARKED.load(Ordering::SeqCst) { marked_at = ticks().max(1); }
+        } else if ticks().wrapping_sub(marked_at) >= 30 {
+            break;
+        }
+    }
+    let state = crate::proc::THREAD_TABLE.lock().iter()
+        .find(|t| t.tid == tid).map(|t| t.state);
+    // Verdict snapshot, taken while the scheduler is still enabled: past this
+    // point a restoring `sched::disable()` may let the Dead worker return from
+    // `schedule()` on another CPU (see the doc comment).
+    let resurrected = RESURRECTED.load(Ordering::SeqCst);
+    let late_before_disable = LATE_RETURN.load(Ordering::SeqCst);
+    // The worker never runs exit_thread on the correct path; retire its
+    // process record the way exit_thread would for a last thread, then reap
+    // it (a kernel process's parent is pid 0) so no record outlives the test.
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.state = crate::proc::ProcessState::Zombie;
+    }
+    let reaped = crate::proc::waitpid(0, pid as i64).map(|(p, _)| p);
+    let (procs_after, has_pid) = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        (procs.len(), procs.iter().any(|p| p.pid == pid))
+    };
+    if !was_active { crate::sched::disable(); }
+    test_println!("  pid={} tid={} marked={} resurrected={} late_return_while_enabled={} \
+        state={:?} reaped={:?} procs {}->{}",
+        pid, tid, MARKED.load(Ordering::SeqCst), resurrected, late_before_disable, state,
+        reaped, procs_before, procs_after);
+
+    if marked_at == 0 {
+        test_fail!(NAME, "worker never ran (tid={})", tid);
+        return false;
+    }
+    if resurrected {
+        test_fail!(NAME, "sleep_ticks overwrote Dead and the killed thread ran on");
+        return false;
+    }
+    // While the scheduler was enabled the Dead worker's `schedule()` must
+    // never have returned at all.
+    if late_before_disable {
+        test_fail!(NAME, "schedule() returned to a Dead thread while the scheduler was active");
+        return false;
+    }
+    if !matches!(state, None | Some(crate::proc::ThreadState::Dead)) {
+        test_fail!(NAME, "killed thread state {:?} (expected Dead or reaped)", state);
+        return false;
+    }
+    // The table must not have grown: the record this test added is gone.
+    // (Not `==`: with two CPUs an earlier test's leftover process can be
+    // reaped concurrently and shrink it.)
+    if reaped != Some(pid) || has_pid || procs_after > procs_before {
+        test_fail!(NAME, "worker process record not reaped: waitpid={:?}, still listed={}, \
+            process table {} -> {}", reaped, has_pid, procs_before, procs_after);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The vfork(2) parent's park commit (both clone paths) follows the same rule
+/// as every other block site: a parent another thread has already marked
+/// Dead (a sibling's group exit) is neither made Ready by the "child already
+/// done" arm nor Blocked with a timeout that would make it runnable again.
+/// For a live parent the commit is unchanged: Ready with no deadline, or
+/// Blocked with the 500-tick backstop.
+///
+/// Exercised on a real, never-run thread record under one THREAD_TABLE hold,
+/// so no CPU can pick the thread mid-check.  Deterministic on any CPU count.
+fn test_vfork_parent_commit_keeps_dead() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::proc::{ThreadState, VFORK_PARENT_TIMEOUT_TICKS};
+    const NAME: &str = "vfork parent park commit never overwrites Dead";
+    test_header!(NAME);
+
+    static RAN: AtomicBool = AtomicBool::new(false);
+    RAN.store(false, Ordering::SeqCst);
+    fn never_runs() {
+        RAN.store(true, Ordering::SeqCst);
+        crate::proc::exit_thread(0);
+    }
+
+    let procs_before = crate::proc::PROCESS_TABLE.lock().len();
+    let pid = crate::proc::create_kernel_process_suspended("vfork_commit", never_runs as u64);
+    let tid = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+    let now = 1_000u64;
+    let mut live = [(ThreadState::Dead, 0u64); 2];
+    let mut dead = [ThreadState::Ready; 2];
+    let found = {
+        let mut threads = crate::proc::THREAD_TABLE.lock();
+        match threads.iter_mut().find(|t| t.tid == tid) {
+            None => false,
+            Some(t) => {
+                // Live parent (the thread is the caller, so Running).
+                for (i, completed) in [true, false].into_iter().enumerate() {
+                    t.state = ThreadState::Running;
+                    t.wake_tick = 7;
+                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    live[i] = (t.state, t.wake_tick);
+                }
+                // Parent already killed by a sibling's group exit.
+                for (i, completed) in [true, false].into_iter().enumerate() {
+                    t.state = ThreadState::Dead;
+                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    dead[i] = t.state;
+                }
+                // Leave it Dead (and never run) for the reap below.
+                t.state = ThreadState::Dead;
+                true
+            }
+        }
+    };
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.state = crate::proc::ProcessState::Zombie;
+    }
+    let reaped = crate::proc::waitpid(0, pid as i64).map(|(p, _)| p);
+    let (procs_after, has_pid) = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        (procs.len(), procs.iter().any(|p| p.pid == pid))
+    };
+    test_println!("  pid={} tid={} live={:?} dead={:?} ran={} reaped={:?} procs {}->{}",
+        pid, tid, live, dead, RAN.load(Ordering::SeqCst), reaped, procs_before, procs_after);
+
+    if !found {
+        test_fail!(NAME, "no thread record for the fixture process (tid={})", tid);
+        return false;
+    }
+    if live[0] != (ThreadState::Ready, u64::MAX)
+        || live[1] != (ThreadState::Blocked, now + VFORK_PARENT_TIMEOUT_TICKS)
+    {
+        test_fail!(NAME, "live parent commit changed: completed={:?} waiting={:?}",
+            live[0], live[1]);
+        return false;
+    }
+    if dead != [ThreadState::Dead, ThreadState::Dead] {
+        test_fail!(NAME, "Dead parent overwritten: completed->{:?} waiting->{:?}",
+            dead[0], dead[1]);
+        return false;
+    }
+    if RAN.load(Ordering::SeqCst) {
+        test_fail!(NAME, "fixture thread ran");
+        return false;
+    }
+    // The table must not have grown: the record this test added is gone.
+    // (Not `==`: with two CPUs an earlier test's leftover process can be
+    // reaped concurrently and shrink it.)
+    if reaped != Some(pid) || has_pid || procs_after > procs_before {
+        test_fail!(NAME, "fixture process record not reaped: waitpid={:?}, still listed={}, \
+            process table {} -> {}", reaped, has_pid, procs_before, procs_after);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 

@@ -335,7 +335,6 @@ pub fn user_mode_bootstrap() {
                 crate::serial_println!("[BOOT] FATAL: tid={} not found in THREAD_TABLE!", tid);
                 drop(threads);
                 proc::exit_thread(-1);
-                loop {} // unreachable
             }
         };
         (

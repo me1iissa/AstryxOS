@@ -797,6 +797,7 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
             // This replaces the broken ISR-direct schedule() approach.
             if frame.cs & 3 == 3 {
                 crate::sched::check_reschedule();
+                crate::proc::park_if_killed();
             }
             return; // Fault resolved
         }
@@ -1045,7 +1046,6 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
             // the deref produced a KERNEL_PAGE_FAULT bugcheck (W86).
             crate::syscall::invalidate_syscall_frame();
             crate::proc::exit_group_signaled(crate::signal::SIGSEGV, -11i64);
-            return;
         }
 
         // Kernel-mode page fault → bugcheck (structured crash report).
@@ -1420,7 +1420,6 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
             crate::signal::signal_for_fault_vector(vector as u64),
             -(vector as i64),
         );
-        return;
     }
 
     // Fatal kernel exception → bugcheck.  Deliberately no exception-table

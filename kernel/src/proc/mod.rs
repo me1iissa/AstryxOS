@@ -2455,7 +2455,7 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
     note_kstack_alloc(pid, tid, stack_base, kstack_span);
     Some(tid)
 }
-pub fn exit_thread(exit_code: i64) {
+pub fn exit_thread(exit_code: i64) -> ! {
     let tid = recover_current_tid();
     let pid;
     let parent_pid;
@@ -2481,7 +2481,10 @@ pub fn exit_thread(exit_code: i64) {
         if let Some(t) = threads.iter().find(|t| t.tid == tid) {
             pid = t.pid;
         } else {
-            return;
+            // Record already reaped: nothing left to tear down, but this
+            // thread is still exiting and must not return to its caller.
+            drop(threads);
+            park_exited_thread();
         }
     }
 
@@ -2711,18 +2714,216 @@ pub fn exit_thread(exit_code: i64) {
         proc_metrics::leave_syscall(pid);
     }
 
-    // Yield to scheduler — we're dead, should never return.
-    // Wrap in a loop: if the scheduler is disabled (between tests on SMP),
-    // schedule() returns early.  Without the loop, exit_thread (which is -> !)
-    // would exhibit undefined behavior.  Spin-wait until the scheduler is
-    // re-enabled, then schedule() will context-switch away permanently.
+    park_exited_thread();
+}
+
+/// Terminal wait of a thread that has finished its exit: it is `Dead` (or its
+/// record is already gone) and must never run another user-mode instruction.
+///
+/// `schedule()` is not a one-way door on its own: it returns at once while
+/// the scheduler is globally disabled (`sched::disable()` is one flag for all
+/// CPUs, so another CPU can flip it while this thread is mid-exit) and from
+/// its halt paths when that happens during the wait.  Returning from an exit
+/// path resumes the system-call or exception return, i.e. the dead thread
+/// re-enters ring 3 on the kernel page tables.  This routine therefore loops:
+/// retry `schedule()`, and while it keeps coming back, halt with interrupts
+/// enabled so the CPU still takes timer and inter-processor interrupts.
+///
+/// Contract: the caller holds no lock.  The thread stays current on this CPU,
+/// on its own kernel stack and on the kernel address space.  Why that stack
+/// is never freed underneath it depends on how the thread got here:
+///
+/// * Every parked thread: `sched::reap_dead_threads_sched` reaps a Dead
+///   thread only when it is neither current (`is_tid_current_on_any_cpu`)
+///   nor on its stack (`is_tid_on_stack_any_cpu`) on any CPU, and when
+///   `schedule()` finally switches it away it clears `ctx_rsp_valid` for the
+///   non-Running outgoing thread before `switch_context_asm`, which sets it
+///   again only after saving this stack's RSP.  This is the guarantee.
+/// * A thread that exits itself (`exit_thread`, `exit_group`): those paths
+///   also store `ctx_rsp_valid = false` before parking, a second gate.
+/// * A thread a sibling killed while it was Running, parked here by
+///   `park_if_killed`: its `ctx_rsp_valid` is still `true` from when it was
+///   switched in, so only the first point protects it.
+pub fn park_exited_thread() -> ! {
+    // Leave the process address space (idempotent: the exit paths normally
+    // did this already).  Same set-new / write / clear-old bracket as there.
+    let kc3 = crate::mm::vmm::get_kernel_cr3();
+    let cur = crate::mm::vmm::get_cr3();
+    if kc3 != 0 && cur != kc3 {
+        crate::mm::tlb::note_cr3_load(kc3);
+        unsafe { crate::mm::vmm::switch_cr3(kc3); }
+        crate::mm::tlb::note_cr3_unload(cur);
+    }
     loop {
         crate::sched::schedule();
-        // schedule() returned — scheduler probably disabled.
-        while !crate::sched::is_active() {
-            core::hint::spin_loop();
+        // Still here: the scheduler is disabled or had nothing to switch to.
+        crate::arch::x86_64::irq::reset_watchdog_counter();
+        crate::arch::x86_64::irq::sched_wait_quantum();
+        crate::hal::enable_interrupts();
+    }
+}
+
+/// Test-only fault injection for the exit paths: lets a test make one exiting
+/// thread observe a globally disabled scheduler at the decisive point (after
+/// its teardown, right before it is switched away for good), and counts how
+/// often the watched process re-enters the exit paths afterwards.  The
+/// scheduler is re-enabled from the timer interrupt a few ticks later
+/// (`sched::test_disable_for_ticks`), so the injection is self-healing even on
+/// one CPU and cannot wedge the suite.
+#[cfg(feature = "test-mode")]
+pub mod exit_test_hook {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    /// Pid whose exit is watched/counted (0 = none).
+    pub static WATCH_PID: AtomicU64 = AtomicU64::new(0);
+    /// Pid whose next calling-thread `exit_group` disables the scheduler.
+    pub static ARM_PID: AtomicU64 = AtomicU64::new(0);
+    /// Number of times the injection fired.
+    pub static FIRED: AtomicU64 = AtomicU64::new(0);
+    /// Calling-thread `exit_group` entries by the watched pid.
+    pub static EXIT_ENTRIES: AtomicU64 = AtomicU64::new(0);
+    /// Fatal-fault / fatal-signal kills of the watched pid.
+    pub static FAULT_KILLS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn arm(pid: super::Pid) {
+        for c in [&FIRED, &EXIT_ENTRIES, &FAULT_KILLS] { c.store(0, Ordering::SeqCst); }
+        WATCH_PID.store(pid as u64, Ordering::SeqCst);
+        ARM_PID.store(pid as u64, Ordering::SeqCst);
+    }
+    /// Also cancels a pending timer re-enable, so a test that gives up
+    /// early cannot have the scheduler re-enabled under a later test.
+    pub fn disarm() {
+        ARM_PID.store(0, Ordering::SeqCst);
+        WATCH_PID.store(0, Ordering::SeqCst);
+        crate::sched::test_cancel_reenable();
+    }
+    pub(super) fn note(pid: super::Pid, ctr: &AtomicU64) {
+        if pid != 0 && WATCH_PID.load(Ordering::SeqCst) == pid as u64 {
+            ctr.fetch_add(1, Ordering::SeqCst);
         }
     }
+    pub(super) fn before_final_yield(pid: super::Pid) {
+        if pid != 0
+            && ARM_PID.compare_exchange(pid as u64, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            FIRED.fetch_add(1, Ordering::SeqCst);
+            crate::sched::test_disable_for_ticks(3);
+        }
+    }
+}
+
+/// Bumped whenever another thread marks a thread `Dead` (group exit, reap of
+/// a zombie's threads); lets the return-to-user check skip its table lookup
+/// unless some kill happened since this CPU last looked.
+static GROUP_KILL_EPOCH: AtomicU64 = AtomicU64::new(0);
+static GROUP_KILL_SEEN: [AtomicU64; crate::arch::x86_64::apic::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::arch::x86_64::apic::MAX_CPUS];
+
+/// Mark `t` Dead on behalf of another thread (group exit, reap) and bump the
+/// epoch so its next return-to-user check looks it up (`park_if_killed`).
+/// The bump is unconditional: a `Blocked`/`Sleeping` thread can still be
+/// current on a CPU (halted inside `schedule()` with nothing else to run) and
+/// unwind to the system-call return if `schedule()` comes back.  A spurious
+/// bump costs one table lookup per CPU.  THREAD_TABLE held.
+fn mark_dead_by_other(t: &mut Thread) {
+    GROUP_KILL_EPOCH.fetch_add(1, Ordering::Release);
+    t.state = ThreadState::Dead;
+}
+
+/// Move the calling thread `t` into a wait state (`Blocked`/`Sleeping`) with
+/// `wake_tick`, unless another thread has already marked it `Dead`.  A Dead
+/// thread must stay Dead: overwriting the state would let a waker or a
+/// timeout make it runnable again in a process that has been torn down.  On
+/// `false` the caller's `schedule()` switches the Dead thread away for good
+/// (or returns while the scheduler is disabled, and the thread is parked at
+/// its next return-to-user check).  THREAD_TABLE held.
+pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64) -> bool {
+    if t.state == ThreadState::Dead {
+        return false;
+    }
+    t.state = state;
+    t.wake_tick = wake_tick;
+    true
+}
+
+/// `wake_tick` backstop of a vfork(2) parent waiting for its child: 500 ticks
+/// (~5 s at `TICK_HZ = 100`), in case the child never execs or exits.
+pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
+
+/// Commit the park decision of a vfork(2) parent `t` (the calling thread),
+/// under the THREAD_TABLE hold in which it rechecked the child's completion
+/// token.  `child_completed`: the child already execed or exited, so the
+/// parent does not park and stays runnable; otherwise it waits `Blocked`
+/// with the [`VFORK_PARENT_TIMEOUT_TICKS`] backstop from `now`.  Either way a
+/// parent that a sibling's group exit has already marked `Dead` stays Dead
+/// (same rule as [`enter_wait_unless_dead`]): it is switched away for good
+/// by its `schedule()`, or parked at the system-call return.  THREAD_TABLE
+/// held.
+pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, now: u64) {
+    if child_completed {
+        if t.state != ThreadState::Dead {
+            t.state = ThreadState::Ready;
+            t.wake_tick = u64::MAX;
+        }
+    } else {
+        enter_wait_unless_dead(
+            t, ThreadState::Blocked, now.saturating_add(VFORK_PARENT_TIMEOUT_TICKS));
+    }
+}
+
+/// Return-to-user check for a thread killed by a sibling's group exit while
+/// it was executing in the kernel: if the current thread is `Dead`, park it
+/// instead of returning to ring 3 (POSIX `_exit(2)`: every thread of the
+/// process is terminated).  Call only with no lock held, at a point that is
+/// about to return to user mode.  One relaxed load when nothing was killed.
+pub fn park_if_killed() {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    if cpu >= GROUP_KILL_SEEN.len() {
+        return;
+    }
+    let epoch = GROUP_KILL_EPOCH.load(Ordering::Acquire);
+    if GROUP_KILL_SEEN[cpu].load(Ordering::Relaxed) == epoch {
+        return;
+    }
+    GROUP_KILL_SEEN[cpu].store(epoch, Ordering::Relaxed);
+    if current_is_dead(current_tid()) {
+        park_exited_thread();
+    }
+}
+
+fn current_is_dead(tid: Tid) -> bool {
+    THREAD_TABLE.lock().iter()
+        .find(|t| t.tid == tid)
+        .map(|t| t.state == ThreadState::Dead)
+        .unwrap_or(false)
+}
+
+/// Test-only: mark `tid` Dead exactly as a sibling's group exit does.
+#[cfg(feature = "test-mode")]
+pub fn test_mark_dead_by_other(tid: Tid) {
+    if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        mark_dead_by_other(t);
+    }
+}
+
+/// Test-only: record that this CPU has seen every kill so far, as its last
+/// return-to-user check would have.
+#[cfg(feature = "test-mode")]
+pub fn test_kill_check_sync() {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    GROUP_KILL_SEEN[cpu].store(GROUP_KILL_EPOCH.load(Ordering::Acquire), Ordering::Relaxed);
+}
+
+/// Test-only: the decision `park_if_killed` would make on this CPU if `tid`
+/// were the current thread (consumes the epoch like the real check).
+#[cfg(feature = "test-mode")]
+pub fn test_kill_check_would_park(tid: Tid) -> bool {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    let epoch = GROUP_KILL_EPOCH.load(Ordering::Acquire);
+    if GROUP_KILL_SEEN[cpu].load(Ordering::Relaxed) == epoch {
+        return false;
+    }
+    GROUP_KILL_SEEN[cpu].store(epoch, Ordering::Relaxed);
+    current_is_dead(tid)
 }
 
 /// Free all physical memory owned by a process (user page frames + page tables).
@@ -3186,7 +3387,7 @@ fn free_user_page_tables(cr3: u64) {
 /// caller's pid/tid and yields after teardown.  Tests use
 /// `exit_group_pid` to drive teardown on a synthetic target process without
 /// killing the test runner thread itself.
-pub fn exit_group(exit_code: i64) {
+pub fn exit_group(exit_code: i64) -> ! {
     let tid = recover_current_tid();
     // Resolve the pid inside a SHORT `THREAD_TABLE` critical section and copy
     // it out, so the guard is released before any scheduling decision.  The
@@ -3206,9 +3407,8 @@ pub fn exit_group(exit_code: i64) {
         None => {
             // This thread is no longer recorded in `THREAD_TABLE` — a sibling's
             // group teardown already reaped it while it was mid-exit.  There is
-            // nothing left to tear down; yield permanently with no lock held.
-            crate::sched::schedule();
-            return;
+            // nothing left to tear down; park permanently with no lock held.
+            park_exited_thread();
         }
     };
 
@@ -3234,14 +3434,17 @@ pub fn exit_group(exit_code: i64) {
     }
 
     exit_group_inner(pid, tid, exit_code, /* yield_self = */ true);
+    park_exited_thread();
 }
 
 /// exit_group(2) on behalf of a fatal signal the process could not handle
 /// (e.g. a user-mode CPU exception): records `sig` as the terminating signal
 /// so wait4(2)/waitid(2) report WIFSIGNALED, then tears the group down with
 /// the kernel-internal `exit_code` exactly as `exit_group` does.
-pub fn exit_group_signaled(sig: u8, exit_code: i64) {
+pub fn exit_group_signaled(sig: u8, exit_code: i64) -> ! {
     let pid = current_pid_lockless();
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::note(pid, &exit_test_hook::FAULT_KILLS);
     {
         let mut procs = PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
@@ -3270,6 +3473,10 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
         "[PROC] PID {} exit_group({}) caller_tid={}",
         pid, exit_code, calling_tid
     );
+    #[cfg(feature = "test-mode")]
+    if yield_self {
+        exit_test_hook::note(pid, &exit_test_hook::EXIT_ENTRIES);
+    }
 
     // Honour CLONE_CHILD_CLEARTID for every live thread in the dying
     // group BEFORE any sibling is marked Dead and BEFORE
@@ -3321,7 +3528,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
         let mut threads = THREAD_TABLE.lock();
         for t in threads.iter_mut() {
             if t.pid == pid && t.tid != calling_tid && t.state != ThreadState::Dead {
-                t.state = ThreadState::Dead;
+                mark_dead_by_other(t);
                 t.exit_code = exit_code;
             }
         }
@@ -3483,7 +3690,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
         let mut threads = THREAD_TABLE.lock();
         for (_cpid, tids) in &orphan_zombie_pids {
             for t in threads.iter_mut().filter(|t| tids.contains(&t.tid)) {
-                t.state = ThreadState::Dead;
+                mark_dead_by_other(t);
             }
         }
         drop(threads);
@@ -3641,11 +3848,13 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // immediately before `schedule()` switches us off-CPU permanently.
     proc_metrics::leave_syscall(pid);
 
-    // Yield — we're dead and should never return.  Out-of-band callers
+    // The calling thread (yield_self) is now Dead: `exit_group` parks it via
+    // `park_exited_thread`, which never returns.  Out-of-band callers
     // (yield_self == false) return normally; the caller is a healthy thread
     // in a different process and has more work to do.
+    #[cfg(feature = "test-mode")]
     if yield_self {
-        crate::sched::schedule();
+        exit_test_hook::before_final_yield(pid);
     }
 }
 
@@ -3661,8 +3870,7 @@ pub fn sleep_ticks(ticks: u64) {
             // Sleeping.  A peer CPU that wakes this thread (via the scheduler tick)
             // between the state write and schedule() must not load a stale RSP.
             t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-            t.state = ThreadState::Sleeping;
-            t.wake_tick = current_tick + ticks;
+            enter_wait_unless_dead(t, ThreadState::Sleeping, current_tick + ticks);
         }
     }
 
@@ -5598,7 +5806,7 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
     {
         let mut threads = THREAD_TABLE.lock();
         for t in threads.iter_mut().filter(|t| thread_tids.contains(&t.tid)) {
-            t.state = ThreadState::Dead;
+            mark_dead_by_other(t);
         }
     }
 

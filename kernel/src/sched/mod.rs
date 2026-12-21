@@ -652,10 +652,54 @@ pub fn is_active() -> bool {
     SCHEDULER_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Test-only: tick at which `timer_tick_schedule` re-enables the scheduler
+/// after `test_disable_for_ticks` (0 = nothing pending).
+#[cfg(feature = "test-mode")]
+static TEST_REENABLE_AT_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only: disable the scheduler (as `disable()` does, globally) and have
+/// the timer interrupt re-enable it `ticks` ticks from now.  Lets a test put
+/// a thread in front of an inactive scheduler without depending on another
+/// CPU, and without any way for the injection to outlive the test.
+#[cfg(feature = "test-mode")]
+pub fn test_disable_for_ticks(ticks: u64) {
+    let at = crate::arch::x86_64::irq::get_ticks() + ticks.max(1);
+    TEST_REENABLE_AT_TICK.store(at, Ordering::SeqCst);
+    SCHEDULER_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+/// Test-only: drop a pending `test_disable_for_ticks` re-enable.
+#[cfg(feature = "test-mode")]
+pub fn test_cancel_reenable() {
+    TEST_REENABLE_AT_TICK.store(0, Ordering::SeqCst);
+}
+
+/// Test-only: true while a `test_disable_for_ticks` re-enable is pending.
+#[cfg(feature = "test-mode")]
+pub fn test_reenable_pending() -> bool {
+    TEST_REENABLE_AT_TICK.load(Ordering::SeqCst) != 0
+}
+
+#[cfg(feature = "test-mode")]
+fn test_reenable_if_due() {
+    let at = TEST_REENABLE_AT_TICK.load(Ordering::SeqCst);
+    if at != 0
+        && crate::arch::x86_64::irq::get_ticks() >= at
+        && TEST_REENABLE_AT_TICK
+            .compare_exchange(at, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        // No `enable()`: it logs, and this runs in interrupt context.
+        SCHEDULER_ACTIVE.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Called from the timer interrupt handler.
 /// Decrements the time slice counter and sets the reschedule flag when expired.
 /// Also decays boosted thread priorities towards their base values.
 pub fn timer_tick_schedule() {
+    #[cfg(feature = "test-mode")]
+    test_reenable_if_due();
     if !is_active() {
         return;
     }

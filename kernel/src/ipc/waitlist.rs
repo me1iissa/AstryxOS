@@ -76,8 +76,7 @@ impl WaitList {
             // scheduler tick or an explicit `wake_all`) cannot load a
             // stale RSP between the state write and our schedule().
             t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-            t.state = crate::proc::ThreadState::Blocked;
-            t.wake_tick = wake_tick;
+            crate::proc::enter_wait_unless_dead(t, crate::proc::ThreadState::Blocked, wake_tick);
         }
     }
 
