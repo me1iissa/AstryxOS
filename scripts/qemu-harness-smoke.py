@@ -1220,6 +1220,7 @@ def run_ff_readers_check():
         with (hdir / "ffpng-exit-race.serial.log").open("ab") as fh:
             fh.write(full[cut:].encode())
         return False, "exited"
+    real_pid_check = mod._session_pid_check
     mod._session_pid_check = _exits_after_last_write
     dst = hdir / "ffpng-exit-race.png"
     buf = io.StringIO()
@@ -1236,6 +1237,102 @@ def run_ff_readers_check():
     check("read-ff-png: last chunks written just before QEMU exit: complete",
           bool(obj and obj.get("ok")) and dst.exists()
           and dst.read_bytes() == png, str(obj)[:200])
+    mod._session_pid_check = real_pid_check
+
+    # Live stream that outlasts any fixed collect window.  The guest emits
+    # chunk lines at the serial line rate, so a full-page screenshot takes
+    # ~36 s; the readers must keep going while lines keep arriving, and give
+    # up only on a stall or on the rate cap.  Driven in-process on a virtual
+    # clock (each reader sleep advances it and lets the fake guest emit), so
+    # no real waiting.  The session pid is this live process.
+    class _VClock:
+        def __init__(self, emit):
+            self.t, self.emit = 1000.0, emit
+
+        def monotonic(self):
+            return self.t
+
+        def sleep(self, secs):
+            self.t += secs
+            self.emit(self.t)
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    def _live(cmd, sid, lines, first, period, stop_after=None, **extra):
+        """Start with lines[:first]; emit one more line every `period`
+        virtual seconds (none after `stop_after` lines).  Returns the JSON."""
+        log = hdir / f"{sid}.serial.log"
+        _session(sid, "".join(lines[:first]), pid=os.getpid())
+        state = {"n": first, "next": 1000.0 + period}
+        limit = len(lines) if stop_after is None else stop_after
+
+        def emit(t):
+            with log.open("ab") as fh:
+                while state["n"] < limit and t >= state["next"]:
+                    fh.write(lines[state["n"]].encode())
+                    state["n"] += 1
+                    state["next"] += period
+        real_time, mod.time = mod.time, _VClock(emit)
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                getattr(mod, cmd)(_ap.Namespace(
+                    sid=sid, dst=str(hdir / f"{sid}.png"), timeout_ms=5000,
+                    **extra))
+        except SystemExit:
+            pass
+        finally:
+            mod.time = real_time
+        try:
+            return json.loads(buf.getvalue().strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError):
+            return None
+
+    ff_lines = full.splitlines(keepends=True)
+    hdr = next(i for i, ln in enumerate(ff_lines)
+               if ln.startswith("[FF-OUT-PNG:"))
+    # 5 lines/s: the 164-line stream takes ~33 s, past the old fixed 30 s
+    # window but inside the rate cap (164 / 10 + 30 = 46 s).
+    obj = _live("cmd_read_ff_png", "ffpng-slow", ff_lines, hdr + 2, 0.2)
+    check("read-ff-png live: a stream still arriving after 30 s completes",
+          bool(obj and obj.get("ok"))
+          and (hdir / "ffpng-slow.png").read_bytes() == png, str(obj)[:200])
+    # Stops after 40 lines (8 s), so the stall (30 s later) comes before the
+    # rate cap (46 s).
+    obj = _live("cmd_read_ff_png", "ffpng-stall", ff_lines, hdr + 2, 0.2,
+                   stop_after=hdr + 41)
+    check("read-ff-png live: a stalled stream gives up with gave_up=stalled",
+          bool(obj) and obj.get("error") == "missing_chunks"
+          and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 40 and obj.get("total") == total
+          and (obj.get("since_last_chunk_s") or 0) >= 30,
+          str({k: (obj or {}).get(k) for k in ("gave_up", "received",
+              "total", "since_last_chunk_s", "collect_s")}))
+    obj = _live("cmd_read_ff_png", "ffpng-trickle", ff_lines, hdr + 2,
+                   25.0)
+    check("read-ff-png live: a trickle under the minimum rate hits rate_cap",
+          bool(obj) and obj.get("gave_up") == "rate_cap"
+          and obj.get("rate_cap_s") == round(total / 10 + 30, 1),
+          str(obj)[:240])
+    obj = _live("cmd_read_ff_png", "ffpng-stall-short", ff_lines, hdr + 2,
+                   0.2, stop_after=hdr + 51, stall_ms=2000)
+    check("read-ff-png live: --stall-ms sets the stall window",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 50
+          and obj.get("stall_window_s") == 2.0, str(obj)[:240])
+    # read-png (Test 198's [SCREENSHOT-B64] stream) had the same fixed 30 s.
+    sb_lines = [f"[SCREENSHOT-B64:{i}/{total}] {d}\r\n"
+                for i, d in enumerate(datas)] + ["[SCREENSHOT-B64-END]\r\n"]
+    obj = _live("cmd_read_png", "readpng-slow", sb_lines, 1, 0.2)
+    check("read-png live: a stream still arriving after 30 s completes",
+          bool(obj and obj.get("ok"))
+          and (hdir / "readpng-slow.png").read_bytes() == png, str(obj)[:200])
+    obj = _live("cmd_read_png", "readpng-stall", sb_lines, 1, 0.2,
+                   stop_after=60)
+    check("read-png live: a stalled stream gives up with gave_up=stalled",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 60, str(obj)[:240])
 
     # Session JSON gone (pruned after QEMU exit) but serial log kept.
     (hdir / "ffpng-clean-stream.json").unlink()

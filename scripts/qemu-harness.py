@@ -13911,6 +13911,52 @@ _B64_DISABLED_RE = re.compile(r"\[SCREENSHOT-B64-DISABLED\]")
 
 _PNG_SIGNATURE = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
 
+# Give-up rule for a screenshot stream still being written by a live guest.
+# The stream arrives at the guest serial port's line rate (about 110 lines/s
+# at 115200 baud), so a full-page screenshot takes longer than any fixed
+# window one could pick.  Instead the readers keep going while chunk lines
+# keep arriving, and give up when none has arrived for the stall window
+# (--stall-ms), or when collection has run longer than the announced line
+# count at STREAM_MIN_LINES_PER_S plus one stall window -- a bound on a
+# stream that trickles in just fast enough never to stall.
+STREAM_STALL_MS_DEFAULT = 30000
+STREAM_MIN_LINES_PER_S = 10.0
+
+
+class _StreamProgress:
+    """Progress-based collect deadline for `read-ff-png` and `read-png`."""
+
+    def __init__(self, stall_s: float):
+        self.stall_s = stall_s
+        self.started = self.last = time.monotonic()
+        self.received = -1
+        self.cap_s: Optional[float] = None
+
+    def update(self, received: int, total: Optional[int]):
+        now = time.monotonic()
+        if received > self.received:
+            self.received, self.last = received, now
+        if total and self.cap_s is None:
+            self.cap_s = total / STREAM_MIN_LINES_PER_S + self.stall_s
+
+    def gave_up(self) -> Optional[str]:
+        """"stalled" / "rate_cap" once a limit has fired, else None."""
+        now = time.monotonic()
+        if now - self.last >= self.stall_s:
+            return "stalled"
+        if self.cap_s is not None and now - self.started >= self.cap_s:
+            return "rate_cap"
+        return None
+
+    def info(self, gave_up: Optional[str]) -> dict:
+        now = time.monotonic()
+        return {"gave_up": gave_up,
+                "since_last_chunk_s": round(now - self.last, 1),
+                "collect_s": round(now - self.started, 1),
+                "stall_window_s": self.stall_s,
+                "rate_cap_s": (round(self.cap_s, 1)
+                               if self.cap_s is not None else None)}
+
 
 def cmd_read_png(args):
     """
@@ -13981,11 +14027,11 @@ def cmd_read_png(args):
     # re-scan from the beginning).
     chunks: dict[int, str] = {0: first_chunk}
 
-    # Allow extra time for the remaining chunks (the PNG is ~77 KB → ~1370 lines
-    # at 115200 baud ≈ 10 s; we give 2× margin).
-    collect_deadline = time.monotonic() + 30.0
-
-    while len(chunks) < total_chunks and time.monotonic() < collect_deadline:
+    # Keep collecting while chunks keep arriving (see _StreamProgress).
+    prog = _StreamProgress(getattr(args, "stall_ms", STREAM_STALL_MS_DEFAULT)
+                           / 1000.0)
+    gave_up = None
+    while len(chunks) < total_chunks:
         try:
             with open(serial_log, "r", errors="replace") as fh:
                 for ln in fh:
@@ -14001,9 +14047,14 @@ def cmd_read_png(args):
 
         if len(chunks) < total_chunks:
             # Still missing some chunks — wait briefly and rescan.
+            prog.update(len(chunks), total_chunks)
             pid = sess.get("pid", 0)
             if pid and not _session_pid_check(sess)[0]:
                 # QEMU exited; do one final rescan below.
+                gave_up = "qemu_exited"
+                break
+            gave_up = prog.gave_up()
+            if gave_up:
                 break
             time.sleep(0.2)
 
@@ -14031,6 +14082,9 @@ def cmd_read_png(args):
             "total":       total_chunks,
             "received":    len(chunks),
             "missing":     missing[:20],
+            # Additive: which limit ended collection (stalled / rate_cap /
+            # qemu_exited) and how long since the last new chunk.
+            **prog.info(gave_up),
         })
         sys.exit(1)
 
@@ -14501,36 +14555,49 @@ def cmd_read_ff_png(args):
     timeout_ms = args.timeout_ms
     pid        = sess.get("pid", 0)
 
-    # Wait up to --timeout-ms for the header, then up to 30 s more for the
-    # rest of the stream (~4,000 lines for a full-page screenshot).
+    # Wait up to --timeout-ms for the header, then for the rest of the stream
+    # for as long as chunk lines keep arriving (see _StreamProgress; a
+    # full-page screenshot is ~4,000 lines, ~36 s at the serial line rate).
     header_deadline = time.monotonic() + timeout_ms / 1000.0
-    collect_deadline: Optional[float] = None
+    stall_s = getattr(args, "stall_ms", STREAM_STALL_MS_DEFAULT) / 1000.0
+    prog: Optional[_StreamProgress] = None
+    gave_up: Optional[str] = None
     res: dict = {"state": "no_header"}
     # One streaming pass over the log: each poll reads only the bytes
     # appended since the last one, and reconstructs only when that added a
     # stream line (memory stays proportional to the screenshot stream).
     filt, res = _ffpng_poll(serial_log, _FfPngLineFilter(), res, force=True)
     while res["state"] not in ("complete", "error"):
-        if res["state"] != "no_header" and collect_deadline is None:
-            collect_deadline = time.monotonic() + 30.0
-        now = time.monotonic()
+        if res["state"] != "no_header":
+            if prog is None:
+                prog = _StreamProgress(stall_s)
+            prog.update(res.get("received") or 0, res.get("total"))
         if not pid:
-            break                     # a static log: nothing more will come
+            gave_up = "static_log"    # nothing more will come
+            break
         if not _session_pid_check(sess)[0]:
             # QEMU has exited -- possibly right after writing the last chunk
             # lines, i.e. after the read above.  Read once more, then decide.
             filt, res = _ffpng_poll(serial_log, filt, res)
+            gave_up = "qemu_exited"
             break
-        if collect_deadline is None and now >= header_deadline:
+        if prog is None and time.monotonic() >= header_deadline:
             break
-        if collect_deadline is not None and now >= collect_deadline:
-            break
+        if prog is not None:
+            gave_up = prog.gave_up()
+            if gave_up:
+                break
         time.sleep(0.2)
         filt, res = _ffpng_poll(serial_log, filt, res)
 
     diag = {k: res.get(k) for k in (
         "repaired_chunks", "repaired_indices", "foreign_lines_removed",
         "malformed_lines", "malformed_samples") if k in res}
+    # Additive, on the incomplete-stream errors: which limit ended collection
+    # (stalled / rate_cap / qemu_exited / static_log) and how long it had
+    # been since the last new chunk line.
+    limits = (prog.info(gave_up) if prog is not None
+              else {"gave_up": gave_up})
     guest_size = res.get("guest_size")
     if res["state"] == "no_header":
         _err(f"read-ff-png: timed out waiting for [FF-OUT-PNG:…] header "
@@ -14554,6 +14621,7 @@ def cmd_read_ff_png(args):
             "hint":       "Saw the [FF-OUT-PNG:…] header but no "
                           "[FF-OUT-PNG-B64:…] data lines.",
             **diag,
+            **limits,
         })
         sys.exit(1)
     if res["state"] == "incomplete":
@@ -14565,6 +14633,7 @@ def cmd_read_ff_png(args):
             "missing":    res["missing"],
             "guest_size": guest_size,
             **diag,
+            **limits,
         })
         sys.exit(1)
     if res["state"] == "error":
@@ -16268,6 +16337,16 @@ def main():
         help="Milliseconds to wait for the first [SCREENSHOT-B64:0/M] line "
              "(default 120000 = 2 min, covers build + boot + test run)"
     )
+    p_read_png.add_argument(
+        "--stall-ms", type=int, default=STREAM_STALL_MS_DEFAULT,
+        dest="stall_ms",
+        help="Once the stream has started, keep reading while chunk lines "
+             "keep arriving; give up after this many ms without a new one "
+             "(default 30000).  Collection is also capped at the announced "
+             "line count read at 10 lines/s (STREAM_MIN_LINES_PER_S, about "
+             "a tenth of the 115200-baud line rate) plus one stall window.  "
+             "The JSON says which limit fired (gave_up)."
+    )
 
     # read-ff-png — extract Firefox's rendered /tmp/out.png (DISTINCT stream)
     p_read_ff_png = sub.add_parser(
@@ -16286,6 +16365,16 @@ def main():
         "--timeout-ms", type=int, default=120000, dest="timeout_ms",
         help="Milliseconds to wait for the [FF-OUT-PNG:…] header line "
              "(default 120000 = 2 min)"
+    )
+    p_read_ff_png.add_argument(
+        "--stall-ms", type=int, default=STREAM_STALL_MS_DEFAULT,
+        dest="stall_ms",
+        help="Once the stream has started, keep reading while chunk lines "
+             "keep arriving; give up after this many ms without a new one "
+             "(default 30000).  Collection is also capped at the announced "
+             "line count read at 10 lines/s (STREAM_MIN_LINES_PER_S, about "
+             "a tenth of the 115200-baud line rate) plus one stall window.  "
+             "The JSON says which limit fired (gave_up)."
     )
 
     # kdb-read-png — pull a guest VFS file live via the kdb read-file op
