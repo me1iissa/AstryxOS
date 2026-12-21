@@ -3345,9 +3345,17 @@ pub fn run() -> ! {
     // The test spawns N PRIORITY_NORMAL workers that sleep+yield in a loop,
     // then verifies every worker reaches its iteration target within a
     // bounded tick budget — proving that the BSP idle (TID 0) and AP idle
-    // threads (TID >= 0x1000) do not starve them on either CPU.
+    // threads (`IdleRole::Ap`) do not starve them on either CPU.
     total += 1;
     if test_242_sched_picker_non_idle_precedence() { passed += 1; }
+
+    // ── Idle threads by role, not TID range; threads with IDs >= 4096 run ──
+    // Advances the TID allocator to 4095, so every later test also runs with
+    // thread IDs above the old 0x1000 idle boundary.
+    total += 1;
+    if test_idle_role_classification() { passed += 1; }
+    total += 1;
+    if test_large_tid_threads_run() { passed += 1; }
 
     // ── Test 243: alloc_vfork_child_stack rejects non-user-VA new_stack ──
     // Regression test for the Phase 0 guard in `proc::alloc_vfork_child_stack`:
@@ -17681,6 +17689,7 @@ fn test_futex_shared_crossmm_wake() -> bool {
             robust_list_len: 0,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            idle_role: crate::proc::IdleRole::None,
         });
     }
 
@@ -17842,6 +17851,7 @@ fn test_futex_shared_dead_skip_and_drain() -> bool {
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: crate::proc::IdleRole::None,
     };
 
     crate::hal::disable_interrupts();
@@ -51770,6 +51780,77 @@ fn test_251_sigaction_rejects_out_of_range_handler() -> bool {
     true
 }
 
+/// Yield until `done()` holds or `ticks` timer ticks have elapsed; returns the
+/// final `done()`.  The caller must have the scheduler enabled.
+fn yield_until_ticks(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
+    let start = crate::arch::x86_64::irq::get_ticks();
+    loop {
+        if done() { return true; }
+        if crate::arch::x86_64::irq::get_ticks().saturating_sub(start) > ticks {
+            return done();
+        }
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        for _ in 0..200 { core::hint::spin_loop(); }
+    }
+}
+
+/// Make every CPU switch threads at least once by running a short kernel
+/// thread pinned to each (bounded by `ticks`; false if one did not run), then
+/// reap them.  A CPU with nothing to run idles on the last thread it ran, and
+/// the reaper rightly defers that thread; new work moves the CPU off it.
+fn run_pinned_thread_on_every_cpu(ticks: u64) -> bool {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    fn pinned() {
+        crate::hal::enable_interrupts();
+        RAN.fetch_add(1, Ordering::SeqCst);
+        crate::proc::exit_thread(0);
+    }
+    let ncpus = (crate::arch::x86_64::apic::cpu_count() as usize).max(1);
+    let base = RAN.load(Ordering::SeqCst);
+    let mut pids: alloc::vec::Vec<crate::proc::Pid> = alloc::vec::Vec::new();
+    for cpu in 0..ncpus {
+        let pid = crate::proc::create_kernel_process_suspended("cpu_pinned", pinned as u64);
+        if let Some(t) = crate::proc::THREAD_TABLE.lock().iter_mut().find(|t| t.pid == pid) {
+            t.cpu_affinity = Some(cpu as u8);
+        }
+        crate::proc::unblock_process(pid);
+        pids.push(pid);
+    }
+    let all_ran = yield_until_ticks(ticks, || RAN.load(Ordering::SeqCst) >= base + pids.len());
+    for &pid in &pids {
+        let zombie_parent = || crate::proc::PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid && p.state == crate::proc::ProcessState::Zombie)
+            .map(|p| p.parent_pid);
+        yield_until_ticks(ticks, || zombie_parent().is_some());
+        if let Some(parent) = zombie_parent() {
+            let _ = crate::proc::waitpid(parent, pid as i64);
+        }
+    }
+    all_ran
+}
+
+/// Thread IDs from `tids` still in THREAD_TABLE after giving the reaper ~1 s,
+/// then (if any remain) making every CPU switch once and giving it ~1 s more.
+/// The reaper, not `waitpid` or the orphan sweep, removes Dead records (and
+/// releases their kernel stacks), so "the threads are gone" must wait for it.
+fn tids_left_after_reaper(tids: &[u64]) -> alloc::vec::Vec<u64> {
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let left_now = || -> alloc::vec::Vec<u64> {
+        let threads = crate::proc::THREAD_TABLE.lock();
+        tids.iter().filter(|&&t| threads.iter().any(|th| th.tid == t)).copied().collect()
+    };
+    if !yield_until_ticks(100, || left_now().is_empty()) {
+        run_pinned_thread_on_every_cpu(300);
+        yield_until_ticks(100, || left_now().is_empty());
+    }
+    let left = left_now();
+    if !was_active { crate::sched::disable(); }
+    left
+}
+
 /// Test 228 — exit_group_inner auto-reaps Zombie children of the dying process.
 ///
 /// Per POSIX wait(2): "If the parent terminates without waiting for the
@@ -51866,12 +51947,9 @@ fn test_228_auto_reap_orphan_zombies() -> bool {
     }
     test_println!("  proc_metrics slot for child unregistered ✓");
 
-    // (c) Child threads must be gone from THREAD_TABLE.
+    // (c) Child threads must be gone from THREAD_TABLE once the reaper ran.
     {
-        let threads = THREAD_TABLE.lock();
-        let lingering: alloc::vec::Vec<u64> = child_tids.iter()
-            .filter(|&&t| threads.iter().any(|th| th.tid == t))
-            .copied().collect();
+        let lingering = tids_left_after_reaper(&child_tids);
         if !lingering.is_empty() {
             test_fail!("auto_reap_orphan_zombies",
                 "THREAD_TABLE still contains child tids {:?} after sweep",
@@ -52095,11 +52173,8 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
         }
     }
     {
-        let threads = THREAD_TABLE.lock();
-        let lingering: alloc::vec::Vec<u64> = child_tids.iter()
-            .filter(|&&t| threads.iter().any(|th| th.tid == t)).copied().collect();
+        let lingering = tids_left_after_reaper(&child_tids);
         if !lingering.is_empty() {
-            drop(threads);
             { let mut procs = PROCESS_TABLE.lock(); procs.retain(|p| p.pid != parent_pid); }
             { let mut threads = THREAD_TABLE.lock(); threads.retain(|t| t.pid != parent_pid); }
             test_fail!("waitpid_p2w_race",
@@ -54808,6 +54883,299 @@ fn test_242_sched_picker_non_idle_precedence() -> bool {
     true
 }
 
+// ── Idle threads are identified by role, not by thread-ID range ────────────
+//
+// Thread IDs come from one monotonically increasing counter and carry no
+// meaning beyond identity.  The scheduler used to infer "idle thread" from
+// `tid >= 0x1000`, so the 4096th thread created since boot was never placed on
+// a runqueue and never ran, and a thread whose ID equalled an AP idle thread's
+// (`0x1000 + apic_id`) aliased it.  POSIX `pthread_create()` and `fork()`
+// create a thread or process that is schedulable, and nothing in either makes
+// that depend on the ID it is given.
+//
+// `test_idle_role_classification` pins the explicit property on the live
+// idle threads; `test_large_tid_threads_run` advances the ID allocator across
+// the old boundary and proves kernel threads, a user process, its fork child,
+// its clone thread and its vfork child all run, are reaped, and release their
+// kernel stacks.  Every test after these runs with thread IDs above 4096.
+
+fn test_idle_role_classification() -> bool {
+    use crate::proc::{IdleRole, Thread, ThreadState};
+    const NAME: &str = "sched: idle threads identified by IdleRole, not by TID range";
+    test_header!(NAME);
+
+    let ncpus = crate::arch::x86_64::apic::cpu_count().max(1) as usize;
+    let mut boot = 0usize;
+    let mut ap_cpus: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    {
+        let threads = crate::proc::THREAD_TABLE.lock();
+        for t in threads.iter() {
+            match t.idle_role {
+                IdleRole::None => {}
+                IdleRole::Boot => {
+                    boot += 1;
+                    if t.tid != 0 || t.cpu_affinity != Some(0) || t.is_idle_class()
+                        || !t.is_idle() || t.state == ThreadState::Dead
+                    {
+                        drop(threads);
+                        test_fail!(NAME, "boot idle thread malformed");
+                        return false;
+                    }
+                }
+                IdleRole::Ap => {
+                    // AP idle IDs come from the reserved top of the ID space, so
+                    // AP bring-up consumes no ordinary ID (gettid(2): TID 1 stays
+                    // PID 1's main thread) and the allocator can never return one.
+                    let ok = t.is_idle() && t.is_idle_class() && t.pid == 0
+                        && t.tid >= crate::proc::AP_IDLE_TID_FLOOR
+                        && crate::proc::test_advance_tid_allocator(0) < crate::proc::AP_IDLE_TID_FLOOR
+                        && t.state != ThreadState::Dead
+                        && t.mirror_slot.is_none()
+                        && t.cpu_affinity.is_some();
+                    if !ok {
+                        let tid = t.tid;
+                        drop(threads);
+                        test_fail!(NAME, "AP idle tid={:#x} malformed (class/pid/reserved-ID/state/mirror/pin)", tid);
+                        return false;
+                    }
+                    ap_cpus.push(t.cpu_affinity.unwrap_or(0));
+                }
+            }
+        }
+    }
+    ap_cpus.sort_unstable();
+    ap_cpus.dedup();
+    if boot != 1 || ap_cpus.len() + 1 != ncpus || ap_cpus.iter().any(|&c| c == 0) {
+        test_fail!(NAME, "idle threads: boot={} ap_cpus={:?} ncpus={} (want 1 boot + one AP idle per AP)",
+            boot, ap_cpus, ncpus);
+        return false;
+    }
+    test_println!("  live: 1 boot idle (tid 0) + {} AP idle thread(s), pinned, never mirrored ✓",
+        ap_cpus.len());
+
+    // Reapability follows the role alone: a Dead idle thread is never reapable
+    // whatever its ID, and a Dead ordinary thread always is — including IDs in
+    // the old idle range and the old AP-idle aliases (0x1000 + cpu).
+    for &tid in &[1u64, 0xFFF, 0x1000, 0x1001, 0x1000 + ncpus as u64, 0xFFFF_FFFF] {
+        let mut t = Thread::new_for_test(crate::proc::PRIORITY_NORMAL);
+        t.tid = tid;
+        t.state = ThreadState::Dead;
+        if !t.is_reapable() || t.is_idle() || t.is_idle_class() {
+            test_fail!(NAME, "ordinary Dead tid={:#x} not reapable / misclassified idle", tid);
+            return false;
+        }
+        t.idle_role = IdleRole::Ap;
+        if t.is_reapable() || !t.is_idle_class() {
+            test_fail!(NAME, "AP-idle Dead tid={:#x} reapable / not idle-class", tid);
+            return false;
+        }
+        t.idle_role = IdleRole::Boot;
+        if t.is_reapable() || t.is_idle_class() || !t.is_idle() {
+            test_fail!(NAME, "boot-idle Dead tid={:#x} reapable / misclassified", tid);
+            return false;
+        }
+    }
+    test_println!("  reapable/idle-class follow IdleRole for TIDs 1..0xFFFF_FFFF ✓");
+    test_pass!(NAME);
+    true
+}
+
+fn test_large_tid_threads_run() -> bool {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use crate::proc::{ProcessState, Tid, Pid};
+    const NAME: &str = "sched: threads with IDs >= 4096 run, are reaped, release kstacks";
+    test_header!(NAME);
+
+    // Each kernel worker records its own TID here when it runs.
+    static RAN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    static RAN_N: AtomicUsize = AtomicUsize::new(0);
+    // Workers not published as on their CPU's kernel stack at first run.
+    static NOT_ONSTACK: AtomicUsize = AtomicUsize::new(0);
+    for s in RAN.iter() { s.store(0, Ordering::SeqCst); }
+    RAN_N.store(0, Ordering::SeqCst);
+    NOT_ONSTACK.store(0, Ordering::SeqCst);
+
+    fn worker() {
+        let me = crate::proc::current_tid();
+        if !crate::proc::is_tid_on_stack_any_cpu(me) {
+            NOT_ONSTACK.fetch_add(1, Ordering::SeqCst);
+        }
+        crate::hal::enable_interrupts();
+        let i = RAN_N.fetch_add(1, Ordering::SeqCst);
+        if i < RAN.len() { RAN[i].store(me, Ordering::SeqCst); }
+        crate::proc::exit_thread(0);
+    }
+    fn ran(tid: Tid) -> bool { RAN.iter().any(|s| s.load(Ordering::SeqCst) == tid) }
+    fn zombie(pid: Pid) -> Option<(Pid, i32)> {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter().find(|p| p.pid == pid && p.state == ProcessState::Zombie)
+            .map(|p| (p.parent_pid, p.exit_code))
+    }
+    fn record_present(tid: Tid) -> bool {
+        crate::proc::THREAD_TABLE.lock().iter().any(|t| t.tid == tid)
+    }
+    // A CPU is current on / on the kernel stack of `tid`: reaping is deferred.
+    fn cpu_holds(tid: Tid) -> bool {
+        crate::proc::is_tid_current_on_any_cpu(tid) || crate::proc::is_tid_on_stack_any_cpu(tid)
+    }
+    // Released through the reaper (dead-stack cache / gated quarantine) or
+    // already re-issued to a live thread — never dropped on the floor.
+    fn kstack_released(base: u64) -> bool {
+        base == 0
+            || crate::sched::kstack_held_for_release(base)
+            || crate::proc::THREAD_TABLE.lock().iter().any(|t| t.kernel_stack_base == base)
+    }
+
+    let ncpus = crate::arch::x86_64::apic::cpu_count().max(1) as u64;
+    let mut targets: alloc::vec::Vec<Tid> = alloc::vec![4095, 4096, 4097, 0x1000 + ncpus];
+    targets.sort_unstable();
+    targets.dedup();
+    let last = *targets.last().unwrap();
+
+    let next = crate::proc::test_advance_tid_allocator(4095);
+    if next != 4095 {
+        test_fail!(NAME, "TID allocator already at {} (> 4095) — run this test earlier", next);
+        return false;
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let finish = |ok: bool| -> bool {
+        if !was_active { crate::sched::disable(); }
+        ok
+    };
+
+    // ── Kernel threads: one per target ID, created and checked in turn. ──
+    let mut covered: alloc::vec::Vec<Tid> = alloc::vec::Vec::new();
+    let mut held: alloc::vec::Vec<(Tid, u64)> = alloc::vec::Vec::new();
+    while covered.last().map_or(true, |&t| t < last) {
+        let pid = crate::proc::create_kernel_process("large_tid_worker", worker as u64);
+        let (tid, base) = {
+            let threads = crate::proc::THREAD_TABLE.lock();
+            threads.iter().find(|t| t.pid == pid)
+                .map(|t| (t.tid, t.kernel_stack_base)).unwrap_or((0, 0))
+        };
+        covered.push(tid);
+        // Run to completion within 5 s.
+        if !yield_until_ticks(500, || ran(tid) && zombie(pid).is_some()) {
+            test_fail!(NAME, "kernel thread tid={} (pid {}) never ran to exit within 500 ticks", tid, pid);
+            return finish(false);
+        }
+        // Reap the process immediately (before the reaper has had a pass);
+        // the Dead thread record must then be reaped and its kernel stack
+        // released (`kstack_released`).
+        let parent = zombie(pid).map(|z| z.0).unwrap_or(0);
+        if crate::proc::waitpid(parent, pid as i64).map(|r| r.0) != Some(pid) {
+            test_fail!(NAME, "waitpid did not reap kernel process pid {}", pid);
+            return finish(false);
+        }
+        // The reaper removes the record and releases the stack unless a CPU
+        // still holds it (an idle CPU stays on the last thread it ran).
+        yield_until_ticks(300, || !record_present(tid) || cpu_holds(tid));
+        if record_present(tid) {
+            held.push((tid, base));
+            continue;
+        }
+        if !kstack_released(base) {
+            test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused)",
+                tid, base);
+            return finish(false);
+        }
+    }
+    // Held ones: move every CPU off them (after the target IDs are taken).
+    if !held.is_empty() && !run_pinned_thread_on_every_cpu(500) {
+        test_fail!(NAME, "a CPU-pinned kernel thread did not run within 500 ticks");
+        return finish(false);
+    }
+    for &(tid, base) in &held {
+        if !yield_until_ticks(300, || !record_present(tid)) {
+            test_fail!(NAME, "Dead thread tid={} was never reaped (current on a CPU: {}, on a \
+                CPU's kernel stack: {})", tid, crate::proc::is_tid_current_on_any_cpu(tid),
+                crate::proc::is_tid_on_stack_any_cpu(tid));
+            return finish(false);
+        }
+        if !kstack_released(base) {
+            test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused)",
+                tid, base);
+            return finish(false);
+        }
+    }
+    let not_onstack = NOT_ONSTACK.load(Ordering::SeqCst);
+    if not_onstack != 0 {
+        test_fail!(NAME, "{} first-run kernel thread(s) were not published as on their CPU's \
+            kernel stack", not_onstack);
+        return finish(false);
+    }
+    for &t in &targets {
+        if !covered.contains(&t) {
+            test_fail!(NAME, "target TID {} was allocated elsewhere (covered {:?})", t, covered);
+            return finish(false);
+        }
+    }
+    test_println!("  kernel threads {:?} ran, were reaped, released their kstacks ✓", covered);
+
+    // ── User process: fork child, clone thread, vfork child (all >= 4096). ──
+    let tid_lo = crate::proc::test_advance_tid_allocator(0);
+    let user_pid = match crate::proc::usermode::create_user_process(
+        "large_tid", &crate::proc::large_tid_elf::LARGE_TID_ELF)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process failed: {:?}", e);
+            return finish(false);
+        }
+    };
+    let main_tid = {
+        let threads = crate::proc::THREAD_TABLE.lock();
+        threads.iter().find(|t| t.pid == user_pid).map(|t| t.tid).unwrap_or(0)
+    };
+    if main_tid + 1 < 0x1000 {
+        test_fail!(NAME, "user main tid={}: its children would be below 4096 — test setup wrong",
+            main_tid);
+        return finish(false);
+    }
+    // Generous bound for an emulated (TCG) guest: 30 s.
+    if !yield_until_ticks(3000, || zombie(user_pid).is_some()) {
+        let tid_hi = crate::proc::test_advance_tid_allocator(0);
+        test_fail!(NAME, "user process pid {} (tids {}..{}) did not exit within 3000 ticks — \
+            a fork/clone/vfork child with a large TID never ran", user_pid, tid_lo, tid_hi);
+        return finish(false);
+    }
+    let (parent, code) = zombie(user_pid).unwrap_or((0, -1));
+    let tid_hi = crate::proc::test_advance_tid_allocator(0);
+    let why = match code {
+        0 => "fork child, clone thread and vfork child all ran",
+        1 => "fork(2) failed",
+        2 => "wait4(2) did not return the fork child",
+        3 => "clone(2) failed",
+        4 => "the clone thread never ran",
+        5 => "vfork-style clone(2) failed",
+        6 => "wait4(2) did not return the vfork child",
+        7 => "mmap(2) or arch_prctl(2) failed",
+        _ => "killed or unknown",
+    };
+    test_println!("  user pid {} tids {}..{} exit_code={} — {}", user_pid, tid_lo, tid_hi, code, why);
+    if code != 0 {
+        test_fail!(NAME, "user probe exit {} — {}", code, why);
+        return finish(false);
+    }
+    if tid_hi < tid_lo + 4 {
+        test_fail!(NAME, "expected >= 4 TIDs (main + fork + clone + vfork), got {}..{}", tid_lo, tid_hi);
+        return finish(false);
+    }
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    // Every thread of the probe and its children must be reaped.
+    let probe: alloc::vec::Vec<Tid> = (tid_lo..tid_hi).collect();
+    let left = tids_left_after_reaper(&probe);
+    if !left.is_empty() {
+        test_fail!(NAME, "probe threads {}..{} not all reaped (left {:?})", tid_lo, tid_hi, left);
+        return finish(false);
+    }
+    test_println!("  user process + fork/clone/vfork children ran and were reaped ✓");
+    test_pass!(NAME);
+    finish(true)
+}
+
 // ── Test 244: libsys Linux-ABI syscall-number contract ─────────────────────
 //
 // `userspace/libsys/src/lib.rs` exposes the Linux x86_64 syscall numbers
@@ -56193,15 +56561,15 @@ fn test_648_percpu_pick_equivalence() -> bool {
            now: u64) -> Result<Option<Tid>, alloc::string::String> {
         // Model the REAL per-CPU runqueue membership EXACTLY as the live mirror
         // does (`percpu::is_mirrored_runnable`): a Ready thread that is NON-IDLE
-        // (`tid < 0x1000`), placed on this CPU. The mirror deliberately EXCLUDES
-        // idle-class threads (tid >= 0x1000) and includes ctx_rsp_valid==false
+        // (`!is_idle_class()`), placed on this CPU. The mirror deliberately EXCLUDES
+        // idle-class threads (the AP idle threads) and includes ctx_rsp_valid==false
         // rows (the skip is re-applied at pick time, not at mirror time). This is
         // the candidate set the live authoritative pick derives at runtime (the
         // rotated table walk filtered to this CPU's `mirror_slot` members); using
         // it here proves the per-CPU pick == legacy pick over the ACTUAL runqueue
         // contents, not an idealised superset.
         //
-        // On SMP=1 this is sound because the only tid>=0x1000 threads are AP idle
+        // On SMP=1 this is sound because the only idle-class threads are AP idle
         // threads pinned to APs; none are eligible on the BSP, so the legacy
         // idle-pool fallback selects nothing the per-CPU path (which omits idle)
         // would miss. Scenario 7 documents this invariant explicitly.
@@ -56220,7 +56588,7 @@ fn test_648_percpu_pick_equivalence() -> bool {
         // regardless). Phase 2b's authoritative pick remains the legacy walk, so
         // this gap is inert here.
         let runnable: alloc::vec::Vec<Tid> = threads.iter()
-            .filter(|t| t.state == ThreadState::Ready && t.tid < 0x1000)
+            .filter(|t| t.state == ThreadState::Ready && !t.is_idle_class())
             .filter(|t| t.cpu_affinity.is_none() || t.cpu_affinity == Some(cpu))
             .map(|t| t.tid)
             .collect();
@@ -56340,8 +56708,8 @@ fn test_648_percpu_pick_equivalence() -> bool {
         }
     }
 
-    // ── Scenario 7: SMP=1 idle invariant. On SMP=1 the only tid>=0x1000 (idle-
-    // class) threads are AP idle threads pinned to APs — NONE are eligible on
+    // ── Scenario 7: SMP=1 idle invariant. On SMP=1 the only idle-class
+    // threads are AP idle threads pinned to APs — NONE are eligible on
     // the BSP (cpu 0). So a system whose only Ready peers are idle threads
     // pinned to OTHER CPUs has an empty cpu-0 candidate set: BOTH the legacy
     // picker (idle pool filtered by affinity!=0) and the per-CPU path (mirror
@@ -56351,9 +56719,11 @@ fn test_648_percpu_pick_equivalence() -> bool {
     // to the BSP, the legacy fallback would pick it while the per-CPU path would
     // not; that case does not arise on SMP=1, which is the supported regime.) ──
     {
-        let threads = [cur(),
-            mk(0x1000, PRIORITY_IDLE, Some(1), 0, 0, true),   // AP-1 idle: aff!=0
-            mk(0x1001, PRIORITY_IDLE, Some(2), 0, 0, true)];  // AP-2 idle: aff!=0
+        let mut threads = [cur(),
+            mk(120, PRIORITY_IDLE, Some(1), 0, 0, true),   // AP-1 idle: aff!=0
+            mk(121, PRIORITY_IDLE, Some(2), 0, 0, true)];  // AP-2 idle: aff!=0
+        threads[1].idle_role = crate::proc::IdleRole::Ap;
+        threads[2].idle_role = crate::proc::IdleRole::Ap;
         match run("s7-idle-other-cpu", &threads, 0, 0, 0) {
             Err(e) => { test_fail!(NAME, "{}", e); return false; }
             Ok(sel) => if sel.is_some() {
@@ -56443,7 +56813,7 @@ fn test_649_percpu_min_deadline_gate() -> bool {
     fn force_gate_ref(threads: &[Thread], now: u64) -> bool {
         let mut max_margin: i64 = i64::MIN;
         for t in threads {
-            if t.state != ThreadState::Ready || t.tid >= 0x1000 {
+            if t.state != ThreadState::Ready || t.is_idle_class() {
                 continue; // idle-class threads never participate in the force gate
             }
             let wait_age = now.saturating_sub(t.ready_since_tick);
@@ -56461,7 +56831,7 @@ fn test_649_percpu_min_deadline_gate() -> bool {
         let mut rq = PerCpuRq::new_for_test();
         let mut min_deadline = u64::MAX;
         for t in threads {
-            if t.state != ThreadState::Ready || t.tid >= 0x1000 {
+            if t.state != ThreadState::Ready || t.is_idle_class() {
                 continue;
             }
             rq.enqueue(t.tid, t.priority);
@@ -57399,13 +57769,14 @@ fn test_657_percpu_idle_work_steal() -> bool {
         rqs[0].enqueue(57, 8);
         let states = [ready, ready, ready];
         let tids: [crate::proc::Tid; 3] = [54, 55, 57];
+        let idle = [false; 3];
         let ctx_valid = [true, true, true];
         let affinity: [Option<u8>; 3] = [None, None, None]; // unpinned (FF threads)
         let mut slots: [MirrorSlot; 3] = [Some((0, 8)), Some((0, 8)), Some((0, 8))];
         let prios = [8u8, 8, 8];
 
         // CPU1 (the idle CPU) steals from CPU0.
-        let stolen = test_steal_to(&mut rqs, &states, &tids, &ctx_valid,
+        let stolen = test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
             &affinity, &mut slots, &prios, /*dst*/1, /*ncpus*/2);
         match stolen {
             Some(t) if t == 54 => {} // FIFO: head of the highest level (first enqueued)
@@ -57429,7 +57800,7 @@ fn test_657_percpu_idle_work_steal() -> bool {
             return false;
         }
         // A second steal pulls the next one, draining CPU0 toward balance.
-        let stolen2 = test_steal_to(&mut rqs, &states, &tids, &ctx_valid,
+        let stolen2 = test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
             &affinity, &mut slots, &prios, 1, 2);
         if stolen2 != Some(55) || rqs[0].nr_running() != 1 || rqs[1].nr_running() != 2 {
             test_fail!(NAME, "scenario1: second steal wrong (got {:?}, depths {}/{})",
@@ -57444,11 +57815,12 @@ fn test_657_percpu_idle_work_steal() -> bool {
         rqs[0].enqueue(54, 8);
         let states = [ready];
         let tids: [crate::proc::Tid; 1] = [54];
+        let idle = [false; 1];
         let ctx_valid = [true];
         let affinity: [Option<u8>; 1] = [None];
         let mut slots: [MirrorSlot; 1] = [Some((0, 8))];
         let prios = [8u8];
-        if test_steal_to(&mut rqs, &states, &tids, &ctx_valid,
+        if test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
             &affinity, &mut slots, &prios, 0, /*ncpus*/1).is_some() {
             test_fail!(NAME, "scenario2: SMP=1 must never steal");
             return false;
@@ -57461,7 +57833,7 @@ fn test_657_percpu_idle_work_steal() -> bool {
 
     // ── Scenario 3: ineligible candidates are NOT stolen ─────────────────────
     // tid60 Running (not Ready), tid61 Blocked, tid62 ctx_rsp_valid=false
-    // (mid-publish), tid63 pinned to cpu0 (hard affinity), tid0x1001 idle-class.
+    // (mid-publish), tid63 pinned to cpu0 (hard affinity), tid64 idle-class.
     // All on cpu0's rq-equivalent slots; CPU1 must steal NONE of them.
     {
         let mut rqs = [PerCpuRq::new_for_test(), PerCpuRq::new_for_test()];
@@ -57469,15 +57841,16 @@ fn test_657_percpu_idle_work_steal() -> bool {
         rqs[0].enqueue(61, 8); // will be Blocked
         rqs[0].enqueue(62, 8); // ctx_rsp_valid=false
         rqs[0].enqueue(63, 8); // pinned to cpu0
-        rqs[0].enqueue(0x1001, 8); // idle-class tid (>= 0x1000)
+        rqs[0].enqueue(64, 8); // idle-class (an AP idle thread)
         let states = [running, blocked, ready, ready, ready];
-        let tids: [crate::proc::Tid; 5] = [60, 61, 62, 63, 0x1001];
+        let tids: [crate::proc::Tid; 5] = [60, 61, 62, 63, 64];
+        let idle = [false, false, false, false, true];
         let ctx_valid = [true, true, false, true, true];
         let affinity: [Option<u8>; 5] = [None, None, None, Some(0), None];
         let mut slots: [MirrorSlot; 5] =
             [Some((0, 8)), Some((0, 8)), Some((0, 8)), Some((0, 8)), Some((0, 8))];
         let prios = [8u8, 8, 8, 8, 8];
-        let stolen = test_steal_to(&mut rqs, &states, &tids, &ctx_valid,
+        let stolen = test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
             &affinity, &mut slots, &prios, 1, 2);
         if stolen.is_some() {
             test_fail!(NAME, "scenario3: stole an ineligible thread {:?} \
@@ -57497,13 +57870,47 @@ fn test_657_percpu_idle_work_steal() -> bool {
         rqs[1].enqueue(70, 8);
         let states = [ready];
         let tids: [crate::proc::Tid; 1] = [70];
+        let idle = [false; 1];
         let ctx_valid = [true];
         let affinity: [Option<u8>; 1] = [None];
         let mut slots: [MirrorSlot; 1] = [Some((1, 8))]; // already on cpu1
         let prios = [8u8];
-        if test_steal_to(&mut rqs, &states, &tids, &ctx_valid,
+        if test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
             &affinity, &mut slots, &prios, 1, 2).is_some() {
             test_fail!(NAME, "scenario4: stole a thread already on the dst CPU");
+            return false;
+        }
+    }
+
+    // ── Scenario 5: eligibility ignores the numeric thread ID ────────────────
+    // Idle-ness is the thread's explicit role, never its ID: a NON-idle thread
+    // whose ID lies above the old 0x1000 idle range (4096, 4097) is stolen like
+    // any other, while an idle-class thread with a small ID never is.
+    {
+        let mut rqs = [PerCpuRq::new_for_test(), PerCpuRq::new_for_test()];
+        rqs[0].enqueue(3, 8);       // idle-class, small ID
+        rqs[0].enqueue(0x1000, 8);  // ordinary, ID 4096
+        rqs[0].enqueue(0x1001, 8);  // ordinary, ID 4097
+        let states = [ready, ready, ready];
+        let tids: [crate::proc::Tid; 3] = [3, 0x1000, 0x1001];
+        let idle = [true, false, false];
+        let ctx_valid = [true, true, true];
+        let affinity: [Option<u8>; 3] = [None, None, None];
+        let mut slots: [MirrorSlot; 3] = [Some((0, 8)), Some((0, 8)), Some((0, 8))];
+        let prios = [8u8, 8, 8];
+        let s1 = test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
+            &affinity, &mut slots, &prios, 1, 2);
+        let s2 = test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
+            &affinity, &mut slots, &prios, 1, 2);
+        let s3 = test_steal_to(&mut rqs, &states, &tids, &idle, &ctx_valid,
+            &affinity, &mut slots, &prios, 1, 2);
+        if s1 != Some(0x1000) || s2 != Some(0x1001) || s3.is_some() {
+            test_fail!(NAME, "scenario5: steals {:?}/{:?}/{:?} (want 4096, 4097, then none: \
+                the idle-class tid 3 must never be stolen)", s1, s2, s3);
+            return false;
+        }
+        if slots[0] != Some((0, 8)) {
+            test_fail!(NAME, "scenario5: idle-class thread re-homed: {:?}", slots[0]);
             return false;
         }
     }
@@ -59794,6 +60201,7 @@ fn test_268_exit_group_clears_sibling_cleartid() -> bool {
             robust_list_len: rll,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            idle_role: crate::proc::IdleRole::None,
         };
 
     // Sentinel values for the non-CLEARTID exit slots — the helper must
@@ -60085,6 +60493,7 @@ fn test_269_sigkill_clears_sibling_cleartid() -> bool {
             robust_list_len: rll,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            idle_role: crate::proc::IdleRole::None,
         };
 
     const SENT_RLH: u64    = 0x1357_9bdf_2468_ace0;

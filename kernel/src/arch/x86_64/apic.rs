@@ -1586,11 +1586,13 @@ pub extern "C" fn ap_rust_entry() -> ! {
         arm_lapic_timer();
     }
 
-    // Create an idle thread for this AP so the scheduler can track it.
-    // We use a special TID = 0x1000 + apic_id to avoid conflicts.
-    let ap_idle_tid = 0x1000 + apic_id as u64;
+    // Create an idle thread for this AP so the scheduler can track it.  Its
+    // TID comes from the reserved top of the ID space, which the allocator can
+    // never reach, so it never collides with any other thread's and does not
+    // shift the ordinary IDs; idle-ness is carried by `idle_role`, not the ID.
+    let ap_idle_tid = crate::proc::ap_idle_tid(apic_id as u32);
     {
-        use crate::proc::{Thread, ThreadState, CpuContext, THREAD_TABLE, PRIORITY_IDLE};
+        use crate::proc::{Thread, ThreadState, CpuContext, IdleRole, THREAD_TABLE, PRIORITY_IDLE};
         let ap_thread = Thread {
             tid: ap_idle_tid,
             pid: 0, // Part of the idle process
@@ -1603,7 +1605,7 @@ pub extern "C" fn ap_rust_entry() -> ! {
                 ..CpuContext::default()
             }),
             // kernel_stack_base = 0: AP idle thread is never reaped (is_reapable() returns
-            // false for tid >= 0x1000), and setting a non-zero base would cause
+            // false for idle threads), and setting a non-zero base would cause
             // set_kernel_rsp(ap_stack_top) when this thread is scheduled, corrupting
             // the SYSCALL kernel RSP for subsequent user threads on this CPU.
             kernel_stack_base: 0,
@@ -1643,6 +1645,7 @@ pub extern "C" fn ap_rust_entry() -> ! {
             robust_list_len: 0,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            idle_role: IdleRole::Ap,
         };
         THREAD_TABLE.lock().push(ap_thread);
     }

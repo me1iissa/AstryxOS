@@ -32,12 +32,27 @@ pub extern "C" fn thread_entry_trampoline() {
     unsafe {
         asm!("mov {}, rbx", out(reg) entry, options(nomem, nostack));
     }
+    // First-run completion of the switch onto this stack (see below).
+    note_first_run_switch();
     // Cast to function pointer and call it.
     let func: fn() = unsafe { core::mem::transmute(entry) };
     func();
 
     // If the entry point returns, exit the thread.
     super::exit_thread(0);
+}
+
+/// `sched::note_switch_completed` for a FIRST-RUN thread, whose `ret` lands in
+/// a trampoline rather than back inside `schedule()`.  Without it the
+/// predecessor stays published as on this CPU's stack, and the reaper defers
+/// that (possibly Dead) thread and its kernel stack indefinitely on a CPU that
+/// only starts new threads and then idles.  IF is masked so the publish cannot
+/// be preempted between reading the CPU index and storing to its slot.
+extern "C" fn note_first_run_switch() {
+    let was = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+    crate::sched::note_switch_completed();
+    if was { crate::hal::enable_interrupts(); }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -124,11 +139,20 @@ core::arch::global_asm!(
     //   3. Zeroes scratch registers (security: prevent kernel data leak)
     //   4. Executes IRETQ to enter Ring 3 with RAX=0 (fork child return)
     //
-    // NO Rust function calls.  NO `call` instructions.  The IRETQ frame was
-    // pre-built by init_fork_child_stack() at fork time.
+    // Its one call (`note_first_run_switch`) runs with IF=0 and a 16-byte
+    // aligned RSP (System V psABI) and clobbers only caller-saved registers,
+    // which are reloaded or zeroed below; RBP/R12-R15 survive it.  The IRETQ
+    // frame was pre-built by init_fork_child_stack() at fork time.
     ".global ret_from_fork_asm",
     ".type ret_from_fork_asm, @function",
     "ret_from_fork_asm:",
+    "cli",                         // IRETQ restores the user RFLAGS (IF=1)
+    "mov rax, rsp",
+    "and rsp, -16",
+    "sub rsp, 16",
+    "mov [rsp], rax",
+    "call {note_first_run}",
+    "mov rsp, [rsp]",
     // Pop TLS base and write to FS_BASE MSR if non-zero
     "pop rax",                     // tls_base
     "test rax, rax",
@@ -154,6 +178,7 @@ core::arch::global_asm!(
     // RSP now points to the pre-built IRETQ frame: [SS, RSP, RFLAGS, CS, RIP]
     "iretq",
     ".size ret_from_fork_asm, . - ret_from_fork_asm",
+    note_first_run = sym note_first_run_switch,
 );
 
 extern "C" {

@@ -377,8 +377,8 @@ pub fn rq_snapshot(cpu: usize, max: usize) -> (alloc::vec::Vec<Tid>, u32) {
 /// those threads stuck until the stalled CPU eventually drains them, if ever.
 ///
 /// # Eligibility (matches the authoritative picker's admission, plus migration safety)
-///   * `state == Ready` and `tid < 0x1000` — the non-idle Ready pool the picker
-///     scores (idle/AP-pinned threads `tid >= 0x1000` are never stolen).
+///   * `state == Ready` and not `is_idle_class()` — the non-idle Ready pool the
+///     picker scores (the AP idle threads are never stolen).
 ///   * `ctx_rsp_valid` — the same SMP context-switch guard the picker enforces;
 ///     a thread mid-publish (RSP not yet saved) is NOT migratable.
 ///   * affinity-compatible with `dst_cpu` — a hard pin is a correctness
@@ -408,7 +408,7 @@ pub fn try_steal_to(threads: &mut [proc::Thread], dst_cpu: u8, ncpus: usize) -> 
     for i in 0..threads.len() {
         let t = &threads[i];
         // Non-idle Ready pool only (matches the picker's admission).
-        if t.state != ThreadState::Ready || t.tid >= 0x1000 {
+        if t.state != ThreadState::Ready || t.is_idle_class() {
             continue;
         }
         // Mid-publish threads are not migratable (SMP switch-context guard).
@@ -468,8 +468,9 @@ pub fn try_steal_to(threads: &mut [proc::Thread], dst_cpu: u8, ncpus: usize) -> 
 /// admission rules; operates on `rqs` (the per-CPU runqueues) and `threads` (the
 /// synthetic table) the caller supplies.  Returns the stolen TID, or `None`.
 ///
-/// Parameters mirror the live path: `state`, `tid`, `ctx_rsp_valid`,
-/// `cpu_affinity`, `mirror_slot`, `priority` are read off each synthetic thread.
+/// Parameters mirror the live path: `state`, `tid`, `is_idle_class()`,
+/// `ctx_rsp_valid`, `cpu_affinity`, `mirror_slot`, `priority` are read off each
+/// synthetic thread.
 /// `ncpus <= 1` returns `None` (the SMP=1 inertness the live `cpu_count() > 1`
 /// gate enforces).
 #[doc(hidden)]
@@ -478,6 +479,7 @@ pub fn test_steal_to(
     rqs: &mut [PerCpuRq],
     states: &[ThreadState],
     tids: &[Tid],
+    idle_class: &[bool],
     ctx_valid: &[bool],
     affinity: &[Option<u8>],
     slots: &mut [MirrorSlot],
@@ -489,7 +491,7 @@ pub fn test_steal_to(
         return None;
     }
     for i in 0..tids.len() {
-        if states[i] != ThreadState::Ready || tids[i] >= 0x1000 {
+        if states[i] != ThreadState::Ready || idle_class[i] {
             continue;
         }
         if !ctx_valid[i] {
@@ -980,7 +982,7 @@ pub(crate) fn apply_balance_migration(
 /// thread that is NOT an idle-class thread.
 ///
 /// "Idle class" matches the authoritative picker EXACTLY: `is_idle_thread =
-/// t.tid >= 0x1000` (super::schedule, the AP idle threads).  TID 0 — the BSP
+/// t.is_idle_class()` (super::schedule, the AP idle threads).  TID 0 — the BSP
 /// poll reactor — is DELIBERATELY a non-idle `PRIORITY_IDLE` peer, NOT idle, in
 /// both the picker (which warns that classifying TID 0 as idle would starve the
 /// net/x11/compositor polls) and here, so the mirror tracks the picker's
@@ -989,7 +991,7 @@ pub(crate) fn apply_balance_migration(
 /// the runnable set, so this predicate is load-bearing.
 #[inline]
 fn is_mirrored_runnable(t: &proc::Thread) -> bool {
-    t.state == ThreadState::Ready && t.tid < 0x1000
+    t.state == ThreadState::Ready && !t.is_idle_class()
 }
 
 /// The per-thread mirror slot that the incremental maintainer records on the
