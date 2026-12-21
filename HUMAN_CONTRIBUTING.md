@@ -159,8 +159,12 @@ a structured exit code:
 | 1 | Some tests failed |
 | 2 | Hung (idle timeout) |
 | 3 | Hard timeout |
-| 4 | QEMU crashed |
+| 4 | QEMU crashed (exit status the kernel never produces) |
 | 5 | Build failed |
+| 6 | Incomplete (run ended without the full end-of-suite evidence, e.g. a bugcheck exit) |
+
+A run counts as passed only when the suite ran to the end; the rule lives in
+`scripts/ci_verdict.py` and is shared with `qemu-harness.py ci-run`.
 
 To re-run without rebuilding (useful during rapid iteration):
 

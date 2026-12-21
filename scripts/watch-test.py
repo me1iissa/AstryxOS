@@ -11,16 +11,34 @@ Usage (launch-and-watch):
 Usage (watch an already-running QEMU):
     python3 scripts/watch-test.py --no-build --qemu-pid 12345
 
+The pass/fail decision is made by scripts/ci_verdict.py (shared with
+`qemu-harness.py ci-run`): a run passes ONLY on complete end-of-suite
+evidence — the 'Test Results: P/T passed' line, a consistent final
+'[TEST SUITE] ✓/✗' marker, a clean '[TEST SUITE/AUDIT]' line, T at or above
+the floor in ci/test-floor.json, every failure named and allow-listed, and a
+QEMU exit status the kernel produces for that outcome.  --allow-fail only
+ever downgrades a COMPLETE suite whose every failure is allow-listed; a hang,
+timeout, crash or incomplete run is never downgraded.
+
 Exit codes:
-    0  — all tests passed  (QEMU isa-debug-exit code 1 → exit(1))
-    1  — some tests failed (QEMU isa-debug-exit code 3 → exit(3))
-    2  — process hung      (idle timeout with no new serial output)
-    3  — hard timeout      (total runtime exceeded)
-    4  — QEMU crashed      (unexpected exit code)
-    5  — build failed
+    0  — PASS        complete suite, no failures (or only allow-listed ones)
+    1  — FAIL        complete suite with a failure that gates: an unexpected
+                     [FAIL], a failure-count mismatch (kernel count vs named
+                     an audit violation, or fewer tests than the floor
+    2  — HUNG        idle timeout with no new serial output
+    3  — TIMEOUT     hard timeout (total runtime exceeded)
+    4  — CRASH       QEMU exited with a status the kernel never produces
+    5  — BUILD_FAIL  build failed
+    6  — INCOMPLETE  run ended without complete end-of-suite evidence
+                     (bugcheck exit, QEMU exit before/mid suite, end marker
+                     inconsistent with the results line or exit status)
+
+The verdict is printed as one '[CI-VERDICT] {json}' line and, with
+--verdict-json PATH, also written to PATH.
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -34,6 +52,7 @@ from typing import Optional
 # Canonical QEMU argv builder (audit MED-2/3/5 consolidation).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import astryx_qemu  # noqa: E402
+import ci_verdict   # noqa: E402  — the shared pass/fail decision
 
 # ── ANSI colours ──────────────────────────────────────────────────────────────
 
@@ -188,11 +207,14 @@ def watch(
     hard_timeout: int,
     show_all: bool,
     quiet: bool,
-) -> int:
+) -> tuple:
     """
     Tail the serial log, monitor the QEMU process.
 
-    Returns an exit code (0=pass, 1=fail, 2=hung, 3=hard-timeout, 4=crash).
+    Returns ``(watcher_class, qemu_rc, elapsed_s)`` — what was OBSERVED, not
+    a verdict.  ``watcher_class`` is one of ci_verdict.WATCHER_CLASSES;
+    ``qemu_rc`` is None when QEMU had to be killed.  main() hands this plus
+    the serial log to ci_verdict.decide().
 
     Terminal-marker fast-path: when the kernel prints ``[TEST SUITE] ✓/✗``
     or ``[QEMU-EXIT]`` the watcher kills QEMU and returns immediately
@@ -248,7 +270,7 @@ def watch(
             print(_c(RED + BOLD, f"[WATCH] ✗ HARD TIMEOUT after {elapsed:.1f}s"))
             _dump_context(last_lines)
             _kill(qemu)
-            return 3
+            return ci_verdict.CLASS_HARD, None, elapsed
 
         # ── Read new log lines ────────────────────────────────────────────────
         try:
@@ -276,16 +298,26 @@ def watch(
             # Allow up to 2 s for QEMU to self-terminate via isa-debug-exit.
             grace_deadline = time.monotonic() + 2.0
             result_rc = None
+            exited = False
             while time.monotonic() < grace_deadline:
                 rc = qemu.poll()
                 if rc is not None:
-                    result_rc = rc
+                    result_rc = _observed_status(qemu, rc)
+                    exited = True
                     break
                 time.sleep(0.1)
-            if result_rc is None:
-                # QEMU didn't exit during grace period; kill it now.
+            klass = ci_verdict.CLASS_EXITED
+            if not exited:
+                # QEMU didn't exit during the grace period (kdb builds keep
+                # the guest alive on purpose); kill it.  Its status is then
+                # meaningless, so report None: ci_verdict only accepts this
+                # when the complete end-of-suite evidence is in the log.
                 _kill(qemu)
-                result_rc = qemu.poll() or -1
+                klass = ci_verdict.CLASS_END_KILL
+            elif result_rc is None:
+                # Attached (--qemu-pid) QEMU: it exited, but its status is
+                # not observable.  Treat it like a kill after the marker.
+                klass = ci_verdict.CLASS_END_KILL
 
             # Drain any final log output.
             try:
@@ -296,32 +328,7 @@ def watch(
             except FileNotFoundError:
                 pass
 
-            print()
-            # isa-debug-exit: pass code=0 → exit(1), fail code=1 → exit(3)
-            if result_rc == 1:
-                print(_c(GREEN + BOLD,
-                         f"[WATCH] ✓ ALL TESTS PASSED  "
-                         f"({pass_count} PASS, elapsed {elapsed:.1f}s)"))
-                return 0
-            elif result_rc == 3 or fail_count > 0:
-                print(_c(RED + BOLD,
-                         f"[WATCH] ✗ SOME TESTS FAILED  "
-                         f"({fail_count} FAIL, elapsed {elapsed:.1f}s)"))
-                return 1
-            else:
-                # Suite marker seen but exit code was neither 1 nor 3
-                # (e.g. QEMU was killed after grace period, or kdb mode).
-                # Infer pass/fail from what we counted.
-                if fail_count == 0 and pass_count > 0:
-                    print(_c(GREEN + BOLD,
-                             f"[WATCH] ✓ ALL TESTS PASSED (inferred)  "
-                             f"({pass_count} PASS, elapsed {elapsed:.1f}s)"))
-                    return 0
-                else:
-                    print(_c(RED + BOLD,
-                             f"[WATCH] ✗ SOME TESTS FAILED (inferred)  "
-                             f"({fail_count} FAIL, elapsed {elapsed:.1f}s)"))
-                    return 1
+            return klass, result_rc, time.monotonic() - start_time
 
         # ── Idle timeout ──────────────────────────────────────────────────────
         idle = time.monotonic() - last_output
@@ -332,7 +339,7 @@ def watch(
                      f"(elapsed {elapsed:.1f}s)"))
             _dump_context(last_lines)
             _kill(qemu)
-            return 2
+            return ci_verdict.CLASS_IDLE, None, elapsed
 
         # ── Check if QEMU exited ──────────────────────────────────────────────
         rc = qemu.poll()
@@ -349,24 +356,18 @@ def watch(
             except FileNotFoundError:
                 pass
 
-            print()
-            # QEMU isa-debug-exit: pass → kernel writes 0 → (0*2)+1=1, fail → 1 → 3
-            if rc == 1:
-                print(_c(GREEN + BOLD,
-                         f"[WATCH] ✓ ALL TESTS PASSED  "
-                         f"({pass_count} PASS, elapsed {elapsed:.1f}s)"))
-                return 0
-            elif rc == 3:
+            rc = _observed_status(qemu, rc)
+            if rc is None:
+                # Attached (--qemu-pid) QEMU exited with a status we cannot
+                # observe: ci_verdict accepts that only on complete evidence.
+                return (ci_verdict.CLASS_END_KILL, None,
+                        time.monotonic() - start_time)
+            if rc not in (1, 3):
                 print(_c(RED + BOLD,
-                         f"[WATCH] ✗ SOME TESTS FAILED  "
-                         f"({fail_count} FAIL, elapsed {elapsed:.1f}s)"))
-                return 1
-            else:
-                print(_c(RED + BOLD,
-                         f"[WATCH] ✗ QEMU exited unexpectedly (code={rc}, "
+                         f"[WATCH] ✗ QEMU exited (code={rc}, "
                          f"elapsed {elapsed:.1f}s)"))
                 _dump_context(last_lines)
-                return 4
+            return ci_verdict.CLASS_EXITED, rc, time.monotonic() - start_time
 
         # Print periodic heartbeat so we know it's still running
         if not quiet and int(elapsed) % 30 == 0 and int(elapsed) > 0:
@@ -433,14 +434,41 @@ def main():
                              "set non-zero exit). Use for issue #41 env-gap tests "
                              "(NotFound /disk/bin/* fixtures, firefox_oracle SIGSEGV) "
                              "until the data.img workflow ships those prebuilts. "
-                             "Any [FAIL] not matching this still exits 1.")
+                             "Any [FAIL] not matching this still exits 1. Only a "
+                             "COMPLETE suite is ever downgraded; a hang, timeout, "
+                             "crash or incomplete run never is.")
+    parser.add_argument("--verdict-json", default=None, metavar="PATH",
+                        help="Also write the verdict JSON object to PATH "
+                             "(it is always printed as one [CI-VERDICT] line)")
+    parser.add_argument("--min-total", type=int, default=None, metavar="N",
+                        help="Minimum test count T for a pass (default: "
+                             "min_total from ci/test-floor.json; 0 disables)")
     args = parser.parse_args()
+
+    # Validate the allow regex and floor up front, before any build or boot.
+    try:
+        allow_re = re.compile(args.allow_fail) if args.allow_fail else None
+    except re.error as e:
+        print(_c(RED, f"[WATCH] --allow-fail is not a valid regex: {e}"))
+        sys.exit(1)
+    try:
+        min_total = (ci_verdict.load_min_total() if args.min_total is None
+                     else args.min_total)
+    except ValueError as e:
+        print(_c(RED, f"[WATCH] test-count floor: {e}"))
+        sys.exit(1)
+    if min_total < 0:
+        print(_c(RED, "[WATCH] --min-total must be >= 0"))
+        sys.exit(1)
 
     # ── Build ─────────────────────────────────────────────────────────────────
     SERIAL_LOG = Path(args.log)
 
     if not args.no_build and args.qemu_pid is None:
         if not build_kernel():
+            _emit_verdict({"schema": ci_verdict.SCHEMA, "verdict": "BUILD_FAIL",
+                           "exit_code": 5, "suite_complete": False,
+                           "reason": "build failed"}, args.verdict_json)
             sys.exit(5)
 
     # ── Attach or launch QEMU ─────────────────────────────────────────────────
@@ -469,7 +497,7 @@ def main():
     signal.signal(signal.SIGINT, _sigint)
 
     # ── Watch ─────────────────────────────────────────────────────────────────
-    exit_code = watch(
+    watcher_class, qemu_rc, elapsed = watch(
         qemu        = qemu,
         idle_timeout= args.idle_timeout,
         hard_timeout= args.hard_timeout,
@@ -477,51 +505,63 @@ def main():
         quiet       = args.quiet,
     )
 
-    # If the only failures match --allow-fail, downgrade exit_code to 0.
-    # Counts and the per-test log are unchanged; CI only treats unexpected
-    # regressions as gating.
-    #
-    # We apply this to exit_code==1 (explicit test failure) AND exit_code==2
-    # (HUNG).  A HUNG that follows only allow-listed [FAIL] lines is almost
-    # certainly a consequence of those failures (the post-fail qemu_exit hang
-    # pre-fix, or a test that spins on a resource its failure left broken).
-    # Treating HUNG as unconditionally fatal would make --allow-fail useless
-    # in the exact situation it was designed for.
-    if exit_code in (1, 2) and args.allow_fail:
-        try:
-            allow_re = re.compile(args.allow_fail)
-        except re.error as e:
-            print(_c(RED, f"[WATCH] --allow-fail is not a valid regex: {e}"))
-            sys.exit(1)
-        # Re-scan the serial log for [FAIL] lines that don't match the allow-list.
-        unexpected = []
-        try:
-            with open(SERIAL_LOG, "r", errors="replace") as f:
-                for ln in f:
-                    if "[FAIL]" in ln and not allow_re.search(ln):
-                        unexpected.append(ln.rstrip("\n"))
-        except FileNotFoundError:
-            pass
-        if not unexpected:
-            msg = "All failures matched --allow-fail"
-            if exit_code == 2:
-                msg += " (HUNG was preceded only by allow-listed failures)"
-            print(_c(YELLOW, f"[WATCH] {msg}; treating as pass."))
-            exit_code = 0
-        else:
-            print(_c(RED, f"[WATCH] {len(unexpected)} unexpected [FAIL] line(s):"))
-            for ln in unexpected:
-                print(_c(RED, f"  {ln}"))
+    verdict = ci_verdict.decide(
+        ci_verdict.read_log_text(SERIAL_LOG), qemu_rc, watcher_class,
+        allow_re, min_total=min_total, elapsed_s=elapsed)
+    exit_code = verdict["exit_code"]
 
-    # Map to human label for quick reading
-    labels = {0: "PASS", 1: "FAIL", 2: "HUNG", 3: "TIMEOUT", 4: "CRASH", 5: "BUILD_FAIL"}
-    print(_c(CYAN, f"[WATCH] Exit: {labels.get(exit_code, '?')} (code {exit_code})"))
+    print()
+    tot = verdict["total"]
+    counts = (f"{verdict['passed']}/{tot} passed" if tot is not None
+              else "no results line")
+    if exit_code == 0:
+        print(_c(GREEN + BOLD, f"[WATCH] ✓ PASS  ({counts}, "
+                               f"elapsed {elapsed:.1f}s)"))
+    else:
+        print(_c(RED + BOLD, f"[WATCH] ✗ {verdict['verdict']}  ({counts}, "
+                             f"elapsed {elapsed:.1f}s)"))
+    print(_c(CYAN if exit_code == 0 else RED,
+             f"[WATCH] reason: {verdict['reason']}"))
+    print(_c(CYAN, f"[WATCH] test-count floor applied: {min_total}"
+                   + (" (disabled)" if min_total == 0 else "")))
+    if verdict["allow_listed"]:
+        print(_c(YELLOW, f"[WATCH] allow-listed failures: "
+                         f"{', '.join(verdict['allow_listed'])}"))
+    if verdict["unexpected"]:
+        print(_c(RED, f"[WATCH] {len(verdict['unexpected'])} unexpected "
+                      f"failure(s): {', '.join(verdict['unexpected'])}"))
+    _emit_verdict(verdict, args.verdict_json)
+
+    print(_c(CYAN, f"[WATCH] Exit: {verdict['verdict']} (code {exit_code})"))
     sys.exit(exit_code)
+
+
+def _emit_verdict(verdict: dict, path: Optional[str]):
+    """Print the single tagged verdict line; also write it to ``path``."""
+    print(ci_verdict.tagged_line(verdict), flush=True)
+    if path:
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(json.dumps(verdict, indent=2,
+                                             ensure_ascii=False) + "\n")
+        except OSError as e:
+            print(_c(YELLOW, f"[WATCH] could not write {path}: {e}"))
+
+
+def _observed_status(qemu, rc: int) -> Optional[int]:
+    """QEMU's exit status, or None when it is not observable (an attached
+    --qemu-pid process is not our child, so waitpid cannot read it)."""
+    return None if getattr(qemu, "status_unobservable", False) else rc
 
 
 def _attach_pid(pid: int) -> subprocess.Popen:
     """Create a minimal Popen-like wrapper around an existing PID."""
     class ExistingProcess:
+        # Not our child: waitpid cannot read the exit status, so poll()
+        # returns -1 once the process is gone and watch() reports the
+        # status as unobserved (None) instead of as a real status of -1.
+        status_unobservable = True
+
         def __init__(self, pid):
             self.pid = pid
         def poll(self):

@@ -10,3 +10,4 @@ BusyBox/
 *.swp
 __pycache__/
 build-glibc*/
+/*.deb

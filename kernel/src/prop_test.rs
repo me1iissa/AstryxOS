@@ -29,6 +29,8 @@
 //! by default (use the verbose path in the harness if needed).
 //! On completion:
 //!   `[PROP-RESULT] <name> iterations=<N> failures=<F> PASS|FAIL`
+//! and, on failure, the suite-wide `[FAIL] <name> — <F> of <N> iterations
+//! failed` line plus its `[TEST-JSON]` record.
 //!
 //! This format is parseable by `qemu-harness.py grep <sid> '\[PROP-RESULT\]'`.
 
@@ -143,5 +145,16 @@ where
         name, iterations, failures,
         if pass { "PASS" } else { "FAIL" },
     );
+    if !pass {
+        // Name the failure the way every other test does (`[FAIL] name — why`
+        // plus the [TEST-JSON] record), so the suite's failure count always
+        // matches the failures the log names and the CI verdict can
+        // attribute (and, if needed, allow-list) it.
+        crate::serial_println!(
+            "[FAIL] {} \u{2014} {} of {} iterations failed",
+            name, failures, iterations,
+        );
+        crate::test_runner::report_test_result(name, false);
+    }
     pass
 }
