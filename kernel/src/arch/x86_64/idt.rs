@@ -130,101 +130,141 @@ pub struct InterruptFrame {
     pub ss: u64,
 }
 
+/// Vector of the `int 0x80` system-call gate (DPL 3).
+pub const INT80_SYSCALL_VECTOR: u8 = 0x80;
+
+/// Vector of the NT `int 0x2E` system-call gate (DPL 3).  Fixed ABI: the
+/// PE loader's system-service stubs encode `int 0x2E`, so this vector can
+/// never be handed to a device.
+pub const NT_SYSCALL_VECTOR: u8 = 0x2E;
+
+/// One gate the kernel installs in the IDT.
+#[derive(Clone, Copy)]
+pub(crate) struct Gate {
+    pub(crate) vector: u8,
+    pub(crate) name: &'static str,
+    pub(crate) handler: extern "C" fn(),
+    /// IST slot (0 = none).
+    ist: u8,
+    /// Descriptor privilege level: 3 lets ring 3 raise it with `int n`.
+    dpl: u8,
+}
+
+const fn gate(vector: u8, name: &'static str, handler: extern "C" fn(), ist: u8, dpl: u8) -> Gate {
+    Gate { vector, name, handler, ist, dpl }
+}
+
+/// Every IDT entry the kernel installs.  `init` writes exactly these and
+/// nothing else, so this table IS the vector inventory: a vector claimed by
+/// two rows is rejected at compile time by `assert_distinct_vectors` below,
+/// instead of the later write silently replacing the earlier handler.
+///
+/// Device and IPI vectors come from the constants their owners program into
+/// the IO-APIC / ICR, so a gate and its routing cannot drift apart.  Intel
+/// SDM Vol. 3A §6.2: vectors 0-31 are architecture-defined exceptions;
+/// §11.8.3.1: a vector's priority class is its upper four bits, and an
+/// in-service vector masks every vector of the same or a lower class until
+/// its EOI.  The device interrupts share class 2 (0x20-0x2F) with the timer;
+/// the IPIs sit in class 15 (0xF0-0xFF).
+pub(crate) const GATES: &[Gate] = &[
+    // CPU exceptions (0-31).
+    gate(0, "#DE divide error", isr_divide_error, 0, 0),
+    gate(1, "#DB debug", isr_debug, 0, 0),
+    gate(2, "NMI", isr_nmi, 0, 0),
+    gate(3, "#BP breakpoint", isr_breakpoint, 0, 3), // int3 allowed from ring 3
+    gate(4, "#OF overflow", isr_overflow, 0, 0),
+    gate(5, "#BR bound range", isr_bound_range, 0, 0),
+    gate(6, "#UD invalid opcode", isr_invalid_opcode, 0, 0),
+    gate(7, "#NM device not available", isr_device_not_available, 0, 0),
+    gate(8, "#DF double fault", isr_double_fault, 2, 0), // IST 2
+    gate(10, "#TS invalid TSS", isr_invalid_tss, 0, 0),
+    gate(11, "#NP segment not present", isr_segment_not_present, 0, 0),
+    gate(12, "#SS stack-segment fault", isr_stack_segment, 0, 0),
+    gate(13, "#GP general protection", isr_general_protection, 0, 0),
+    gate(14, "#PF page fault", isr_page_fault, 0, 0),
+    gate(16, "#MF x87 FP", isr_x87_fp, 0, 0),
+    gate(17, "#AC alignment check", isr_alignment_check, 0, 0),
+    gate(18, "#MC machine check", isr_machine_check, 0, 0),
+    gate(19, "#XM SIMD FP", isr_simd_fp, 0, 0),
+    // Device interrupts (priority class 2).  Vector 32 is both the remapped
+    // 8259 IRQ0 (PIT, before the LAPIC is up) and the LAPIC timer.
+    gate(super::apic::TIMER_VECTOR, "timer", super::irq::irq_timer_handler, 0, 0),
+    gate(33, "keyboard (ISA IRQ1)", super::irq::irq_keyboard_handler, 0, 0),
+    gate(43, "e1000", super::irq::irq_e1000_handler, 0, 0),
+    gate(44, "mouse (ISA IRQ12)", super::irq::irq_mouse_handler, 0, 0),
+    gate(crate::drivers::virtio_blk::VIRTIO_BLK_IRQ_VECTOR, "virtio-blk",
+         super::irq::irq_virtio_blk_handler, 0, 0),
+    gate(super::irq::VIRTIO_SERIAL_VECTOR, "virtio-serial",
+         super::irq::irq_virtio_serial_handler, 0, 0),
+    // Cross-CPU IPIs (priority class 15).  0xF0 TLB shootdown (mm/tlb.rs);
+    // 0xF1 diagnostic DR0/DR7 sync, only wired under `w215-diag` but its
+    // vector stays reserved in every build; 0xF2 reschedule
+    // (`sched::RESCHED_VECTOR`); 0xF3 timer-wake poke for a sibling whose
+    // LAPIC timer went stale (Intel SDM Vol. 3A §11.5.4).
+    gate(crate::mm::tlb::TLB_SHOOTDOWN_VECTOR, "TLB shootdown IPI",
+         super::irq::irq_tlb_shootdown_handler, 0, 0),
+    #[cfg(feature = "w215-diag")]
+    gate(super::debug_reg::W215_DR_SYNC_VECTOR, "DR sync IPI",
+         super::irq::irq_w215_dr_sync_handler, 0, 0),
+    gate(crate::sched::RESCHED_VECTOR, "reschedule IPI", super::irq::irq_resched_handler, 0, 0),
+    gate(super::irq::TIMER_WAKE_VECTOR, "timer-wake IPI", super::irq::irq_timer_wake_handler, 0, 0),
+    // System-call gates (DPL 3).
+    gate(INT80_SYSCALL_VECTOR, "int 0x80 system call", isr_syscall_int80, 0, 3),
+    // NT gate (0x2E): Windows INT 0x2E compatibility.  DPL 3 so NT processes
+    // can reach it; `nt::dispatch_nt_int2e` refuses every non-NT caller with
+    // SIGSEGV, as for #GP.
+    gate(NT_SYSCALL_VECTOR, "NT int 0x2E system call", isr_syscall_int2e, 0, 3),
+];
+
+/// Compile-time check that no two rows of `GATES` claim the same vector.
+const fn assert_distinct_vectors(gates: &[Gate]) {
+    let mut i = 0;
+    while i < gates.len() {
+        let mut j = i + 1;
+        while j < gates.len() {
+            if gates[i].vector == gates[j].vector {
+                panic!("two IDT gates claim the same vector (see GATES in arch/x86_64/idt.rs)");
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+}
+const _: () = assert_distinct_vectors(GATES);
+
+/// Handler address installed at `vector`, or `None` if the entry is not
+/// present.  Used by the IDT inventory self-test.
+pub(crate) fn installed_handler(vector: u8) -> Option<u64> {
+    // SAFETY: read-only access to a 16-byte entry that is written only by
+    // `init`, before any reader runs.
+    let e = unsafe { (&raw const IDT[vector as usize]).read() };
+    if e.type_attr & 0x80 == 0 {
+        return None;
+    }
+    Some(e.offset_low as u64 | (e.offset_mid as u64) << 16 | (e.offset_high as u64) << 32)
+}
+
+/// Address `init` writes into the IDT for `handler` (mcmodel=kernel fixup
+/// applied).
+pub(crate) fn gate_address(handler: extern "C" fn()) -> u64 {
+    crate::proc::thread::fixup_fn_ptr(handler as *const () as u64)
+}
+
 /// Initialize the IDT with exception and IRQ handlers.
 pub fn init() {
     IDT_INIT.call_once(|| {
         let kernel_cs = super::gdt::KERNEL_CODE_SELECTOR;
 
-        // Fix truncated function pointers from mcmodel=kernel.
-        // See proc/thread.rs fixup_fn_ptr for details.
-        let fix = crate::proc::thread::fixup_fn_ptr;
-
         // SAFETY: We're in single-threaded init. Setting up IDT entries.
         unsafe {
-            // CPU exceptions (0-31)
-            IDT[0].set_handler(fix(isr_divide_error as *const () as u64), kernel_cs, 0, 0);
-            IDT[1].set_handler(fix(isr_debug as *const () as u64), kernel_cs, 0, 0);
-            IDT[2].set_handler(fix(isr_nmi as *const () as u64), kernel_cs, 0, 0);
-            IDT[3].set_handler(fix(isr_breakpoint as *const () as u64), kernel_cs, 0, 3); // Allow from userspace
-            IDT[4].set_handler(fix(isr_overflow as *const () as u64), kernel_cs, 0, 0);
-            IDT[5].set_handler(fix(isr_bound_range as *const () as u64), kernel_cs, 0, 0);
-            IDT[6].set_handler(fix(isr_invalid_opcode as *const () as u64), kernel_cs, 0, 0);
-            IDT[7].set_handler(fix(isr_device_not_available as *const () as u64), kernel_cs, 0, 0);
-            IDT[8].set_handler(fix(isr_double_fault as *const () as u64), kernel_cs, 2, 0); // IST 2 for double fault
-            IDT[10].set_handler(fix(isr_invalid_tss as *const () as u64), kernel_cs, 0, 0);
-            IDT[11].set_handler(fix(isr_segment_not_present as *const () as u64), kernel_cs, 0, 0);
-            IDT[12].set_handler(fix(isr_stack_segment as *const () as u64), kernel_cs, 0, 0);
-            IDT[13].set_handler(fix(isr_general_protection as *const () as u64), kernel_cs, 0, 0);
-            IDT[14].set_handler(fix(isr_page_fault as *const () as u64), kernel_cs, 0, 0);
-            IDT[16].set_handler(fix(isr_x87_fp as *const () as u64), kernel_cs, 0, 0);
-            IDT[17].set_handler(fix(isr_alignment_check as *const () as u64), kernel_cs, 0, 0);
-            IDT[18].set_handler(fix(isr_machine_check as *const () as u64), kernel_cs, 0, 0);
-            IDT[19].set_handler(fix(isr_simd_fp as *const () as u64), kernel_cs, 0, 0);
-
-            // Hardware IRQs (32-47) — set up in irq module
-            // IRQ0 (timer) = vector 32
-            // IRQ1 (keyboard) = vector 33
-            // etc.
-            IDT[32].set_handler(fix(super::irq::irq_timer_handler as *const () as u64), kernel_cs, 0, 0);
-            IDT[33].set_handler(fix(super::irq::irq_keyboard_handler as *const () as u64), kernel_cs, 0, 0);
-            IDT[43].set_handler(fix(super::irq::irq_e1000_handler as *const () as u64), kernel_cs, 0, 0);
-            IDT[44].set_handler(fix(super::irq::irq_mouse_handler as *const () as u64), kernel_cs, 0, 0);
-            IDT[45].set_handler(fix(super::irq::irq_virtio_blk_handler as *const () as u64), kernel_cs, 0, 0);
-            IDT[46].set_handler(fix(super::irq::irq_virtio_serial_handler as *const () as u64), kernel_cs, 0, 0);
-
-            // Cross-CPU TLB shootdown IPI (vector 0xF0).  Sender is the
-            // remote CPU that just rewrote a PTE; this handler runs the
-            // local invalidation and acks the per-CPU payload slot.
-            // See `mm/tlb.rs` and Intel SDM Vol 3A §10.6.1.
-            IDT[0xF0].set_handler(fix(super::irq::irq_tlb_shootdown_handler as *const () as u64), kernel_cs, 0, 0);
-
-            // W215 Arm-1 DR0/DR7 sync IPI (vector 0xF1).  Per Intel SDM
-            // Vol. 3B §17.2.4, DR0–DR3 are per-CPU; this vector lets the
-            // sender CPU publish a new (addr, ctrl) pair and have every
-            // online CPU pick it up by reprogramming its own DRs.
-            // Diagnostic-only; gated on `w215-diag` (superset of
-            // `firefox-test`).  When the feature is off the vector
-            // stays unassigned and the spurious-IRQ handler catches any
-            // stray IPI — see the IPI-broadcast `cpu_count` invariant.
-            #[cfg(feature = "w215-diag")]
-            IDT[0xF1].set_handler(fix(super::irq::irq_w215_dr_sync_handler as *const () as u64), kernel_cs, 0, 0);
-
-            // Reschedule IPI (vector 0xF2, Perf P2 phase 3c).  Distinct from the
-            // TLB shootdown (0xF0), the diagnostic DR-sync IPI (0xF1, only
-            // assigned under `w215-diag` but whose vector is avoided
-            // unconditionally so the two can never collide in any build), and
-            // the cross-CPU timer-wake poke (0xF3).  Sent by
-            // `sched::resched_cpu` when a wakeup makes a thread runnable on a
-            // REMOTE CPU; the handler only sets that CPU's NEED_RESCHEDULE flag
-            // and EOIs, so the target reschedules at its next return-to-context
-            // check instead of waiting out a timer tick.  Always wired (no
-            // feature gate) — the reschedule IPI is core SMP behaviour.  See
-            // `sched::RESCHED_VECTOR` and Intel SDM Vol. 3A §10.6.1.
-            IDT[0xF2].set_handler(fix(super::irq::irq_resched_handler as *const () as u64), kernel_cs, 0, 0);
-
-            // Cross-CPU timer-wake IPI (vector 0xF3).  A CPU whose LAPIC timer
-            // is delivering sends this to a sibling whose timer ISR went stale
-            // (its LAPIC periodic timer wedged — Intel SDM Vol. 3A §11.5.4) so
-            // the sibling cannot sleep through a dead timer.  Production SMP
-            // self-heal (not diagnostic), so it is always wired.  Vector 0xF2 is
-            // the reschedule IPI (Perf P2 phase 3c, wired just above); this poke
-            // uses 0xF3 so the two cross-CPU paths stay independent.  The handler
-            // records the poke, drives a scheduler tick and EOIs; the wake is
-            // effected by the interrupt itself resuming the target from `hlt`.
-            IDT[0xF3].set_handler(fix(super::irq::irq_timer_wake_handler as *const () as u64), kernel_cs, 0, 0);
-
-            // Syscall interrupt (vector 0x80) — for int 0x80 style syscalls
-            IDT[0x80].set_handler(fix(isr_syscall_int80 as *const () as u64), kernel_cs, 0, 3);
-
-            // NT syscall gate (vector 0x2E) — Windows INT 0x2E compatibility.
-            // DPL 3 so NT processes can reach it; `nt::dispatch_nt_int2e`
-            // refuses every non-NT caller with SIGSEGV, as for #GP.
-            IDT[0x2E].set_handler(fix(isr_syscall_int2e as *const () as u64), kernel_cs, 0, 3);
+            for g in GATES {
+                IDT[g.vector as usize].set_handler(gate_address(g.handler), kernel_cs, g.ist, g.dpl);
+            }
 
             // Load IDT — fix truncated base address from mcmodel=kernel
             let idt_ptr = IdtPointer {
                 limit: (core::mem::size_of::<[IdtEntry; IDT_ENTRIES]>() - 1) as u16,
-                base: fix((&raw const IDT) as *const IdtEntry as u64),
+                base: crate::proc::thread::fixup_fn_ptr((&raw const IDT) as *const IdtEntry as u64),
             };
             asm!(
                 "lidt [{}]",

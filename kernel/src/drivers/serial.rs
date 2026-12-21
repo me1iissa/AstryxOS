@@ -276,12 +276,19 @@ pub fn init() {
 /// Try to read a byte from the serial port (non-blocking).
 /// Returns `Some(byte)` if data is available, `None` otherwise.
 pub fn try_read_byte() -> Option<u8> {
-    let port = SERIAL.lock();
-    if port.has_data() {
-        Some(port.read_byte())
-    } else {
-        None
+    // Hold the port with interrupts off.  Otherwise an interrupt handler that
+    // prints on this CPU spins forever on the lock its own interrupted
+    // context holds (the shell polls this in a loop).
+    let if_was_set = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+    let byte = {
+        let port = SERIAL.lock();
+        if port.has_data() { Some(port.read_byte()) } else { None }
+    };
+    if if_was_set {
+        crate::hal::enable_interrupts();
     }
+    byte
 }
 
 /// Wait for the transmitter to fully drain, then release the port.

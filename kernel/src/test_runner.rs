@@ -2932,6 +2932,12 @@ pub fn run() -> ! {
     total += 1;
     if test_741_no_timer_eoi_lost_this_boot() { passed += 1; }
 
+    // ── IDT vector inventory: one handler per vector ──
+    // No two gates share a vector (virtio-serial once shared 0x2E with the NT
+    // system-call gate, which replaced its handler).
+    total += 1;
+    if test_idt_vector_inventory_one_handler_each() { passed += 1; }
+
     // ── Test 744: a range whose teardown is in flight is not handed out ──
     // munmap removes the VMA records under the process lock and clears the
     // page-table entries after releasing it.  The reservation keeps the range
@@ -60271,6 +60277,67 @@ EOI was lost this boot", stale);
 
     test_println!("  0 stale in-service timer vectors recovered — the timer LVT \
 is armed only after the LAPIC is the acknowledged controller");
+    test_pass!(NAME);
+    true
+}
+
+// ── IDT vector inventory: one handler per vector ────────────────────────────
+//
+// An IDT entry holds one handler, so two installs on one vector leave only the
+// last.  The virtio-serial INTx vector was 46 = 0x2E, the NT system-call gate,
+// which replaced the driver's gate: its interrupt entered the system-call stub,
+// was never acknowledged or EOI'd, and the in-service vector then masked the
+// timer and every other class-2 device interrupt on that CPU (Intel SDM
+// Vol. 3A §11.8.3.1).  Walks the gate table `idt::init` installs and the live
+// IDT: every vector claimed once, every claimed entry holds its own handler,
+// nothing installed outside the table, and virtio-serial off both system-call
+// gates.  Runs in every build; the driver itself is `qga`-only.
+fn test_idt_vector_inventory_one_handler_each() -> bool {
+    use crate::arch::x86_64::idt::{self, GATES};
+    use crate::arch::x86_64::irq::{irq_virtio_serial_handler, VIRTIO_SERIAL_VECTOR};
+    const NAME: &str = "[ARCH/IDT] one handler per vector, virtio-serial off the syscall gates";
+    test_header!(NAME);
+
+    for (i, a) in GATES.iter().enumerate() {
+        if let Some(b) = GATES[i + 1..].iter().find(|b| b.vector == a.vector) {
+            test_fail!(NAME, "vector {:#x} claimed by both '{}' and '{}'", a.vector, a.name, b.name);
+            return false;
+        }
+    }
+    for g in GATES {
+        let want = idt::gate_address(g.handler);
+        match idt::installed_handler(g.vector) {
+            Some(got) if got == want => {}
+            got => {
+                test_fail!(NAME, "vector {:#x} ('{}') holds {:x?}, expected {:#x}",
+                           g.vector, g.name, got, want);
+                return false;
+            }
+        }
+    }
+    for v in 0..=255u8 {
+        if let Some(h) = idt::installed_handler(v) {
+            if !GATES.iter().any(|g| g.vector == v) {
+                test_fail!(NAME, "vector {:#x} holds {:#x} but is not in the gate table", v, h);
+                return false;
+            }
+        }
+    }
+    for gate_vec in [idt::INT80_SYSCALL_VECTOR, idt::NT_SYSCALL_VECTOR] {
+        if VIRTIO_SERIAL_VECTOR == gate_vec {
+            test_fail!(NAME, "virtio-serial vector {:#x} is a system-call gate", gate_vec);
+            return false;
+        }
+    }
+    let vs = idt::installed_handler(VIRTIO_SERIAL_VECTOR);
+    if vs != Some(idt::gate_address(irq_virtio_serial_handler)) {
+        test_fail!(NAME, "virtio-serial vector {:#x} holds {:x?}, not the driver's stub",
+                   VIRTIO_SERIAL_VECTOR, vs);
+        return false;
+    }
+
+    test_println!("  {} gates, all vectors distinct and installed as declared; \
+virtio-serial on {:#x}", GATES.len(), VIRTIO_SERIAL_VECTOR);
     test_pass!(NAME);
     true
 }

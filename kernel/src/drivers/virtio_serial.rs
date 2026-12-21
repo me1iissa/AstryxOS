@@ -364,6 +364,15 @@ static RX_WAITERS: Mutex<WaitList> = Mutex::new(WaitList::new());
 /// the device mutex's spinlock briefly, and we want the IRQ to be
 /// serviceable immediately regardless.
 static IRQ_IO_BASE: AtomicU16 = AtomicU16::new(0);
+
+/// IO-APIC input (PCI interrupt line) routed by `arm_irq`; 0 = not armed.
+static ARMED_IRQ_LINE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The PCI INTx line this driver routed, or 0 if its interrupt is not armed.
+pub fn armed_irq_line() -> u8 {
+    ARMED_IRQ_LINE.load(Ordering::Acquire)
+}
+
 /// Total ISR entries.  Diagnostic counter.
 static TOTAL_IRQS: AtomicU64 = AtomicU64::new(0);
 /// ISR entries that found no new used-ring progress.  Non-zero in steady
@@ -782,10 +791,10 @@ unsafe fn pump_control_rx(dev: &mut VirtioSerialDevice) -> u32 {
 
 // ── IRQ Wiring ──────────────────────────────────────────────────────────────
 
-/// IRQ vector reserved for virtio-serial in the IDT.  Allocated alongside
-/// the other PCI INTx vectors at the top of `irq.rs`; kept in sync with
-/// the `IDT[46].set_handler(...)` call in `arch/x86_64/idt.rs`.
-pub const VIRTIO_SERIAL_IRQ_VECTOR: u8 = 46;
+/// IRQ vector reserved for virtio-serial in the IDT.  Defined once in
+/// `arch/x86_64/irq.rs`, where the IDT gate table (`idt.rs` `GATES`) also
+/// takes it, so the routed vector and the installed gate cannot diverge.
+pub const VIRTIO_SERIAL_IRQ_VECTOR: u8 = crate::arch::x86_64::irq::VIRTIO_SERIAL_VECTOR;
 
 /// Route the virtio-serial legacy INTx line through the IO-APIC, disable
 /// any MSI-X capability the firmware may have left armed, and flip
@@ -840,6 +849,9 @@ pub fn arm_irq() {
     // Route the GSI through the IO-APIC.  PCI INTx is level-triggered,
     // active-low — use the level helper.
     let bsp_id = crate::arch::x86_64::apic::bsp_apic_id();
+    // Published before the route: the line may already be asserted, and a
+    // sharer's stub must see it from the first delivery.
+    ARMED_IRQ_LINE.store(irq_line, Ordering::Release);
     crate::arch::x86_64::apic::ioapic_route_irq_level(irq_line, VIRTIO_SERIAL_IRQ_VECTOR, bsp_id);
 
     // Drain any stale ISR bit so the first real completion isn't masked
@@ -928,6 +940,14 @@ fn disable_msix(bus: u8, device: u8, function: u8) {
 /// fires whenever new bytes land — a single missed wake is harmless
 /// (the next host write or replenish kick re-fires the IRQ).
 pub(crate) fn handle_irq() {
+    service_irq();
+    eoi();
+}
+
+/// Steps 1-3 of [`handle_irq`] without the EOI.  Also called from another
+/// device's interrupt stub when the two share an INTx line
+/// ([`armed_irq_line`]).
+pub(crate) fn service_irq() {
     TOTAL_IRQS.fetch_add(1, Ordering::Relaxed);
     let io_base = IRQ_IO_BASE.load(Ordering::Acquire);
 
@@ -992,7 +1012,9 @@ pub(crate) fn handle_irq() {
         wake_tids(&drained);
         ring_poll_bell();
     }
+}
 
+fn eoi() {
     // 4. EOI.
     if crate::arch::x86_64::apic::is_enabled() {
         crate::arch::x86_64::apic::lapic_eoi();
