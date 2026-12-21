@@ -1559,6 +1559,51 @@ pub fn read_pte(pml4_phys: u64, virt_addr: u64) -> u64 {
     }
 }
 
+/// Size of the translation that maps a virtual address, as reported by
+/// [`read_leaf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafSize {
+    /// A 4 KiB page-table entry (PT level).
+    Page4K,
+    /// A 2 MiB page-directory entry with PS=1.
+    Page2M,
+    /// A 1 GiB page-directory-pointer entry with PS=1.
+    Page1G,
+}
+
+/// Walk `pml4_phys` for `virt_addr` and return the entry that maps it together
+/// with the level it was found at, or `None` if the walk hits a not-present
+/// entry.
+///
+/// Unlike [`read_pte`], which returns a large-page entry indistinguishably from
+/// a 4 KiB one, this reports the level, so a caller that is about to rewrite a
+/// 4 KiB leaf can refuse when the address is actually covered by a PS=1 entry
+/// (Intel SDM Vol. 3A §4.5, Table 4-15 / 4-17: bit 7 is PS in a PDPTE or PDE
+/// but PAT in a PTE, so the bit alone cannot tell the two apart).
+pub fn read_leaf(pml4_phys: u64, virt_addr: u64) -> Option<(u64, LeafSize)> {
+    let pml4_idx = ((virt_addr >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((virt_addr >> 30) & 0x1FF) as usize;
+    let pd_idx = ((virt_addr >> 21) & 0x1FF) as usize;
+    let pt_idx = ((virt_addr >> 12) & 0x1FF) as usize;
+
+    unsafe {
+        let pml4_entry = *p2v(pml4_phys).add(pml4_idx);
+        if pml4_entry & PAGE_PRESENT == 0 { return None; }
+
+        let pdpt_entry = *p2v(pml4_entry & ADDR_MASK).add(pdpt_idx);
+        if pdpt_entry & PAGE_PRESENT == 0 { return None; }
+        if pdpt_entry & PAGE_HUGE != 0 { return Some((pdpt_entry, LeafSize::Page1G)); }
+
+        let pd_entry = *p2v(pdpt_entry & ADDR_MASK).add(pd_idx);
+        if pd_entry & PAGE_PRESENT == 0 { return None; }
+        if pd_entry & PAGE_HUGE != 0 { return Some((pd_entry, LeafSize::Page2M)); }
+
+        let pt_entry = *p2v(pd_entry & ADDR_MASK).add(pt_idx);
+        if pt_entry & PAGE_PRESENT == 0 { return None; }
+        Some((pt_entry, LeafSize::Page4K))
+    }
+}
+
 /// Write a PTE in an arbitrary page table (used for CoW flag manipulation).
 /// Does NOT create intermediate table levels — the mapping must already exist.
 ///

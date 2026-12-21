@@ -1608,6 +1608,27 @@ fn install_anon_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> b
     true
 }
 
+/// True when the present entry mapping `page_addr` in `cr3` may be treated as
+/// a VMA-less copy-on-write orphan by the write-fault arm of
+/// [`handle_page_fault`].
+///
+/// The only such page fork creates is an ordinary 4 KiB user leaf that
+/// `VmSpace::clone_for_fork` write-protected, so require exactly that: a
+/// present 4 KiB entry (not a PS=1 large-page entry, which the in-place
+/// rewrite path cannot address — Intel SDM Vol. 3A §4.5) with U/S = 1 (§4.6),
+/// that is not a leaf of the kernel's low 1:1 identity map.  Anything else has
+/// no claim to become user-writable on a write fault.
+fn orphan_leaf_ok(cr3: u64, page_addr: u64) -> bool {
+    use crate::mm::vmm::{read_leaf, LeafSize, PAGE_USER, ADDR_MASK};
+    match read_leaf(cr3, page_addr) {
+        Some((pte, LeafSize::Page4K)) => {
+            pte & PAGE_USER != 0
+                && !crate::mm::vmm::is_identity_map_phys(page_addr, pte & ADDR_MASK)
+        }
+        _ => false,
+    }
+}
+
 fn revalidate_anon_vma_generation(
     target_pid: u64,
     faulting_addr: u64,
@@ -1660,40 +1681,60 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
     }
     let is_present = error_code & 1 != 0;
     let is_write = error_code & 2 != 0;
-    let _is_user = error_code & 4 != 0;
+    let is_user = error_code & 4 != 0;
 
-    // === Kernel Heap Guard Page Detection ===
+    // === Kernel half: never resolved here ===
     //
-    // The 4 KiB pages immediately below and above the kernel heap are mapped
-    // not-present to catch heap underflow and overflow at the page boundary.
-    // Detect these before the normal demand-paging path and panic loudly — a
-    // guard hit means kernel heap corruption, not a recoverable page fault.
+    // Every arm below resolves a fault against the faulting process's user
+    // address space (its VMAs and its PML4[0..256] page tables).  An address
+    // in the kernel half belongs to no process: it is mapped identically in
+    // every address space through the shared PML4[256..512] tables, and those
+    // mappings are never demand-paged, copied-on-write or write-protected, so
+    // there is nothing here to repair.  Handing such an address to the arms
+    // below is actively harmful: the copy-on-write arm would treat a present,
+    // read-only kernel entry as a VMA-less CoW orphan and rewrite it as
+    // present + writable + user (or, for an address covered by a large page,
+    // store a PTE value into the data frame the large page maps).
     //
-    // Guards only fire for kernel-mode faults (bit 2 clear).  A user-mode
-    // access to a kernel higher-half address would already be caught by the
-    // CPU's ring-level check (GP fault) before reaching here; guard detection
-    // is purely a defence-in-depth for buggy kernel allocations.
-    {
-        use crate::mm::heap::{heap_guard_below_va, heap_guard_above_va, heap_start, HEAP_SIZE};
-        let below = heap_guard_below_va();
-        let above = heap_guard_above_va();
-        // `heap_start() == 0` means `heap::init()` has not run yet — no
-        // guard is installed, so skip the check entirely (the early-boot
-        // page-fault path can still fire for legitimate PT-building work).
-        let base = heap_start();
-        if base != 0 {
-            let is_below_guard = faulting_addr >= below && faulting_addr < below + 0x1000;
-            let is_above_guard = faulting_addr >= above && faulting_addr < above + 0x1000;
-            if is_below_guard || is_above_guard {
-                // Do not hold any lock — panic is unrecoverable.
-                panic!(
-                    "[KERNEL HEAP GUARD] overflow at {:#x} (heap range: {:#x}..{:#x})",
-                    faulting_addr,
-                    base as u64,
-                    (base + HEAP_SIZE) as u64,
-                );
+    // A ring-3 access to a kernel-half (supervisor) page is not stopped by the
+    // CPU before this point: it raises #PF with the U/S bit set in the error
+    // code (Intel SDM Vol. 3A §4.6 access rights, §4.7 page-fault error code).
+    // Returning `false` for it sends the caller down the user-fault path, which
+    // delivers SIGSEGV with si_addr = the faulting address (POSIX signal
+    // concepts; sigaction(2)) or terminates the thread group — never a
+    // bugcheck, since that path is taken whenever the error code's U/S bit is
+    // set.  A kernel-mode fault here is a kernel bug and stays fatal.
+    if faulting_addr >= crate::syscall::USER_VA_LIMIT {
+        // === Kernel Heap Guard Page Detection ===
+        //
+        // The 4 KiB pages immediately below and above the kernel heap are
+        // mapped not-present to catch heap underflow and overflow at the page
+        // boundary.  A kernel-mode hit means kernel heap corruption, not a
+        // recoverable page fault, so panic loudly.  A user-mode access to the
+        // same address is just a wild user pointer into the kernel half and is
+        // handled like any other (SIGSEGV), not as heap corruption.
+        if !is_user {
+            use crate::mm::heap::{heap_guard_below_va, heap_guard_above_va, heap_start, HEAP_SIZE};
+            let below = heap_guard_below_va();
+            let above = heap_guard_above_va();
+            // `heap_start() == 0` means `heap::init()` has not run yet — no
+            // guard is installed, so skip the check entirely.
+            let base = heap_start();
+            if base != 0 {
+                let is_below_guard = faulting_addr >= below && faulting_addr < below + 0x1000;
+                let is_above_guard = faulting_addr >= above && faulting_addr < above + 0x1000;
+                if is_below_guard || is_above_guard {
+                    // Do not hold any lock — panic is unrecoverable.
+                    panic!(
+                        "[KERNEL HEAP GUARD] overflow at {:#x} (heap range: {:#x}..{:#x})",
+                        faulting_addr,
+                        base as u64,
+                        (base + HEAP_SIZE) as u64,
+                    );
+                }
             }
         }
+        return false;
     }
 
     // Lockless PID lookup: the page-fault handler runs in interrupt context
@@ -1791,6 +1832,9 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
         // a private copy while a reader keeps seeing the shared cache frame).
         // Default for a VMA-less orphan page (post-fork CoW): copy-on-write.
         let mut write_action = crate::mm::vma::WriteFaultAction::CopyOnWrite;
+        // Set when no VMA vouches for this address: the in-place sub-arm
+        // below must then prove sole ownership itself (see `orphan_leaf_ok`).
+        let mut vma_less = false;
         let page_flags = match vm_space.find_vma(faulting_addr) {
             Some(vma) => {
                 if vma.prot & crate::mm::vma::PROT_WRITE == 0 {
@@ -1800,7 +1844,18 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 vma.to_page_flags()
             }
             None => {
-                // No VMA but page is present — treat as RW|User (CoW orphan).
+                // No VMA but page is present (CoW orphan after fork).  With no
+                // VMA there is no declared protection to consult, so the only
+                // evidence that this is a user page at all is the entry
+                // itself: it must be a 4 KiB leaf that is already
+                // user-accessible (U/S = 1; Intel SDM Vol. 3A §4.6).  A
+                // supervisor entry or a large-page entry is not something
+                // fork ever write-protected, and rewriting it as RW|User would
+                // hand ring 3 a mapping it never had.
+                if !orphan_leaf_ok(cr3, page_addr) {
+                    return false;
+                }
+                vma_less = true;
                 PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER
             }
         };
@@ -1993,6 +2048,20 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             }
             return false; // OOM
         } else {
+            // A VMA-less orphan may be made writable in place only when it is
+            // provably private to this address space: a reference count of
+            // exactly 1, held by the PTE we are about to rewrite.  A frame the
+            // page cache holds is never that — the cache keeps its own
+            // reference to every resident frame (`mm::cache::insert`), so a
+            // cache frame mapped here counts at least 2 and took the copy arm
+            // above.  A count of 0 means the frame is outside page-reference
+            // accounting altogether (device, shared-memory segment or kernel
+            // memory), so nothing proves it is ours; refuse rather than grant
+            // write access to it.  A VMA-backed fault keeps the old rule: its
+            // VMA already declared the page writable.
+            if vma_less && crate::mm::refcount::page_ref_count(old_phys) != 1 {
+                return false;
+            }
             // Single owner — just make it writable.  The in-place PTE bit
             // flip does NOT install a new physical frame, so no aliasing
             // race is possible here; the gen-check above is overkill for
