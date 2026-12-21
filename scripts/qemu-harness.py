@@ -14117,6 +14117,7 @@ def cmd_read_png(args):
                             chunks[idx] = b64
         except OSError:
             pass
+        prog.update(len(chunks), total_chunks)
 
     # ── 3. Validate chunk count ────────────────────────────────────────────────
     missing = [i for i in range(total_chunks) if i not in chunks]
@@ -14642,6 +14643,7 @@ def cmd_read_ff_png(args):
             # QEMU has exited -- possibly right after writing the last chunk
             # lines, i.e. after the read above.  Read once more, then decide.
             filt, res = _ffpng_poll(serial_log, filt, res)
+            _track()
             gave_up = "qemu_exited"
             break
         if prog is None and time.monotonic() >= header_deadline:
