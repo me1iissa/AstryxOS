@@ -2874,7 +2874,7 @@ fn op_epoll_watch(req: &str, out: &mut String) {
 ///
 /// Reports `occupied`/`capacity` plus a per-slot summary (state, kind, peer,
 /// and the bound name if any).  When `occupied == capacity` the table is full
-/// and any further `socket(AF_UNIX)`/`socketpair(2)` returns `EMFILE` — which
+/// and any further `socket(AF_UNIX)`/`socketpair(2)` returns `ENFILE` — which
 /// an X client's libxcb reports as "cannot open display".  The per-slot view
 /// distinguishes the consumers (listening servers vs connected socketpair
 /// endpoints vs pathname binds) so an exhaustion can be attributed.
@@ -2884,8 +2884,8 @@ fn op_unix_table(out: &mut String) {
     let cap = crate::net::unix::capacity();
     let hwm = crate::net::unix::high_water();
     let _ = write!(out,
-        r#"{{"occupied":{},"capacity":{},"high_water":{},"full":{},"slots":["#,
-        snaps.len(), cap, hwm, snaps.len() >= cap);
+        r#"{{"occupied":{},"capacity":{},"high_water":{},"in_use":{},"full":{},"slots":["#,
+        snaps.len(), cap, hwm, crate::net::unix::in_use(), snaps.len() >= cap);
     let mut first = true;
     for s in &snaps {
         if !first { out.push(','); }

@@ -113,6 +113,11 @@ impl WaitList {
         self.tids.drain(..n).collect()
     }
 
+    /// True if `tid` is currently parked on this list.  Diagnostic-only.
+    pub fn contains(&self, tid: u64) -> bool {
+        self.tids.contains(&tid)
+    }
+
     /// Remove `tid` from the list if present.  Returns `true` if the TID
     /// was found.  Used by post-wake cleanup paths to detect whether a
     /// timed-out / signalled waiter raced with a wake (still on the list
@@ -478,6 +483,13 @@ pub fn ring_poll_bell_for(source: PollBellSource) {
 /// poll bell.  Used by the test runner to assert wake-up correctness.
 pub fn poll_bell_waiter_count() -> usize {
     POLL_BELL.lock().len()
+}
+
+/// Diagnostic hook — true if thread `tid` is currently parked on the global
+/// poll bell.  Lets a test wait for one specific thread to park instead of
+/// for any waiter at all.
+pub fn poll_bell_has_waiter(tid: u64) -> bool {
+    POLL_BELL.lock().contains(tid)
 }
 
 /// Snapshot the per-source bell counters and wake-classification
