@@ -22,11 +22,18 @@
 //!   only the kernel operand can be there; a kernel buffer in the user half
 //!   (the low identity map, a truncated pointer) would instead be silently
 //!   redirected, so the functions here refuse one with a panic.
-//! * Transient refusals: a fault the resolver refuses only momentarily (a
-//!   racing VMA change, the post-I/O revalidation, a bounded lock spin,
-//!   exhaustion) is absorbed by re-issuing the remainder once from this
-//!   call's own stack frame ([`transfer_with_retry`]); a second refusal at
-//!   the same byte is final.
+//! * Refused faults: the resolver refuses a fault permanently (no mapping,
+//!   the protection denies the access), transiently (a racing VMA change,
+//!   the post-I/O revalidation, a bounded lock spin) or for exhaustion (no
+//!   frame, a failed file read).  A call cannot tell these apart, so it
+//!   re-issues the remainder once from its own stack frame
+//!   ([`transfer_with_retry`]); a second refusal at the same byte is final.
+//!   The comment beside that helper says what the caller sees for each kind.
+//! * Zero length: a zero-length call returns `Ok` before any range check and
+//!   touches nothing, so it does NOT validate the pointer.
+//!   `validate_user_ptr`, by contrast, refuses a non-NULL pointer of length
+//!   0.  A caller that must reject a bad address even for an empty transfer
+//!   has to check the address itself.
 //!
 //! These are distinct from, and do not replace yet, the older
 //! `crate::syscall::copy_to_user` and the destination pre-flight helpers.
