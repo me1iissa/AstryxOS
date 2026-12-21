@@ -4098,6 +4098,11 @@ pub fn run() -> ! {
     // introduced under load by any test above is caught.  It is a counted
     // test: a violation is a named [FAIL], makes the suite end with the
     // failure marker and exit status, and keeps failed == T - P - S.
+    // Post-suite: no thread/CPU state hand-off broke anywhere in the run.  A
+    // genuine break otherwise only prints a `[THREAD-CPU-STATE]` line.
+    total += 1;
+    if test_thread_cpu_state_no_violations() { passed += 1; }
+
     total += 1;
     if test_page_cache_invariant_audit() { passed += 1; }
 
@@ -4133,6 +4138,25 @@ pub fn run() -> ! {
         #[cfg(not(feature = "kdb"))]
         qemu_exit(EXIT_FAILURE);
     }
+}
+
+/// Post-suite check that no `[THREAD-CPU-STATE]` hand-off invariant (the
+/// per-thread dispatch bypass and process-table held mark carried across
+/// context switches) was broken by any test.  Reports a test provokes on
+/// purpose are announced and counted separately, so they do not count here.
+fn test_thread_cpu_state_no_violations() -> bool {
+    const NAME: &str = "thread/CPU state hand-off: no invariant broken during the suite";
+    test_header!(NAME);
+    let genuine = crate::proc::THREAD_CPU_STATE_VIOLATIONS.load(Ordering::SeqCst);
+    let deliberate = crate::proc::THREAD_CPU_STATE_EXPECTED.load(Ordering::SeqCst);
+    test_println!("  genuine={} deliberate={}", genuine, deliberate);
+    if genuine != 0 {
+        test_fail!(NAME, "{} [THREAD-CPU-STATE] invariant breaks reported during the suite \
+            (want 0; see the serial log)", genuine);
+        return false;
+    }
+    test_pass!(NAME);
+    true
 }
 
 /// Post-suite page-cache invariant audit as a counted test.  Keeps the
@@ -57858,7 +57882,13 @@ fn test_kdispatch_guard_unbalanced_drop_reported() -> bool {
     const NAME: &str = "kernel-dispatch guard: an unbalanced release is reported, never wraps";
     test_header!(NAME);
     let violations = &crate::proc::THREAD_CPU_STATE_VIOLATIONS;
-    let before = violations.load(Ordering::SeqCst);
+    let expected = &crate::proc::THREAD_CPU_STATE_EXPECTED;
+    let (before, expected_before) = (violations.load(Ordering::SeqCst), expected.load(Ordering::SeqCst));
+    // Announce the report this test provokes, so it prints as
+    // `[THREAD-CPU-STATE/EXPECTED-BY-TEST]` and stays out of the violation
+    // count.  Nothing below blocks until the announcement is withdrawn, so the
+    // provoked report is the one made on this CPU in between.
+    crate::proc::expect_thread_cpu_state_violation();
     let start_depth = crate::syscall::kdispatch_depth_swap(0);
     let guard = crate::syscall::KernelDispatchGuard::new();
     // Simulate the lost increment, then release the guard.
@@ -57866,14 +57896,15 @@ fn test_kdispatch_guard_unbalanced_drop_reported() -> bool {
     drop(guard);
     let bypassed = crate::syscall::user_ptr_check_bypassed();
     let depth = crate::syscall::kdispatch_depth_swap(start_depth);
-    let reported = violations.load(Ordering::SeqCst).wrapping_sub(before);
-    // This deliberate violation must not count against the other tests.
-    if reported == 1 { violations.fetch_sub(1, Ordering::SeqCst); }
-    test_println!("  start_depth={} bypassed_after={} depth_after={:#x} reported={}",
-        start_depth, bypassed, depth, reported);
-    if bypassed || depth != 0 || reported != 1 {
+    let unconsumed = crate::proc::unexpect_thread_cpu_state_violation();
+    let reported = expected.load(Ordering::SeqCst).wrapping_sub(expected_before);
+    let genuine = violations.load(Ordering::SeqCst).wrapping_sub(before);
+    test_println!("  start_depth={} bypassed_after={} depth_after={:#x} reported={} \
+        unconsumed={} genuine={}", start_depth, bypassed, depth, reported, unconsumed, genuine);
+    if bypassed || depth != 0 || reported != 1 || unconsumed != 0 || genuine != 0 {
         test_fail!(NAME, "after an unbalanced release the bypass is {} (depth {:#x}); \
-            {} violations reported (want 1)", bypassed, depth, reported);
+            {} deliberate reports (want 1), {} announcements unconsumed, {} counted as \
+            genuine violations (want 0)", bypassed, depth, reported, unconsumed, genuine);
         return false;
     }
     test_pass!(NAME);

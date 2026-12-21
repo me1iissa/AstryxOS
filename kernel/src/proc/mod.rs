@@ -799,12 +799,61 @@ fn adjust_held_depth(enter: bool) {
 /// Either means some path changed CPU or thread without the hand-off, so the
 /// value would otherwise be lent to (or stuck on for) another thread.  Each is
 /// reported on the serial console and the slot is left fail-safe (zero / the
-/// resumed thread's own value); tests assert the count stays zero.
+/// resumed thread's own value); tests assert the count stays zero.  Reports a
+/// test provokes on purpose are counted in [`THREAD_CPU_STATE_EXPECTED`]
+/// instead.
 pub static THREAD_CPU_STATE_VIOLATIONS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+/// Test-only: per-CPU number of reports a test has announced it is about to
+/// provoke on that CPU ([`expect_thread_cpu_state_violation`]).  Per CPU, and
+/// consumed on the CPU that reports, so an announcement on one CPU can never
+/// absorb a genuine break on another.
+#[cfg(feature = "test-mode")]
+static EXPECTED_VIOLATION_ARM: [core::sync::atomic::AtomicU32;
+    crate::arch::x86_64::apic::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::arch::x86_64::apic::MAX_CPUS];
+
+/// Test-only: count of announced, deliberately provoked reports.
+#[cfg(feature = "test-mode")]
+pub static THREAD_CPU_STATE_EXPECTED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Test-only: announce that the next report on this CPU is provoked on purpose.
+/// It is then printed as `[THREAD-CPU-STATE/EXPECTED-BY-TEST]` and counted in
+/// [`THREAD_CPU_STATE_EXPECTED`], not [`THREAD_CPU_STATE_VIOLATIONS`].  The
+/// caller must provoke it before it next blocks, and must check with
+/// [`unexpect_thread_cpu_state_violation`] that the announcement was consumed.
+#[cfg(feature = "test-mode")]
+pub fn expect_thread_cpu_state_violation() {
+    if let Some(a) = EXPECTED_VIOLATION_ARM.get(crate::arch::x86_64::apic::cpu_index() as usize) {
+        a.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Test-only: withdraw any announcement still pending on this CPU, returning
+/// how many there were (0 when the provoked report consumed it).
+#[cfg(feature = "test-mode")]
+pub fn unexpect_thread_cpu_state_violation() -> u32 {
+    EXPECTED_VIOLATION_ARM.get(crate::arch::x86_64::apic::cpu_index() as usize)
+        .map_or(0, |a| a.swap(0, core::sync::atomic::Ordering::SeqCst))
+}
+
 #[cold]
 pub(crate) fn report_thread_cpu_state_violation(what: &str, stray: u64) {
+    #[cfg(feature = "test-mode")]
+    {
+        use core::sync::atomic::Ordering;
+        let cpu = crate::arch::x86_64::apic::cpu_index();
+        if EXPECTED_VIOLATION_ARM.get(cpu as usize).map_or(false, |a| {
+            a.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
+        }) {
+            THREAD_CPU_STATE_EXPECTED.fetch_add(1, Ordering::SeqCst);
+            crate::serial_println!("[THREAD-CPU-STATE/EXPECTED-BY-TEST] deliberately provoked on \
+                cpu {}: {} (stray {})", cpu, what, stray);
+            return;
+        }
+    }
     THREAD_CPU_STATE_VIOLATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     crate::serial_println!("[THREAD-CPU-STATE] invariant broken on cpu {}: {} (stray {})",
         crate::arch::x86_64::apic::cpu_index(), what, stray);
