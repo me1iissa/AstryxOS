@@ -14473,8 +14473,10 @@ def _ffpng_reconstruct_lines(lines: list, foreign: int) -> dict:
             break
     m = _FFPNG_HDR_LINE_RE.match(lines[chosen].replace(_FFPNG_REPAIR_MARK, ""))
     guest_size = int(m.group(2))
+    # Additive: which header (position among the kept stream lines) the
+    # result was built from, so a live reader can tell a new stream started.
     res.update(guest_size=guest_size, guest_sig_ok=(m.group(3) == "true"),
-               state="header_only")
+               state="header_only", stream_header_index=chosen)
     chunks: dict[int, str] = {}
     repaired: set = set()
     bad_lines: list = []
@@ -14608,15 +14610,31 @@ def cmd_read_ff_png(args):
     prog: Optional[_StreamProgress] = None
     gave_up: Optional[str] = None
     res: dict = {"state": "no_header"}
+    stream_hdr = None
+    stream_restarts = 0
+
+    def _track():
+        # Progress is per stream: when the reconstruction moves to a newer
+        # header (the guest re-armed the emit, e.g. after a Firefox relaunch,
+        # and a second stream follows a cut-off first one), start counting
+        # afresh -- its chunk count restarts from 0, and the rate cap runs
+        # from its own header.
+        nonlocal prog, stream_hdr, stream_restarts
+        if res["state"] == "no_header":
+            return
+        hdr = res.get("stream_header_index")
+        if prog is None or hdr != stream_hdr:
+            if prog is not None:
+                stream_restarts += 1
+            prog, stream_hdr = _StreamProgress(stall_s), hdr
+        prog.update(res.get("received") or 0, res.get("total"))
+
     # One streaming pass over the log: each poll reads only the bytes
     # appended since the last one, and reconstructs only when that added a
     # stream line (memory stays proportional to the screenshot stream).
     filt, res = _ffpng_poll(serial_log, _FfPngLineFilter(), res, force=True)
     while res["state"] not in ("complete", "error"):
-        if res["state"] != "no_header":
-            if prog is None:
-                prog = _StreamProgress(stall_s)
-            prog.update(res.get("received") or 0, res.get("total"))
+        _track()
         if not pid:
             gave_up = "static_log"    # nothing more will come
             break
@@ -14643,6 +14661,7 @@ def cmd_read_ff_png(args):
     # been since the last new chunk line.
     limits = (prog.info(gave_up) if prog is not None
               else {"gave_up": gave_up})
+    limits["stream_restarts"] = stream_restarts
     guest_size = res.get("guest_size")
     if res["state"] == "no_header":
         _err(f"read-ff-png: timed out waiting for [FF-OUT-PNG:…] header "

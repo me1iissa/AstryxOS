@@ -1335,6 +1335,15 @@ def run_ff_readers_check():
     check("read-ff-png live: other kernel lines do not reset the stall",
           bool(obj) and obj.get("gave_up") == "stalled"
           and obj.get("received") == 40, str(obj)[:240])
+    # The guest re-arms the emit after a Firefox relaunch: a cut-off first
+    # stream (100 chunks, 20 s) is followed by a complete second one (~33 s).
+    # Progress and the rate cap must restart with the second header, or the
+    # second stream runs into the first stream's cap (164 / 10 + 30 = 46 s).
+    two = ff_lines[:hdr + 101] + ff_lines[hdr:]
+    obj = _live("cmd_read_ff_png", "ffpng-restream", two, hdr + 2, 0.2)
+    check("read-ff-png live: a second stream after a cut-off one completes",
+          bool(obj and obj.get("ok"))
+          and (hdir / "ffpng-restream.png").read_bytes() == png, str(obj)[:240])
     for cmd in ("read-ff-png", "read-png"):
         r = subprocess.run([PYTHON, str(HARNESS), cmd, "x", "y",
                             "--stall-ms", "0"], capture_output=True,
