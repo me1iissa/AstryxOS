@@ -160,7 +160,8 @@ const fn gate(vector: u8, name: &'static str, handler: extern "C" fn(), ist: u8,
 /// instead of the later write silently replacing the earlier handler.
 ///
 /// Device and IPI vectors come from the constants their owners program into
-/// the IO-APIC / ICR, so a gate and its routing cannot drift apart.  Intel
+/// the IO-APIC / ICR, so a gate and its routing cannot drift apart (the one
+/// literal, e1000's 43, is a vector nothing programs; see its row).  Intel
 /// SDM Vol. 3A §6.2: vectors 0-31 are architecture-defined exceptions;
 /// §11.8.3.1: a vector's priority class is its upper four bits, and an
 /// in-service vector masks every vector of the same or a lower class until
@@ -189,9 +190,12 @@ pub(crate) const GATES: &[Gate] = &[
     // Device interrupts (priority class 2).  Vector 32 is both the remapped
     // 8259 IRQ0 (PIT, before the LAPIC is up) and the LAPIC timer.
     gate(super::apic::TIMER_VECTOR, "timer", super::irq::irq_timer_handler, 0, 0),
-    gate(33, "keyboard (ISA IRQ1)", super::irq::irq_keyboard_handler, 0, 0),
+    gate(super::apic::KEYBOARD_VECTOR, "keyboard (ISA IRQ1)", super::irq::irq_keyboard_handler, 0, 0),
+    // e1000: no owner programs this vector.  The driver runs with IMS=0
+    // (polled) and nothing routes an IO-APIC pin here; 43 is the 8259's
+    // remapped IRQ11 slot, which `irq::init` leaves masked.
     gate(43, "e1000", super::irq::irq_e1000_handler, 0, 0),
-    gate(44, "mouse (ISA IRQ12)", super::irq::irq_mouse_handler, 0, 0),
+    gate(super::apic::MOUSE_VECTOR, "mouse (ISA IRQ12)", super::irq::irq_mouse_handler, 0, 0),
     gate(crate::drivers::virtio_blk::VIRTIO_BLK_IRQ_VECTOR, "virtio-blk",
          super::irq::irq_virtio_blk_handler, 0, 0),
     gate(super::irq::VIRTIO_SERIAL_VECTOR, "virtio-serial",
