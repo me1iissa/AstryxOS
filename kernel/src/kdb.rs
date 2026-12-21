@@ -1380,6 +1380,14 @@ fn op_virtio_wait_reset(out: &mut String) {
 //                  (integer per-mille so the JSON stays integer-only)
 //   irq_wakes_deferred: interrupt-context wakes skipped on a held lock
 //                  (`waitlist::irq_wakes_deferred`)
+//   bell_irq_ring_deferrals: interrupt-context poll-bell ring attempts
+//                  left pending on a held lock, per-tick retries included
+//                  (`waitlist::bell_irq_ring_deferrals`; a subset of
+//                  irq_wakes_deferred)
+//   bell_thread_flushes: pending rings delivered by a thread-context
+//                  flush rather than a later tick
+//                  (`waitlist::bell_thread_flushes`)
+//   bell_ring_pending: 1 while an interrupt-context ring awaits delivery
 
 fn op_bell_stats(out: &mut String) {
     use core::fmt::Write;
@@ -1403,9 +1411,15 @@ fn op_bell_stats(out: &mut String) {
     }
     let _ = write!(
         out,
-        r#"}},"bell_wakes":{},"resync_wakes":{},"bell_ratio_permille":{},"irq_wakes_deferred":{}}}"#,
+        concat!(
+            r#"}},"bell_wakes":{},"resync_wakes":{},"bell_ratio_permille":{},"irq_wakes_deferred":{},"#,
+            r#""bell_irq_ring_deferrals":{},"bell_thread_flushes":{},"bell_ring_pending":{}}}"#,
+        ),
         bell_wakes, resync_wakes, bell_ratio_permille,
-        crate::ipc::waitlist::irq_wakes_deferred()
+        crate::ipc::waitlist::irq_wakes_deferred(),
+        crate::ipc::waitlist::bell_irq_ring_deferrals(),
+        crate::ipc::waitlist::bell_thread_flushes(),
+        crate::ipc::waitlist::deferred_ring_pending() as u8,
     );
 }
 // ── optrace: W101 op-trace gap-end freeze trigger ─────────────────────────────
