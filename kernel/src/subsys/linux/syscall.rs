@@ -6441,6 +6441,12 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
     if new_size == 0 { return -22; } // EINVAL
     const MREMAP_MAYMOVE: u64 = 1;
     const MREMAP_FIXED:   u64 = 2;
+    // mremap(2) EINVAL: "new_size ... was invalid".  A size that, page-rounded,
+    // cannot fit in the user half names no mapping this process could hold,
+    // with or without MREMAP_FIXED; refuse it before the source is examined.
+    if crate::syscall::user_page_range(0, new_size).is_err() {
+        return -22; // EINVAL
+    }
     // mremap(2): EFAULT when "some address in the range old_address to
     // old_address+old_size is an invalid virtual memory address for this
     // process"; EINVAL for an invalid MREMAP_FIXED destination.  Both are

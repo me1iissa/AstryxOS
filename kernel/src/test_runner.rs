@@ -51822,7 +51822,8 @@ fn run_mm_range_cases(
 /// munmap EINVAL, mprotect ENOMEM, msync ENOMEM, mlock ENOMEM, shmat EINVAL;
 /// madvise(2) EINVAL for a negative length (sign bit set, or a page-rounded
 /// end that wraps) else ENOMEM; mincore(2) ENOMEM; mremap(2) EFAULT for the
-/// old range, EINVAL for the MREMAP_FIXED target;
+/// old range, EINVAL for a new size beyond the user half or an invalid
+/// MREMAP_FIXED target;
 /// brk(2) leaves the break unchanged.
 ///
 /// Phase 1 (kernel-half munmap / mprotect / madvise / mremap) is safe on a
@@ -51906,7 +51907,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         crate::ipc::sysv_shm::IPC_PRIVATE, 0x2000, crate::ipc::sysv_shm::IPC_CREAT | 0o600);
     let shm = if shmid >= 0 { shmid as u64 } else { u64::MAX };
     // Phase 2 — only once phase 1 has shown the check is present.
-    let phase2: [(&str, u64, [u64; 6], i32); 39] = [
+    let phase2: [(&str, u64, [u64; 6], i32); 40] = [
         // Wrapping lengths.
         ("munmap wrapping length", MUNMAP, [W, WLEN, 0, 0, 0, 0], EINVAL),
         ("munmap length u64::MAX", MUNMAP, [W, u64::MAX, 0, 0, 0, 0], EINVAL),
@@ -51928,6 +51929,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         ("mmap MAP_FIXED straddling the limit", MMAP, [S, 0x2000, RW, ANON_FIXED, NONE, 0], ENOMEM),
         ("mmap NOREPLACE straddling the limit", MMAP, [S, 0x2000, RW, ANON_NOREPLACE, NONE, 0], ENOMEM),
         ("mremap straddling source", MREMAP, [S, 0x2000, 0x1000, 0, 0, 0], EFAULT),
+        ("mremap grow past the user half, no MREMAP_FIXED", MREMAP, [CODE, 0x1000, LIMIT + 0x1000, 1, 0, 0], EINVAL),
         ("mremap MREMAP_FIXED straddling target", MREMAP, [CODE, 0x1000, 0x2000, MREMAP_MAYMOVE_FIXED, S, 0], EINVAL),
         ("mincore straddling the limit", MINCORE, [S, 0x2000, 0, 0, 0, 0], ENOMEM),
         ("msync straddling the limit", MSYNC, [S, 0x2000, MS_SYNC, 0, 0, 0], ENOMEM),
