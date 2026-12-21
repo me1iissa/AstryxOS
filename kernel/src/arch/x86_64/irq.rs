@@ -1490,6 +1490,21 @@ extern "C" fn tlb_shootdown_interrupt() {
     crate::mm::tlb::handle_shootdown_ipi();
 }
 
+// ── Shared level-triggered INTx line (virtio-blk + virtio-serial) ──────────
+//
+// Invariant for the two stubs below.  When both devices are routed on one
+// PCI INTx line (`virtio_intx_shared`, `qga` builds only), the IO-APIC entry
+// for that pin targets one vector, and whichever stub it reaches reads and
+// acknowledges BOTH devices' ISR status registers (read-to-clear, virtio 1.0
+// §4.1.4.5) and drains both used rings BEFORE its single LAPIC EOI.  The EOI
+// is what clears the pin's Remote IRR (Intel SDM Vol. 3A §11.8.5); a device
+// whose status were still set at that point would keep the level line
+// asserted and the vector would re-fire at once.  When only one device has
+// work, the other's `service_irq` reads a zero status, finds no new used
+// entries and returns (one port read plus its `TOTAL_IRQS` count).  When the
+// lines differ, or in a build without `qga`, each stub services only its own
+// device and EOIs once, exactly as before the line could be shared.
+
 /// Virtio-blk PCI INTx interrupt logic.
 ///
 /// Per virtio 1.0 §4.1.4.5 we ack the device by reading its ISR status
