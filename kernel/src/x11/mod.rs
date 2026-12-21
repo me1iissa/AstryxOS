@@ -332,7 +332,7 @@ pub fn init() {
         crate::serial_println!("[X11] bind failed: {}", r);
         return;
     }
-    unix::listen(fd);
+    unix::listen(fd, unix::LISTEN_BACKLOG_MAX as i64);
     {
         let mut srv = SERVER.lock();
         srv.listen_fd    = fd;

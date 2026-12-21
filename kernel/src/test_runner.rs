@@ -1272,6 +1272,20 @@ pub fn run() -> ! {
     total += 1;
     if test_unix_abstract_and_fallback() { passed += 1; }
 
+    // ── AF_UNIX listen-queue ownership (full queue, close orders, ENFILE) ──
+    total += 1;
+    if test_unix_backlog_overflow_no_leak() { passed += 1; }
+    total += 1;
+    if test_unix_blocking_connect_waits_for_room() { passed += 1; }
+    total += 1;
+    if test_unix_client_close_before_accept() { passed += 1; }
+    total += 1;
+    if test_unix_listener_close_frees_queue() { passed += 1; }
+    total += 1;
+    if test_unix_churn_no_leak() { passed += 1; }
+    total += 1;
+    if test_unix_table_full_enfile() { passed += 1; }
+
     // ── Test 55: /proc/self/maps content ─────────────────────────────────
 
     total += 1;
@@ -18713,6 +18727,422 @@ fn test_unix_abstract_and_fallback() -> bool {
 
     test_pass!("AF_UNIX abstract namespace + abstract→pathname fallback");
     true
+}
+
+// ── AF_UNIX listen-queue ownership: no leaked slots, no false success ─────────
+//
+// Every AF_UNIX socket lives in one system-wide slot table.  These tests pin
+// down that each slot always has an owner (a descriptor, or a listener's
+// pending queue) and that connect(2) on a full queue never reports success.
+// Contracts: connect(2) / unix(7) (EAGAIN for a non-blocking socket on a full
+// queue, a blocking one waits), listen(2) (backlog hint), socket(2) (ENFILE).
+// The live count is read from the table itself (`snapshot_all`), so each test
+// checks that it leaves the table exactly as it found it.
+
+/// Live AF_UNIX slots right now.
+fn unix_live() -> usize { crate::net::unix::snapshot_all().len() }
+
+/// sockaddr_un for a pathname; returns (buffer, addrlen).
+fn unix_path_addr(path: &[u8]) -> ([u8; 110], u64) {
+    let mut a = [0u8; 110];
+    a[0] = 1; // AF_UNIX
+    a[2..2 + path.len()].copy_from_slice(path);
+    (a, (2 + path.len() + 1) as u64)
+}
+
+/// socket + bind + listen(backlog) through the syscall layer.  Returns the fd.
+fn unix_listener(addr: &([u8; 110], u64), backlog: i64) -> Result<i64, &'static str> {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    let srv = sc(41, 1, 1, 0, 0, 0, 0);
+    if srv < 0 { return Err("socket() failed"); }
+    if sc(49, srv as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0) != 0 {
+        sc(3, srv as u64, 0, 0, 0, 0, 0);
+        return Err("bind() failed");
+    }
+    if sc(50, srv as u64, backlog as u64, 0, 0, 0, 0) != 0 {
+        sc(3, srv as u64, 0, 0, 0, 0, 0);
+        return Err("listen() failed");
+    }
+    Ok(srv)
+}
+
+fn test_unix_backlog_overflow_no_leak() -> bool {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    const NAME: &str = "AF_UNIX full listen queue: non-blocking connect gets EAGAIN, no slot leak";
+    test_header!(NAME);
+    let base = unix_live();
+    let addr = unix_path_addr(b"/tmp/nde-backlog-ovf.sock");
+    // listen(fd, 2): the queue is full once it holds 3 (backlog + 1) entries.
+    let srv = match unix_listener(&addr, 2) {
+        Ok(f) => f,
+        Err(e) => { test_fail!(NAME, "{}", e); return false; }
+    };
+    let mut clients: alloc::vec::Vec<i64> = alloc::vec::Vec::new();
+    let mut connected = 0usize;
+    let mut eagain_fd = -1i64;
+    let mut growth_on_eagain = 0isize;
+    for _ in 0..32 {
+        let c = sc(41, 1, 1 | 0x800 /*SOCK_NONBLOCK*/, 0, 0, 0, 0);
+        if c < 0 { break; }
+        clients.push(c);
+        let before = unix_live();
+        let r = sc(42, c as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+        if r == 0 { connected += 1; continue; }
+        growth_on_eagain = unix_live() as isize - before as isize;
+        if r == -11 { eagain_fd = c; }
+        else { test_println!("  connect #{} returned {}", connected + 1, r); }
+        break;
+    }
+    let after_fill = unix_live();
+    test_println!("  {} connects succeeded before the queue refused; live {} -> {}",
+        connected, base, after_fill);
+    let mut ok = true;
+    if eagain_fd < 0 {
+        test_fail!(NAME,
+            "no EAGAIN after {} connects to a listener that never accepts \
+             (each one took a slot: live grew by {})",
+            connected, after_fill as isize - base as isize);
+        ok = false;
+    } else if connected != 3 {
+        test_fail!(NAME, "listen(fd, 2) admitted {} pending connections (want 3)", connected);
+        ok = false;
+    } else if growth_on_eagain != 0 {
+        test_fail!(NAME, "the refused connect changed the live count by {}", growth_on_eagain);
+        ok = false;
+    }
+    // Room again after one accept: the refused socket is still usable.
+    if ok {
+        let acc = sc(43, srv as u64, 0, 0, 0, 0, 0);
+        let r = sc(42, eagain_fd as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+        if acc < 0 || r != 0 {
+            test_fail!(NAME, "after accept()={} the refused socket's retry returned {} (want 0)", acc, r);
+            ok = false;
+        }
+        if acc >= 0 { sc(3, acc as u64, 0, 0, 0, 0, 0); }
+    }
+    for c in &clients { sc(3, *c as u64, 0, 0, 0, 0, 0); }
+    sc(3, srv as u64, 0, 0, 0, 0, 0);
+    let end = unix_live();
+    if end != base {
+        test_fail!(NAME, "live count {} after closing everything (baseline {}): {} slot(s) leaked",
+            end, base, end as isize - base as isize);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+// Shared state for the blocking-connect helper process.
+static BLKC_SRV_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+static BLKC_STARTED: AtomicU32 = AtomicU32::new(0);
+static BLKC_ACCEPTED: AtomicU32 = AtomicU32::new(0);
+static BLKC_PARKED_SEEN: AtomicU32 = AtomicU32::new(0);
+static BLKC_DONE: AtomicU32 = AtomicU32::new(0);
+static BLKC_TIMED_OUT: AtomicU32 = AtomicU32::new(0);
+static BLKC_HELPER_DONE: AtomicU32 = AtomicU32::new(0);
+
+fn blkc_pause() {
+    crate::sched::yield_cpu();
+    crate::hal::enable_interrupts();
+    for _ in 0..200u32 { core::hint::spin_loop(); }
+}
+
+/// Helper process for the blocking-connect test.  It owns the ONLY reference
+/// to the listener, so whatever happens it is the one that closes it: on the
+/// expected path after the blocked connect completes, and on a timeout
+/// (connect never returned) immediately — which releases a connect that
+/// would otherwise block forever with ECONNREFUSED, keeping the test bounded.
+fn blkc_helper_entry() {
+    use crate::net::unix;
+    crate::hal::enable_interrupts();
+    let srv = BLKC_SRV_ID.load(Ordering::SeqCst);
+    let ticks = || crate::arch::x86_64::irq::get_ticks();
+    let t0 = ticks();
+    while BLKC_STARTED.load(Ordering::SeqCst) == 0 && ticks() < t0 + 500 { blkc_pause(); }
+    // Give the connect time to park (it parks on the global poll bell).
+    let t1 = ticks();
+    while ticks() < t1 + 300 && BLKC_DONE.load(Ordering::SeqCst) == 0 {
+        if crate::ipc::waitlist::poll_bell_waiter_count() >= 1 {
+            BLKC_PARKED_SEEN.store(1, Ordering::SeqCst);
+            break;
+        }
+        blkc_pause();
+    }
+    for _ in 0..20 { blkc_pause(); }
+    // Make room: take the first queued connection.  Mark it BEFORE the
+    // accept, whose bell ring may let the connect run before we continue.
+    BLKC_ACCEPTED.store(1, Ordering::SeqCst);
+    let first = unix::accept(srv);
+    // Wait (bounded) for the blocked connect to complete.
+    let t2 = ticks();
+    while BLKC_DONE.load(Ordering::SeqCst) == 0 {
+        if ticks() > t2 + 500 { BLKC_TIMED_OUT.store(1, Ordering::SeqCst); break; }
+        blkc_pause();
+    }
+    if BLKC_TIMED_OUT.load(Ordering::SeqCst) == 0 {
+        let second = unix::accept(srv);
+        if second >= 0 { unix::close(second as u64); }
+    }
+    if first >= 0 { unix::close(first as u64); }
+    unix::close(srv); // last reference: the listener goes away
+    BLKC_HELPER_DONE.store(1, Ordering::SeqCst);
+    crate::proc::exit_thread(0);
+}
+
+fn test_unix_blocking_connect_waits_for_room() -> bool {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    const NAME: &str = "AF_UNIX blocking connect on a full queue waits for accept";
+    test_header!(NAME);
+    let base = unix_live();
+    let pid = crate::proc::current_pid_lockless();
+    let addr = unix_path_addr(b"/tmp/nde-blocking-connect.sock");
+    // listen(fd, 0): one pending connection fills the queue.
+    let srv = match unix_listener(&addr, 0) {
+        Ok(f) => f,
+        Err(e) => { test_fail!(NAME, "{}", e); return false; }
+    };
+    let a = sc(41, 1, 1, 0, 0, 0, 0);
+    let ra = sc(42, a as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+    if ra != 0 {
+        test_fail!(NAME, "first connect returned {}", ra);
+        sc(3, a as u64, 0, 0, 0, 0, 0); sc(3, srv as u64, 0, 0, 0, 0, 0);
+        return false;
+    }
+    // Hand the listener to the helper: it takes its own reference, then our
+    // descriptor goes away, so the helper's close is the final one.
+    let srv_id = crate::syscall::get_unix_socket_id(pid, srv as usize);
+    crate::net::unix::inc_ref(srv_id);
+    sc(3, srv as u64, 0, 0, 0, 0, 0);
+    for f in [&BLKC_STARTED, &BLKC_ACCEPTED, &BLKC_PARKED_SEEN, &BLKC_DONE,
+              &BLKC_TIMED_OUT, &BLKC_HELPER_DONE] {
+        f.store(0, Ordering::SeqCst);
+    }
+    BLKC_SRV_ID.store(srv_id, Ordering::SeqCst);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let _helper = crate::proc::create_kernel_process(
+        "unix_blkc_helper", blkc_helper_entry as *const () as u64);
+
+    let b = sc(41, 1, 1, 0, 0, 0, 0); // blocking socket
+    BLKC_STARTED.store(1, Ordering::SeqCst);
+    let rb = sc(42, b as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+    let accepted_first = BLKC_ACCEPTED.load(Ordering::SeqCst);
+    BLKC_DONE.store(1, Ordering::SeqCst);
+    let t0 = crate::arch::x86_64::irq::get_ticks();
+    while BLKC_HELPER_DONE.load(Ordering::SeqCst) == 0
+        && crate::arch::x86_64::irq::get_ticks() < t0 + 1500
+    {
+        blkc_pause();
+    }
+    let helper_done = BLKC_HELPER_DONE.load(Ordering::SeqCst);
+    if !was_active { crate::sched::disable(); }
+    sc(3, a as u64, 0, 0, 0, 0, 0);
+    sc(3, b as u64, 0, 0, 0, 0, 0);
+    test_println!("  connect={} accepted_before_return={} parked_seen={} timed_out={} helper_done={}",
+        rb, accepted_first, BLKC_PARKED_SEEN.load(Ordering::SeqCst),
+        BLKC_TIMED_OUT.load(Ordering::SeqCst), helper_done);
+
+    let mut ok = true;
+    if rb != 0 {
+        test_fail!(NAME, "blocking connect returned {} (want 0 once accept made room)", rb);
+        ok = false;
+    } else if accepted_first == 0 {
+        test_fail!(NAME, "blocking connect returned 0 while the queue was still full \
+                          (it did not wait for accept)");
+        ok = false;
+    }
+    if helper_done == 0 {
+        test_fail!(NAME, "helper did not finish");
+        ok = false;
+    } else if unix_live() != base {
+        test_fail!(NAME, "live count {} after cleanup (baseline {})", unix_live(), base);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+fn test_unix_client_close_before_accept() -> bool {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    const NAME: &str = "AF_UNIX client closes before accept: accepted socket reads EOF";
+    test_header!(NAME);
+    let base = unix_live();
+    let addr = unix_path_addr(b"/tmp/nde-close-before-accept.sock");
+    let srv = match unix_listener(&addr, 4) {
+        Ok(f) => f,
+        Err(e) => { test_fail!(NAME, "{}", e); return false; }
+    };
+    let c = sc(41, 1, 1, 0, 0, 0, 0);
+    let r = sc(42, c as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+    sc(3, c as u64, 0, 0, 0, 0, 0);
+    let acc = sc(43, srv as u64, 0, 0, 0, 0, 0);
+    let mut ok = true;
+    if r != 0 || acc < 0 {
+        test_fail!(NAME, "connect={} accept={}", r, acc);
+        ok = false;
+    } else {
+        let mut buf = [0u8; 8];
+        let n = sc(0, acc as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0);
+        if n != 0 {
+            test_fail!(NAME, "read on the accepted socket returned {} (want 0, EOF)", n);
+            ok = false;
+        }
+        sc(3, acc as u64, 0, 0, 0, 0, 0);
+    }
+    sc(3, srv as u64, 0, 0, 0, 0, 0);
+    if unix_live() != base {
+        test_fail!(NAME, "live count {} after cleanup (baseline {})", unix_live(), base);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+fn test_unix_listener_close_frees_queue() -> bool {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    use crate::net::unix;
+    const NAME: &str = "AF_UNIX listener close frees queued connections";
+    test_header!(NAME);
+    let base = unix_live();
+    let pid = crate::proc::current_pid_lockless();
+    let addr = unix_path_addr(b"/tmp/nde-listener-close.sock");
+    let srv = match unix_listener(&addr, 4) {
+        Ok(f) => f,
+        Err(e) => { test_fail!(NAME, "{}", e); return false; }
+    };
+    let mut clients = [0i64; 3];
+    let mut ok = true;
+    for c in clients.iter_mut() {
+        *c = sc(41, 1, 1, 0, 0, 0, 0);
+        let r = sc(42, *c as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+        if r != 0 { test_fail!(NAME, "connect returned {}", r); ok = false; }
+    }
+    // A client sends before the listener dies: the queued endpoint's buffered
+    // bytes are discarded with it.
+    let id0 = crate::syscall::get_unix_socket_id(pid, clients[0] as usize);
+    let _ = unix::write(id0, b"lost");
+    sc(3, srv as u64, 0, 0, 0, 0, 0);
+    let live = unix_live();
+    if ok && live != base + clients.len() {
+        test_fail!(NAME, "after the listener closed live={} (want baseline {} + {} clients): \
+                          queued endpoints were not freed", live, base, clients.len());
+        ok = false;
+    }
+    if ok {
+        for c in &clients {
+            let id = crate::syscall::get_unix_socket_id(pid, *c as usize);
+            let mut buf = [0u8; 8];
+            let n = unix::read(id, &mut buf);
+            let w = unix::write(id, b"x");
+            if n != 0 || w != -32 || !unix::fully_hung_up(id) {
+                test_fail!(NAME, "client sees read={} write={} hup={} (want EOF, EPIPE, hang-up)",
+                    n, w, unix::fully_hung_up(id));
+                ok = false;
+                break;
+            }
+        }
+    }
+    for c in &clients { sc(3, *c as u64, 0, 0, 0, 0, 0); }
+    if unix_live() != base {
+        test_fail!(NAME, "live count {} after cleanup (baseline {})", unix_live(), base);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+fn test_unix_churn_no_leak() -> bool {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    const NAME: &str = "AF_UNIX socketpair and connect/accept churn leaves no slot behind";
+    test_header!(NAME);
+    let base = unix_live();
+    let addr = unix_path_addr(b"/tmp/nde-churn.sock");
+    let srv = match unix_listener(&addr, 1) {
+        Ok(f) => f,
+        Err(e) => { test_fail!(NAME, "{}", e); return false; }
+    };
+    let mut ok = true;
+    for i in 0..300u32 {
+        let mut sv = [0i32; 2];
+        let r = sc(53, 1, 1, 0, sv.as_mut_ptr() as u64, 0, 0);
+        if r != 0 { test_fail!(NAME, "socketpair #{} returned {}", i, r); ok = false; break; }
+        sc(3, sv[0] as u64, 0, 0, 0, 0, 0);
+        sc(3, sv[1] as u64, 0, 0, 0, 0, 0);
+    }
+    for i in 0..300u32 {
+        if !ok { break; }
+        let c = sc(41, 1, 1, 0, 0, 0, 0);
+        let r = sc(42, c as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+        let acc = sc(43, srv as u64, 0, 0, 0, 0, 0);
+        // Alternate which end closes first.
+        if i % 2 == 0 {
+            sc(3, c as u64, 0, 0, 0, 0, 0);
+            if acc >= 0 { sc(3, acc as u64, 0, 0, 0, 0, 0); }
+        } else {
+            if acc >= 0 { sc(3, acc as u64, 0, 0, 0, 0, 0); }
+            sc(3, c as u64, 0, 0, 0, 0, 0);
+        }
+        if c < 0 || r != 0 || acc < 0 {
+            test_fail!(NAME, "cycle {}: socket={} connect={} accept={}", i, c, r, acc);
+            ok = false;
+        }
+    }
+    sc(3, srv as u64, 0, 0, 0, 0, 0);
+    if unix_live() != base {
+        test_fail!(NAME, "live count {} after 600 cycles (baseline {})", unix_live(), base);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+fn test_unix_table_full_enfile() -> bool {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    use crate::net::unix;
+    const NAME: &str = "AF_UNIX table full: socket and socketpair fail with ENFILE";
+    test_header!(NAME);
+    let base = unix_live();
+    let creds = unix::PeerCreds { pid: 0, uid: 0, gid: 0 };
+    // Fill every free slot directly (no descriptors needed).
+    let mut held: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    loop {
+        let id = unix::create(unix::SockKind::Stream, creds);
+        if id == u64::MAX { break; }
+        held.push(id);
+        if held.len() > 100_000 { break; }
+    }
+    test_println!("  table filled: {} free slots taken (capacity {})", held.len(), unix::capacity());
+    let r_full = sc(41, 1, 1, 0, 0, 0, 0);
+    let mut sv = [0i32; 2];
+    let rp_full = sc(53, 1, 1, 0, sv.as_mut_ptr() as u64, 0, 0);
+    // One close makes room for socket() again.
+    let last = held.pop();
+    if let Some(id) = last { unix::close(id); }
+    let r_after = sc(41, 1, 1, 0, 0, 0, 0);
+    if r_after >= 0 { sc(3, r_after as u64, 0, 0, 0, 0, 0); }
+    if r_full >= 0 { sc(3, r_full as u64, 0, 0, 0, 0, 0); }
+    if rp_full == 0 { sc(3, sv[0] as u64, 0, 0, 0, 0, 0); sc(3, sv[1] as u64, 0, 0, 0, 0, 0); }
+    for id in held { unix::close(id); }
+    let mut ok = true;
+    if r_full != -23 {
+        test_fail!(NAME, "socket() on a full table returned {} (want -23 ENFILE)", r_full);
+        ok = false;
+    }
+    if rp_full != -23 {
+        test_fail!(NAME, "socketpair() on a full table returned {} (want -23 ENFILE)", rp_full);
+        ok = false;
+    }
+    if r_after < 0 {
+        test_fail!(NAME, "socket() after one close returned {} (want a descriptor)", r_after);
+        ok = false;
+    }
+    if unix_live() != base {
+        test_fail!(NAME, "live count {} after cleanup (baseline {})", unix_live(), base);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
 }
 
 // ── Test 55: /proc/self/maps content ─────────────────────────────────────────
@@ -42646,7 +43076,7 @@ fn test_230b_peercred_connect_path() -> bool {
         crate::net::unix::close(srv_id);
         return false;
     }
-    let r = crate::net::unix::listen(srv_id);
+    let r = crate::net::unix::listen(srv_id, 5);
     if r != 0 {
         test_fail!("peercred_connect", "server listen() returned {}", r);
         crate::net::unix::close(srv_id);
@@ -65565,7 +65995,7 @@ fn test_293_epoll_listening_unix_has_pending() -> bool {
         unix::close(srv);
         return false;
     }
-    if unix::listen(srv) != 0 {
+    if unix::listen(srv, 5) != 0 {
         test_fail!("epoll_listen", "listen(server) failed");
         unix::close(srv);
         return false;

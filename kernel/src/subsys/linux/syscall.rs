@@ -1680,8 +1680,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let (cpid, cuid, cgid) = crate::proc::current_creds_lockless();
                 let creds = crate::net::unix::PeerCreds { pid: cpid, uid: cuid, gid: cgid };
                 let unix_id = crate::net::unix::create(kind, creds);
-                if unix_id == u64::MAX { return -24; } // EMFILE
-                crate::syscall::alloc_unix_socket_fd(pid, unix_id, cloexec, nonblock)
+                // socket(2): ENFILE — the system-wide limit on open sockets
+                // has been reached (the AF_UNIX table is full).
+                if unix_id == u64::MAX { return -23; }
+                let fd = crate::syscall::alloc_unix_socket_fd(pid, unix_id, cloexec, nonblock);
+                // No descriptor (EMFILE) → nothing owns the slot; free it.
+                if fd < 0 { crate::net::unix::close(unix_id); }
+                fd
             } else if domain == 2 || domain == 10 {
                 // AF_INET / AF_INET6
                 //
@@ -1764,7 +1769,31 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 // per unix(7) — finding H7 (CWE-287).
                 let (cpid, cuid, cgid) = crate::proc::current_creds_lockless();
                 let creds = crate::net::unix::PeerCreds { pid: cpid, uid: cuid, gid: cgid };
-                crate::net::unix::connect(unix_id, path_bytes, creds)
+                // A full listen queue: connect(2) / unix(7) — a non-blocking
+                // socket fails with EAGAIN; a blocking one waits until the
+                // queue has room (accept(2) or a larger listen(2) backlog),
+                // the listener closes (→ ECONNREFUSED), or a signal arrives
+                // (→ EINTR).  net::unix::connect allocates nothing when it
+                // reports the full queue, so a retry starts clean.  The wait
+                // parks on the global poll bell, which accept/listen/close
+                // ring; the predicate is re-checked under the bell lock, so
+                // a ring racing the park is not lost.
+                let mut waited = false;
+                loop {
+                    let r = crate::net::unix::connect(unix_id, path_bytes, creds);
+                    if r != -11 {
+                        // The listener disappeared while we waited: the
+                        // connection was refused, whatever is left at the name.
+                        if waited && r == -2 { return -111; }
+                        return r;
+                    }
+                    if fd_is_nonblocking(pid, fd) { return -11; }
+                    if signal_pending(pid) { return -4; } // EINTR
+                    waited = true;
+                    crate::ipc::waitlist::wait_poll_event(
+                        u64::MAX,
+                        || crate::net::unix::connect_would_not_block(path_bytes));
+                }
             } else {
                 if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
@@ -1882,7 +1911,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 return match crate::net::unix::accept(unix_id) {
                     peer_id if peer_id >= 0 => {
                         // Allocate an fd for the accepted connected socket.
-                        crate::syscall::alloc_unix_socket_fd(pid, peer_id as u64, cloexec, nonblock)
+                        // The endpoint left the pending queue, so if no
+                        // descriptor can hold it (EMFILE) it must be closed
+                        // here — nothing else owns it.
+                        let nfd = crate::syscall::alloc_unix_socket_fd(
+                            pid, peer_id as u64, cloexec, nonblock);
+                        if nfd < 0 { crate::net::unix::close(peer_id as u64); }
+                        nfd
                     }
                     e => e, // EAGAIN or error
                 };
@@ -3133,7 +3168,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let fd = arg1 as usize;
             if crate::syscall::is_unix_socket_fd(pid, fd) {
                 let unix_id = crate::syscall::get_unix_socket_id(pid, fd);
-                crate::net::unix::listen(unix_id)
+                // backlog is a C int (listen(2)); sign-extend so a negative
+                // value reaches the clamp as negative.
+                crate::net::unix::listen(unix_id, arg2 as i32 as i64)
             } else {
                 0 // AF_INET stub
             }
@@ -3271,8 +3308,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // SO_PEERCRED on either end identifies the creator (unix(7)).
             let (cpid, cuid, cgid) = crate::proc::current_creds_lockless();
             let creds = crate::net::unix::PeerCreds { pid: cpid, uid: cuid, gid: cgid };
-            let (a, b) = crate::net::unix::socketpair(kind, creds);
-            if a == u64::MAX { return -24; }
+            // socketpair(2): ENFILE when the system-wide socket table is
+            // full; nothing is left allocated on failure.
+            let (a, b) = match crate::net::unix::socketpair_checked(kind, creds) {
+                Ok(pair) => pair,
+                Err(e) => return e,
+            };
             let fd_a = crate::syscall::alloc_unix_socket_fd(pid, a, cloexec, nonblock);
             if fd_a < 0 {
                 crate::net::unix::close(a);

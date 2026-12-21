@@ -17,38 +17,49 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use spin::Mutex;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// High-water mark of simultaneously-live (non-`Free`) slots in the global
-/// AF_UNIX socket TABLE.  Updated on every successful `create`/`accept`/
-/// `connect`-peer allocation.  Diagnostic-only (kdb `unix-table`): lets an
-/// investigator see the peak AF_UNIX pressure a workload generated, which is
-/// how a transient `MAX_UNIX_SOCKETS` exhaustion (→ EMFILE → "cannot open
-/// display" for X clients) is confirmed after the fact.
+/// Number of live (non-`Free`) slots in the global AF_UNIX socket TABLE.
+/// Maintained by [`claim_slot`] / [`release_slot`], the only two places a
+/// slot changes between `Free` and in-use.  Mirrored outside the lock so
+/// diagnostics (kdb `unix-table`, the test suite) can read it cheaply.
+static UNIX_IN_USE: AtomicUsize = AtomicUsize::new(0);
+
+/// High-water mark of [`UNIX_IN_USE`] since boot.  Lets an investigator see
+/// the peak AF_UNIX pressure a workload generated, which is how a transient
+/// table exhaustion (socket(2) → `ENFILE`) is confirmed after the fact.
 static UNIX_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 
-/// Recompute live-slot occupancy under the already-held TABLE lock and fold it
-/// into [`UNIX_HIGH_WATER`].  Called at each allocation site.
-fn note_occupancy(t: &Table) {
-    let live = t.0.iter().filter(|s| s.state != UnixState::Free).count();
-    UNIX_HIGH_WATER.fetch_max(live, Ordering::Relaxed);
-}
+/// Number of AF_UNIX slots currently in use (every one of them owned by at
+/// least one open file description or by a listener's pending queue).
+pub fn in_use() -> usize { UNIX_IN_USE.load(Ordering::Relaxed) }
 
 /// Peak number of simultaneously-live AF_UNIX slots observed since boot.
 pub fn high_water() -> usize { UNIX_HIGH_WATER.load(Ordering::Relaxed) }
 
 // ── Limits ───────────────────────────────────────────────────────────────────
 
-const MAX_UNIX_SOCKETS: usize = 64;
+/// System-wide number of AF_UNIX socket slots.  When every slot is in use,
+/// socket(2) and socketpair(2) fail with `ENFILE` and connect(2) cannot
+/// create the server-side endpoint (also `ENFILE`).
+///
+/// A slot is ~0.5 KiB of static state; the 32 KiB receive ring is allocated
+/// from the kernel heap only while the slot is a connected endpoint (see
+/// `recv_buf`), so the table size costs static memory only.
+const MAX_UNIX_SOCKETS: usize = 512;
 /// Maximum path length for AF_UNIX addresses (Linux: 108 bytes).
 const UNIX_PATH_MAX: usize = 108;
 /// Receive buffer per socket (bytes — ring buffer).
 /// Sized at 32 KiB to support X11 PutImage payloads (small-medium windows).
 const RECV_BUF_CAP: usize = 32768;
-/// Maximum number of pending connections in a listen backlog.
-const BACKLOG_CAP: usize = 8;
+/// Upper clamp for the listen(2) `backlog` argument.  POSIX listen() lets the
+/// implementation silently reduce an over-large hint; a negative or larger
+/// value is clamped to this.  A listener holds at most `backlog + 1` pending
+/// connections; each one occupies a table slot until accepted.
+pub const LISTEN_BACKLOG_MAX: usize = 128;
 /// Maximum number of queued message-length records for a SOCK_SEQPACKET
 /// socket.  Each `write` consumes one slot; each `read` releases one.
 /// Sized for typical IPC bursts; a slow reader receiving more than this many
@@ -87,7 +98,10 @@ struct UnixSocket {
     path:        [u8; UNIX_PATH_MAX],
     path_len:    usize,
     peer_id:     u64,
-    recv_buf:    [u8; RECV_BUF_CAP],
+    /// Receive ring.  Allocated only while the slot is a connected endpoint
+    /// (socketpair(2) / connect(2)); `None` for unbound, bound and listening
+    /// sockets, which never receive stream data.  Freed with the slot.
+    recv_buf:    Option<Box<[u8]>>,
     recv_head:   usize,
     recv_tail:   usize,
     /// Monotonic count of bytes ever *pushed* into `recv_buf` and ever
@@ -109,8 +123,16 @@ struct UnixSocket {
     seq_lens:    [u32; SEQ_QUEUE_CAP],
     seq_head:    usize,
     seq_tail:    usize,
-    backlog:     [u64; BACKLOG_CAP],
-    backlog_len: usize,
+    /// Pending (connected, not yet accepted) server-side endpoints of a
+    /// `Listening` socket, oldest first.  The queue OWNS each entry: a queued
+    /// slot has no file descriptor, so it is freed here if the listener is
+    /// torn down before accept(2) hands it to a descriptor.  Capacity for
+    /// `backlog_max + 1` entries is reserved by listen(2), so connect(2)
+    /// never allocates while queueing.
+    backlog:     Vec<u64>,
+    /// listen(2) `backlog` argument after clamping.  The queue is full when
+    /// it holds more than this many entries.
+    backlog_max: usize,
     /// Per IEEE 1003.1 §shutdown.  `shut_rd` makes subsequent local reads
     /// return 0 (EOF).  `shut_wr` makes subsequent local writes fail with
     /// -EPIPE *and* causes the peer's reads to observe EOF — modelled by
@@ -170,7 +192,7 @@ impl UnixSocket {
             path:        [0u8; UNIX_PATH_MAX],
             path_len:    0,
             peer_id:     u64::MAX,
-            recv_buf:    [0u8; RECV_BUF_CAP],
+            recv_buf:    None,
             recv_head:   0,
             recv_tail:   0,
             recv_pushed: 0,
@@ -178,8 +200,8 @@ impl UnixSocket {
             seq_lens:    [0u32; SEQ_QUEUE_CAP],
             seq_head:    0,
             seq_tail:    0,
-            backlog:     [u64::MAX; BACKLOG_CAP],
-            backlog_len: 0,
+            backlog:     Vec::new(),
+            backlog_max: 0,
             shut_rd:     false,
             shut_wr:     false,
             rx_eof:      false,
@@ -191,8 +213,13 @@ impl UnixSocket {
         }
     }
 
+    /// Return every field to its `Free` value and release the per-slot heap
+    /// state (receive ring, pending queue).
     fn reset(&mut self) {
         self.state       = UnixState::Free;
+        self.recv_buf    = None;
+        self.backlog     = Vec::new();
+        self.backlog_max = 0;
         self.kind        = SockKind::Stream;
         self.path_len    = 0;
         self.peer_id     = u64::MAX;
@@ -202,7 +229,6 @@ impl UnixSocket {
         self.recv_popped = 0;
         self.seq_head    = 0;
         self.seq_tail    = 0;
-        self.backlog_len = 0;
         self.shut_rd     = false;
         self.shut_wr     = false;
         self.rx_eof      = false;
@@ -222,7 +248,12 @@ impl UnixSocket {
     }
 
     fn push(&mut self, data: &[u8]) -> usize {
-        let n = data.len().min(self.recv_space());
+        let ring = match self.recv_buf.as_deref_mut() {
+            Some(r) => r,
+            None => return 0,
+        };
+        let n = data.len().min(RECV_BUF_CAP - 1
+            - (self.recv_tail + RECV_BUF_CAP - self.recv_head) % RECV_BUF_CAP);
         // SMAP bracket — `data` is typically a user-VA slice forwarded
         // from the syscall layer (sys_write_linux / sendmsg / sendto).
         // The bounded loop runs under the TABLE lock with no schedule
@@ -230,7 +261,7 @@ impl UnixSocket {
         // CPUs without SMAP.
         let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
         for &b in &data[..n] {
-            self.recv_buf[self.recv_tail] = b;
+            ring[self.recv_tail] = b;
             self.recv_tail = (self.recv_tail + 1) % RECV_BUF_CAP;
         }
         self.recv_pushed = self.recv_pushed.wrapping_add(n as u64);
@@ -238,11 +269,15 @@ impl UnixSocket {
     }
 
     fn pop(&mut self, buf: &mut [u8]) -> usize {
-        let n = buf.len().min(self.recv_available());
+        let ring = match self.recv_buf.as_deref() {
+            Some(r) => r,
+            None => return 0,
+        };
+        let n = buf.len().min((self.recv_tail + RECV_BUF_CAP - self.recv_head) % RECV_BUF_CAP);
         // SMAP bracket — `buf` is typically a user-VA slice.
         let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
         for byte in &mut buf[..n] {
-            *byte = self.recv_buf[self.recv_head];
+            *byte = ring[self.recv_head];
             self.recv_head = (self.recv_head + 1) % RECV_BUF_CAP;
         }
         self.recv_popped = self.recv_popped.wrapping_add(n as u64);
@@ -259,12 +294,44 @@ impl UnixSocket {
 // ── Global socket table ───────────────────────────────────────────────────────
 
 struct Table([UnixSocket; MAX_UNIX_SOCKETS]);
-// SAFETY: UnixSocket contains only integer/array types — no heap pointers.
-unsafe impl Send for Table {}
 
 static TABLE: Mutex<Table> = Mutex::new(Table([UnixSocket::ZERO; MAX_UNIX_SOCKETS]));
 
 impl UnixSocket { const ZERO: Self = Self::zeroed(); }
+
+/// Take the lowest `Free` slot (other than `skip`), reset it and mark it
+/// `state`.  The caller finishes initialising it.  Returns `None` when the
+/// table is full.  Every transition out of `Free` goes through here so the
+/// in-use count is exact.
+fn claim_slot(t: &mut Table, skip: u64, state: UnixState) -> Option<usize> {
+    let i = t.0.iter().enumerate()
+        .position(|(i, s)| i as u64 != skip && s.state == UnixState::Free)?;
+    let s = &mut t.0[i];
+    s.reset();
+    s.state = state;
+    s.ref_count = 1;
+    let live = UNIX_IN_USE.fetch_add(1, Ordering::Relaxed) + 1;
+    UNIX_HIGH_WATER.fetch_max(live, Ordering::Relaxed);
+    Some(i)
+}
+
+/// Return slot `i` to `Free`, releasing its receive ring and pending queue.
+/// The only transition into `Free`.
+fn release_slot(t: &mut Table, i: usize) {
+    if t.0[i].state == UnixState::Free { return; }
+    t.0[i].reset();
+    UNIX_IN_USE.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Allocate one zeroed receive ring on the heap (never on the stack: 32 KiB
+/// would not fit a kernel stack).  `None` if the heap cannot satisfy it.
+fn new_recv_buf() -> Option<Box<[u8]>> {
+    let mut v: Vec<u8> = Vec::new();
+    if v.try_reserve_exact(RECV_BUF_CAP).is_err() { return None; }
+    v.resize(RECV_BUF_CAP, 0);
+    Some(v.into_boxed_slice())
+}
+
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -320,24 +387,21 @@ fn is_abstract(name: &[u8]) -> bool {
     name.first() == Some(&0)
 }
 
+/// Allocate an unbound socket.  Returns `u64::MAX` when the system-wide
+/// table is full (the socket(2) caller reports `ENFILE`).  No receive ring is
+/// allocated until the socket is connected.
 pub fn create(kind: SockKind, creds: PeerCreds) -> u64 {
     let mut t = TABLE.lock();
-    let mut allocated = u64::MAX;
-    for (i, s) in t.0.iter_mut().enumerate() {
-        if s.state == UnixState::Free {
-            s.reset();
-            s.state       = UnixState::Unbound;
-            s.kind        = kind;
-            s.ref_count   = 1;
-            s.creator_pid = creds.pid;
-            s.creator_uid = creds.uid;
-            s.creator_gid = creds.gid;
-            allocated = i as u64;
-            break;
-        }
-    }
-    if allocated != u64::MAX { note_occupancy(&t); }
-    allocated
+    let i = match claim_slot(&mut t, u64::MAX, UnixState::Unbound) {
+        Some(i) => i,
+        None => return u64::MAX,
+    };
+    let s = &mut t.0[i];
+    s.kind        = kind;
+    s.creator_pid = creds.pid;
+    s.creator_uid = creds.uid;
+    s.creator_gid = creds.gid;
+    i as u64
 }
 
 pub fn bind(id: u64, path: &[u8]) -> i64 {
@@ -372,17 +436,63 @@ pub fn bind(id: u64, path: &[u8]) -> i64 {
     0
 }
 
-pub fn listen(id: u64) -> i64 {
+/// listen(2).  `backlog` is clamped to `0..=LISTEN_BACKLOG_MAX` (a negative
+/// value means "the maximum", as POSIX lets the implementation pick the
+/// limit).  The queue is full when it holds more than `backlog` pending
+/// connections.  A second listen() on a listening socket updates the limit;
+/// raising it wakes connect(2) callers blocked on the full queue.
+pub fn listen(id: u64, backlog: i64) -> i64 {
     if id as usize >= MAX_UNIX_SOCKETS { return -9; }
+    let max = if backlog < 0 || backlog as u64 > LISTEN_BACKLOG_MAX as u64 {
+        LISTEN_BACKLOG_MAX
+    } else {
+        backlog as usize
+    };
     let mut t = TABLE.lock();
     let s = &mut t.0[id as usize];
     match s.state {
-        UnixState::Bound | UnixState::Unbound => { s.state = UnixState::Listening; 0 }
-        UnixState::Listening => 0,
-        _ => -22,
+        UnixState::Bound | UnixState::Unbound | UnixState::Listening => {}
+        UnixState::Free => return -9,
+        _ => return -22,
     }
+    // Reserve room for `max + 1` entries now so connect(2) never allocates
+    // (and so can never fail half-way) when it queues a connection.
+    let want = max + 1;
+    if s.backlog.capacity() < want
+        && s.backlog.try_reserve_exact(want - s.backlog.len()).is_err()
+    {
+        return -105; // ENOBUFS
+    }
+    let grew = s.state == UnixState::Listening && max > s.backlog_max;
+    s.backlog_max = max;
+    s.state = UnixState::Listening;
+    drop(t);
+    if grew {
+        crate::ipc::waitlist::ring_poll_bell_for(
+            crate::ipc::waitlist::PollBellSource::UnixShutdown);
+    }
+    0
 }
 
+/// Index of the listening socket bound to `name`, if any.
+fn find_listener(t: &Table, name: &[u8]) -> Option<usize> {
+    t.0.iter().position(|s| s.state == UnixState::Listening
+        && &s.path[..s.path_len] == name)
+}
+
+/// True when the pending queue of listener `s` cannot take another entry.
+fn queue_full(s: &UnixSocket) -> bool {
+    s.backlog.len() > s.backlog_max
+}
+
+/// One connect(2) attempt.  Never blocks: when the listener's pending queue
+/// is full it returns `-EAGAIN` WITHOUT allocating anything, and the
+/// syscall layer either reports that (non-blocking socket, per unix(7)) or
+/// parks until [`connect_would_not_block`] and retries.
+///
+/// On success the client becomes `Connected` to a freshly allocated
+/// server-side endpoint that is owned by the listener's pending queue until
+/// accept(2) hands it to a descriptor.
 pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
     if id as usize >= MAX_UNIX_SOCKETS { return -9; }
     // Select pathname vs abstract namespace per `man 7 unix`, using the same
@@ -391,6 +501,14 @@ pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
     let search = unix_name(path);
     if search.is_empty() { return -22; } // EINVAL — empty name is not connectable
     let abstract_ns = is_abstract(search);
+    // Both receive rings of the new connection are allocated BEFORE the table
+    // lock is taken, so nothing below can fail after partial setup.  If the
+    // attempt fails they are dropped (after the lock guard, which is declared
+    // later and therefore dropped first).
+    let (client_buf, server_buf) = match (new_recv_buf(), new_recv_buf()) {
+        (Some(c), Some(s)) => (c, s),
+        _ => return -12, // ENOMEM
+    };
     let mut t = TABLE.lock();
 
     // Distinguish the two failure modes the contract requires (`man 2 connect`,
@@ -403,10 +521,8 @@ pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
     //   * an *abstract* name with no listener → ECONNREFUSED (there is no
     //     filesystem object, so a missing abstract name maps to "refused",
     //     never ENOENT).
-    let server_id = t.0.iter().enumerate()
-        .find(|(_, s)| s.state == UnixState::Listening
-            && &s.path[..s.path_len] == search)
-        .map(|(i, _)| i as u64)
+    let server_id = find_listener(&t, search)
+        .map(|i| i as u64)
         .unwrap_or(u64::MAX);
     if server_id == u64::MAX {
         if abstract_ns {
@@ -428,6 +544,22 @@ pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
     // POSIX: connect on a wrong-type socket fails (Linux returns EPROTOTYPE).
     if client_kind != server_kind { return -91; } // EPROTOTYPE
 
+    // Full pending queue: report it before allocating anything (connect(2):
+    // EAGAIN for a non-blocking UNIX domain socket whose listener's backlog
+    // is full; a blocking caller waits and retries).
+    if queue_full(&t.0[server_id as usize]) { return -11; }
+
+    // Only an unconnected socket may connect (connect(2): EISCONN when
+    // already connected; a listening socket cannot connect → EINVAL).
+    // Re-connecting a connected socket would otherwise overwrite its
+    // `peer_id` and orphan the old peer.
+    match t.0[id as usize].state {
+        UnixState::Unbound | UnixState::Bound => {}
+        UnixState::Connected => return -106, // EISCONN
+        UnixState::Free => return -9,
+        UnixState::Listening => return -22,
+    }
+
     // Snapshot the server's creator credentials before the mutable borrow
     // below — we cannot hold a shared reference into `t.0[server_id]` while
     // simultaneously iterating `t.0` mutably.
@@ -437,47 +569,37 @@ pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
         gid: t.0[server_id as usize].creator_gid,
     };
 
-    let peer_id = {
-        let mut found = u64::MAX;
-        for (i, s) in t.0.iter_mut().enumerate() {
-            if i as u64 != id && s.state == UnixState::Free {
-                s.reset();
-                s.state       = UnixState::Connected;
-                s.kind        = server_kind;
-                s.peer_id     = id;
-                s.ref_count   = 1; // one reference: the fd returned by accept(2)
-                // Per unix(7) SO_PEERCRED: "Returns the credentials of the peer
-                // process connected to this socket."  The peer of the CLIENT
-                // socket is this accept-side slot, so peer_creds(client_fd) looks
-                // up accept_side.creator_{pid,uid,gid}.  That must be the
-                // SERVER's identity — not the client's.
-                //
-                // Conversely, peer_creds(server_accepted_fd) looks up
-                // client_socket.creator_{pid,uid,gid}, which is set at create(2)
-                // time and already holds the client's identity (correct).
-                s.creator_pid = server_creds.pid;
-                s.creator_uid = server_creds.uid;
-                s.creator_gid = server_creds.gid;
-                found = i as u64;
-                break;
-            }
-        }
-        found
+    let peer = match claim_slot(&mut t, id, UnixState::Connected) {
+        Some(i) => i,
+        None => return -23, // ENFILE — no slot for the server-side endpoint
     };
-    if peer_id == u64::MAX { return -24; }
-
-    t.0[id as usize].state   = UnixState::Connected;
-    t.0[id as usize].peer_id = peer_id;
-    // The client-side socket retains its own creator credentials (captured at
-    // create(2) time).  peer_creds(server_accepted_fd) looks up THIS socket's
-    // creator_* and returns the connecting client's identity — per unix(7).
-
-    let srv = &mut t.0[server_id as usize];
-    if srv.backlog_len < BACKLOG_CAP {
-        srv.backlog[srv.backlog_len] = peer_id;
-        srv.backlog_len += 1;
+    {
+        let s = &mut t.0[peer];
+        s.kind     = server_kind;
+        s.peer_id  = id;
+        s.recv_buf = Some(server_buf);
+        // Per unix(7) SO_PEERCRED: "Returns the credentials of the peer
+        // process connected to this socket."  The peer of the CLIENT socket
+        // is this accept-side slot, so peer_creds(client_fd) looks up
+        // accept_side.creator_{pid,uid,gid}.  That must be the SERVER's
+        // identity — not the client's.
+        //
+        // Conversely, peer_creds(server_accepted_fd) looks up
+        // client_socket.creator_{pid,uid,gid}, which is set at create(2)
+        // time and already holds the client's identity (correct).
+        s.creator_pid = server_creds.pid;
+        s.creator_uid = server_creds.uid;
+        s.creator_gid = server_creds.gid;
     }
-    note_occupancy(&t);
+    {
+        let c = &mut t.0[id as usize];
+        c.state    = UnixState::Connected;
+        c.peer_id  = peer as u64;
+        c.recv_buf = Some(client_buf);
+    }
+    // Capacity for this push was reserved by listen(), and the queue is not
+    // full (checked above), so this never allocates.
+    t.0[server_id as usize].backlog.push(peer as u64);
     // Drop the table lock before ringing — a `poll`/`epoll_wait`
     // caller blocked on the listener fd for `POLLIN` (the
     // connection-pending readiness signal per `accept(2)`) re-checks
@@ -489,61 +611,72 @@ pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
     0
 }
 
+/// Wait predicate for a blocking connect(2) that got `-EAGAIN`: true once a
+/// retry would not hit a full queue — the listener at `path` has room, or it
+/// is gone (the retry then reports the refusal).  Side-effect free.
+pub fn connect_would_not_block(path: &[u8]) -> bool {
+    let search = unix_name(path);
+    let t = TABLE.lock();
+    match find_listener(&t, search) {
+        Some(i) => !queue_full(&t.0[i]),
+        None => true,
+    }
+}
+
 pub fn accept(id: u64) -> i64 {
     if id as usize >= MAX_UNIX_SOCKETS { return -9; }
     let mut t = TABLE.lock();
     let s = &mut t.0[id as usize];
     if s.state != UnixState::Listening { return -22; }
-    if s.backlog_len == 0 { return -11; } // EAGAIN
-    let peer_id = s.backlog[0];
-    for i in 0..s.backlog_len - 1 { s.backlog[i] = s.backlog[i + 1]; }
-    s.backlog_len -= 1;
+    if s.backlog.is_empty() { return -11; } // EAGAIN
+    // Ownership of the endpoint passes from the queue to the caller, which
+    // must install it in a descriptor or close() it.
+    let peer_id = s.backlog.remove(0);
     drop(t);
     // The newly-accepted peer fd is immediately writable (and may
-    // already have buffered data from a fast connect-write client).
-    // Wake any pre-existing poller that registered the peer fd before
-    // accept completed so it does not stall on the resync floor.
+    // already have buffered data from a fast connect-write client), and the
+    // queue now has room for a connect(2) caller blocked on it.  Wake both.
     crate::ipc::waitlist::ring_poll_bell_for(
         crate::ipc::waitlist::PollBellSource::UnixShutdown);
     peer_id as i64
 }
 
+/// socketpair(2) for callers that only need success/failure: `(u64::MAX,
+/// u64::MAX)` on any failure.  See [`socketpair_checked`].
 pub fn socketpair(kind: SockKind, creds: PeerCreds) -> (u64, u64) {
+    socketpair_checked(kind, creds).unwrap_or((u64::MAX, u64::MAX))
+}
+
+/// socketpair(2): two connected endpoints, or `Err(-ENFILE)` when the table
+/// has fewer than two free slots, or `Err(-ENOMEM)` when the receive rings
+/// cannot be allocated.  Nothing stays allocated on failure.
+pub fn socketpair_checked(kind: SockKind, creds: PeerCreds) -> Result<(u64, u64), i64> {
+    let (buf_a, buf_b) = match (new_recv_buf(), new_recv_buf()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Err(-12), // ENOMEM
+    };
     let mut t = TABLE.lock();
-    let mut a = u64::MAX;
-    let mut b = u64::MAX;
-    for (i, s) in t.0.iter_mut().enumerate() {
-        if s.state == UnixState::Free {
-            if a == u64::MAX {
-                s.reset();
-                s.state       = UnixState::Connected;
-                s.kind        = kind;
-                s.ref_count   = 1; // one reference: fd[0] returned by socketpair(2)
-                s.creator_pid = creds.pid;
-                s.creator_uid = creds.uid;
-                s.creator_gid = creds.gid;
-                a = i as u64;
-            } else {
-                s.reset();
-                s.state       = UnixState::Connected;
-                s.kind        = kind;
-                s.ref_count   = 1; // one reference: fd[1] returned by socketpair(2)
-                s.creator_pid = creds.pid;
-                s.creator_uid = creds.uid;
-                s.creator_gid = creds.gid;
-                b = i as u64;
-                break;
-            }
+    let a = match claim_slot(&mut t, u64::MAX, UnixState::Connected) {
+        Some(i) => i,
+        None => return Err(-23), // ENFILE
+    };
+    let b = match claim_slot(&mut t, u64::MAX, UnixState::Connected) {
+        Some(i) => i,
+        None => {
+            release_slot(&mut t, a);
+            return Err(-23);
         }
+    };
+    for (i, peer, buf) in [(a, b, buf_a), (b, a, buf_b)] {
+        let s = &mut t.0[i];
+        s.kind        = kind;
+        s.peer_id     = peer as u64;
+        s.recv_buf    = Some(buf);
+        s.creator_pid = creds.pid;
+        s.creator_uid = creds.uid;
+        s.creator_gid = creds.gid;
     }
-    if b == u64::MAX {
-        if a != u64::MAX { t.0[a as usize].state = UnixState::Free; }
-        return (u64::MAX, u64::MAX);
-    }
-    t.0[a as usize].peer_id = b;
-    t.0[b as usize].peer_id = a;
-    note_occupancy(&t);
-    (a, b)
+    Ok((a as u64, b as u64))
 }
 
 pub fn write(id: u64, data: &[u8]) -> i64 {
@@ -815,50 +948,73 @@ pub fn close(id: u64) {
     }
     // ref_count == 1 (or 0 for legacy slots created before this field
     // was added — treat as "last reference").
-    let peer_id = s.peer_id;
-    s.reset();
-    let mut ring = false;
-    if (peer_id as usize) < MAX_UNIX_SOCKETS {
-        let peer = &mut t.0[peer_id as usize];
-        // Mutual-pairing gate: only notify the peer if it still points back
-        // at the slot we just freed.  Slot indices are recycled the moment a
-        // slot's last reference drops; without this check, closing a STALE
-        // survivor (one whose own peer died earlier) would flip half-close
-        // state on whatever UNRELATED connection re-allocated the index.
-        if peer.state == UnixState::Connected && peer.peer_id == id {
-            // The peer survives us:
-            //  * `rx_eof` — its reads drain any queued bytes, then observe
-            //    the orderly EOF (recv(2): data first, then 0).
-            //  * `peer_closed` — its writes fail -EPIPE, poll reports
-            //    POLLHUP (full hang-up; POSIX poll(2)).
-            //  * SEVER its back-pointer: our slot index is about to become
-            //    recyclable, and any later dereference of it through the
-            //    survivor (write/shutdown/close/SCM enqueue) would reach an
-            //    unrelated connection.  u64::MAX fails every bounds check.
-            peer.rx_eof      = true;
-            peer.peer_closed = true;
-            peer.peer_id     = u64::MAX;
-            ring = true;
+    //
+    // A listener's pending queue owns its entries (no descriptor refers to
+    // them), so they die with it: each is freed, and its client sees the
+    // connection end (reads drain then return 0, writes fail EPIPE, poll
+    // reports POLLHUP) — unix(7) has no other owner to hand them to.
+    let was_listener = s.state == UnixState::Listening;
+    let queued = core::mem::take(&mut s.backlog);
+    let mut torn: Vec<u64> = Vec::with_capacity(1 + queued.len());
+    let mut ring = teardown_locked(&mut t, id);
+    torn.push(id);
+    for q in queued {
+        if (q as usize) < MAX_UNIX_SOCKETS && t.0[q as usize].state != UnixState::Free {
+            ring |= teardown_locked(&mut t, q);
+            torn.push(q);
         }
     }
     drop(t);
-    // This socket is now fully torn down.  Any `SCM_RIGHTS` ancillary fds that
-    // were queued for it but never `recvmsg`'d are about to be lost — release
-    // the references that the sender took at enqueue time so the passed
-    // socket / pipe / file is not leaked and its peer observes the hang-up
-    // (CWE-772; unix(7) / recvmsg(2) SCM_RIGHTS: undelivered fds in a destroyed
-    // receive queue are dropped, mirroring close(2) of a delivered copy).
-    // The TABLE lock is released here, so draining (PENDING_SCM lock) and the
-    // per-fd drop (which may re-enter this function for a passed socket) cannot
-    // deadlock against the lock we just held.
-    let orphaned = crate::syscall::scm_drain_receiver(id);
-    if !orphaned.is_empty() {
-        crate::syscall::scm_drop_fds(orphaned);
+    // These sockets are now fully torn down.  Any `SCM_RIGHTS` ancillary fds
+    // that were queued for them but never `recvmsg`'d are about to be lost —
+    // release the references that the sender took at enqueue time so the
+    // passed socket / pipe / file is not leaked and its peer observes the
+    // hang-up (CWE-772; unix(7) / recvmsg(2) SCM_RIGHTS: undelivered fds in a
+    // destroyed receive queue are dropped, mirroring close(2) of a delivered
+    // copy).  The TABLE lock is released here, so draining (PENDING_SCM lock)
+    // and the per-fd drop (which may re-enter this function for a passed
+    // socket) cannot deadlock against the lock we just held.
+    for dead in torn {
+        let orphaned = crate::syscall::scm_drain_receiver(dead);
+        if !orphaned.is_empty() {
+            crate::syscall::scm_drop_fds(orphaned);
+        }
     }
-    if ring {
+    // A closing listener also releases connect(2) callers blocked on its full
+    // queue (their retry now reports ECONNREFUSED).
+    if ring || was_listener {
         crate::ipc::waitlist::ring_poll_bell_for(
             crate::ipc::waitlist::PollBellSource::UnixShutdown);
     }
+}
+
+/// Free slot `id` (its last owner is gone) and tell its connected peer.
+/// Returns true if a peer was notified (the caller rings the poll bell once
+/// the TABLE lock is dropped).
+fn teardown_locked(t: &mut Table, id: u64) -> bool {
+    let peer_id = t.0[id as usize].peer_id;
+    release_slot(t, id as usize);
+    if (peer_id as usize) >= MAX_UNIX_SOCKETS { return false; }
+    let peer = &mut t.0[peer_id as usize];
+    // Mutual-pairing gate: only notify the peer if it still points back
+    // at the slot we just freed.  Slot indices are recycled the moment a
+    // slot's last reference drops; without this check, closing a STALE
+    // survivor (one whose own peer died earlier) would flip half-close
+    // state on whatever UNRELATED connection re-allocated the index.
+    if peer.state != UnixState::Connected || peer.peer_id != id { return false; }
+    // The peer survives us:
+    //  * `rx_eof` — its reads drain any queued bytes, then observe
+    //    the orderly EOF (recv(2): data first, then 0).
+    //  * `peer_closed` — its writes fail -EPIPE, poll reports
+    //    POLLHUP (full hang-up; POSIX poll(2)).
+    //  * SEVER its back-pointer: our slot index is about to become
+    //    recyclable, and any later dereference of it through the
+    //    survivor (write/shutdown/close/SCM enqueue) would reach an
+    //    unrelated connection.  u64::MAX fails every bounds check.
+    peer.rx_eof      = true;
+    peer.peer_closed = true;
+    peer.peer_id     = u64::MAX;
+    true
 }
 
 pub fn has_data(id: u64) -> bool {
@@ -1085,7 +1241,7 @@ pub fn peer_creds(id: u64) -> Option<PeerCreds> {
 
 pub fn has_pending(id: u64) -> bool {
     if id as usize >= MAX_UNIX_SOCKETS { return false; }
-    TABLE.lock().0[id as usize].backlog_len > 0
+    !TABLE.lock().0[id as usize].backlog.is_empty()
 }
 
 pub fn state(id: u64) -> UnixState {
@@ -1135,5 +1291,5 @@ pub fn snapshot_all() -> Vec<SocketSnap> {
 /// Total number of slots in the global AF_UNIX socket table
 /// (`MAX_UNIX_SOCKETS`).  Exposed for the kdb `unix-table` diagnostic so a
 /// caller can report live occupancy against the hard cap (a full table makes
-/// `socket(AF_UNIX)`/`socketpair(2)` return `EMFILE`).
+/// `socket(AF_UNIX)`/`socketpair(2)` return `ENFILE`).
 pub fn capacity() -> usize { MAX_UNIX_SOCKETS }
