@@ -13984,59 +13984,129 @@ _FFPNG_CHUNK_BYTES = 57          # kernel/src/ff_out_png.rs CHUNK_BYTES
 _FFPNG_REPAIR_MARK = "\x00"      # never appears in a serial text line
 
 
-def _ffpng_strip_foreign(text: str) -> tuple[str, int]:
-    """Keep only our own [FF-OUT-PNG…] lines, with spliced-in foreign lines
-    cut out of them.
+class _FfPngLineFilter:
+    """Streaming splice repair: keeps only our own [FF-OUT-PNG…] lines, with
+    spliced-in foreign lines cut out of them.
 
-    Returns (clean_text, foreign_spans_removed).  Every line that does not
-    start with one of our tags (or a prefix of one cut short by a '[') is
-    dropped.  Inside one of our lines, every '[' starts a foreign line that
-    runs through the next '\n'; it is deleted and _FFPNG_REPAIR_MARK is left
-    in its place so the caller can count which chunk lines needed repair."""
-    text = text.replace("\r", "")
-    out: list[str] = []
-    pos, n, removed = 0, len(text), 0
-    while pos < n:
-        nl = text.find("\n", pos)
-        eol = n if nl < 0 else nl
-        own = text.startswith(_FFPNG_OWN_PREFIXES, pos)
-        if not own and text.startswith("[", pos):
-            for pfx in _FFPNG_OWN_PREFIXES:
-                t = 0
-                while pos + t < n and t < len(pfx) and text[pos + t] == pfx[t]:
-                    t += 1
-                if 0 < t < len(pfx) and pos + t < n and text[pos + t] == "[":
-                    own = True
-                    break
-        if not own:
-            pos = eol + 1
-            continue
-        # Scan our line; the leading '[' is ours, any later '[' is foreign.
-        # A line (ours, or a foreign one spliced into it) that has no '\n'
-        # yet is still being written by a live guest: drop what was gathered
-        # for it so a half-written chunk is never decoded as a whole one.
-        start, line_removed = len(out), 0
-        cur = pos + 1
-        out.append("[")
+    Fed the serial log in arbitrary byte pieces (binary, never decoded as a
+    whole), it holds only the current incomplete physical line and the
+    [FF-OUT-PNG…] lines found so far, so memory is proportional to the
+    screenshot stream rather than to the log.  `offset` is the number of
+    source bytes consumed, so a live reader can resume where it stopped.
+
+    Every line that does not start with one of our tags (or a prefix of one
+    cut short by a '[') is dropped without being decoded.  Inside one of our
+    lines, every '[' starts a foreign line that runs through the next '\n';
+    it is deleted and _FFPNG_REPAIR_MARK is left in its place so the caller
+    can count which chunk lines needed repair.  A line (ours, or a foreign
+    one spliced into it) that has no '\n' yet is still being written by a
+    live guest and is held back, so a half-written chunk is never decoded as
+    a whole one.  Carriage returns are ignored."""
+
+    # Start of a line that may be one of ours: '[' followed by "FF-OUT-PNG",
+    # or by a prefix of it cut short by a '[' (a foreign line spliced into
+    # the tag).  _is_own() then decides on the whole line.
+    @staticmethod
+    def _cand_rx(rest: str) -> str:
+        if not rest:
+            return ""
+        return (r"(?:\[|" + re.escape(rest[0]) + r"\r*"
+                + _FfPngLineFilter._cand_rx(rest[1:]) + ")")
+
+    _CAND_AT = None
+    _CAND_NEXT = None
+    _OWN = tuple(p.encode() for p in _FFPNG_OWN_PREFIXES)
+    _MARK = _FFPNG_REPAIR_MARK.encode()
+
+    def __init__(self):
+        self.lines: list[str] = []   # completed own lines (latin-1 text)
+        self.removed = 0             # foreign spans cut out of emitted lines
+        self.offset = 0              # source bytes consumed so far
+        self._pending = b""          # incomplete trailing physical line
+        self._cur: Optional[list] = None   # own line being assembled
+        self._cur_removed = 0
+
+    def _is_own(self, line: bytes) -> bool:
+        if line.startswith(self._OWN):
+            return True
+        if not line.startswith(b"["):
+            return False
+        for pfx in self._OWN:
+            t = 0
+            while t < len(line) and t < len(pfx) and line[t] == pfx[t]:
+                t += 1
+            if 0 < t < len(pfx) and t < len(line) and line[t:t + 1] == b"[":
+                return True
+        return False
+
+    def feed(self, data: bytes) -> int:
+        """Consume `data`; return how many own lines it completed."""
+        self.offset += len(data)
+        buf = self._pending + data if self._pending else data
+        before = len(self.lines)
+        pos = 0
         while True:
-            nl = text.find("\n", cur)
-            if nl < 0:
-                del out[start:]
-                line_removed = 0
-                pos = n
-                break
-            br = text.find("[", cur, nl)
+            if self._cur is None:
+                # `pos` is at a line start: skip straight to the next line
+                # that can be ours without touching the lines in between.
+                if not self._CAND_AT.match(buf, pos):
+                    m = self._CAND_NEXT.search(buf, pos)
+                    if m is None:
+                        nl = buf.rfind(b"\n", pos)
+                        if nl >= 0:
+                            pos = nl + 1
+                        break
+                    pos = m.start() + 1
+                nl = buf.find(b"\n", pos)
+                if nl < 0:
+                    break
+                line = buf[pos:nl].replace(b"\r", b"")
+                if not self._is_own(line):
+                    pos = nl + 1
+                    continue
+                self._cur, self._cur_removed = [b"["], 0
+                seg = line[1:]
+            else:
+                nl = buf.find(b"\n", pos)
+                if nl < 0:
+                    break
+                seg = buf[pos:nl].replace(b"\r", b"")
+            br = seg.find(b"[")
             if br < 0:
-                out.append(text[cur:nl])
-                out.append("\n")
-                pos = nl + 1
-                break
-            out.append(text[cur:br])
-            line_removed += 1
-            out.append(_FFPNG_REPAIR_MARK)
-            cur = text.find("\n", br) + 1
-        removed += line_removed
-    return "".join(out), removed
+                self._cur.append(seg)
+                self.lines.append(b"".join(self._cur).decode("latin-1"))
+                self.removed += self._cur_removed
+                self._cur = None
+            else:
+                self._cur.append(seg[:br])
+                self._cur.append(self._MARK)
+                self._cur_removed += 1
+            pos = nl + 1
+        self._pending = buf[pos:]
+        return len(self.lines) - before
+
+    def feed_file(self, fh, chunk: int = 4 << 20) -> int:
+        """Feed everything readable from binary file `fh` at its current
+        position; return how many own lines it completed."""
+        added = 0
+        while True:
+            data = fh.read(chunk)
+            if not data:
+                return added
+            added += self.feed(data)
+
+
+_FfPngLineFilter._CAND_AT = re.compile(
+    (r"\r*\[\r*" + _FfPngLineFilter._cand_rx("FF-OUT-PNG")).encode())
+_FfPngLineFilter._CAND_NEXT = re.compile(
+    (r"\n\r*\[\r*" + _FfPngLineFilter._cand_rx("FF-OUT-PNG")).encode())
+
+
+def _ffpng_strip_foreign(text: str) -> tuple[str, int]:
+    """Whole-text form of _FfPngLineFilter: (clean_text, spans_removed)."""
+    f = _FfPngLineFilter()
+    f.feed(text.encode("latin-1"))
+    return "".join(ln + "\n" for ln in f.lines), f.removed
 
 
 def _ffpng_verify_png(data: bytes) -> dict:
@@ -14108,9 +14178,26 @@ def _ffpng_reconstruct(raw: bytes) -> dict:
     Returns a dict with "state" in {"no_header", "header_only", "complete",
     "incomplete", "error"} plus diagnostics; on "complete" the decoded and
     verified bytes are in "png".  Never raises on malformed input."""
+    f = _FfPngLineFilter()
+    f.feed(raw)
+    return _ffpng_reconstruct_lines(f.lines, f.removed)
+
+
+def _ffpng_reconstruct_file(path) -> dict:
+    """_ffpng_reconstruct over a log file in one streaming pass (memory
+    proportional to the screenshot stream, not the log)."""
+    f = _FfPngLineFilter()
+    try:
+        with open(path, "rb") as fh:
+            f.feed_file(fh)
+    except OSError:
+        pass
+    return _ffpng_reconstruct_lines(f.lines, f.removed)
+
+
+def _ffpng_reconstruct_lines(lines: list, foreign: int) -> dict:
+    """Reconstruction core over the own lines an _FfPngLineFilter kept."""
     import base64
-    text, foreign = _ffpng_strip_foreign(raw.decode("latin-1"))
-    lines = text.split("\n")
     # Locate the last header that is followed by chunk lines (the supervisor
     # may print a header+END for an incomplete probe before the real stream).
     hdr_idx = [i for i, ln in enumerate(lines)
@@ -14239,12 +14326,24 @@ def cmd_read_ff_png(args):
     header_deadline = time.monotonic() + timeout_ms / 1000.0
     collect_deadline: Optional[float] = None
     res: dict = {"state": "no_header"}
+    # One streaming pass over the log: each poll reads only the bytes
+    # appended since the last one, and reconstructs only when that added a
+    # stream line (memory stays proportional to the screenshot stream).
+    filt = _FfPngLineFilter()
+    first = True
     while True:
+        added = 0
         try:
-            raw = Path(serial_log).read_bytes()
+            with open(serial_log, "rb") as fh:
+                if fh.seek(0, 2) < filt.offset:   # log replaced/truncated
+                    filt = _FfPngLineFilter()
+                fh.seek(filt.offset)
+                added = filt.feed_file(fh)
         except OSError:
-            raw = b""
-        res = _ffpng_reconstruct(raw)
+            pass
+        if added or first:
+            res = _ffpng_reconstruct_lines(filt.lines, filt.removed)
+            first = False
         if res["state"] in ("complete", "error"):
             break
         if res["state"] != "no_header" and collect_deadline is None:

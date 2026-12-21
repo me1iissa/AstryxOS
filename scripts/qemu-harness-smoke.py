@@ -25,6 +25,14 @@ from pathlib import Path
 HARNESS = Path(__file__).resolve().parent / "qemu-harness.py"
 PYTHON  = sys.executable
 
+
+def _build_dir() -> Path:
+    """The checkout's build/ directory (created if absent): disk-backed
+    scratch space for fixtures too large for a memory-backed /tmp."""
+    d = HARNESS.parent.parent / "build"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
 PASS = "\033[32mPASS\033[0m"
 FAIL = "\033[31mFAIL\033[0m"
 INFO = "\033[36mINFO\033[0m"
@@ -1185,6 +1193,53 @@ def run_ff_readers_check():
                    str(hdir / "nojson.png"), "--timeout-ms", "2000")
     check("read-ff-png works from the serial log alone",
           bool(obj and obj.get("ok")), str(obj)[:200])
+
+    # Memory: the reader is one streaming pass that keeps only the stream's
+    # lines, so its peak is bounded by the screenshot, not the log.  ~32 MB
+    # of trace noise (including '[F…' lines that look like ours) around a
+    # spliced stream; built under the worktree's build/ (never /tmp, which
+    # is memory-backed on the shared host) and deleted afterwards.
+    import importlib.util
+    import shutil as _sh
+    import tracemalloc
+    big_dir = Path(tempfile.mkdtemp(prefix="smoke-ffpng-mem-",
+                                    dir=str(_build_dir())))
+    try:
+        noise = "".join(
+            f"[SC] pid=1 tid={i % 7} nr={i % 300} rip=0x7f00{i:08x} a1=0x0\n"
+            f"[FFTEST] tick {i}\n[FUTEX_WAIT] uaddr=0x{i:x}\n"
+            for i in range(2000)).encode()
+        reps = (16 << 20) // len(noise) + 1
+        big = big_dir / "big.serial.log"
+        with big.open("wb") as fh:
+            for _ in range(reps):
+                fh.write(noise)
+            fh.write(_stream(_splice(9, tag_len + 10, HB, PM)).encode())
+            for _ in range(reps):
+                fh.write(noise)
+        big_mb = big.stat().st_size / (1 << 20)
+        spec = importlib.util.spec_from_file_location("_h_ffmem", str(HARNESS))
+        hmod = importlib.util.module_from_spec(spec)
+        _argv = sys.argv
+        sys.argv = ["qemu-harness.py", "list"]
+        try:
+            spec.loader.exec_module(hmod)
+        finally:
+            sys.argv = _argv
+        tracemalloc.start()
+        t0 = time.monotonic()
+        res = hmod._ffpng_reconstruct_file(str(big))
+        secs = time.monotonic() - t0
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        check(f"read-ff-png {big_mb:.0f} MB log: byte-exact, 1 repaired",
+              res.get("png") == png and res.get("repaired_chunks") == 1,
+              str({k: v for k, v in res.items() if k != "png"})[:200])
+        check(f"read-ff-png {big_mb:.0f} MB log: peak memory < 24 MiB "
+              f"(was {peak / (1 << 20):.1f} MiB, {secs:.2f} s)",
+              peak < (24 << 20), "")
+    finally:
+        _sh.rmtree(big_dir, ignore_errors=True)
 
     # ── ff-progress per feature profile ─────────────────────────────────────
     pre = ("[FFTEST] Cached /disk/usr/lib/firefox-esr/libxul.so (31856 pages)\n"
