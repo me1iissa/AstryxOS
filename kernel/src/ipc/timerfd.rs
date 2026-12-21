@@ -159,8 +159,10 @@ fn update_expirations(slot: &mut TimerFdEntry, now: u64) {
         return;
     }
     if slot.interval_ticks > 0 {
-        // Repeating: count how many intervals have elapsed.
-        let elapsed = now - slot.next_expiry + 1;
+        // Repeating: the expiry at `next_expiry` plus one per whole interval
+        // since (timerfd_create(2): read returns the number of expirations
+        // that have occurred).  An expiry due later than `now` is not counted.
+        let elapsed = now - slot.next_expiry;
         let count   = elapsed / slot.interval_ticks + 1;
         slot.expirations  += count;
         slot.next_expiry  += count * slot.interval_ticks;
@@ -235,11 +237,25 @@ pub fn close(id: u64) {
 /// rescan on the wake-up satisfies any periodic timerfd because the
 /// poller calls `is_readable` which updates `expirations`.
 ///
-/// Safe to call from interrupt context: it never blocks, only takes
-/// a single atomic Acquire load and (on fire) two Acquire/Release
-/// CAS-equivalent stores plus the bell-ring path's brief
-/// `POLL_BELL` lock.  `POLL_BELL` is never acquired by ISR-only code
-/// other than this hook, so no nested-ISR deadlock is possible.
+/// Safe to call from interrupt context: it never waits for a lock.
+/// System calls hold `POLL_BELL` and `THREAD_TABLE` with interrupts
+/// enabled, so the tick may land on a CPU that holds either; the ring
+/// therefore goes through `try_ring_poll_bell_from_irq`, which only
+/// tries both locks and, when one is busy, leaves the ring pending for
+/// the next tick on any CPU (or the next thread-context flush).
+///
+/// Delivery invariant: the expiration count itself is never touched
+/// here — `read` / `is_readable` derive it from the tick count under
+/// `TABLE` (`update_expirations`), so it is counted exactly once
+/// whether the ring is on time or late.  Once the hint is claimed
+/// below, the ring is either delivered now or recorded as pending and
+/// retried (every tick, and by the next thread-context poller or idle
+/// pass) until both locks are free, so every poller parked at that
+/// point is woken at least once; a poller that parks later re-checks
+/// readiness under `POLL_BELL` first and does not sleep on an expired
+/// timer.  This covers the timer whose expiry claimed the hint; the
+/// single hint does not track a second armed timerfd (a separate,
+/// pre-existing limit: its pollers fall back to the 1 s re-scan).
 #[inline]
 pub fn maybe_ring_from_tick(now_tick: u64) {
     let earliest = EARLIEST_TIMERFD_EXPIRY.load(Ordering::Acquire);
@@ -253,7 +269,7 @@ pub fn maybe_ring_from_tick(now_tick: u64) {
         .compare_exchange(earliest, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
-        crate::ipc::waitlist::ring_poll_bell_for(
+        crate::ipc::waitlist::try_ring_poll_bell_from_irq(
             crate::ipc::waitlist::PollBellSource::Timerfd);
     }
 }
