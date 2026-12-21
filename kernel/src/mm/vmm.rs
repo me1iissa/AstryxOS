@@ -1433,6 +1433,18 @@ pub fn unmap_and_free_range_in_ctx(
     // to the per-page loop below — the loop is the same line for munmap, brk
     // shrink, MAP_FIXED replacement and teardown alike, so it names nothing.
     let _ = &ctx;
+
+    // Every caller tears down part of a process's own address space.  A range
+    // reaching the kernel half would clear entries every address space shares
+    // (Intel SDM Vol. 3A §4.5; PML4 entries 256-511) and hand kernel frames to
+    // the allocator, so it is refused whole, whatever the caller validated.
+    if crate::syscall::user_page_range(base, length).is_err() {
+        crate::serial_println!(
+            "[MM/RANGE] unmap_and_free refused non-user range base={:#x} len={:#x} from {}:{}",
+            base, length, site.file(), site.line(),
+        );
+        return 0;
+    }
     // Maximum physical addresses to defer per shootdown round.
     //
     // Sized to bound on-stack pressure on the brk-shrink / munmap path, which
@@ -1607,9 +1619,14 @@ pub fn read_leaf(pml4_phys: u64, virt_addr: u64) -> Option<(u64, LeafSize)> {
 /// Write a PTE in an arbitrary page table (used for CoW flag manipulation).
 /// Does NOT create intermediate table levels — the mapping must already exist.
 ///
+/// Returns `true` if the entry was written.  `false` means a level was not
+/// present, or `virt_addr` is outside the user half: this per-page rewrite
+/// serves user mappings only (mprotect, madvise, copy-on-write, breakpoints),
+/// and the kernel half is shared by every address space.
+///
 /// See `map_page_in` for the W216 `mm_sem` read-lock invariant.
 #[track_caller]
-pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) {
+pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     let site = core::panic::Location::caller();
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
     let _mm_read = _mm_guard.as_ref().map(|s| s.read());
@@ -1624,7 +1641,7 @@ pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) {
 /// path and the other IF=1 `write_pte` callers run with interrupts enabled and
 /// stay on the plain `write_pte` above.
 #[track_caller]
-pub fn write_pte_fault_path(pml4_phys: u64, virt_addr: u64, pte: u64) {
+pub fn write_pte_fault_path(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     let site = core::panic::Location::caller();
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
     let _mm_read = _mm_guard
@@ -1640,7 +1657,14 @@ fn write_pte_impl(
     virt_addr: u64,
     pte: u64,
     site: &'static core::panic::Location<'static>,
-) {
+) -> bool {
+    if crate::syscall::user_page_range(virt_addr, 1).is_err() {
+        crate::serial_println!(
+            "[MM/RANGE] write_pte refused non-user va={:#x} from {}:{}",
+            virt_addr, site.file(), site.line(),
+        );
+        return false;
+    }
     let pml4_idx = ((virt_addr >> 39) & 0x1FF) as usize;
     let pdpt_idx = ((virt_addr >> 30) & 0x1FF) as usize;
     let pd_idx = ((virt_addr >> 21) & 0x1FF) as usize;
@@ -1656,13 +1680,13 @@ fn write_pte_impl(
 
     unsafe {
         let pml4_entry = *p2v(pml4_phys).add(pml4_idx);
-        if pml4_entry & PAGE_PRESENT == 0 { return; }
+        if pml4_entry & PAGE_PRESENT == 0 { return false; }
 
         let pdpt_entry = *p2v(pml4_entry & ADDR_MASK).add(pdpt_idx);
-        if pdpt_entry & PAGE_PRESENT == 0 { return; }
+        if pdpt_entry & PAGE_PRESENT == 0 { return false; }
 
         let pd_entry = *p2v(pdpt_entry & ADDR_MASK).add(pd_idx);
-        if pd_entry & PAGE_PRESENT == 0 { return; }
+        if pd_entry & PAGE_PRESENT == 0 { return false; }
 
         let leaf = p2v(pd_entry & ADDR_MASK).add(pt_idx);
         let old_pte = *leaf;
@@ -1700,6 +1724,7 @@ fn write_pte_impl(
     }
     #[cfg(not(feature = "firefox-test-core"))]
     let _ = site;
+    true
 }
 
 /// Switch the active page table (CR3).

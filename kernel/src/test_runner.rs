@@ -3133,6 +3133,19 @@ pub fn run() -> ! {
         if test_fpu_ring3_new_thread_state() { passed += 1; }
     }
 
+    // ── mm system calls: address ranges outside the user half ─────────────
+    // mmap/munmap/mprotect/madvise/mremap/msync/mincore/mlock/brk/shmat refuse
+    // a kernel-half, wrapping or limit-straddling range with the specified
+    // errno and no paging change (Ring-3 probes); the unmap walker and the
+    // entry rewrite refuse the kernel half themselves.
+    #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+    {
+        total += 1;
+        if test_mm_syscalls_refuse_non_user_ranges() { passed += 1; }
+        total += 1;
+        if test_mm_walkers_refuse_kernel_half() { passed += 1; }
+    }
+
     // ── Test 251: sigaction rejects out-of-range handler addresses ─────────
     // A registered handler reaches SYSRETQ/IRETQ as the return RIP, and both
     // fault at CPL 0 on a non-canonical target — so an unbounded handler is a
@@ -19225,9 +19238,11 @@ fn test_phase1_batch2_syscalls() -> bool {
     }
 
     // ─── msync (26): no writeback infra yet — returns -ENOSYS (not silent 0) ──
+    // The range is a user-half address: msync(2) refuses a range outside the
+    // process's address space (ENOMEM) before reaching the ENOSYS stub, and
+    // this test thread's stack is in the kernel half.
     {
-        let dummy = [0u8; 64];
-        let r = dispatch(26, dummy.as_ptr() as u64, 64, 4, 0, 0, 0);
+        let r = dispatch(26, 0x1000_0000, 64, 4, 0, 0, 0);
         if r == -38 {
             test_println!("  msync() -> -ENOSYS (honest: no writeback infra) ✓");
         } else {
@@ -51631,6 +51646,377 @@ fn test_fpu_ring3_new_thread_state() -> bool {
     }
     test_pass!("new image starts in the initial FPU state; fork and clone children inherit");
     true
+}
+
+/// Two frames this test owns — the first 2 MiB-aligned, so its kernel
+/// direct-map address is translated by a 2 MiB leaf — filled with a pattern
+/// and given a page-reference count of 2.
+///
+/// The memory-management calls under test, unfixed, mis-handle a kernel-half
+/// address the same way: the leaf walk treats the 2 MiB data frame as a page
+/// table and writes one word into it (word `(va >> 12) & 511` of the first
+/// frame), then drops one reference on the 4 KiB frame the address resolves
+/// to.  With the targets at page 0 and page 1 of the region, every write lands
+/// in the first frame and every dropped reference is on one of the two, and a
+/// count of 2 keeps a dropped reference from handing either frame to the
+/// allocator.  So damage stays inside memory the test owns and is measurable.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+struct OwnedKernelVaFrames {
+    frame: u64,
+    leaf: [Option<(u64, crate::mm::vmm::LeafSize)>; 2],
+}
+
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+impl OwnedKernelVaFrames {
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    const PATTERN: u64 = 0x0A11_0C8E_D000_0000;
+    const RC: u16 = 2;
+
+    fn new(name: &str) -> Option<Self> {
+        // 513 contiguous frames always hold a 2 MiB-aligned frame and the one
+        // after it; keep those two, free the rest.
+        let run = match crate::mm::pmm::alloc_pages(513) {
+            Some(p) => p,
+            None => {
+                test_fail!(name, "could not allocate 513 contiguous frames");
+                return None;
+            }
+        };
+        let frame = (run + 0x1F_FFFF) & !0x1F_FFFF;
+        for i in 0..513u64 {
+            let p = run + i * 0x1000;
+            if p != frame && p != frame + 0x1000 {
+                crate::mm::pmm::free_page(p);
+            }
+        }
+        let kcr3 = crate::mm::vmm::get_kernel_cr3();
+        let va = Self::PHYS_OFF + frame;
+        let me = OwnedKernelVaFrames {
+            frame,
+            leaf: [
+                crate::mm::vmm::read_leaf(kcr3, va),
+                crate::mm::vmm::read_leaf(kcr3, va + 0x1000),
+            ],
+        };
+        me.restore();
+        if !matches!(me.leaf[0], Some((_, crate::mm::vmm::LeafSize::Page2M))) {
+            // The damage bound above assumes a 2 MiB leaf; without one the
+            // unfixed walk could reach memory the test does not own.
+            test_fail!(name, "precondition: direct map of {:#x} is not a 2 MiB leaf: {:?}",
+                frame, me.leaf[0]);
+            me.release();
+            return None;
+        }
+        Some(me)
+    }
+
+    /// Kernel virtual address of page `i` (0 or 1).
+    fn va(&self, i: u64) -> u64 {
+        Self::PHYS_OFF + self.frame + i * 0x1000
+    }
+
+    fn restore(&self) {
+        let words = (Self::PHYS_OFF + self.frame) as *mut u64;
+        for i in 0..1024usize {
+            unsafe { core::ptr::write_volatile(words.add(i), Self::PATTERN | i as u64); }
+        }
+        crate::mm::refcount::page_ref_set(self.frame, Self::RC);
+        crate::mm::refcount::page_ref_set(self.frame + 0x1000, Self::RC);
+    }
+
+    /// `None` if nothing changed, else a description of the first change.
+    fn damage(&self) -> Option<alloc::string::String> {
+        let kcr3 = crate::mm::vmm::get_kernel_cr3();
+        for p in 0..2u64 {
+            let leaf = crate::mm::vmm::read_leaf(kcr3, self.va(p));
+            if leaf != self.leaf[p as usize] {
+                return Some(alloc::format!("page {} leaf {:?} -> {:?}", p, self.leaf[p as usize], leaf));
+            }
+            let rc = crate::mm::refcount::page_ref_count(self.frame + p * 0x1000);
+            if rc != Self::RC {
+                return Some(alloc::format!("page {} refcount {} -> {}", p, Self::RC, rc));
+            }
+        }
+        let words = (Self::PHYS_OFF + self.frame) as *const u64;
+        for i in 0..1024usize {
+            let v = unsafe { core::ptr::read_volatile(words.add(i)) };
+            if v != Self::PATTERN | i as u64 {
+                return Some(alloc::format!("word {} written: {:#x}", i, v));
+            }
+        }
+        None
+    }
+
+    /// Free both frames, but only while the mappings are intact; a changed
+    /// leaf is leaked rather than handed back to the allocator.
+    fn release(self) {
+        let kcr3 = crate::mm::vmm::get_kernel_cr3();
+        if crate::mm::vmm::read_leaf(kcr3, self.va(0)) != self.leaf[0]
+            || crate::mm::vmm::read_leaf(kcr3, self.va(1)) != self.leaf[1]
+        {
+            return;
+        }
+        for p in 0..2u64 {
+            crate::mm::refcount::page_ref_set(self.frame + p * 0x1000, 0);
+            crate::mm::pmm::free_page(self.frame + p * 0x1000);
+        }
+    }
+}
+
+/// Run one ring-3 [`syscall_probe`](crate::proc::pf_probe_elf::syscall_probe)
+/// per case and compare its exit code (errno, 255 = returned its first
+/// argument, 0 = other success) with the expected one; after each, check the
+/// owned frames, restoring them after any damage.  With `stop_on_fail` the
+/// first mismatch ends the phase, for cases that are only safe to run once the
+/// check is known to be present.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn run_mm_range_cases(
+    name: &str,
+    phase: &str,
+    owned: &OwnedKernelVaFrames,
+    cases: &[(&str, u64, [u64; 6], i32)],
+    stop_on_fail: bool,
+) -> bool {
+    let mut ok = true;
+    for &(what, nr, args, want) in cases {
+        let image = crate::proc::pf_probe_elf::syscall_probe(nr, args);
+        let code = run_pf_probe(name, "mm_range", &image);
+        let damage = owned.damage();
+        test_println!("  [{}] {}: exit={:?} want={}{}", phase, what, code, want,
+            match &damage { Some(d) => alloc::format!(" DAMAGE: {}", d), None => alloc::string::String::new() });
+        if code != Some(want) {
+            test_fail!(name, "{} / {}: exit {:?}, want {}", phase, what, code, want);
+            ok = false;
+        }
+        if let Some(d) = damage {
+            test_fail!(name, "{} / {}: kernel-half memory or paging changed: {}", phase, what, d);
+            owned.restore();
+            ok = false;
+        }
+        if !ok && stop_on_fail {
+            break;
+        }
+    }
+    ok
+}
+
+/// The memory-management system calls refuse any range that is not wholly in
+/// the user half: a kernel-half address, a length that wraps, and a range that
+/// straddles `USER_VA_LIMIT`, for mmap (MAP_FIXED / MAP_FIXED_NOREPLACE),
+/// munmap, mprotect, madvise, mremap (source and MREMAP_FIXED target), msync,
+/// mincore, mlock/munlock, brk and shmat — each with the error its
+/// specification gives, and with no change to the kernel's paging or to a
+/// frame's reference count.  Each call is made from ring 3 by a one-syscall
+/// probe.  Controls: the last page of the user half, and a length that rounds
+/// up exactly to the limit, still work.
+///
+/// Error codes: POSIX mmap ENOMEM (MAP_FIXED range not allowed / no room),
+/// munmap EINVAL, mprotect ENOMEM, msync ENOMEM, mlock ENOMEM, shmat EINVAL;
+/// madvise(2) EINVAL for a negative length else ENOMEM; mincore(2) ENOMEM;
+/// mremap(2) EFAULT for the old range, EINVAL for the MREMAP_FIXED target;
+/// brk(2) leaves the break unchanged.
+///
+/// Phase 1 (kernel-half munmap / mprotect / madvise / mremap) is safe on a
+/// kernel without the check: see [`OwnedKernelVaFrames`].  The remaining cases
+/// could reach memory the test does not own on such a kernel (a straddling
+/// walk continues into the direct map of physical page 0; a fixed mapping or
+/// heap in the kernel half is torn down at exit), so they run only once phase 1
+/// has shown the check is present.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
+    test_header!("mm syscalls refuse ranges outside the user half");
+    const NAME: &str = "mm syscall user range";
+    const LIMIT: u64 = crate::syscall::USER_VA_LIMIT;
+    const MMAP: u64 = 9;
+    const MPROTECT: u64 = 10;
+    const MUNMAP: u64 = 11;
+    const BRK: u64 = 12;
+    const MREMAP: u64 = 25;
+    const MSYNC: u64 = 26;
+    const MINCORE: u64 = 27;
+    const MADVISE: u64 = 28;
+    const SHMAT: u64 = 30;
+    const MLOCK: u64 = 149;
+    const MUNLOCK: u64 = 150;
+    const RW: u64 = 3;
+    const RX: u64 = 5;
+    const ANON_FIXED: u64 = 0x02 | 0x20 | 0x10;      // MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED
+    const ANON_NOREPLACE: u64 = 0x02 | 0x20 | 0x10_0000;
+    const ANON: u64 = 0x02 | 0x20;
+    const MADV_DONTNEED: u64 = 4;
+    const MS_SYNC: u64 = 4;
+    const MREMAP_MAYMOVE_FIXED: u64 = 3;
+    const NONE: u64 = u64::MAX;                       // fd -1
+    const CODE: u64 = 0x40_0000;                      // the probe's own text page
+    const W: u64 = 0x1000_0000;                       // wrap base
+    const WLEN: u64 = 0xFFFF_FFFF_FFFF_F000;          // page-aligned, W + WLEN wraps
+    const S: u64 = LIMIT - 0x1000;                    // straddle base
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+    const ENOMEM: i32 = 12;
+    const ENOSYS: i32 = 38;
+    const SAME: i32 = 255;                            // returned its first argument
+
+    let owned = match OwnedKernelVaFrames::new(NAME) {
+        Some(o) => o,
+        None => return false,
+    };
+    let k = owned.va(0);
+    test_println!("  owned frame={:#x} kva={:#x} leaf={:?}", owned.frame, k, owned.leaf[0]);
+
+    // Controls — valid user ranges, unchanged behaviour on any kernel.
+    let controls: [(&str, u64, [u64; 6], i32); 10] = [
+        ("munmap last user page", MUNMAP, [LIMIT - 0x1000, 0x1000, 0, 0, 0, 0], 0),
+        ("munmap length rounding up to the limit", MUNMAP, [LIMIT - 0x2000, 0x1FFF, 0, 0, 0, 0], 0),
+        ("mmap MAP_FIXED last user page", MMAP, [LIMIT - 0x1000, 0x1000, RW, ANON_FIXED, NONE, 0], SAME),
+        ("mmap NOREPLACE rounding up to the limit", MMAP, [LIMIT - 0x2000, 0x1FFF, RW, ANON_NOREPLACE, NONE, 0], SAME),
+        ("mprotect own text R+X", MPROTECT, [CODE, 0x1000, RX, 0, 0, 0], 0),
+        ("madvise last user page", MADVISE, [LIMIT - 0x1000, 0x1000, MADV_DONTNEED, 0, 0, 0], 0),
+        ("mremap same size", MREMAP, [CODE, 0x1000, 0x1000, 0, 0, 0], SAME),
+        ("mincore own text", MINCORE, [CODE, 0x1000, 0, 0, 0, 0], 0),
+        ("mlock own text", MLOCK, [CODE, 0x1000, 0, 0, 0, 0], 0),
+        ("msync own text (no writeback: ENOSYS)", MSYNC, [CODE, 0x1000, MS_SYNC, 0, 0, 0], ENOSYS),
+    ];
+    // Phase 1 — kernel-half ranges whose unfixed handling stays in owned memory.
+    let phase1: [(&str, u64, [u64; 6], i32); 4] = [
+        ("munmap kernel half", MUNMAP, [k, 0x1000, 0, 0, 0, 0], EINVAL),
+        ("mprotect kernel half", MPROTECT, [k, 0x1000, RW, 0, 0, 0], ENOMEM),
+        ("madvise kernel half", MADVISE, [k, 0x1000, MADV_DONTNEED, 0, 0, 0], ENOMEM),
+        ("mremap shrink of a kernel-half source", MREMAP, [k, 0x2000, 0x1000, 0, 0, 0], EFAULT),
+    ];
+
+    let shmid = crate::ipc::sysv_shm::shmget(
+        crate::ipc::sysv_shm::IPC_PRIVATE, 0x2000, crate::ipc::sysv_shm::IPC_CREAT | 0o600);
+    let shm = if shmid >= 0 { shmid as u64 } else { u64::MAX };
+    // Phase 2 — only once phase 1 has shown the check is present.
+    let phase2: [(&str, u64, [u64; 6], i32); 36] = [
+        // Wrapping lengths.
+        ("munmap wrapping length", MUNMAP, [W, WLEN, 0, 0, 0, 0], EINVAL),
+        ("munmap length u64::MAX", MUNMAP, [W, u64::MAX, 0, 0, 0, 0], EINVAL),
+        ("mprotect wrapping length", MPROTECT, [W, WLEN, 1, 0, 0, 0], ENOMEM),
+        ("madvise wrapping length", MADVISE, [W, WLEN, MADV_DONTNEED, 0, 0, 0], EINVAL),
+        ("mmap length u64::MAX", MMAP, [0, u64::MAX, RW, ANON, NONE, 0], ENOMEM),
+        ("mmap MAP_FIXED wrapping length", MMAP, [W, WLEN, RW, ANON_FIXED, NONE, 0], ENOMEM),
+        ("mremap wrapping source", MREMAP, [CODE, WLEN, 0x1000, 0, 0, 0], EFAULT),
+        ("mincore wrapping length", MINCORE, [W, WLEN, 0, 0, 0, 0], ENOMEM),
+        ("msync wrapping length", MSYNC, [W, WLEN, MS_SYNC, 0, 0, 0], ENOMEM),
+        ("mlock wrapping length", MLOCK, [W, WLEN, 0, 0, 0, 0], ENOMEM),
+        // Ranges straddling USER_VA_LIMIT.
+        ("munmap straddling the limit", MUNMAP, [S, 0x2000, 0, 0, 0, 0], EINVAL),
+        ("munmap whose rounded end passes the limit", MUNMAP, [S, 0x1001, 0, 0, 0, 0], EINVAL),
+        ("mprotect straddling the limit", MPROTECT, [S, 0x2000, 1, 0, 0, 0], ENOMEM),
+        ("madvise straddling the limit", MADVISE, [S, 0x2000, MADV_DONTNEED, 0, 0, 0], ENOMEM),
+        ("mmap MAP_FIXED straddling the limit", MMAP, [S, 0x2000, RW, ANON_FIXED, NONE, 0], ENOMEM),
+        ("mmap NOREPLACE straddling the limit", MMAP, [S, 0x2000, RW, ANON_NOREPLACE, NONE, 0], ENOMEM),
+        ("mremap straddling source", MREMAP, [S, 0x2000, 0x1000, 0, 0, 0], EFAULT),
+        ("mremap MREMAP_FIXED straddling target", MREMAP, [CODE, 0x1000, 0x2000, MREMAP_MAYMOVE_FIXED, S, 0], EINVAL),
+        ("mincore straddling the limit", MINCORE, [S, 0x2000, 0, 0, 0, 0], ENOMEM),
+        ("msync straddling the limit", MSYNC, [S, 0x2000, MS_SYNC, 0, 0, 0], ENOMEM),
+        ("munlock straddling the limit", MUNLOCK, [S, 0x2000, 0, 0, 0, 0], ENOMEM),
+        ("shmat straddling the limit", SHMAT, [shm, S, 0, 0, 0, 0], EINVAL),
+        // Kernel-half addresses for the remaining calls.
+        ("mmap MAP_FIXED kernel half", MMAP, [k, 0x1000, RW, ANON_FIXED, NONE, 0], ENOMEM),
+        ("mmap NOREPLACE kernel half", MMAP, [k, 0x1000, RW, ANON_NOREPLACE, NONE, 0], ENOMEM),
+        ("mremap MREMAP_FIXED kernel-half target", MREMAP, [CODE, 0x1000, 0x2000, MREMAP_MAYMOVE_FIXED, k, 0], EINVAL),
+        ("mremap grow of a kernel-half source", MREMAP, [k + 0x1000, 0x1000, 0x2000, 1, 0, 0], EFAULT),
+        ("brk into the kernel half (break unchanged)", BRK, [k, 0, 0, 0, 0, 0], 0),
+        ("brk just past the limit (break unchanged)", BRK, [LIMIT + 0x1000, 0, 0, 0, 0, 0], 0),
+        ("shmat kernel half", SHMAT, [shm, k, 0, 0, 0, 0], EINVAL),
+        ("mincore kernel half", MINCORE, [k, 0x1000, 0, 0, 0, 0], ENOMEM),
+        ("msync kernel half", MSYNC, [k, 0x1000, MS_SYNC, 0, 0, 0], ENOMEM),
+        ("mlock kernel half", MLOCK, [k, 0x1000, 0, 0, 0, 0], ENOMEM),
+        ("munlock kernel half", MUNLOCK, [k, 0x1000, 0, 0, 0, 0], ENOMEM),
+        ("madvise(MADV_NORMAL) kernel half", MADVISE, [k, 0x1000, 0, 0, 0, 0], ENOMEM),
+        ("mprotect PROT_NONE kernel half", MPROTECT, [k + 0x1000, 0x1000, 0, 0, 0, 0], ENOMEM),
+        ("munmap kernel half, two pages", MUNMAP, [k, 0x2000, 0, 0, 0, 0], EINVAL),
+    ];
+
+    let mut ok = shmid >= 0;
+    if !ok {
+        test_fail!(NAME, "shmget failed: {}", shmid);
+    }
+    ok = run_mm_range_cases(NAME, "control", &owned, &controls, false) && ok;
+    ok = run_mm_range_cases(NAME, "kernel half", &owned, &phase1, false) && ok;
+    if ok {
+        ok = run_mm_range_cases(NAME, "wrap/straddle/other", &owned, &phase2, true);
+    } else {
+        test_println!("  remaining cases not run: the check is absent, and they could reach memory this test does not own");
+    }
+    if shmid >= 0 {
+        let _ = crate::ipc::sysv_shm::shmctl(shmid as u32, crate::ipc::sysv_shm::IPC_RMID, 0);
+    }
+    owned.release();
+    if ok {
+        test_pass!("mm syscalls: non-user ranges refused with the specified errno; paging and refcounts untouched");
+    }
+    ok
+}
+
+/// Second layer: the shared routines behind the memory-management calls —
+/// the unmap-and-free walker and the per-page entry rewrite — refuse a
+/// kernel-half address themselves, so a caller that skips the system-call
+/// check still cannot clear, rewrite or free a kernel mapping.  Control: the
+/// same routines still work on a user address of a fresh address space.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_mm_walkers_refuse_kernel_half() -> bool {
+    test_header!("unmap walker and entry rewrite refuse kernel-half addresses");
+    const NAME: &str = "mm walkers kernel half";
+    let owned = match OwnedKernelVaFrames::new(NAME) {
+        Some(o) => o,
+        None => return false,
+    };
+    let kcr3 = crate::mm::vmm::get_kernel_cr3();
+    let mut ok = true;
+
+    let freed = crate::mm::vmm::unmap_and_free_range_in(kcr3, owned.va(0), 0x2000);
+    let d1 = owned.damage();
+    test_println!("  unmap_and_free_range_in(kva, 2 pages): freed={} damage={:?}", freed, d1);
+    if freed != 0 || d1.is_some() {
+        test_fail!(NAME, "unmap walker acted on a kernel-half range: freed {} damage {:?}", freed, d1);
+        owned.restore();
+        ok = false;
+    }
+
+    let _ = crate::mm::vmm::write_pte(kcr3, owned.va(1), 0);
+    let d2 = owned.damage();
+    test_println!("  write_pte(kva, 0): damage={:?}", d2);
+    if d2.is_some() {
+        test_fail!(NAME, "entry rewrite acted on a kernel-half address: {:?}", d2);
+        owned.restore();
+        ok = false;
+    }
+
+    // Control: on a user address of a fresh (never-run) address space both
+    // routines still do their job.
+    const VA: u64 = 0x6000_0000;
+    let mut control = (false, 0usize);
+    let image = crate::proc::pf_probe_elf::syscall_probe(60, [0; 6]);
+    let _ = run_pf_probe_with(NAME, "mm_walk_ctl", &image, &mut |_pid, cr3| {
+        let f = match crate::mm::pmm::alloc_page() { Some(f) => f, None => return false };
+        use crate::mm::vmm::{PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
+        if !crate::mm::vmm::map_page_in(cr3, VA, f, PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE) {
+            crate::mm::pmm::free_page(f);
+            return false;
+        }
+        crate::mm::refcount::page_ref_set(f, 1);
+        let _ = crate::mm::vmm::write_pte(cr3, VA, f | PAGE_PRESENT | PAGE_USER);
+        let rewritten = crate::mm::vmm::read_pte(cr3, VA) & (PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE)
+            == PAGE_PRESENT | PAGE_USER;
+        let freed = crate::mm::vmm::unmap_and_free_range_in(cr3, VA, 0x1000);
+        control = (rewritten && crate::mm::vmm::read_pte(cr3, VA) == 0, freed);
+        false // tear the process down unrun
+    });
+    test_println!("  control (user VA): rewrite+clear ok={} freed={}", control.0, control.1);
+    if !control.0 || control.1 != 1 {
+        test_fail!(NAME, "user-address control failed: rewrite/clear {} freed {}", control.0, control.1);
+        ok = false;
+    }
+
+    owned.release();
+    if ok {
+        test_pass!("unmap walker and entry rewrite: kernel half refused, user control works");
+    }
+    ok
 }
 
 /// Test 251 — `sigaction(2)` refuses a handler outside the canonical user half.

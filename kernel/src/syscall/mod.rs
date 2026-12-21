@@ -210,17 +210,50 @@ pub(crate) fn validate_user_ptr(ptr: u64, len: usize) -> bool {
     if ptr == 0 || len == 0 {
         return len == 0 && ptr == 0; // null + zero-length is acceptable
     }
-    // Reject any base in the non-canonical hole or the kernel half.
-    if ptr >= USER_VA_LIMIT {
-        return false;
+    user_range_end(ptr, len as u64).is_ok()
+}
+
+/// Why [`user_range_end`] / [`user_page_range`] refused a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserRangeError {
+    /// `addr + len` does not fit in 64 bits (a "negative" length).
+    Wraps,
+    /// Some byte of the range is at or above [`USER_VA_LIMIT`]: the
+    /// non-canonical hole or the kernel half, which every address space shares.
+    OutsideUserHalf,
+}
+
+/// The one user-address-range check: `[addr, addr+len)` must not wrap and
+/// must lie wholly below [`USER_VA_LIMIT`].  Returns the exclusive end.
+///
+/// The end may equal `USER_VA_LIMIT` (a range ending at the last byte of the
+/// user half is valid).  A wrap is reported ahead of an out-of-range address
+/// so callers whose specification distinguishes a negative length (EINVAL)
+/// from an address outside the process's address space (ENOMEM) can do so.
+#[inline]
+pub(crate) fn user_range_end(addr: u64, len: u64) -> Result<u64, UserRangeError> {
+    let end = addr.checked_add(len).ok_or(UserRangeError::Wraps)?;
+    if addr >= USER_VA_LIMIT || end > USER_VA_LIMIT {
+        return Err(UserRangeError::OutsideUserHalf);
     }
-    let end = ptr.checked_add(len as u64);
-    match end {
-        // The endpoint exclusive bound is USER_VA_LIMIT itself
-        // (a buffer ending at the first non-canonical byte is fine).
-        Some(e) => e <= USER_VA_LIMIT,
-        None => false, // overflow
-    }
+    Ok(end)
+}
+
+/// Page-granular form of [`user_range_end`] for the memory-management calls
+/// (mmap, munmap, mprotect, madvise, mremap, msync, mincore, mlock, brk,
+/// shmat): returns `(addr rounded down, addr+len rounded up)` to 4 KiB, both
+/// inside the user half.  Address 0 is a valid start here, unlike for
+/// [`validate_user_ptr`]; a zero length yields an empty range.
+///
+/// Because `USER_VA_LIMIT` is page-aligned, an end that fits below it still
+/// does so after rounding up, so the rounded end cannot wrap or pass the
+/// limit.  These calls take a range of the caller's own address space; a range
+/// reaching the shared kernel half names page tables no process owns
+/// (Intel SDM Vol. 3A §4.5: PML4 entries 256-511 are common to every CR3).
+#[inline]
+pub(crate) fn user_page_range(addr: u64, len: u64) -> Result<(u64, u64), UserRangeError> {
+    let end = user_range_end(addr, len)?;
+    Ok((addr & !0xFFF, (end + 0xFFF) & !0xFFF))
 }
 
 /// User-buffer gate for syscall arms that in-kernel test dispatch legitimately
@@ -3981,8 +4014,13 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     if length == 0 {
         return -22; // EINVAL
     }
-
-    let length = page_align_up(length);
+    // A length that cannot fit in the user half once rounded up is ENOMEM
+    // (POSIX mmap: "insufficient room in the address space"); checking it
+    // here also keeps the page rounding below from wrapping to zero.
+    let length = match user_page_range(0, length) {
+        Ok((_, end)) => end,
+        Err(_) => return -12, // ENOMEM
+    };
     let pid = crate::proc::current_pid_lockless();
 
     // MAP_FIXED_NOREPLACE (Linux 4.17+, flag 0x100000): like MAP_FIXED but the
@@ -4006,6 +4044,15 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     let is_stack_alloc = !is_fixed
         && (flags & MAP_STACK as u32 != 0)
         && (flags & MAP_ANONYMOUS as u32 != 0);
+    // A fixed placement must lie wholly in the user half: POSIX mmap gives
+    // ENOMEM when "MAP_FIXED was specified, and the range [addr,addr+len)
+    // exceeds that allowed for the address space of a process".  Without this
+    // the MAP_FIXED replacement below would unmap-and-free kernel-half entries.
+    // A non-fixed hint is never honoured outside the user half: placement
+    // below chooses the address itself.
+    if is_fixed && user_page_range(page_align_down(addr_hint), length).is_err() {
+        return -12; // ENOMEM
+    }
 
     // ── Phase 1 — choose base address, resolve fd, build the VMA. ────────────
     //
@@ -4742,14 +4789,19 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
 /// paths that reuse this routine — rather than this function's own body.
 #[track_caller]
 pub(crate) fn sys_munmap(addr: u64, length: u64) -> i64 {
-    use crate::mm::vma::page_align_up;
     let from = core::panic::Location::caller();
 
     if length == 0 || addr & 0xFFF != 0 {
         return -22; // EINVAL
     }
-
-    let length = page_align_up(length);
+    // POSIX munmap: EINVAL when "addresses in the range [addr,addr+len) are
+    // outside the valid range for the address space of a process".  Refused
+    // before any lock or page-table access; the walker below would otherwise
+    // clear entries of the shared kernel half.
+    let length = match user_page_range(addr, length) {
+        Ok((_, end)) => end - addr,
+        Err(_) => return -22, // EINVAL
+    };
     let pid = crate::proc::current_pid_lockless();
 
     // ── Phase 1 (lock) — capture cr3 AND remove the VMA records first. ────
@@ -4869,6 +4921,11 @@ pub(crate) fn sys_munmap(addr: u64, length: u64) -> i64 {
 /// Otherwise sets the break and returns the new value.
 pub(crate) fn sys_brk(new_brk: u64) -> i64 {
     let pid = crate::proc::current_pid_lockless();
+    // A break outside the user half is refused the way brk(2) reports any
+    // failure: the current break is returned unchanged.  Treating it as the
+    // query form keeps the heap record from ever describing kernel-half
+    // addresses (which a later shrink would hand to the unmap walker).
+    let new_brk = if user_page_range(0, new_brk).is_ok() { new_brk } else { 0 };
 
     // ── kstack-depth probe at brk entry ──────────────────────────────
     // The STACK_CANARY_CORRUPT investigation (post-task #229) needs to

@@ -5463,19 +5463,31 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // Returning 0 silently is dangerous (caller believes data is durable).
         // Return ENOSYS until a real writeback path exists.
         26 => {
-            crate::serial_println!("[msync] {:#x} len={} flags={} -> ENOSYS (no writeback infrastructure)", arg1, arg2, arg3);
-            -38 // ENOSYS
+            // POSIX msync: ENOMEM for a range outside the address space.
+            if crate::syscall::user_page_range(arg1, arg2).is_err() {
+                -12 // ENOMEM
+            } else {
+                crate::serial_println!("[msync] {:#x} len={} flags={} -> ENOSYS (no writeback infrastructure)", arg1, arg2, arg3);
+                -38 // ENOSYS
+            }
         }
         // 27: mincore(addr, length, vec) — report all pages as resident
         27 => {
-            let pages = ((arg2 + 0xFFF) / 0x1000) as usize;
-            if arg3 != 0 && crate::syscall::validate_user_ptr(arg3, pages) {
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::write_bytes(arg3 as *mut u8, 1, pages);
+            // mincore(2): ENOMEM when the range is not a valid user range.
+            match crate::syscall::user_page_range(arg1, arg2) {
+                Err(_) => -12, // ENOMEM
+                Ok(_) => {
+                    // arg2 is below USER_VA_LIMIT here, so this cannot wrap.
+                    let pages = ((arg2 + 0xFFF) / 0x1000) as usize;
+                    if arg3 != 0 && crate::syscall::validate_user_ptr(arg3, pages) {
+                        unsafe {
+                            let _g = crate::arch::x86_64::smap::UserGuard::new();
+                            core::ptr::write_bytes(arg3 as *mut u8, 1, pages);
+                        }
+                    }
+                    0
                 }
             }
-            0
         }
         // 95: umask(mask) — set file creation mask
         95 => crate::syscall::sys_umask(arg1 as u32),
@@ -5777,9 +5789,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 141: setpriority(which, who, prio) — no-op
         141 => 0,
         // 149: mlock(addr, len)   — no-op (no swapping in AstryxOS)
-        149 => 0,
         // 150: munlock(addr, len) — no-op
-        150 => 0,
+        // POSIX mlock/munlock: ENOMEM when the range is not in the address
+        // space of the process; otherwise nothing to do.
+        149 | 150 => if crate::syscall::user_page_range(arg1, arg2).is_ok() { 0 } else { -12 },
         // 151: mlockall(flags)    — no-op
         151 => 0,
         // 152: munlockall()       — no-op
@@ -6230,12 +6243,18 @@ fn sys_select_linux(
 fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
     const MADV_DONTNEED: u64 = 4;
     const MADV_FREE:     u64 = 8;
-    if advice != MADV_DONTNEED && advice != MADV_FREE { return 0; }
     if len == 0 { return 0; }
+    // madvise(2): EINVAL for a negative (wrapping) length, ENOMEM for
+    // "addresses ... outside the address space of the process".  Checked for
+    // every advice value, before any lock or page-table access.
+    let (start, end) = match crate::syscall::user_page_range(addr, len) {
+        Ok(r) => r,
+        Err(crate::syscall::UserRangeError::Wraps) => return -22, // EINVAL
+        Err(crate::syscall::UserRangeError::OutsideUserHalf) => return -12, // ENOMEM
+    };
+    if advice != MADV_DONTNEED && advice != MADV_FREE { return 0; }
 
     let pid = crate::proc::current_pid_lockless();
-    let start = addr & !0xFFF;
-    let end   = (addr + len + 0xFFF) & !0xFFF;
 
     // Resolve the calling process's CR3.  No per-VMA snapshot is needed: the
     // clear-PTE path below is identical for anonymous and file-backed pages —
@@ -6348,8 +6367,13 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
                 // MADV_FREE; Intel SDM Vol. 3A §4.10.5 (propagate
                 // paging-structure changes before a frame is reused).
                 //
-                // Clear the PTE.  Do NOT free the frame yet.
-                crate::mm::vmm::write_pte(cr3, page, 0);
+                // Clear the PTE.  Do NOT free the frame yet.  The reference
+                // is dropped only for an entry actually cleared: write_pte
+                // refuses an address outside the user half.
+                if !crate::mm::vmm::write_pte(cr3, page, 0) {
+                    page += crate::mm::pmm::PAGE_SIZE as u64;
+                    continue;
+                }
                 any_unmap = true;
 
                 // Atomic decrement (W198 / W190-H_G fix).  Pre-fix code
@@ -6411,6 +6435,20 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
     if new_size == 0 { return -22; } // EINVAL
     const MREMAP_MAYMOVE: u64 = 1;
     const MREMAP_FIXED:   u64 = 2;
+    // mremap(2): EFAULT when "some address in the range old_address to
+    // old_address+old_size is an invalid virtual memory address for this
+    // process"; EINVAL for an invalid MREMAP_FIXED destination.  Both are
+    // checked before anything is mapped, unmapped or copied: the move path
+    // below copies from old_address, so a kernel-half source would otherwise
+    // be read into the new user mapping.
+    if crate::syscall::user_page_range(old_addr, old_size).is_err() {
+        return -14; // EFAULT
+    }
+    if flags & MREMAP_FIXED != 0
+        && crate::syscall::user_page_range(new_addr, new_size).is_err()
+    {
+        return -22; // EINVAL
+    }
     // MAP_FIXED_NOREPLACE (Linux 4.17+) — non-destructive fixed placement:
     // sys_mmap returns EEXIST (-17) instead of clobbering an existing VMA.
     // The in-place mremap grow MUST be non-destructive: per mremap(2), if the
@@ -8035,7 +8073,7 @@ pub fn sys_clock_gettime(clk_id: u64, tp: u64) -> i64 {
 /// the PTE flags to match the requested protection.  Also updates the VMA prot
 /// field so future page-fault allocations use the right flags.
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
-    use crate::mm::vma::{page_align_down, page_align_up, PROT_READ, PROT_WRITE, PROT_EXEC};
+    use crate::mm::vma::{PROT_READ, PROT_WRITE, PROT_EXEC};
     use crate::mm::vmm::{read_pte, write_pte, PAGE_PRESENT, PAGE_WRITABLE,
                          PAGE_USER, PAGE_NO_EXECUTE, PAGE_HUGE};
 
@@ -8048,8 +8086,15 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         return -22; // EINVAL
     }
 
-    let base  = page_align_down(addr);
-    let end   = page_align_up(addr.wrapping_add(len));
+    // POSIX mprotect: ENOMEM when "addresses in the range [addr,addr+len) are
+    // invalid for the address space of a process".  A wrapping length is
+    // reported the same way.  Refused before any lock or page-table access:
+    // the retag loop below rewrites every present entry it finds, and in the
+    // shared kernel half that would grant ring 3 access to kernel memory.
+    let (base, end) = match crate::syscall::user_page_range(addr, len) {
+        Ok(r) => r,
+        Err(_) => return -12, // ENOMEM
+    };
     let prot  = prot as u32;
     let pid   = crate::proc::current_pid_lockless();
 
