@@ -143,7 +143,16 @@ impl WaitList {
     /// must record the wake as pending and retry later; it must not drop it.
     ///
     /// Usable by any interrupt handler that wakes a wait list (the poll bell
-    /// below, a driver's receive-ready list).
+    /// below, a driver's receive-ready list).  This method carries no pending
+    /// state of its own: a caller other than the poll bell must supply the
+    /// deferral, following the bell's three rules (`BELL_RING_PENDING`):
+    /// (1) set its own pending flag BEFORE the try; (2) clear it only while
+    /// holding the list lock, after a drain succeeded; (3) retry while the
+    /// flag is set from a place that runs without the event recurring, both
+    /// in interrupt context with try-locks (a timer-tick hook next to
+    /// `irq::timer_tick_ipc_delivery`) and in thread context with waiting
+    /// locks (the list's own blocking path, before it parks).  A list that
+    /// skips rule (3) falls back to its waiters' own timeout.
     pub fn try_wake_all_from_irq(&mut self) -> bool {
         if self.tids.is_empty() {
             return true;
@@ -431,6 +440,10 @@ static BELL_RING_PENDING: core::sync::atomic::AtomicBool =
 /// were left pending (one per failed attempt, retries included).
 pub static BELL_IRQ_RING_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 
+/// Deferred rings delivered by a thread-context [`flush_deferred_ring`]
+/// rather than by a timer tick.
+pub static BELL_THREAD_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
 /// Identifies the IPC subsystem that rang the poll bell.  Used to
 /// attribute each ring to a counter so kdb / test instrumentation can
 /// see which readiness sources are firing.  Add a new variant when a
@@ -606,6 +619,10 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
     // floor at resync).
     let wake_tick = caller_deadline.min(resync_tick);
 
+    // Deliver a ring an interrupt left pending before parking: this caller is
+    // about to take the bell anyway, and the flush must not rely on a timer
+    // tick (see `flush_deferred_ring`).
+    flush_deferred_ring();
     let mut bell = bell_lock();
     // Recheck readiness WHILE HOLDING the bell lock.  If a watched fd
     // became ready in the window between the caller's last scan and
@@ -689,10 +706,15 @@ pub fn ring_poll_bell_for(source: PollBellSource) {
     BELL_RINGS_BY_SOURCE[source as usize].fetch_add(1, Ordering::Relaxed);
     crate::arch::x86_64::irq::assert_not_in_timer_interrupt(
         "ring_poll_bell_for (waits for POLL_BELL)");
+    drain_bell_and_wake();
+}
+
+/// Thread-context drain of the whole bell.  It wakes every parked poller, so
+/// it also delivers any ring an interrupt handler had to leave pending (see
+/// [`BELL_RING_PENDING`]), and clears that flag under the bell lock.
+fn drain_bell_and_wake() {
     let drained = {
         let mut bell = bell_lock();
-        // This drain wakes every parked poller, so it also delivers any ring
-        // an interrupt handler had to leave pending (see BELL_RING_PENDING).
         BELL_RING_PENDING.store(false, Ordering::Release);
         bell.drain_all()
     };
@@ -711,6 +733,25 @@ pub fn ring_poll_bell_for(source: PollBellSource) {
 pub fn try_ring_poll_bell_from_irq(source: PollBellSource) -> bool {
     BELL_RINGS_BY_SOURCE[source as usize].fetch_add(1, Ordering::Relaxed);
     try_wake_all_from_irq(&POLL_BELL)
+}
+
+/// Thread-context delivery of a ring an interrupt handler left pending.
+/// Waits for `POLL_BELL` and `THREAD_TABLE`: never call it from an interrupt
+/// handler or with either lock held.  One atomic load when nothing is pending.
+///
+/// Called on entry to [`wait_poll_event`] (every poller that is about to take
+/// the bell) and from the idle reactor (`irq::idle_tick`), so a deferred ring
+/// does not depend on timer interrupts alone: when the timer still ticks,
+/// the next tick on any CPU delivers it first; when it does not (a dead LAPIC
+/// timer), the next poller or the next idle pass does.
+pub fn flush_deferred_ring() {
+    if !BELL_RING_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    crate::arch::x86_64::irq::assert_not_in_timer_interrupt(
+        "flush_deferred_ring (waits for POLL_BELL)");
+    BELL_THREAD_FLUSHES.fetch_add(1, Ordering::Relaxed);
+    drain_bell_and_wake();
 }
 
 /// Ring the poll bell from an interrupt handler.  Never waits.

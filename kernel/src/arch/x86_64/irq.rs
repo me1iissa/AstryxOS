@@ -904,6 +904,11 @@ pub fn reactor_idle_may_halt(timer_ok: bool) -> bool {
 /// `slack` is in ticks (10 ms units at 100 Hz). ~5 (≈50 ms) tolerates the
 /// normal one-tick ISR publish lag without firing spuriously.
 pub fn idle_tick(slack: u64) -> bool {
+    // Thread context (the idle reactor): deliver a poll-bell ring an
+    // interrupt had to leave pending.  On a healthy timer the next tick does
+    // it anyway; on a dead timer (no ticks) this is the only retry besides
+    // the next poller.  One atomic load when nothing is pending.
+    crate::ipc::waitlist::flush_deferred_ring();
     let tsc_per_tick = TSC_PER_TICK.load(Ordering::Acquire);
     if tsc_per_tick == 0 {
         return true; // pre-calibration: nothing to drive yet, hlt is fine
@@ -1170,6 +1175,26 @@ pub fn with_timer_interrupt_mark_for_test<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The poll-bell work of one timer tick, as `timer_tick` runs it (and Test
+/// 72b drives it, so the test cannot drift from the interrupt path).
+///
+/// 1. Retry a ring an earlier interrupt had to leave pending.
+/// 2. Wake any poll/epoll/select caller watching a timerfd whose expiry has
+///    been reached.  Lockless check via the earliest-expiry hint; rings at
+///    most once per arm cycle (the hint is bumped to `u64::MAX` on fire), so
+///    a quiescent armed timer costs no ring storm.  See
+///    `crate::ipc::timerfd::maybe_ring_from_tick`.
+///
+/// Neither step waits for a lock: system calls hold `POLL_BELL` and
+/// `THREAD_TABLE` with interrupts enabled, so this tick may have pre-empted a
+/// holder on this CPU.  A ring that finds either lock busy stays pending and
+/// step 1 of the next tick on any CPU (or the next thread-context flush,
+/// `crate::ipc::waitlist::flush_deferred_ring`) delivers it.
+pub(crate) fn timer_tick_ipc_delivery(tick: u64) {
+    crate::ipc::waitlist::retry_deferred_ring_from_tick();
+    crate::ipc::timerfd::maybe_ring_from_tick(tick);
+}
+
 /// Timer interrupt logic.
 extern "C" fn timer_tick() {
     // Bail immediately if a bugcheck is in progress — avoid lock contention.
@@ -1421,19 +1446,9 @@ extern "C" fn timer_tick() {
         }
     }
 
-    // Wake any poll/epoll/select caller watching a timerfd whose
-    // scheduled expiry has just been reached.  Lockless check via
-    // the earliest-expiry hint; rings the bell at most once per arm
-    // cycle (the hint is bumped to u64::MAX on fire) so a quiescent
-    // armed timer does not incur a tick-cost ring storm.  See
-    // `crate::ipc::timerfd::maybe_ring_from_tick`.
-    //
-    // Neither step waits for a lock: system calls hold POLL_BELL and
-    // THREAD_TABLE with interrupts enabled, so this tick may have pre-empted
-    // a holder on this CPU.  A ring that finds either lock busy stays pending
-    // and the retry below (on the next tick, any CPU) delivers it.
-    crate::ipc::waitlist::retry_deferred_ring_from_tick();
-    crate::ipc::timerfd::maybe_ring_from_tick(tick);
+    // Poll-bell work of this tick: retry a deferred ring, ring for an
+    // expired timerfd.  Neither step waits for a lock.
+    timer_tick_ipc_delivery(tick);
 
     // Advance TLB quarantine-free grace-period tracking.  Must be called
     // from every CPU's timer ISR so that `tlb::on_cpu_tick` can compute

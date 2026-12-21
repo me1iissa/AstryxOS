@@ -249,10 +249,13 @@ pub fn close(id: u64) {
 /// `TABLE` (`update_expirations`), so it is counted exactly once
 /// whether the ring is on time or late.  Once the hint is claimed
 /// below, the ring is either delivered now or recorded as pending and
-/// retried every tick until both locks are free, so every poller
-/// parked at that point is woken at least once; a poller that parks
-/// later re-checks readiness under `POLL_BELL` first and does not
-/// sleep on an expired timer.
+/// retried (every tick, and by the next thread-context poller or idle
+/// pass) until both locks are free, so every poller parked at that
+/// point is woken at least once; a poller that parks later re-checks
+/// readiness under `POLL_BELL` first and does not sleep on an expired
+/// timer.  This covers the timer whose expiry claimed the hint; the
+/// single hint does not track a second armed timerfd (a separate,
+/// pre-existing limit: its pollers fall back to the 1 s re-scan).
 #[inline]
 pub fn maybe_ring_from_tick(now_tick: u64) {
     let earliest = EARLIEST_TIMERFD_EXPIRY.load(Ordering::Acquire);

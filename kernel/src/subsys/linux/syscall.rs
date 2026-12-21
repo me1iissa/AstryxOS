@@ -11898,36 +11898,27 @@ fn sys_timerfd_settime(fd_num: u64, flags: u32, new_value_ptr: u64, old_value_pt
     let slot_id = crate::syscall::get_timerfd_id(pid, fd_num as usize);
 
     // Read new_value itimerspec (32 bytes): interval (16) then value (16).
-    if !crate::syscall::validate_user_ptr(new_value_ptr, 32) { return -14; } // EFAULT
-    // SMAP (Intel SDM Vol. 3A §4.6): user-page accesses need EFLAGS.AC=1.
-    let (int_sec, int_nsec, val_sec, val_nsec) = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        let p = new_value_ptr as *const i64;
-        let int_sec  = *p.add(0) as u64;
-        let int_nsec = *p.add(1) as u64;
-        let val_sec  = *p.add(2) as u64;
-        let val_nsec = *p.add(3) as u64;
-        (int_sec, int_nsec, val_sec, val_nsec)
-    };
+    // A pointer that is out of range, unmapped or unreadable is EFAULT
+    // (timerfd_settime(2) ERRORS), never a kernel fault.
+    let mut raw = [0u8; 32];
+    if let Err(e) = crate::mm::uaccess::copy_in_user(&mut raw, new_value_ptr) {
+        return e.errno();
+    }
+    let field = |i: usize| u64::from_ne_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    let (int_sec, int_nsec, val_sec, val_nsec) = (field(0), field(1), field(2), field(3));
     let interval_ns = int_sec.saturating_mul(1_000_000_000).saturating_add(int_nsec);
     let value_ns    = val_sec.saturating_mul(1_000_000_000).saturating_add(val_nsec);
 
     match crate::ipc::timerfd::settime(slot_id, flags, value_ns, interval_ns) {
         None => -9, // EBADF
         Some((old_int_ns, old_val_ns)) => {
-            // Optionally write old_value back.
-            if old_value_ptr != 0 && crate::syscall::validate_user_ptr(old_value_ptr, 32) {
-                let old_int_sec  = (old_int_ns / 1_000_000_000) as i64;
-                let old_int_nsec = (old_int_ns % 1_000_000_000) as i64;
-                let old_val_sec  = (old_val_ns / 1_000_000_000) as i64;
-                let old_val_nsec = (old_val_ns % 1_000_000_000) as i64;
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    let p = old_value_ptr as *mut i64;
-                    *p.add(0) = old_int_sec;
-                    *p.add(1) = old_int_nsec;
-                    *p.add(2) = old_val_sec;
-                    *p.add(3) = old_val_nsec;
+            // Optionally write old_value back.  The new setting is already in
+            // effect, so a bad old_value only changes the return value to
+            // EFAULT (timerfd_settime(2)).
+            if old_value_ptr != 0 {
+                let old = itimerspec_bytes(old_int_ns, old_val_ns);
+                if let Err(e) = crate::mm::uaccess::copy_out_user(old_value_ptr, &old) {
+                    return e.errno();
                 }
             }
             0
@@ -11942,21 +11933,29 @@ fn sys_timerfd_gettime(fd_num: u64, curr_value_ptr: u64) -> i64 {
     let slot_id = crate::syscall::get_timerfd_id(pid, fd_num as usize);
     let (interval_ns, value_ns) = crate::ipc::timerfd::gettime(slot_id);
 
-    if curr_value_ptr != 0 && crate::syscall::validate_user_ptr(curr_value_ptr, 32) {
-        let int_sec  = (interval_ns / 1_000_000_000) as i64;
-        let int_nsec = (interval_ns % 1_000_000_000) as i64;
-        let val_sec  = (value_ns   / 1_000_000_000) as i64;
-        let val_nsec = (value_ns   % 1_000_000_000) as i64;
-        unsafe {
-            let _g = crate::arch::x86_64::smap::UserGuard::new();
-            let p = curr_value_ptr as *mut i64;
-            *p.add(0) = int_sec;
-            *p.add(1) = int_nsec;
-            *p.add(2) = val_sec;
-            *p.add(3) = val_nsec;
-        }
+    // timerfd_gettime(2): a curr_value that cannot be written (NULL included)
+    // is EFAULT.
+    let cur = itimerspec_bytes(interval_ns, value_ns);
+    match crate::mm::uaccess::copy_out_user(curr_value_ptr, &cur) {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
     }
-    0
+}
+
+/// Encode a `struct itimerspec { it_interval, it_value }` (two
+/// `{ tv_sec: i64, tv_nsec: i64 }`, 32 bytes) from nanosecond values.
+fn itimerspec_bytes(interval_ns: u64, value_ns: u64) -> [u8; 32] {
+    let fields = [
+        (interval_ns / 1_000_000_000) as i64,
+        (interval_ns % 1_000_000_000) as i64,
+        (value_ns / 1_000_000_000) as i64,
+        (value_ns % 1_000_000_000) as i64,
+    ];
+    let mut out = [0u8; 32];
+    for (i, f) in fields.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&f.to_ne_bytes());
+    }
+    out
 }
 
 // ============================================================================

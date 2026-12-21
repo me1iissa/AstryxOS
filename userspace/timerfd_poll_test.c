@@ -16,6 +16,8 @@
  * (short-timeout poll(2) calls and sched_yield(2)), so timer ticks also land
  * while those paths hold their locks.
  *
+ * It also checks that bad itimerspec pointers are EFAULT.
+ *
  * One "[TIMERFD_POLL] PASS|FAIL <case>" line per case; the exit status is the
  * number of failed cases (0 = all passed).
  */
@@ -27,6 +29,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -53,12 +56,47 @@ static long now_ms(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
-static void churn(int rd) {
+/* The parent holds the only write end of the pipe, so the child sees POLLHUP
+ * as soon as the parent is gone for any reason (normal exit, a signal, the
+ * runner's kill on timeout): the churn never outlives the test. */
+static void churn(int rd, pid_t parent) {
     struct pollfd p = { rd, POLLIN, 0 };
     for (;;) {
-        poll(&p, 1, 1);
+        if (poll(&p, 1, 1) > 0 && (p.revents & (POLLHUP | POLLERR))) return;
+        if (getppid() != parent) return;
         sched_yield();
     }
+}
+
+/* timerfd_settime(2) / timerfd_gettime(2) ERRORS: an itimerspec pointer that
+ * is unmapped, inaccessible or read-only is EFAULT, never a kernel fault. */
+static void bad_pointers(void) {
+    char detail[160];
+    int fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    long pg = sysconf(_SC_PAGESIZE);
+    char *none = mmap(NULL, (size_t)pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *ro   = mmap(NULL, (size_t)pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *gone = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (fd < 0 || none == MAP_FAILED || ro == MAP_FAILED || gone == MAP_FAILED
+        || munmap(gone, (size_t)pg) != 0) {
+        report("bad itimerspec pointers are EFAULT", 0, "setup failed");
+        return;
+    }
+    struct itimerspec ok = { { 0, 0 }, { 5, 0 } };
+#define EF(call) ((call) == -1 && errno == EFAULT)
+    int r1 = EF(timerfd_settime(fd, 0, (const struct itimerspec *)gone, NULL));
+    int r2 = EF(timerfd_settime(fd, 0, (const struct itimerspec *)none, NULL));
+    int r3 = EF(timerfd_gettime(fd, (struct itimerspec *)ro));
+    int r4 = EF(timerfd_gettime(fd, (struct itimerspec *)gone));
+    int r5 = EF(timerfd_settime(fd, 0, &ok, (struct itimerspec *)ro));
+#undef EF
+    snprintf(detail, sizeof detail,
+             "settime unmapped=%d prot_none=%d gettime read_only=%d unmapped=%d old_value read_only=%d",
+             r1, r2, r3, r4, r5);
+    report("bad itimerspec pointers are EFAULT", r1 && r2 && r3 && r4 && r5, detail);
+    munmap(none, (size_t)pg);
+    munmap(ro, (size_t)pg);
+    close(fd);
 }
 
 static void run(const char *name, int use_epoll) {
@@ -120,9 +158,12 @@ static void run(const char *name, int use_epoll) {
 int main(void) {
     int p[2];
     if (pipe(p) != 0) { report("setup", 0, "pipe failed"); return 1; }
+    pid_t parent = getpid();
     pid_t child = fork();
-    if (child == 0) { churn(p[0]); _exit(0); }
+    if (child == 0) { close(p[1]); churn(p[0], parent); _exit(0); }
     if (child < 0) report("setup", 0, "fork failed");
+    close(p[0]);
+    bad_pointers();
     run("poll wakes on each expiry", 0);
     run("epoll_wait wakes on each expiry", 1);
     if (child > 0) {

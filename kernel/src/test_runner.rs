@@ -26438,10 +26438,10 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
         }
         waitlist::park_on_poll_bell_for_test(tid);
     };
-    // One timer tick's delivery work, as `timer_tick` runs it.
+    // One timer tick's poll-bell work: the very function `timer_tick` calls,
+    // on this CPU marked as inside the tick.
     let tick = || crate::arch::x86_64::irq::with_timer_interrupt_mark_for_test(|| {
-        waitlist::retry_deferred_ring_from_tick();
-        timerfd::maybe_ring_from_tick(ticks());
+        crate::arch::x86_64::irq::timer_tick_ipc_delivery(ticks());
     });
     // Park the waiter, take the lock, let the timer expire `wait` ticks later
     // while it is held (so every CPU's tick meets the held lock), drive the
@@ -26541,6 +26541,35 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
         other => return Err(format!("disarm: read gave {:?}, want EAGAIN", other)),
     }
     test_println!("  disarm while a ring is pending: waiter woken, read → EAGAIN ✓");
+
+    // (5) No further tick (a dead timer): the next poller delivers a pending
+    //     ring before it parks.  `wait_poll_event` with a ready fd returns
+    //     without parking, after its entry flush.
+    timerfd::settime(id, 0, 2 * TICK_NS, 0).ok_or("settime failed")?;
+    park();
+    waitlist::with_poll_bell_held_for_test(|_| {
+        wait_until(ticks() + 4);
+        tick();
+    });
+    if !waitlist::deferred_ring_pending() {
+        return Err(format!("thread-context flush: tick did not leave the ring pending"));
+    }
+    let f0 = waitlist::BELL_THREAD_FLUSHES.load(Ordering::Relaxed);
+    if !waitlist::wait_poll_event(0, || true) {
+        return Err(format!("thread-context flush: wait_poll_event with a ready fd parked"));
+    }
+    let st = state_in(&THREAD_TABLE.lock());
+    // With one CPU (interrupts off here) nothing else can have delivered it;
+    // with more, a sibling's real tick may legitimately have got there first.
+    let flushed = waitlist::BELL_THREAD_FLUSHES.load(Ordering::Relaxed) == f0 + 1;
+    if st != Some(ThreadState::Ready) || waitlist::deferred_ring_pending()
+        || (crate::arch::x86_64::apic::cpu_count() <= 1 && !flushed)
+    {
+        return Err(format!("thread-context flush: waiter not woken by the next poller (state {:?}, flushed {})",
+            st, flushed));
+    }
+    one_shot_read("thread-context flush")?;
+    test_println!("  no further tick: the next poller delivers the pending ring before parking ✓");
     Ok(())
 }
 
@@ -26598,13 +26627,20 @@ fn test_timerfd_poll_userspace() -> bool {
             }
         }
     };
+    let deferrals0 = crate::ipc::waitlist::BELL_IRQ_RING_DEFERRALS.load(core::sync::atomic::Ordering::Relaxed);
     let deadline = crate::arch::x86_64::irq::get_ticks() + 120 * crate::arch::x86_64::irq::TICK_HZ;
     let mut outcome = None;
+    // Every process the test forked, recorded while its parent is alive (an
+    // orphan is re-parented, so it could not be found by parent later).
+    let mut children: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     while crate::arch::x86_64::irq::get_ticks() < deadline {
         crate::sched::yield_cpu();
         drain(&mut line);
         outcome = {
             let procs = crate::proc::PROCESS_TABLE.lock();
+            for p in procs.iter().filter(|p| p.parent_pid == user_pid) {
+                if !children.contains(&p.pid) { children.push(p.pid); }
+            }
             procs.iter().find(|p| p.pid == user_pid)
                 .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
         };
@@ -26616,8 +26652,22 @@ fn test_timerfd_poll_userspace() -> bool {
         for _ in 0..5000 { core::hint::spin_loop(); }
     }
     drain(&mut line);
+    // Never leave a churning child (or a stuck parent) running into the rest
+    // of the suite: whatever the outcome, kill every process the test made
+    // that is not yet a zombie, then let the scheduler retire them.
+    let mut killed = 0usize;
+    for pid in children.iter().copied().chain(core::iter::once(user_pid)) {
+        let alive = crate::proc::PROCESS_TABLE.lock().iter()
+            .any(|p| p.pid == pid && p.state != crate::proc::ProcessState::Zombie);
+        if alive { let _ = crate::signal::kill(pid, 9); killed += 1; }
+    }
+    if killed != 0 { for _ in 0..20 { crate::sched::yield_cpu(); } }
     crate::ipc::pipe::pipe_close_reader(pipe_id);
     if !was_active { crate::sched::disable(); }
+    let deferred = crate::ipc::waitlist::BELL_IRQ_RING_DEFERRALS
+        .load(core::sync::atomic::Ordering::Relaxed) - deferrals0;
+    test_println!("  interrupt-context rings deferred during the run: {} (killed {} leftover process(es))",
+        deferred, killed);
 
     let (state, exit_code, term_signal, parent) = match outcome {
         Some(o) => o,
