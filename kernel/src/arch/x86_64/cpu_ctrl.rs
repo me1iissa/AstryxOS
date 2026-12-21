@@ -151,6 +151,8 @@ pub struct CpuCtrl {
 }
 
 struct Slot {
+    /// Set as the CPU enters [`init_this_cpu`], before anything can fail.
+    entered: AtomicBool,
     valid: AtomicBool,
     msrs_valid: AtomicBool,
     cr0: AtomicU64,
@@ -166,6 +168,7 @@ struct Slot {
 
 static SLOTS: [Slot; MAX_CPUS] = [const {
     Slot {
+        entered: AtomicBool::new(false),
         valid: AtomicBool::new(false),
         msrs_valid: AtomicBool::new(false),
         cr0: AtomicU64::new(0),
@@ -201,6 +204,56 @@ pub fn snapshot(cpu: usize) -> Option<CpuCtrl> {
     })
 }
 
+/// `true` if CPU `cpu` started [`init_this_cpu`].  A CPU that entered it but
+/// never came online was lost during bring-up.
+pub fn entered(cpu: usize) -> bool {
+    SLOTS.get(cpu).map_or(false, |s| s.entered.load(Ordering::Acquire))
+}
+
+/// The first control-register failure an application processor recorded:
+/// (cpu, register index 0 CR0 / 1 CR4 / 2 EFER / 3 XCR0, value, offending
+/// bits).  `FAIL_CPU` is `u64::MAX` until a failure is published.
+static FAIL_CPU: AtomicU64 = AtomicU64::new(u64::MAX);
+static FAIL_REG: AtomicU64 = AtomicU64::new(0);
+static FAIL_VALUE: AtomicU64 = AtomicU64::new(0);
+static FAIL_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// A control-register failure recorded by an application processor, as
+/// (cpu, register index, value, offending bits), or `None`.
+pub fn ap_failure() -> Option<(u64, u64, u64, u64)> {
+    let cpu = FAIL_CPU.load(Ordering::Acquire);
+    if cpu == u64::MAX {
+        return None;
+    }
+    Some((cpu, FAIL_REG.load(Ordering::Relaxed), FAIL_VALUE.load(Ordering::Relaxed),
+        FAIL_BITS.load(Ordering::Relaxed)))
+}
+
+/// Stop the boot for a control-register failure on `cpu`.
+///
+/// The boot CPU panics, which halts the only CPU running.  An application
+/// processor cannot stop the machine by halting itself: the boot CPU would
+/// time out waiting for it and carry on with one CPU fewer.  So the AP
+/// publishes the failure and halts, and `apic::start_aps`, which checks
+/// [`ap_failure`] after waiting for each AP, bugchecks the machine on the
+/// boot CPU with `BUGCHECK_CPU_CTRL_MISMATCH`.
+fn fatal(cpu: usize, reg: usize, value: u64, bits: u64) -> ! {
+    if cpu == 0 {
+        panic!("cpu 0: {} = {:#x}: offending bits {:#x}", REG_NAMES[reg], value, bits);
+    }
+    if FAIL_CPU.load(Ordering::Acquire) == u64::MAX {
+        FAIL_REG.store(reg as u64, Ordering::Relaxed);
+        FAIL_VALUE.store(value, Ordering::Relaxed);
+        FAIL_BITS.store(bits, Ordering::Relaxed);
+        FAIL_CPU.store(cpu as u64, Ordering::Release);
+    }
+    loop {
+        unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); }
+    }
+}
+
+const REG_NAMES: [&str; 4] = ["CR0", "CR4", "EFER", "XCR0"];
+
 #[inline]
 pub fn read_cr0() -> u64 {
     let v: u64;
@@ -231,8 +284,11 @@ pub fn read_xcr0() -> u64 {
 /// Bring this CPU's CR0, CR4, EFER and XCR0 to the kernel baseline, verify
 /// it, and record it in slot `cpu`.  Runs with interrupts disabled, before the
 /// CPU enables interrupts or runs any thread.  Does not return if a required
-/// bit could not be established.
+/// bit could not be established (see [`fatal`]).
 pub fn init_this_cpu(cpu: usize) {
+    if let Some(s) = SLOTS.get(cpu) {
+        s.entered.store(true, Ordering::Release);
+    }
     let edx1 = core::arch::x86_64::__cpuid(1).edx;
     unsafe {
         // CR0 as an absolute value: nothing firmware or INIT left behind
@@ -283,22 +339,21 @@ pub fn init_this_cpu(cpu: usize) {
 
 /// Stop the boot if `got` lacks a required bit.
 fn check_required(cpu: usize, got: &CpuCtrl, req: &Required) {
-    let checks: [(&str, u64, u64, u64); 4] = [
-        ("CR0", got.cr0, req.cr0_set, req.cr0_clear),
-        ("CR4", got.cr4, req.cr4_set, req.cr4_clear),
-        ("EFER", got.efer, req.efer_set, 0),
-        ("XCR0", got.xcr0, req.xcr0, if req.xcr0 != 0 { !req.xcr0 } else { 0 }),
+    let checks: [(u64, u64, u64); 4] = [
+        (got.cr0, req.cr0_set, req.cr0_clear),
+        (got.cr4, req.cr4_set, req.cr4_clear),
+        (got.efer, req.efer_set, 0),
+        (got.xcr0, req.xcr0, if req.xcr0 != 0 { !req.xcr0 } else { 0 }),
     ];
-    for (name, value, set, clear) in checks {
+    for (reg, (value, set, clear)) in checks.into_iter().enumerate() {
         let missing = set & !value;
         let stray = value & clear;
         if missing != 0 || stray != 0 {
             crate::serial_println!(
                 "[CPU-CTRL] FATAL cpu {}: {}={:#x} — required bits missing {:#x}, \
                  forbidden bits set {:#x}",
-                cpu, name, value, missing, stray);
-            panic!("cpu {}: {} = {:#x} lacks required bits {:#x} / has forbidden bits {:#x}",
-                cpu, name, value, missing, stray);
+                cpu, REG_NAMES[reg], value, missing, stray);
+            fatal(cpu, reg, value, missing | stray);
         }
     }
 }
@@ -307,25 +362,24 @@ fn check_required(cpu: usize, got: &CpuCtrl, req: &Required) {
 /// difference in a required bit stops the boot, any other difference is
 /// reported once.
 fn compare_with_boot_cpu(cpu: usize, got: &CpuCtrl, bsp: &CpuCtrl, req: &Required) {
-    let regs: [(&str, u64, u64, u64); 4] = [
-        ("CR0", got.cr0, bsp.cr0, req.cr0_set | req.cr0_clear),
-        ("CR4", got.cr4, bsp.cr4, req.cr4_set | req.cr4_clear),
-        ("EFER", got.efer, bsp.efer, req.efer_set),
-        ("XCR0", got.xcr0, bsp.xcr0, u64::MAX),
+    let regs: [(u64, u64, u64); 4] = [
+        (got.cr0, bsp.cr0, req.cr0_set | req.cr0_clear),
+        (got.cr4, bsp.cr4, req.cr4_set | req.cr4_clear),
+        (got.efer, bsp.efer, req.efer_set),
+        (got.xcr0, bsp.xcr0, u64::MAX),
     ];
-    for (name, mine, boot, required_mask) in regs {
+    for (reg, (mine, boot, required_mask)) in regs.into_iter().enumerate() {
         let diff = mine ^ boot;
         if diff & required_mask != 0 {
             crate::serial_println!(
                 "[CPU-CTRL] FATAL cpu {}: {}={:#x} differs from boot CPU {:#x} in required bits {:#x}",
-                cpu, name, mine, boot, diff & required_mask);
-            panic!("cpu {}: {} differs from the boot CPU in required bits {:#x}",
-                cpu, name, diff & required_mask);
+                cpu, REG_NAMES[reg], mine, boot, diff & required_mask);
+            fatal(cpu, reg, mine, diff & required_mask);
         }
         if diff != 0 {
             crate::serial_println!(
                 "[CPU-CTRL] WARN cpu {}: {}={:#x} differs from boot CPU {:#x} (bits {:#x}, not required)",
-                cpu, name, mine, boot, diff);
+                cpu, REG_NAMES[reg], mine, boot, diff);
         }
     }
 }

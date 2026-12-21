@@ -1,6 +1,8 @@
-//! Embedded Ring-3 programs for the CR0.WP tests: a system call that makes
-//! the kernel store into a read-only user page must not write the frame
-//! behind it.
+//! Embedded Ring-3 programs for the CR0.WP test (`WP_COW_PROBE`): a system
+//! call that makes the kernel store into a read-only user page must not
+//! write the frame behind it.  `WP_FILE_PROBE` guards a related invariant
+//! (a private file mapping never exposes the page-cache frame to a kernel
+//! store) but does not depend on CR0.WP; see its section.
 //!
 //! With CR0.WP = 1 a supervisor-mode store to a present, read-only page
 //! raises #PF, and the page-fault handler resolves it exactly as it would a
@@ -153,6 +155,11 @@
 //! mapping; 2 the fresh mapping shows changed bytes (the page-cache copy was
 //! written); 4 pread64 shows changed bytes.  0x10-0x14 a system call failed
 //! (open, mmap, clock_gettime, second mmap, pread64).
+//!
+//! The page-fault handler gives a writable MAP_PRIVATE file mapping its own
+//! copy on the first fault, even the ring-3 read here, so by the time the
+//! kernel stores the PTE is writable and CR0.WP is not exercised.  The probe
+//! is a guard of that private-copy invariant on each CPU, not a WP test.
 //!
 //!         .intel_syntax noprefix
 //!     _start:

@@ -1250,6 +1250,11 @@ pub fn start_aps() {
             }
         }
 
+        // An AP that could not establish its control-register baseline
+        // halts itself before it is online; stop the machine here rather
+        // than carrying on with one CPU fewer.
+        stop_if_ap_ctrl_failed();
+
         if AP_STARTED[ap_id as usize].load(Ordering::Acquire) {
             let total = recount_online_cpus();
             crate::serial_println!(
@@ -1263,6 +1268,8 @@ pub fn start_aps() {
             consecutive_fails += 1;
         }
     }
+
+    stop_if_ap_ctrl_failed();
 
     // Final reconciliation: publish the count from the authoritative online
     // flags so that even an AP that set its flag between our last poll and
@@ -1278,6 +1285,16 @@ pub fn start_aps() {
     // Until this point only the BSP exists, so local invlpg was sufficient.
     if total > 1 {
         crate::mm::tlb::mark_smp_active();
+    }
+}
+
+/// Bugcheck the machine if an application processor recorded a
+/// control-register failure (`cpu_ctrl::ap_failure`).  The AP has already
+/// printed a `[CPU-CTRL] FATAL` line naming the register and halted.
+fn stop_if_ap_ctrl_failed() {
+    if let Some((cpu, reg, value, bits)) = crate::arch::x86_64::cpu_ctrl::ap_failure() {
+        crate::ke::bugcheck::ke_bugcheck(
+            crate::ke::bugcheck::BUGCHECK_CPU_CTRL_MISMATCH, cpu, reg, value, bits);
     }
 }
 
@@ -1674,6 +1691,13 @@ pub extern "C" fn ap_rust_entry() -> ! {
     crate::proc::set_current_tid(ap_idle_tid);
     crate::proc::set_current_pid(0); // AP idle is on PID 0 (the idle process).
 
+    // Set up syscall/sysret MSRs for this AP — these are per-CPU and must be
+    // configured before any user thread runs on this CPU.  The BSP does this
+    // in syscall::init() (Phase 6), but APs bypass that path.  Done before
+    // the AP publishes itself online, so no observer of AP_STARTED can see
+    // an online CPU whose system-call MSRs are unprogrammed or unrecorded.
+    crate::syscall::init_ap();
+
     // Mark ourselves as started
     AP_STARTED[apic_id as usize].store(true, Ordering::Release);
 
@@ -1682,11 +1706,6 @@ pub extern "C" fn ap_rust_entry() -> ! {
         apic_id,
         ap_idle_tid
     );
-
-    // Set up syscall/sysret MSRs for this AP — these are per-CPU and must be
-    // configured before any user thread runs on this CPU.  The BSP does this
-    // in syscall::init() (Phase 6), but APs bypass that path.
-    crate::syscall::init_ap();
 
     // Publish ourselves as a viable TLB-shootdown target BEFORE enabling
     // interrupts.  IDT, GDT, per-CPU TSC_AUX, idle-thread bookkeeping, and

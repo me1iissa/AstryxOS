@@ -38871,9 +38871,21 @@ fn test_cpu_ctrl_required_bits_every_cpu() -> bool {
             return false;
         }
     };
+    // A CPU that failed its baseline must have stopped the boot; one that
+    // started bring-up but never came online was lost.  Either way the
+    // AP cases below would skip as if the machine had one CPU fewer.
+    if let Some((cpu, reg, value, bits)) = cc::ap_failure() {
+        test_fail!(NAME, "cpu {} recorded a control-register failure (register {}, value {:#x}, \
+            bits {:#x}) and the boot did not stop", cpu, reg, value, bits);
+        return false;
+    }
     let mut ncpus = 0usize;
     for cpu in 0..crate::arch::x86_64::apic::MAX_CPUS {
         if !crate::arch::x86_64::apic::is_cpu_online(cpu) {
+            if cc::entered(cpu) {
+                test_fail!(NAME, "cpu {} started its control-register setup but never came online", cpu);
+                return false;
+            }
             continue;
         }
         ncpus += 1;
@@ -53189,6 +53201,12 @@ fn test_wp_cow_kernel_store_ap() -> bool {
 /// `WP_FILE_PROBE` on `cpu`: a kernel store into a MAP_PRIVATE file mapping
 /// lands in the mapping and changes neither the page-cache copy nor the file.
 /// The file is created here for this run only and removed afterwards.
+///
+/// This guards the private-copy invariant on every CPU; it is NOT a CR0.WP
+/// test.  The mapping is read/write, and the page-fault handler gives a
+/// writable private file mapping its own copy on the first fault, even a
+/// read fault, so the PTE is already writable when the kernel stores and WP
+/// plays no part (the test passes with WP clear as well).
 #[cfg(feature = "test-mode")]
 fn wp_private_file_store_check(name: &str, cpu: u8) -> bool {
     use crate::proc::wp_probe_elf as w;
@@ -53241,7 +53259,14 @@ fn wp_private_file_store_check(name: &str, cpu: u8) -> bool {
         return false;
     }
     let pristine = |b: &[u8]| b.iter().all(|&x| x == w::FILE_PROBE_BYTE);
-    let cache_ok = cache_bytes.map_or(true, |b| pristine(&b));
+    // A missing page-cache frame means the comparison was not made; that is
+    // not a pass.
+    if cache_bytes.is_none() {
+        test_fail!(name, "no page-cache frame for {} page 0 after the probe: the page-cache \
+            copy was not measured", w::FILE_PROBE_PATH);
+        return false;
+    }
+    let cache_ok = cache_bytes.map_or(false, |b| pristine(&b));
     let file_ok = file_bytes.as_deref().map_or(false, |b| b.len() == 16 && pristine(b));
     if flags != 0 || !cache_ok || !file_ok {
         test_fail!(name, "flags={:#x}, page-cache copy {}, file {} — a kernel store into a private \
@@ -53254,10 +53279,10 @@ fn wp_private_file_store_check(name: &str, cpu: u8) -> bool {
     true
 }
 
-/// Test 220d (boot CPU) — positive control for the application-processor case.
+/// Test 220d (boot CPU) — private-copy invariant, boot CPU.
 #[cfg(feature = "test-mode")]
 fn test_wp_private_file_kernel_store_boot_cpu() -> bool {
-    const NAME: &str = "CR0.WP: kernel store into a private file mapping (boot CPU)";
+    const NAME: &str = "Private file mapping: a kernel store stays out of the page cache (boot CPU)";
     test_header!(NAME);
     wp_private_file_store_check(NAME, 0)
 }
@@ -53265,7 +53290,7 @@ fn test_wp_private_file_kernel_store_boot_cpu() -> bool {
 /// Test 220d (application processor).
 #[cfg(feature = "test-mode")]
 fn test_wp_private_file_kernel_store_ap() -> bool {
-    const NAME: &str = "CR0.WP: kernel store into a private file mapping (AP)";
+    const NAME: &str = "Private file mapping: a kernel store stays out of the page cache (AP)";
     test_header!(NAME);
     match first_online_ap() {
         Some(cpu) => wp_private_file_store_check(NAME, cpu),
