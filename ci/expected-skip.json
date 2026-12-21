@@ -73,6 +73,11 @@
       "tracking": null
     },
     {
+      "name": "kernel-dispatch bypass follows its thread across CPUs",
+      "reason": "CPU count: the CI guest has one vCPU and the test needs a second CPU to migrate a thread to; runs in --smp 2 boots",
+      "tracking": null
+    },
+    {
       "name": "getsockname / getpeername: connected TCP pair",
       "reason": "build-time: the test needs the kdb feature (its TCP injection hook), and the CI kernel is built with --features test-mode only",
       "tracking": null

@@ -29,6 +29,9 @@ pub mod sigreturn_regs_elf;
 // Ring-3 probes for the page-fault user/kernel address split; test-only.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 pub mod pf_probe_elf;
+// Ring-3 probe for the in-kernel test dispatch bypass scope; test-only.
+#[cfg(feature = "test-mode")]
+pub mod kdispatch_probe_elf;
 // Ring-3 probe for the FPU/SSE state new threads and images start with;
 // test-only.
 #[cfg(feature = "test-mode")]
@@ -766,28 +769,41 @@ pub static PROCESS_TABLE: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 /// Thread table.
 pub static THREAD_TABLE: Mutex<Vec<Thread>> = Mutex::new(Vec::new());
 
-/// Per-CPU nesting depth of "this CPU is inside a region that owns
+/// Nesting depth of "the running thread is inside a region that owns
 /// `PROCESS_TABLE`" on the page-fault path.  See [`mark_process_table_held`].
+/// Cached per CPU and carried with the thread across context switches
+/// ([`stash_thread_cpu_state`]): the fault handler keeps the mark across
+/// file-backed I/O with interrupts enabled, where it can block or migrate.
 static PROCESS_TABLE_HELD_DEPTH: [core::sync::atomic::AtomicU32;
     crate::arch::x86_64::apic::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; crate::arch::x86_64::apic::MAX_CPUS];
 
-/// RAII marker recording that this CPU owns (or is acquiring) `PROCESS_TABLE`.
-/// Created by [`mark_process_table_held`]; clears the mark on drop.
+/// Enter (`true`) or leave one level of the running thread's held mark.  Kernel
+/// code is never preempted (the timer ISR reschedules only ring-3 contexts), so
+/// a thread changes CPU only inside `schedule()` and the CPU-index read and the
+/// slot update below cannot straddle a switch.
+fn adjust_held_depth(enter: bool) {
+    use core::sync::atomic::Ordering;
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    if let Some(d) = PROCESS_TABLE_HELD_DEPTH.get(cpu) {
+        if enter { d.fetch_add(1, Ordering::Acquire); } else { d.fetch_sub(1, Ordering::Release); }
+    }
+}
+
+/// RAII marker recording that the running thread owns (or is acquiring)
+/// `PROCESS_TABLE`.  Created by [`mark_process_table_held`]; clears the mark on
+/// drop.  Not `Send`: it is dropped by the thread that made it.
 pub struct ProcessTableHeldMark {
-    cpu: usize,
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
 impl Drop for ProcessTableHeldMark {
     fn drop(&mut self) {
-        if self.cpu < crate::arch::x86_64::apic::MAX_CPUS {
-            PROCESS_TABLE_HELD_DEPTH[self.cpu]
-                .fetch_sub(1, core::sync::atomic::Ordering::Release);
-        }
+        adjust_held_depth(false);
     }
 }
 
-/// Record that this CPU is entering a region that owns `PROCESS_TABLE`.
+/// Record that the running thread is entering a region that owns `PROCESS_TABLE`.
 ///
 /// Bind this immediately BEFORE the acquisition, not after: the mark then
 /// outlives the guard by the width of the acquire, which biases every race in
@@ -801,20 +817,50 @@ impl Drop for ProcessTableHeldMark {
 /// release.
 #[must_use]
 pub fn mark_process_table_held() -> ProcessTableHeldMark {
-    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
-    if cpu < crate::arch::x86_64::apic::MAX_CPUS {
-        PROCESS_TABLE_HELD_DEPTH[cpu].fetch_add(1, core::sync::atomic::Ordering::Acquire);
-    }
-    ProcessTableHeldMark { cpu }
+    adjust_held_depth(true);
+    ProcessTableHeldMark { _not_send: core::marker::PhantomData }
 }
 
-/// True if this CPU is inside a [`mark_process_table_held`] region, i.e. it
-/// owns `PROCESS_TABLE` (or is in the act of acquiring it) and therefore must
-/// not block on it again.
+/// True if the running thread is inside a [`mark_process_table_held`] region,
+/// i.e. it owns `PROCESS_TABLE` (or is in the act of acquiring it) and
+/// therefore must not block on it again.
 pub fn process_table_held_here() -> bool {
     let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
-    cpu < crate::arch::x86_64::apic::MAX_CPUS
-        && PROCESS_TABLE_HELD_DEPTH[cpu].load(core::sync::atomic::Ordering::Acquire) != 0
+    PROCESS_TABLE_HELD_DEPTH.get(cpu)
+        .map_or(false, |d| d.load(core::sync::atomic::Ordering::Acquire) != 0)
+}
+
+/// State that describes the running THREAD but is cached in per-CPU slots.
+pub(crate) struct ThreadCpuState {
+    process_table_held: u32,
+    #[cfg(feature = "test-mode")]
+    kdispatch_depth: u64,
+}
+
+/// Detach the running thread's per-CPU-cached state, leaving the slots zero for
+/// whichever thread runs next.  The scheduler calls this with interrupts
+/// disabled just before the switch and keeps the result on the outgoing
+/// thread's stack until [`restore_thread_cpu_state`] reinstalls it on whichever
+/// CPU the thread resumes; a thread that never resumes takes it with it.
+pub(crate) fn stash_thread_cpu_state() -> ThreadCpuState {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    ThreadCpuState {
+        process_table_held: PROCESS_TABLE_HELD_DEPTH.get(cpu)
+            .map_or(0, |d| d.swap(0, core::sync::atomic::Ordering::AcqRel)),
+        #[cfg(feature = "test-mode")]
+        kdispatch_depth: crate::syscall::kdispatch_depth_swap(0),
+    }
+}
+
+/// Reinstall what [`stash_thread_cpu_state`] saved, on the CPU the thread has
+/// just resumed on (interrupts still disabled).
+pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    if let Some(d) = PROCESS_TABLE_HELD_DEPTH.get(cpu) {
+        d.store(s.process_table_held, core::sync::atomic::Ordering::Release);
+    }
+    #[cfg(feature = "test-mode")]
+    crate::syscall::kdispatch_depth_swap(s.kdispatch_depth);
 }
 
 /// Acquire `PROCESS_TABLE` from a `#PF` handler running with interrupts
