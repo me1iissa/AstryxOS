@@ -36,6 +36,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ASTRYX_VDSO_AS");
     println!("cargo:rerun-if-env-changed=ASTRYX_VDSO_LD");
 
+    emit_build_identity(&manifest_dir);
+
     let as_tool = pick_tool("ASTRYX_VDSO_AS", &["as", "x86_64-linux-gnu-as"]);
     let ld_tool = pick_tool("ASTRYX_VDSO_LD", &["ld", "x86_64-linux-gnu-ld"]);
 
@@ -97,6 +99,51 @@ fn main() {
     // unconditionally (small) so the include path is stable; the kernel uses
     // it to prove the EI_OSABI→Aether exec routing.
     build_native_hello(&manifest_dir, &out_dir);
+}
+
+/// Export `ASTRYX_BUILD_LINE`, the `[BUILD] ...` line the kernel prints at
+/// boot: commit, dirty flag, tree id, enabled features, profile.
+///
+/// The line must never go stale.  Cargo re-runs this script when any path it
+/// names in `rerun-if-changed` has a newer mtime than the last run
+/// (directories are scanned recursively), so `build-identity.sh` names every
+/// source file the kernel is built from plus the git files that move when
+/// HEAD does.  Cargo keeps a separate script run per feature set and profile,
+/// so those need no trigger.  Without git, or if the script cannot run, the
+/// line says `commit=unknown`.  It holds nothing that depends on the machine
+/// or the time of the build.
+fn emit_build_identity(manifest_dir: &PathBuf) {
+    let root = manifest_dir.parent().expect("kernel must have a parent dir");
+    let out = Command::new("sh")
+        .arg(manifest_dir.join("build-identity.sh"))
+        .arg(root)
+        .output();
+    let text = match &out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout),
+        _ => "commit=unknown\ndirty=1\ntree=unknown\n".into(),
+    };
+    let mut source = Vec::new();
+    for line in text.lines() {
+        match line.strip_prefix("watch=") {
+            Some(path) => println!("cargo:rerun-if-changed={}", path),
+            None => source.push(line),
+        }
+    }
+
+    // CARGO_FEATURE_<NAME> is upper case with '-' as '_'; print lower case
+    // with '-'.  No feature of this crate has '_' in its name.
+    let mut features: Vec<String> = std::env::vars()
+        .filter_map(|(k, _)| Some(k.strip_prefix("CARGO_FEATURE_")?.to_lowercase()))
+        .map(|f| f.replace('_', "-"))
+        .collect();
+    features.sort();
+
+    println!(
+        "cargo:rustc-env=ASTRYX_BUILD_LINE=[BUILD] {} features={} profile={}",
+        source.join(" "),
+        features.join(","),
+        std::env::var("PROFILE").unwrap(),
+    );
 }
 
 /// Build the native-ABI `native_hello` sample, stamp `EI_OSABI = 0xFF`, and

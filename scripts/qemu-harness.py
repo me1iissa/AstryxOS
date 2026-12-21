@@ -61,8 +61,18 @@ Firefox serial profiles (perf vs trace):
         run artefacts (serial logs, per-boot status JSON, screenshots) collect
         under ffrender-artifacts/<series>/ in this checkout.
 
+Which kernel is running:
+    `start` reports staged_build (commit, dirty, tree, features of the
+    kernel.bin it boots) and expected_build (this checkout + --features);
+    `status`, `wait` and the event stream add booted_build, read from the
+    kernel's [BUILD] line, and build_match.  `start --no-build --features X`
+    is refused when the staged kernel has another feature set.  A staged
+    kernel older than the checkout is only reported (staged_matches_tree
+    false); --strict-build refuses that too.
+
 Tier 1 — session management:
     python3 scripts/qemu-harness.py start [--features FLAGS] [--trace] [--no-build]
+                                          [--strict-build]
                                           [--gdb-port PORT] [--gdb-wait]
                                           [--firefox-variant musl|glibc]
                                           [--snapshottable]
@@ -240,8 +250,10 @@ ABI-conformance reference (delegates to scripts/strace-ref.py):
 """
 
 import argparse
+import contextlib
 import datetime
 import errno
+import hashlib
 import json
 import os
 import re
@@ -1606,6 +1618,7 @@ def _watcher_thread(sid: str, serial_log: str, qmp_sock: str, pid: int):
 
     # A <defunct> QEMU awaiting reap has exited too; a recycled pid is not ours.
     _own = _sess0 if isinstance(_sess0, dict) and _sess0 else {"pid": pid}
+    _build_seen = False
     while _session_pid_check(_own)[0]:
         try:
             size = log_path.stat().st_size if log_path.exists() else 0
@@ -1613,6 +1626,8 @@ def _watcher_thread(sid: str, serial_log: str, qmp_sock: str, pid: int):
             size = 0
 
         if size > last_size:
+            if not _build_seen:
+                _build_seen = _emit_booted_build(sid, serial_log)
             # Read new content
             try:
                 with log_path.open("rb") as f:
@@ -1793,6 +1808,8 @@ def _watcher_thread(sid: str, serial_log: str, qmp_sock: str, pid: int):
                 idle_event_sent = True
 
         time.sleep(WATCHER_POLL_S)
+    if not _build_seen:
+        _emit_booted_build(sid, serial_log)
 
 
 # ── Build helper (shared with watch-test.py) ──────────────────────────────────
@@ -1947,7 +1964,10 @@ def _build(features: str) -> bool:
         return False
     r3 = subprocess.run([str(objcopy), "-O", "binary",
                          str(KERNEL_ELF), str(KERNEL_BIN)], cwd=ROOT)
-    return r3.returncode == 0
+    if r3.returncode != 0:
+        return False
+    _write_build_sidecar(KERNEL_BIN)
+    return True
 
 
 def _check(features: str, root: str = "") -> tuple[int, str]:
@@ -2020,6 +2040,171 @@ def _rustc_error_blocks(stderr: str, limit: int = 20) -> list:
     if cur:
         blocks.append("\n".join(cur))
     return blocks[:limit]
+
+
+# ── Build identity: is the staged / booted kernel the one asked for? ─────────
+#
+# The kernel prints one `[BUILD] commit=... dirty=... tree=... features=...
+# profile=...` line at boot, and that line is a literal in kernel.bin.
+#   expected_build  the checkout as it is now, plus the features asked for
+#   staged_build    the kernel.bin this session boots
+#   booted_build    the [BUILD] line in the serial log
+# A build made outside this script restages kernel.bin without updating the
+# sidecar, so the sidecar carries the image's hash; when it does not match,
+# the image itself is searched.
+
+_BUILD_SIDECAR = "kernel.build.json"
+_BOOTED_BUILD_SCAN_BYTES = 4 * 1024 * 1024   # the line is printed early
+
+
+class _BuildRefused(SystemExit):
+    """The staged kernel is not the one asked for.  `info` is the JSON error
+    `start` printed; ci-run catches this to report it as its own result."""
+
+    def __init__(self, info: dict):
+        super().__init__(1)
+        self.info = info
+
+
+def _build_in_image(image: bytes) -> Optional[dict]:
+    pos = image.find(b"[BUILD] commit=")
+    return None if pos < 0 else ci_verdict.parse_build_line(
+        image[pos:pos + 4096].decode("latin-1"))
+
+
+def _write_build_sidecar(kernel: Path) -> Optional[dict]:
+    """Record the identity of the kernel.bin just staged, next to it."""
+    image = kernel.read_bytes()
+    build = _build_in_image(image)
+    sidecar = kernel.with_name(_BUILD_SIDECAR)
+    if build is None:
+        sidecar.unlink(missing_ok=True)
+    else:
+        sidecar.write_text(json.dumps(
+            {**build, "kernel_sha256": hashlib.sha256(image).hexdigest()}))
+    return build
+
+
+def _staged_build(kernel: Path) -> Optional[dict]:
+    """Identity of a staged kernel.bin; None when it has none (built before
+    the kernel carried one) or there is no kernel."""
+    try:
+        image = kernel.read_bytes()
+    except OSError:
+        return None
+    try:
+        rec = json.loads(kernel.with_name(_BUILD_SIDECAR).read_text())
+        if rec["kernel_sha256"] == hashlib.sha256(image).hexdigest():
+            return {**rec, "source": "sidecar"}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    build = _build_in_image(image)
+    return build and {**build, "source": "kernel-image"}
+
+
+def _feature_closure(features: str, root: Path) -> list:
+    """Every feature cargo enables for `--features FEATURES`, spelled and
+    sorted as the [BUILD] line has them."""
+    import tomllib
+    table = tomllib.loads(
+        (root / "kernel" / "Cargo.toml").read_text()).get("features", {})
+    todo = ["default"] + [f.strip() for f in features.split(",") if f.strip()]
+    if os.environ.get("ASTRYX_FORCE_FRAME_POINTERS") == "1":
+        todo.append("frame-pointers")   # as _build() does
+    seen: set = set()
+    while todo:
+        f = todo.pop()
+        if f not in seen:
+            seen.add(f)
+            todo += table.get(f, [])
+    return sorted(ci_verdict.normalize_feature(f) for f in seen)
+
+
+def _expected_build(features: str, root: Path) -> dict:
+    """What a build of this checkout with `features` would be.  `features` is
+    None when the caller named none: any feature set is then acceptable."""
+    exp = {"commit": "unknown", "dirty": True, "tree": "unknown"}
+    r = subprocess.run(["sh", str(root / "kernel" / "build-identity.sh"),
+                        str(root)], capture_output=True, text=True)
+    for ln in r.stdout.splitlines():
+        k, _, v = ln.partition("=")
+        if k in exp:
+            exp[k] = v == "1" if k == "dirty" else v
+    exp["features"] = _feature_closure(features, root) if features else None
+    return exp
+
+
+def _check_staged_build(kernel: Path, features: str, strict: bool) -> dict:
+    """Compare the kernel about to boot with the one asked for.  Returns the
+    session fields; raises _BuildRefused if it must not be booted."""
+    root = Path(_get_watch_test().ROOT)
+    expected, staged = _expected_build(features, root), _staged_build(kernel)
+    matches = None
+    if staged and "unknown" not in (staged["commit"], expected["commit"]):
+        matches = all(staged[k] == expected[k]
+                      for k in ("commit", "dirty", "tree"))
+    fields = {"expected_build": expected, "staged_build": staged,
+              "staged_matches_tree": matches}
+
+    def refuse(kind: str, msg: str):
+        raise _BuildRefused({"error": msg, "refused": kind, **fields})
+
+    if staged and expected["features"] is not None \
+            and staged["features"] != expected["features"]:
+        refuse("features-mismatch",
+               "staged kernel has features "
+               f"[{','.join(staged['features'])}] but --features {features} "
+               f"means [{','.join(expected['features'])}]; rebuild "
+               "(drop --no-build) or ask for the staged set")
+    if staged and matches is False:
+        def ident(b):
+            return f"commit={b['commit']} dirty={int(b['dirty'])} tree={b['tree']}"
+        msg = (f"staged kernel was built from {ident(staged)}, the checkout "
+               f"is now {ident(expected)}")
+        if strict:
+            refuse("tree-drift", msg)
+        print(f"[harness] WARNING: {msg}", file=sys.stderr)
+    elif strict and matches is None:
+        refuse("no-staged-identity", "--strict-build: cannot tell which "
+               "source the staged kernel was built from")
+    return fields
+
+
+def _booted_build(serial_log: str) -> Optional[dict]:
+    """The identity the guest printed, or None (not yet, or never)."""
+    try:
+        with open(serial_log, "rb") as f:
+            head = f.read(_BOOTED_BUILD_SCAN_BYTES)
+    except OSError:
+        return None
+    return ci_verdict.parse_build_line(head.decode("utf-8", errors="replace"))
+
+
+def _booted_fields(sess: dict) -> dict:
+    """booted_build + build_match (None until both identities are known)."""
+    booted, staged = _booted_build(sess["serial_log"]), sess.get("staged_build")
+    return {"booted_build": booted,
+            "build_match": (booted["line"] == staged["line"]
+                            if booted and staged else None)}
+
+
+def _emit_booted_build(sid: str, serial_log: str) -> bool:
+    """Watcher step: once the [BUILD] line is in the log, record it in the
+    event stream, plus an error event if another kernel was staged.  Returns
+    True when there is nothing left to look for."""
+    try:
+        sess = _load_session(sid)
+        f = _booted_fields(dict(sess, serial_log=serial_log))
+        if f["booted_build"] is None:
+            return os.path.getsize(serial_log) > _BOOTED_BUILD_SCAN_BYTES
+        _emit_event(sid, {"event": "booted_build", **f})
+        if f["build_match"] is False:
+            _emit_event(sid, {"event": "error",
+                              "error": "booted_build_mismatch",
+                              "staged_build": sess["staged_build"], **f})
+    except (OSError, SystemExit):
+        pass
+    return True
 
 
 # ── Session-scoped ESP (concurrent-rebuild clobber fix) ──────────────────────
@@ -2096,6 +2281,10 @@ def _freeze_session_esp(sid: str, src_esp_dir: Path) -> dict:
     # copy2 preserves mtime — useful when humans diff sessions.
     shutil.copy2(src_kernel,   dst_kernel)
     shutil.copy2(src_boot_efi, dst_boot_efi)
+    # The build sidecar travels with the kernel (absent for older builds).
+    with contextlib.suppress(FileNotFoundError):
+        shutil.copy2(src_kernel.with_name(_BUILD_SIDECAR),
+                     dst_kernel.with_name(_BUILD_SIDECAR))
 
     return {
         "session_esp_dir":       str(dst_esp),
@@ -3254,6 +3443,7 @@ def cmd_ci_run(args):
         smp=2,
         cpu_model=None,
         no_regen_data_img=False,
+        strict_build=getattr(args, "strict_build", False),
     )
     # cmd_start prints a JSON start record to stdout.  Redirect stdout to
     # stderr during the call so it doesn't pollute our final JSON output.
@@ -3264,6 +3454,10 @@ def cmd_ci_run(args):
     sys.stdout = sys.stderr
     try:
         cmd_start(start_args)  # may call sys.exit() on hard error
+    except _BuildRefused as e:
+        print(json.dumps({"ok": False, "features": features, **e.info},
+                         indent=2), file=_orig_stdout)
+        return 1
     finally:
         sys.stdout = _orig_stdout
 
@@ -3362,6 +3556,9 @@ def cmd_ci_run(args):
     for _note in _ci_verdict_notes(verdict):
         print(_note, file=sys.stderr)
 
+    booted = _booted_fields(sess)
+    build_info = {"staged_build": sess.get("staged_build"), **booted}
+
     if not suite_found:
         # QEMU died or timed out before printing the suite banner.
         exit_cause = _classify_exit_cause(serial_log, False)
@@ -3372,6 +3569,7 @@ def cmd_ci_run(args):
             "exit_cause": exit_cause,
             "timeout_ms": timeout_ms,
             "verdict": verdict,
+            **build_info,
         }
         print(json.dumps(result, indent=2))
         return 1
@@ -3420,6 +3618,10 @@ def cmd_ci_run(args):
     # see a test that failed without reporting, an incomplete suite, a
     # short suite or an audit violation; the shared verdict can.
     overall_ok = len(real_failures) == 0 and verdict["exit_code"] == 0
+    if sess.get("staged_build") and booted["build_match"] is not True:
+        overall_ok = False
+        print("[ci-run] the kernel that ran is not the one that was staged",
+              file=sys.stderr)
 
     result = {
         "ok": overall_ok,
@@ -3433,6 +3635,7 @@ def cmd_ci_run(args):
         "total_tests": len(tests),
         "skipped": [t.get("name", "") for t in skipped_tests],
         "verdict": verdict,
+        **build_info,
     }
     print(json.dumps(result, indent=2))
 
@@ -3841,6 +4044,7 @@ def cmd_soak(args):
             allow_fail=allow_fail,
             no_kvm=no_kvm,
             min_total=min_total,
+            strict_build=getattr(args, "strict_build", False),
         )
         # Capture ci-run's stdout JSON (the function prints the JSON itself).
         # Redirect stdout to a buffer, then parse it back.
@@ -3913,6 +4117,9 @@ def cmd_soak(args):
 
         for name in obj.get("real_failures", []) or []:
             fail_counts[name] = fail_counts.get(name, 0) + 1
+
+        if obj.get("refused"):
+            break   # the wrong kernel stays wrong for every later trial
 
     # Flake report: tests that failed in some but not all trials.
     flaky: list = []
@@ -3995,6 +4202,8 @@ def cmd_build(args):
         "features": features,
         "build_ms": build_ms,
         "probe": "build",   # vs `check` — names the magnitude captured
+        "staged_build": (_staged_build(_get_watch_test().KERNEL_BIN)
+                         if ok else None),
     }
     print(json.dumps(out, indent=2))
     return 0 if ok else 1
@@ -4273,6 +4482,7 @@ def cmd_start(args):
             "build_only": True,
             "features": args.features or "",
             "kernel_bin": str(_get_watch_test().KERNEL_BIN),
+            "staged_build": _staged_build(_get_watch_test().KERNEL_BIN),
             "note": "kernel staged at in-tree ESP; boot later with "
                     "`start --no-build`",
         })
@@ -4294,6 +4504,19 @@ def cmd_start(args):
         esp_paths = _freeze_session_esp(sid, wt.ESP_DIR)
     except FileNotFoundError as e:
         _err(f"Cannot freeze ESP: {e}")
+
+    # Judge the frozen copy, not the in-tree file: it is what will boot, even
+    # if another build restages the tree right now.
+    try:
+        build_fields = _check_staged_build(
+            Path(esp_paths["session_kernel_path"]), args.features or "",
+            strict=bool(getattr(args, "strict_build", False)))
+    except _BuildRefused as e:
+        shutil.rmtree(esp_paths["session_esp_dir"], ignore_errors=True)
+        if oracle_stub_pid:
+            os.kill(oracle_stub_pid, signal.SIGTERM)
+        _out(e.info)
+        raise
 
     # ── data.img presence check (W13/W15 silent-wedge guard) ─────────────────
     # Agent worktrees omit build/data.img (.gitignored). Without it, QEMU boots
@@ -5077,6 +5300,8 @@ def cmd_start(args):
         # *different* session that froze a different kernel will fail or
         # misbehave — snapshots are kernel-version-specific.
         **esp_paths,
+        # expected_build / staged_build / staged_matches_tree (additive).
+        **build_fields,
     }
     _save_session(session)
 
@@ -5191,7 +5416,9 @@ def cmd_start(args):
           # Session-scoped kernel binary path (additive field — agents that
           # want to verify the running binary's SHA against a known-good
           # reference can read this directly).
-          "session_kernel_path": esp_paths["session_kernel_path"]})
+          "session_kernel_path": esp_paths["session_kernel_path"],
+          # Which kernel that is: see _check_staged_build().
+          **build_fields})
 
 
 def _session_dirs_cleanup(sid: str, sess: Optional[dict] = None) -> list:
@@ -5353,7 +5580,8 @@ def cmd_wait(args):
                         if pattern.search(ln):
                             _out({"matched": True,
                                   "line": ln.rstrip("\n"),
-                                  "line_no": line_no})
+                                  "line_no": line_no,
+                                  **_booted_fields(sess)})
                             return
                     file_pos += len(chunk.encode("utf-8", errors="replace"))
         except OSError:
@@ -5369,7 +5597,8 @@ def cmd_wait(args):
                         if pattern.search(ln):
                             _out({"matched": True,
                                   "line": ln.rstrip("\n"),
-                                  "line_no": line_no})
+                                  "line_no": line_no,
+                                  **_booted_fields(sess)})
                             return
             except OSError:
                 pass
@@ -5377,7 +5606,7 @@ def cmd_wait(args):
 
         time.sleep(0.1)
 
-    _out({"matched": False, "reason": "timeout"})
+    _out({"matched": False, "reason": "timeout", **_booted_fields(sess)})
 
 
 def cmd_grep(args):
@@ -6509,6 +6738,13 @@ def cmd_status(args):
         "pcap_size":       pcap_size,
         "pcap_enabled":    pcap_enabled,
         "pcap_reason":     pcap_reason,
+        # Build identity (None on sessions that predate it).  build_match is
+        # None until the guest has printed its [BUILD] line; False means the
+        # guest runs a kernel other than the one this session staged.
+        "expected_build":  sess.get("expected_build"),
+        "staged_build":    sess.get("staged_build"),
+        "staged_matches_tree": sess.get("staged_matches_tree"),
+        **_booted_fields(sess),
     })
 
 
@@ -15381,7 +15617,16 @@ def main():
                                "`read-png` the boot-splash. Expansion printed to "
                                "stderr, never silent.")
     p_start.add_argument("--no-build", action="store_true",
-                          help="Skip cargo build; use existing kernel.bin")
+                          help="Skip cargo build; use existing kernel.bin. "
+                               "Refused (exit 1, JSON error, no QEMU) if "
+                               "--features is given and the staged kernel was "
+                               "built with another feature set.")
+    p_start.add_argument("--strict-build", action="store_true",
+                          dest="strict_build",
+                          help="Refuse to boot unless the staged kernel was "
+                               "built from this checkout as it is now (same "
+                               "commit and kernel sources). Without it, drift "
+                               "is reported and the kernel boots.")
     p_start.add_argument("--build-only", action="store_true", dest="build_only",
                           help="Build the kernel for --features then exit (no "
                                "QEMU boot). Stages the in-tree ESP so a later "
@@ -16710,6 +16955,8 @@ def main():
                       help="Kernel feature flags (default: test-mode)")
     p_ci.add_argument("--no-build", action="store_true", dest="no_build",
                       help="Skip cargo build; use existing kernel.bin")
+    p_ci.add_argument("--strict-build", action="store_true",
+                      dest="strict_build", help="As for `start`.")
     p_ci.add_argument("--timeout-ms", type=int, default=900000,
                       dest="timeout_ms",
                       help="Total budget in ms for suite to complete "
@@ -16774,6 +17021,8 @@ def main():
                          help="Kernel feature flags (default: test-mode)")
     p_soak.add_argument("--no-build", action="store_true", dest="no_build",
                          help="Skip the up-front build; reuse existing kernel.bin")
+    p_soak.add_argument("--strict-build", action="store_true",
+                      dest="strict_build", help="As for `start`.")
     p_soak.add_argument("--timeout-ms", type=int, default=900000,
                          dest="timeout_ms",
                          help="Per-trial budget in ms (default 900000 = 15 min)")
