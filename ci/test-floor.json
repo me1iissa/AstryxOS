@@ -1,5 +1,5 @@
 {
-  "min_total": 480,
+  "min_total": 533,
   "doc": "Minimum number of tests a test-mode suite must report ('Test Results: P/T passed', T >= min_total) for scripts/ci_verdict.py to call the run a pass. Catches a suite that silently stops registering tests (a cfg change, an early return in test_runner::run). Ratchet it up when tests are added: set it to the T the required kernel-smoke job reports, minus a small margin. Lower it only together with the change that removes tests, and say why in that commit.",
-  "evidence": "Set 2026-12-21 from master 62a2ddf7: plain test-mode builds (the CI feature set) report T=486. Margin of 6 left until a CI calibration run confirms the runner's count."
+  "evidence": "Ratcheted 2026-12-21 at master a448fdb3: the required kernel-smoke job reported T=539 on the hosted runner for the pull request that produced that master (#786: 518/539 passed, 19 skipped). Margin of 6 kept. The previous floor, 480, was set from T=486 earlier the same day."
 }

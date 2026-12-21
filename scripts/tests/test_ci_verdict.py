@@ -12,6 +12,7 @@ kernel/src/ke/bugcheck.rs (the bugcheck banner) and the panic handler in
 kernel/src/main.rs.
 """
 import importlib.util
+import contextlib
 import io
 import json
 import os
@@ -30,6 +31,26 @@ import ci_verdict as cv  # noqa: E402
 ALLOW = r"\[FAIL\] (dynamic_elf|pie_elf|busybox\ basic|TCC\ compile|test_522_tcp_rx_poll_bell)"
 FLOOR = 480
 DASH = "\u2014"
+
+
+@contextlib.contextmanager
+def fixture_floor(n=FLOOR):
+    """Point the default floor file at a temporary one that holds ``n``.
+
+    The command-line tests run the real entry points (the watcher, the
+    harness's ci-run and the offline ci_verdict command) with their default
+    floor, which is the committed ci/test-floor.json.  That value is raised
+    as the kernel gains tests, while the fixtures here stay at 486 tests.
+    Without this, raising it makes every complete fixture that should pass
+    fail for being below the floor, and gives every complete fixture that
+    should exit 1 a second reason that can hide whether its own one fired.
+    (Hang and bugcheck fixtures are decided before the floor is looked at.)
+    The default-file wiring is still exercised; only the path is replaced."""
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "test-floor.json"
+        p.write_text(json.dumps({"min_total": n}))
+        with mock.patch.object(cv, "DEFAULT_FLOOR_FILE", p):
+            yield
 
 
 # ── Fixture builders (kernel line formats) ──────────────────────────────────
@@ -390,6 +411,9 @@ class DecideTests(unittest.TestCase):
 
     def test_floor_file(self):
         self.assertGreater(cv.load_min_total(), 0)
+        with fixture_floor(7):
+            self.assertEqual(cv.load_min_total(), 7)
+        self.assertGreater(cv.load_min_total(), 7)
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "floor.json"
             p.write_text('{"min_total": 12}')
@@ -720,14 +744,22 @@ class SkipAndOutcomeTests(unittest.TestCase):
 
     def test_offline_cli_applies_the_expected_skip_file(self):
         with tempfile.TemporaryDirectory() as d:
-            log = Path(d) / "s.log"
-            log.write_text(suite_v2(skips=["not on any list"]))
             ex = Path(d) / "skips.json"
             ex.write_text(json.dumps({"entries": [{"name": "busybox basic"}]}))
-            with mock.patch("sys.stdout", io.StringIO()):
-                rc = cv.main([str(log), "--allow-fail", ALLOW,
-                              "--expected-skip", str(ex)])
-            self.assertEqual(rc, 1)
+
+            def run(skip_name):
+                log = Path(d) / "s.log"
+                log.write_text(suite_v2(skips=[skip_name]))
+                with fixture_floor(), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    return cv.main([str(log), "--allow-fail", ALLOW,
+                                    "--expected-skip", str(ex)])
+
+            # A skip on the list passes, so the 1 below can only come from
+            # the skip that is not on it (not from the floor, nor from
+            # anything else about the fixture).
+            self.assertEqual(run("busybox basic"), 0)
+            self.assertEqual(run("not on any list"), 1)
 
 
 # ── watch-test.py end to end, with a fake QEMU process ──────────────────────
@@ -782,7 +814,8 @@ class WatchTestCliTests(unittest.TestCase):
             argv = ["watch-test.py", "--no-build", "--quiet", "--hard-timeout",
                     "20", "--idle-timeout", "2", "--log", log,
                     "--allow-fail", ALLOW, "--verdict-json", vj, *extra]
-            with mock.patch.object(wt, "launch_qemu", return_value=fake), \
+            with fixture_floor(), \
+                    mock.patch.object(wt, "launch_qemu", return_value=fake), \
                     mock.patch.object(sys, "argv", argv), \
                     mock.patch("sys.stdout", new_callable=io.StringIO), \
                     mock.patch("signal.signal"):
@@ -912,7 +945,8 @@ class CiRunTests(unittest.TestCase):
                 no_build=True, no_kvm=True, min_total=min_total,
                 expected_skip=expected_skip)
             out = io.StringIO()
-            with mock.patch.object(qh, "cmd_start", fake_start), \
+            with fixture_floor(), \
+                    mock.patch.object(qh, "cmd_start", fake_start), \
                     mock.patch.object(qh, "cmd_stop", lambda a: None), \
                     mock.patch.object(qh, "_load_session", lambda sid: {
                         "pid": 999999, "serial_log": str(log)}), \
