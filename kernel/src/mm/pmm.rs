@@ -101,7 +101,86 @@ static BOOTSTRAP_STACK_PHYS_LAST: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
 /// Lock for bitmap operations.
+///
+/// # Interrupt context
+///
+/// Thread context takes this lock with interrupts ENABLED (every allocation
+/// and free from a system call), and its critical sections can be long — the
+/// contiguous-run scan in [`alloc_pages`] walks the whole bitmap.  It is
+/// therefore NOT interrupt-safe, and an interrupt handler must never wait on
+/// it: if the handler interrupted a holder on the same CPU, the holder cannot
+/// run again until the handler returns, so the handler would spin forever.
+/// Interrupt-context code uses [`try_free_page`] (which never waits) and
+/// leaves the work for a later attempt when the lock is busy; see
+/// `mm::tlb::on_cpu_tick`.  Acquire it only through [`pmm_lock`] /
+/// [`pmm_try_lock`], which in test builds record the holding CPU so a
+/// same-CPU re-acquire stops with a named failure instead of a silent hang.
 static PMM_LOCK: Mutex<()> = Mutex::new(());
+
+/// CPU index currently holding [`PMM_LOCK`], or `usize::MAX` when free.
+/// Test builds only: written after the lock is taken and cleared before it is
+/// released, so a CPU can read its own index here only while it holds the lock.
+#[cfg(feature = "test-mode")]
+static PMM_LOCK_OWNER_CPU: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Guard for [`PMM_LOCK`].  Clears the test-build owner record before the
+/// inner guard releases the lock (a `Drop` body runs before its fields drop).
+struct PmmGuard {
+    _inner: spin::MutexGuard<'static, ()>,
+}
+
+impl Drop for PmmGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-mode")]
+        PMM_LOCK_OWNER_CPU.store(usize::MAX, Ordering::Release);
+    }
+}
+
+#[inline(always)]
+fn pmm_guard(inner: spin::MutexGuard<'static, ()>) -> PmmGuard {
+    #[cfg(feature = "test-mode")]
+    PMM_LOCK_OWNER_CPU.store(crate::arch::x86_64::apic::cpu_index(), Ordering::Release);
+    PmmGuard { _inner: inner }
+}
+
+/// Take [`PMM_LOCK`], waiting if another CPU holds it.  Thread context only.
+///
+/// In test builds, a CPU that already holds the lock and tries to take it
+/// again — the interrupt-handler-over-holder case, or plain recursion — can
+/// never make progress (the spin lock is not recursive), so it stops here with
+/// a message naming the CPU instead of hanging the machine.
+#[inline(always)]
+fn pmm_lock() -> PmmGuard {
+    #[cfg(feature = "test-mode")]
+    {
+        let cpu = crate::arch::x86_64::apic::cpu_index();
+        if PMM_LOCK_OWNER_CPU.load(Ordering::Acquire) == cpu {
+            panic!(
+                "[PMM/SELF-DEADLOCK] cpu {} tried to take PMM_LOCK while already holding it \
+                 (interrupts {}); an interrupt-context caller must use try_free_page",
+                cpu,
+                if crate::hal::interrupts_enabled() { "enabled" } else { "disabled" },
+            );
+        }
+    }
+    pmm_guard(PMM_LOCK.lock())
+}
+
+/// Take [`PMM_LOCK`] only if it is free right now.  Never waits; safe from
+/// interrupt context.
+#[inline(always)]
+fn pmm_try_lock() -> Option<PmmGuard> {
+    PMM_LOCK.try_lock().map(pmm_guard)
+}
+
+/// Test hook: run `f` while holding [`PMM_LOCK`] exactly as an allocation
+/// holds it, so a test can drive an interrupt-time path against a held lock.
+#[cfg(feature = "test-mode")]
+pub fn with_lock_held_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _g = pmm_lock();
+    f()
+}
 
 /// Number of times [`alloc_page`] found the bitmap full and fell through to
 /// the OOM killer.  Drives the rate-limited `[PMM/EXHAUSTED]` line and is read
@@ -365,13 +444,15 @@ pub fn is_page_used_for_test(page: usize) -> bool {
     if page >= MAX_PAGES {
         return false;
     }
-    let _lock = PMM_LOCK.lock();
+    let _lock = pmm_lock();
     // SAFETY: lock held, page index just bounds-checked.
     unsafe { is_page_used_locked(page) }
 }
 
 /// Initialize the PMM from the UEFI memory map.
 pub fn init(boot_info: &BootInfo) {
+    // Raw lock on purpose: this runs once on the boot CPU before the per-CPU
+    // identity `pmm_lock` reads in test builds has been set up.
     let _lock = PMM_LOCK.lock();
     let mut total_available = 0u64;
     // Frames this function reserves out of the `Available` domain.  Counted
@@ -797,7 +878,7 @@ pub fn try_alloc_page() -> Option<u64> {
     // hot path: it is cheap when not due, and fires independent of disk I/O.
     crate::mm::dma_pin::drain_deferred_if_due();
 
-    let _lock = PMM_LOCK.lock();
+    let _lock = pmm_lock();
     // SAFETY: We hold the PMM lock.
     unsafe { alloc_page_locked() }
 }
@@ -839,7 +920,7 @@ pub fn alloc_page() -> Option<u64> {
         }
 
         // Retry once after the OOM event.
-        let _lock = PMM_LOCK.lock();
+        let _lock = pmm_lock();
         // SAFETY: We hold the PMM lock.
         return unsafe { alloc_page_locked() };
     }
@@ -920,10 +1001,31 @@ fn caller_rip() -> u64 {
 /// bug: a caller cleared a PTE without the matching `page_ref_dec`, or
 /// dropped a `page_ref_inc` somewhere along the install path.  The
 /// caller-RIP captured in the line is the locus of the upstream fix.
+///
+/// Waits for `PMM_LOCK`: thread context only.  Interrupt handlers use
+/// [`try_free_page`].
 pub fn free_page(phys_addr: u64) {
+    free_page_body(phys_addr, true);
+}
+
+/// [`free_page`] that never waits for `PMM_LOCK`, for interrupt context.
+///
+/// Returns `true` when the request was fully handled — the frame went back to
+/// the allocator, or one of `free_page`'s refusals or deferrals applied — and
+/// `false` when `PMM_LOCK` was held (possibly by the very code this interrupt
+/// pre-empted on this CPU).  On `false` nothing at all has changed, so the
+/// caller must keep the frame and retry later; it must not drop it.
+pub fn try_free_page(phys_addr: u64) -> bool {
+    free_page_body(phys_addr, false)
+}
+
+/// Shared body of [`free_page`] / [`try_free_page`].  Always inlined so that
+/// `caller_rip()` keeps reporting the caller of the public entry point.
+#[inline(always)]
+fn free_page_body(phys_addr: u64, wait_for_lock: bool) -> bool {
     let page = (phys_addr / PAGE_SIZE as u64) as usize;
     if page >= MAX_PAGES {
-        return;
+        return true;
     }
 
     // Kernel-static-frame free refusal — checked FIRST, before the bitmap is
@@ -960,7 +1062,7 @@ pub fn free_page(phys_addr: u64) {
                 phys_addr, base, end, total,
             );
         }
-        return;
+        return true;
     }
 
     // W215 PTE-share-count free-time invariant — see function-level doc.
@@ -987,7 +1089,7 @@ pub fn free_page(phys_addr: u64) {
         // Quarantine the frame for the remainder of the boot: do NOT
         // clear the bitmap bit, do NOT decrement USED_PAGES.  The frame
         // stays out of the allocator's free pool — leaked, but safe.
-        return;
+        return true;
     }
 
     // DMA-in-flight deferred-free invariant.  A block driver that exposed this
@@ -1002,13 +1104,41 @@ pub fn free_page(phys_addr: u64) {
     // without touching the bitmap.  The check-and-mark is a single CAS so it
     // cannot race the last unpin (see `dma_pin::mark_free_pending_if_pinned`).
     if crate::mm::dma_pin::mark_free_pending_if_pinned(phys_addr) {
-        return;
+        return true;
     }
+
+    // Double-free refusal.  `mark_page_free` is an AND-NOT and is therefore
+    // idempotent; the `USED_PAGES` decrement below is not.  Freeing a frame
+    // whose bit is already clear would leave the bitmap unchanged while
+    // raising the counter-derived free count by one — the counter-vs-bitmap
+    // drift the accounting invariant on `USED_PAGES` forbids, reintroduced a
+    // page at a time and undetectably (the boot-time check ran long ago).
+    // None of the refusals above can stand in for this one: they test frame
+    // *identity* (`page >= MAX_PAGES`, kernel-static, residual PTE refs,
+    // DMA-pinned), never the frame's current bitmap state.
+    //
+    // The test-and-clear and the counter update happen inside the one
+    // `PMM_LOCK` hold, so `accounting_snapshot_locked` — which reads counters
+    // and bitmap under that same lock — can never observe a half-applied free.
+    //
+    // Interrupt-context callers (`wait_for_lock == false`) must not wait: the
+    // holder may be the code this interrupt pre-empted on this CPU.  Nothing
+    // has been changed yet on any path that reaches here, so giving up leaves
+    // the frame exactly as it was for the caller to retry.
+    let _lock = if wait_for_lock {
+        pmm_lock()
+    } else {
+        match pmm_try_lock() {
+            Some(g) => g,
+            None => return false,
+        }
+    };
 
     // Phase D (2026-05-20) — record the upstream unmap path in the per-phys
     // event ring AND the dedicated direct-addressed free-shadow BEFORE the
-    // bitmap clear so that a concurrent fault-site dump always observes the
-    // FREE event before the frame is reachable from the next
+    // bitmap clear (and under `PMM_LOCK`, so a non-waiting attempt that gives
+    // up records nothing) so that a concurrent fault-site dump always observes
+    // the FREE event before the frame is reachable from the next
     // `alloc_page_locked` cursor advance.  Reading RBP via `caller_rip()` is
     // safe outside any lock — it touches only the current kernel stack,
     // which is the calling thread's own.  Per Intel SDM Vol. 3A §4.10.5,
@@ -1034,20 +1164,6 @@ pub fn free_page(phys_addr: u64) {
         crate::mm::w215_diag::free_shadow_record(phys_addr, rip);
     }
 
-    // Double-free refusal.  `mark_page_free` is an AND-NOT and is therefore
-    // idempotent; the `USED_PAGES` decrement below is not.  Freeing a frame
-    // whose bit is already clear would leave the bitmap unchanged while
-    // raising the counter-derived free count by one — the counter-vs-bitmap
-    // drift the accounting invariant on `USED_PAGES` forbids, reintroduced a
-    // page at a time and undetectably (the boot-time check ran long ago).
-    // None of the refusals above can stand in for this one: they test frame
-    // *identity* (`page >= MAX_PAGES`, kernel-static, residual PTE refs,
-    // DMA-pinned), never the frame's current bitmap state.
-    //
-    // The test-and-clear and the counter update happen inside the one
-    // `PMM_LOCK` hold, so `accounting_snapshot_locked` — which reads counters
-    // and bitmap under that same lock — can never observe a half-applied free.
-    let _lock = PMM_LOCK.lock();
     // SAFETY: PMM_LOCK is held and `page < MAX_PAGES` was checked on entry.
     let already_free = unsafe {
         if is_page_used_locked(page) {
@@ -1073,7 +1189,7 @@ pub fn free_page(phys_addr: u64) {
                 phys_addr, caller_rip(), total,
             );
         }
-        return;
+        return true;
     }
 
     // H2 diagnostic: record this free in the recent-free ring so that
@@ -1084,6 +1200,7 @@ pub fn free_page(phys_addr: u64) {
             .load(Ordering::Relaxed);
         ring.push(phys_addr, tick);
     }
+    true
 }
 
 /// Allocate `count` contiguous physical pages.
@@ -1093,7 +1210,7 @@ pub fn alloc_pages(count: usize) -> Option<u64> {
         return None;
     }
 
-    let _lock = PMM_LOCK.lock();
+    let _lock = pmm_lock();
 
     // SAFETY: We hold the PMM lock. Linear search for contiguous free pages.
     unsafe {
@@ -1142,7 +1259,7 @@ pub fn alloc_pages(count: usize) -> Option<u64> {
 /// heap-stats`) reported that entire span as free memory the allocator could
 /// hand out, which it never could.
 pub fn reserve_range(start: u64, end: u64) {
-    let _lock = PMM_LOCK.lock();
+    let _lock = pmm_lock();
     let start_page = (start / PAGE_SIZE as u64) as usize;
     let end_page = ((end + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64) as usize;
     let mut newly_reserved = 0u64;
@@ -1234,7 +1351,7 @@ impl Accounting {
 /// sampling callers that must not stall the allocator use
 /// [`accounting_snapshot_nonblocking`].
 pub fn accounting_snapshot() -> Accounting {
-    let _lock = PMM_LOCK.lock();
+    let _lock = pmm_lock();
     // SAFETY: PMM_LOCK held for the whole read.
     unsafe { accounting_snapshot_locked() }
 }
@@ -1247,7 +1364,7 @@ pub fn accounting_snapshot() -> Accounting {
 pub fn accounting_snapshot_nonblocking() -> Option<Accounting> {
     // SAFETY: the snapshot runs only on the `Some` arm, i.e. with the lock
     // held for its whole duration.
-    PMM_LOCK.try_lock().map(|_g| unsafe { accounting_snapshot_locked() })
+    pmm_try_lock().map(|_g| unsafe { accounting_snapshot_locked() })
 }
 
 /// Body of [`accounting_snapshot`].

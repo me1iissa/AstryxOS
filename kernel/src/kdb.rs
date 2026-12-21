@@ -1872,7 +1872,9 @@ fn op_w215_cache_residency(out: &mut String) {
 //
 //   Plus existing TLB transport stats:
 //     shootdowns_sent, ipis_sent, ack_timeouts, shootdowns_handled,
-//     quarantine_deferred, quarantine_released, quarantine_depth.
+//     quarantine_deferred, quarantine_released, quarantine_depth,
+//     quarantine_tick_deferred, quarantine_overflow_drained,
+//     quarantine_overflow_freed.
 //
 // Output: single flat JSON object; all fields present in every build (H2 fields
 // read as 0 when the feature is absent so the harness needs no per-build logic).
@@ -2166,6 +2168,9 @@ fn op_tlb_stats(out: &mut String) {
     let _ = write!(out, r#""quarantine_deferred":{},"#, s.quarantine_deferred);
     let _ = write!(out, r#""quarantine_released":{},"#, s.quarantine_released);
     let _ = write!(out, r#""quarantine_depth":{},"#,   s.quarantine_depth);
+    let _ = write!(out, r#""quarantine_tick_deferred":{},"#,    s.quarantine_tick_deferred);
+    let _ = write!(out, r#""quarantine_overflow_drained":{},"#, s.quarantine_overflow_drained);
+    let _ = write!(out, r#""quarantine_overflow_freed":{},"#,   s.quarantine_overflow_freed);
     // ── H2 diagnostic counters ─────────────────────────────────────────────
     let _ = write!(out, r#""shootdown_clean_ack_late":{},"#, s.clean_ack_late);
     let _ = write!(out, r#""shootdown_unclean_total":{},"#,  s.unclean_total);

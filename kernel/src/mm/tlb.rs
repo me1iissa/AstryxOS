@@ -87,10 +87,14 @@
 //! ops on the per-CR3 mask or short critical sections that take the
 //! map mutex and immediately drop it after returning a snapshot.
 //!
-//! `QUARANTINE.lock` is also a leaf lock.  It is acquired only from
-//! [`quarantine_free`] (called from PTE-teardown paths) and from
-//! [`on_cpu_tick`] (timer ISR).  These two sites never hold any other
-//! kernel lock simultaneously, so no cycle is possible.
+//! `QUARANTINE.lock` is also a leaf lock for waiting acquirers.  It is
+//! acquired only from [`quarantine_free`] (called from PTE-teardown paths,
+//! thread context, interrupts enabled) and from [`on_cpu_tick`] (timer ISR).
+//! Because thread context holds it with interrupts enabled, the ISR only ever
+//! *tries* it, and while holding it only *tries* `PMM_LOCK` (through
+//! `pmm::try_free_page`): an interrupt handler must never wait for a lock that
+//! the code it interrupted on the same CPU may hold.  A failed try leaves the
+//! due frames queued for the next tick.
 
 extern crate alloc;
 
@@ -179,6 +183,18 @@ static STAT_QUARANTINE_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// Statistic: number of frames actually released from the quarantine to PMM.
 static STAT_QUARANTINE_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// Statistic: timer-tick drains that left due frames in the ring because
+/// QUARANTINE or PMM_LOCK was held at the time (a later tick releases them).
+static STAT_QUARANTINE_TICK_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Statistic: frames released early by `quarantine_free` because the ring was
+/// full and their grace period had already passed (thread-context drain).
+static STAT_QUARANTINE_OVERFLOW_DRAINED: AtomicU64 = AtomicU64::new(0);
+
+/// Statistic: frames `quarantine_free` had to free immediately, without a
+/// grace period, because the ring was full of entries not yet due.
+static STAT_QUARANTINE_OVERFLOW_FREED: AtomicU64 = AtomicU64::new(0);
 
 /// H2 diagnostic counter: number of times `shootdown_range_inner` returned
 /// `true` (clean) but at least one target CPU had not yet set its per-CPU
@@ -284,6 +300,9 @@ static STAT_FORCE_FLUSH_SERVICED: AtomicU64 = AtomicU64::new(0);
 /// Maximum entries in the quarantine ring.
 const QUARANTINE_CAPACITY: usize = 256;
 
+/// Most due entries `quarantine_free` releases from a full ring in one call.
+const QUARANTINE_OVERFLOW_DRAIN_BATCH: usize = 32;
+
 /// One quarantined frame entry.
 #[derive(Copy, Clone)]
 struct QuarantineEntry {
@@ -309,8 +328,78 @@ impl QuarantineRing {
     }
 }
 
-/// Global quarantine ring, protected by a spin mutex.
-static QUARANTINE: Mutex<QuarantineRing> = Mutex::new(QuarantineRing::new());
+/// Spin lock around the quarantine ring.  Thread context takes it with
+/// interrupts enabled, so interrupt context may only [`try_lock`] it.  In test
+/// builds it records the holding CPU, and a waiting [`lock`] by a CPU that
+/// already holds it (an interrupt landing on a holder) stops with a named
+/// panic instead of spinning forever.
+///
+/// [`lock`]: QuarantineLock::lock
+/// [`try_lock`]: QuarantineLock::try_lock
+struct QuarantineLock {
+    ring: Mutex<QuarantineRing>,
+    #[cfg(feature = "test-mode")]
+    owner_cpu: AtomicUsize,
+}
+
+/// Guard for [`QUARANTINE`].  Clears the test-build owner record before the
+/// inner guard releases the lock (a `Drop` body runs before its fields drop).
+struct QuarantineGuard {
+    inner: spin::MutexGuard<'static, QuarantineRing>,
+}
+
+impl core::ops::Deref for QuarantineGuard {
+    type Target = QuarantineRing;
+    fn deref(&self) -> &QuarantineRing { &self.inner }
+}
+
+impl core::ops::DerefMut for QuarantineGuard {
+    fn deref_mut(&mut self) -> &mut QuarantineRing { &mut self.inner }
+}
+
+impl Drop for QuarantineGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-mode")]
+        QUARANTINE.owner_cpu.store(usize::MAX, Ordering::Release);
+    }
+}
+
+impl QuarantineLock {
+    #[inline(always)]
+    fn guard(&'static self, inner: spin::MutexGuard<'static, QuarantineRing>) -> QuarantineGuard {
+        #[cfg(feature = "test-mode")]
+        self.owner_cpu.store(apic::cpu_index(), Ordering::Release);
+        QuarantineGuard { inner }
+    }
+
+    /// Take the ring lock, waiting if another CPU holds it.  Thread context only.
+    fn lock(&'static self) -> QuarantineGuard {
+        #[cfg(feature = "test-mode")]
+        {
+            let cpu = apic::cpu_index();
+            if self.owner_cpu.load(Ordering::Acquire) == cpu {
+                panic!(
+                    "[TLB/QUARANTINE/SELF-DEADLOCK] cpu {} tried to take the quarantine \
+                     lock while already holding it; an interrupt-context caller must use try_lock",
+                    cpu,
+                );
+            }
+        }
+        self.guard(self.ring.lock())
+    }
+
+    /// Take the ring lock only if it is free right now.  Never waits.
+    fn try_lock(&'static self) -> Option<QuarantineGuard> {
+        self.ring.try_lock().map(|g| self.guard(g))
+    }
+}
+
+/// Global quarantine ring.
+static QUARANTINE: QuarantineLock = QuarantineLock {
+    ring: Mutex::new(QuarantineRing::new()),
+    #[cfg(feature = "test-mode")]
+    owner_cpu: AtomicUsize::new(usize::MAX),
+};
 
 /// Per-CPU tick stamp: the global tick value the last time each CPU ran its
 /// timer ISR.  Used by [`on_cpu_tick`] to compute the quiescent-state minimum.
@@ -816,8 +905,10 @@ pub fn shootdown_full_user(cr3: u64) -> bool {
 /// # Overflow behaviour
 ///
 /// The quarantine ring has capacity for [`QUARANTINE_CAPACITY`] frames.
-/// If the ring is full when `quarantine_free` is called, the frame is
-/// freed immediately.  This degrades gracefully under extreme memory
+/// If the ring is full when `quarantine_free` is called, it first releases
+/// up to [`QUARANTINE_OVERFLOW_DRAIN_BATCH`] entries whose grace period has
+/// already passed (the timer-tick drain may have deferred them because a lock
+/// was busy).  Only if none are due is the frame freed immediately.  This degrades gracefully under extreme memory
 /// pressure: the quiescent-state guarantee is lost for that one frame,
 /// but the alternative (blocking the caller) would cause a deadlock in
 /// the free path.  Under normal workloads the ring depth never exceeds a
@@ -829,9 +920,33 @@ pub fn quarantine_free(phys: u64) {
     let tick = crate::arch::x86_64::irq::TICK_COUNT
         .load(Ordering::Relaxed);
 
+    // Due entries taken out of a full ring, freed below after the ring lock is
+    // dropped.  Bounded so this path stays cheap on the kernel stack.
+    let mut to_free = [0u64; QUARANTINE_OVERFLOW_DRAIN_BATCH];
+    let mut nfree = 0usize;
     let full: bool;
     {
         let mut ring = QUARANTINE.lock();
+        if ring.len == QUARANTINE_CAPACITY {
+            // The timer-tick drain defers whenever a lock is busy, so the ring
+            // can fill with entries whose grace period has already passed.
+            // This is thread context and may wait for PMM_LOCK, so release
+            // those first (oldest first, the rest keep their order) instead of
+            // giving up the grace period for the new frame.
+            let min_tick = quarantine_min_tick();
+            let mut keep = 0usize;
+            for i in 0..ring.len {
+                let e = ring.entries[i];
+                if e.enqueue_tick < min_tick && nfree < QUARANTINE_OVERFLOW_DRAIN_BATCH {
+                    to_free[nfree] = e.phys;
+                    nfree += 1;
+                } else {
+                    ring.entries[keep] = e;
+                    keep += 1;
+                }
+            }
+            ring.len = keep;
+        }
         if ring.len < QUARANTINE_CAPACITY {
             // Store the index in a local to avoid simultaneous mutable+immutable
             // borrow of `ring` through `ring.entries[ring.len]`.
@@ -845,8 +960,18 @@ pub fn quarantine_free(phys: u64) {
         }
     } // release QUARANTINE lock
 
+    for &p in &to_free[..nfree] {
+        crate::mm::pmm::free_page(p);
+    }
+    if nfree > 0 {
+        STAT_QUARANTINE_OVERFLOW_DRAINED.fetch_add(nfree as u64, Ordering::Relaxed);
+        STAT_QUARANTINE_RELEASED.fetch_add(nfree as u64, Ordering::Relaxed);
+    }
+
     if full {
-        // Ring full — free immediately rather than blocking.
+        // Ring full of entries still inside their grace period — free
+        // immediately rather than blocking.
+        STAT_QUARANTINE_OVERFLOW_FREED.fetch_add(1, Ordering::Relaxed);
         crate::serial_println!(
             "[TLB/QUARANTINE] ring full; freeing phys={:#x} immediately (grace-period not guaranteed)",
             phys,
@@ -875,6 +1000,18 @@ pub fn quarantine_free(phys: u64) {
 /// ~0.001% of CPU time).  This is negligible in any workload that involves
 /// real user code.
 ///
+/// Minimum per-CPU tick stamp across all online CPUs.  Any quarantine entry
+/// whose `enqueue_tick` is below it is safe to release: every CPU has passed
+/// through at least one timer ISR (and its CR3 reload) after it was enqueued,
+/// so any TLB entry for the freed VA has been retired.
+fn quarantine_min_tick() -> u64 {
+    let ncpus = (apic::cpu_count() as usize).min(apic::MAX_CPUS).max(1);
+    (0..ncpus)
+        .map(|i| CPU_LAST_TICK[i].load(Ordering::Relaxed))
+        .min()
+        .unwrap_or(0)
+}
+
 /// Records this CPU's current tick and, if all online CPUs have ticked
 /// past the earliest entry's enqueue tick, drains those entries to PMM.
 pub fn on_cpu_tick(current_tick: u64) {
@@ -918,49 +1055,48 @@ pub fn on_cpu_tick(current_tick: u64) {
         return;
     }
 
-    // Compute the minimum tick across all online CPUs.  Any quarantine
-    // entry whose enqueue_tick < min_tick is safe to release: every CPU
-    // has passed through at least one timer ISR after it was enqueued,
-    // guaranteeing that any TLB entry for the freed VA has been retired.
-    let ncpus = apic::cpu_count() as usize;
-    let ncpus = ncpus.min(apic::MAX_CPUS).max(1);
-    let mut min_tick = u64::MAX;
-    for i in 0..ncpus {
-        let t = CPU_LAST_TICK[i].load(Ordering::Relaxed);
-        if t < min_tick {
-            min_tick = t;
-        }
-    }
+    let min_tick = quarantine_min_tick();
 
-    // Drain entries older than min_tick without holding the lock across
-    // the pmm::free_page calls (which take PMM_LOCK).
-    let mut to_free = [0u64; QUARANTINE_CAPACITY];
-    let mut nfree = 0usize;
-
-    {
-        let mut ring = QUARANTINE.lock();
-        if ring.len == 0 {
+    // This runs in the timer interrupt, which can land on top of thread
+    // context that holds QUARANTINE (inside `quarantine_free`) or PMM_LOCK (any
+    // allocation or free), both taken with interrupts enabled.  Waiting for
+    // either here would spin forever on a lock only the interrupted code can
+    // release.  So neither is waited for: a busy lock leaves the due frames in
+    // the ring for the next tick.  The release is delayed, never skipped, and a
+    // frame never leaves the ring before its grace period has elapsed.
+    let mut ring = match QUARANTINE.try_lock() {
+        Some(r) => r,
+        None => {
+            STAT_QUARANTINE_TICK_DEFERRED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // Partition: entries with enqueue_tick < min_tick move to to_free;
-        // the rest are compacted to the front.
-        let mut keep = 0usize;
-        for i in 0..ring.len {
-            let e = ring.entries[i];
-            if e.enqueue_tick < min_tick {
-                to_free[nfree] = e.phys;
+    };
+    // Partition: due entries that the PMM accepted are released; everything
+    // else (not yet due, or due but PMM_LOCK busy) is compacted to the front
+    // in its original order.  QUARANTINE is held across `try_free_page`, which
+    // never waits, so this adds no blocking lock-order edge.
+    let mut keep = 0usize;
+    let mut nfree = 0usize;
+    let mut pmm_busy = false;
+    for i in 0..ring.len {
+        let e = ring.entries[i];
+        if e.enqueue_tick < min_tick && !pmm_busy {
+            if crate::mm::pmm::try_free_page(e.phys) {
                 nfree += 1;
-            } else {
-                ring.entries[keep] = e;
-                keep += 1;
+                continue;
             }
+            // Same holder for the rest of this pass: stop trying.
+            pmm_busy = true;
         }
-        ring.len = keep;
-        STAT_QUARANTINE_DEPTH.store(keep, Ordering::Relaxed);
-    } // release QUARANTINE lock
+        ring.entries[keep] = e;
+        keep += 1;
+    }
+    ring.len = keep;
+    STAT_QUARANTINE_DEPTH.store(keep, Ordering::Relaxed);
+    drop(ring);
 
-    for i in 0..nfree {
-        crate::mm::pmm::free_page(to_free[i]);
+    if pmm_busy {
+        STAT_QUARANTINE_TICK_DEFERRED.fetch_add(1, Ordering::Relaxed);
     }
     if nfree > 0 {
         STAT_QUARANTINE_RELEASED.fetch_add(nfree as u64, Ordering::Relaxed);
@@ -1293,6 +1429,236 @@ pub fn test_service_incoming_shootdown() -> (bool, bool, bool) {
     (serviced_incoming, idempotent, composed_force_flush)
 }
 
+/// Enqueue tick of `phys` if it is in the quarantine ring.
+#[cfg(feature = "test-mode")]
+fn quarantine_enqueue_tick(phys: u64) -> Option<u64> {
+    let ring = QUARANTINE.lock();
+    ring.entries[..ring.len].iter().find(|e| e.phys == phys).map(|e| e.enqueue_tick)
+}
+
+#[cfg(feature = "test-mode")]
+fn quarantine_contains(phys: u64) -> bool {
+    quarantine_enqueue_tick(phys).is_some()
+}
+
+/// Test-only harness: the timer-tick quarantine drain against a held
+/// `PMM_LOCK`.
+///
+/// Queues a fresh frame, then with interrupts masked (so the real timer
+/// cannot run on this CPU) drives [`on_cpu_tick`] exactly as the timer ISR
+/// does and checks:
+///   1. a tick that does not complete the grace period releases nothing;
+///   2. a tick that does complete it, arriving while this CPU holds the
+///      quarantine lock the way `quarantine_free` does, returns promptly and
+///      leaves the frame queued;
+///   3. the same, arriving while this CPU holds `PMM_LOCK` the way an
+///      allocation does (it must not wait for a lock only the interrupted code
+///      can release, and must not drop the frame);
+///   4. the next tick, with both locks free, releases the frame exactly once.
+///
+/// A regression in (2) or (3) does not hang: in test builds both locks record
+/// the holding CPU, so a waiting re-acquire on the same CPU stops with a
+/// `[TLB/QUARANTINE/SELF-DEADLOCK]` or `[PMM/SELF-DEADLOCK]` panic.
+#[cfg(feature = "test-mode")]
+#[doc(hidden)]
+pub fn test_tick_drain_with_pmm_lock_held() -> Result<(), &'static str> {
+    use crate::mm::pmm;
+    let phys = pmm::alloc_page().ok_or("alloc_page failed")?;
+    let pfn = (phys / pmm::PAGE_SIZE as u64) as usize;
+
+    let prior_flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq", "pop {f}", "cli",
+            f = out(reg) prior_flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    let cpu = apic::cpu_index();
+    let saved_stamp = CPU_LAST_TICK[cpu].load(Ordering::Relaxed);
+
+    let result = (|| -> Result<(), &'static str> {
+        let deferred_before = STAT_QUARANTINE_TICK_DEFERRED.load(Ordering::Relaxed);
+        let double_free_before = pmm::pmm_free_already_free_count();
+
+        // From here on the quarantine (or, if the ring is full, the PMM) owns
+        // the frame: an early return leaves it to the real timer ticks.
+        quarantine_free(phys);
+        let t = match quarantine_enqueue_tick(phys) {
+            Some(t) => t,
+            // Ring full: `quarantine_free` already returned it to the PMM.
+            None => return Err("frame was not queued (quarantine ring full)"),
+        };
+
+        // (1) This CPU's stamp is `t`, the enqueue tick: grace period not over.
+        on_cpu_tick(t);
+        if !quarantine_contains(phys) {
+            return Err("frame released before every CPU ticked after it was queued");
+        }
+
+        // Every other online CPU must tick past `t` on its own timer.
+        let ncpus = wait_other_cpus_past(cpu, t)?;
+
+        // (2) Grace period complete, but this CPU holds the quarantine lock.
+        //     The tick stamps this CPU `t + 1`; put `t` back before the lock is
+        //     released so no other CPU's tick can drain the frame before (3).
+        {
+            let _q = QUARANTINE.lock();
+            on_cpu_tick(t + 1);
+            CPU_LAST_TICK[cpu].store(t, Ordering::Relaxed);
+        }
+        if !quarantine_contains(phys) {
+            return Err("frame left the quarantine while its lock was held");
+        }
+        if !pmm::is_page_used_for_test(pfn) {
+            return Err("frame returned to the allocator while the quarantine lock was held");
+        }
+        let deferred_mid = STAT_QUARANTINE_TICK_DEFERRED.load(Ordering::Relaxed);
+        if deferred_mid == deferred_before {
+            return Err("tick drain did not record the deferral under the quarantine lock");
+        }
+
+        // (3) Grace period complete, but this CPU holds PMM_LOCK.
+        let still_queued = pmm::with_lock_held_for_test(|| {
+            on_cpu_tick(t + 1);
+            quarantine_contains(phys)
+        });
+        if !still_queued {
+            return Err("frame left the quarantine while PMM_LOCK was held");
+        }
+        if !pmm::is_page_used_for_test(pfn) {
+            return Err("frame returned to the allocator while PMM_LOCK was held");
+        }
+        if STAT_QUARANTINE_TICK_DEFERRED.load(Ordering::Relaxed) == deferred_mid {
+            return Err("tick drain did not record the deferral under PMM_LOCK");
+        }
+
+        // (4) Next tick, locks free: released, exactly once.
+        on_cpu_tick(t + 1);
+        if quarantine_contains(phys) {
+            return Err("frame still queued after a tick with PMM_LOCK free");
+        }
+        if pmm::pmm_free_already_free_count() != double_free_before {
+            return Err("frame was freed twice");
+        }
+        if ncpus == 1 && pmm::is_page_used_for_test(pfn) {
+            return Err("frame not returned to the allocator");
+        }
+        Ok(())
+    })();
+
+    // The synthetic stamps above may be ahead of real time: put back the
+    // older, real value so no other entry's grace period is cut short.
+    CPU_LAST_TICK[cpu].store(saved_stamp, Ordering::Relaxed);
+    if prior_flags & (1 << 9) != 0 {
+        unsafe { core::arch::asm!("sti", options(nomem, nostack, preserves_flags)); }
+    }
+    result
+}
+
+/// Test helper: wait (bounded) until every online CPU other than `cpu` has
+/// stamped a tick later than `t`.  Returns the online CPU count.
+#[cfg(feature = "test-mode")]
+fn wait_other_cpus_past(cpu: usize, t: u64) -> Result<usize, &'static str> {
+    let ncpus = (apic::cpu_count() as usize).min(apic::MAX_CPUS).max(1);
+    let mut spins: u64 = 0;
+    while (0..ncpus).any(|i| i != cpu && CPU_LAST_TICK[i].load(Ordering::Relaxed) <= t) {
+        spins += 1;
+        if spins > 200_000_000 {
+            return Err("another online CPU never ticked past the enqueue tick");
+        }
+        core::hint::spin_loop();
+    }
+    Ok(ncpus)
+}
+
+/// Test-only harness: a full quarantine ring whose entries are already due.
+///
+/// The timer-tick drain defers when a lock is busy, so the ring can fill with
+/// entries whose grace period has passed.  `quarantine_free` must then release
+/// some of those (it runs in thread context and may wait for `PMM_LOCK`) and
+/// queue the new frame, instead of freeing the new frame with no grace period.
+///
+/// With interrupts masked it fills the ring with fresh frames, lets every CPU
+/// complete their grace period, and calls `quarantine_free` once more.  Checks:
+/// no immediate (grace-less) free happened, the new frame is queued and still
+/// allocated, and every filler frame is released exactly once by the next
+/// tick.  On one CPU it also checks the release came from the overflow drain
+/// (on two, the other CPU's tick may legitimately get there first).
+#[cfg(feature = "test-mode")]
+#[doc(hidden)]
+pub fn test_quarantine_overflow_drains_due() -> Result<(), &'static str> {
+    use crate::mm::pmm;
+    let prior_flags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq", "pop {f}", "cli",
+            f = out(reg) prior_flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    let cpu = apic::cpu_index();
+    let saved_stamp = CPU_LAST_TICK[cpu].load(Ordering::Relaxed);
+
+    let result = (|| -> Result<(), &'static str> {
+        let drained_before = STAT_QUARANTINE_OVERFLOW_DRAINED.load(Ordering::Relaxed);
+        let freed_before = STAT_QUARANTINE_OVERFLOW_FREED.load(Ordering::Relaxed);
+        let double_free_before = pmm::pmm_free_already_free_count();
+
+        // Fill the ring.  This CPU's stamp predates every enqueue (interrupts
+        // are masked), so no tick can release a filler before the wait below.
+        let mut fillers = alloc::vec::Vec::with_capacity(QUARANTINE_CAPACITY);
+        while QUARANTINE.lock().len < QUARANTINE_CAPACITY {
+            let p = pmm::alloc_page().ok_or("alloc_page failed")?;
+            quarantine_free(p);
+            fillers.push(p);
+        }
+        let t = crate::arch::x86_64::irq::TICK_COUNT.load(Ordering::Relaxed);
+        let ncpus = wait_other_cpus_past(cpu, t)?;
+
+        // This CPU's grace period: flush, then stamp past every filler.
+        crate::mm::vmm::flush_tlb();
+        CPU_LAST_TICK[cpu].store(t + 1, Ordering::Relaxed);
+
+        let extra = pmm::alloc_page().ok_or("alloc_page failed")?;
+        let extra_pfn = (extra / pmm::PAGE_SIZE as u64) as usize;
+        quarantine_free(extra);
+        if STAT_QUARANTINE_OVERFLOW_FREED.load(Ordering::Relaxed) != freed_before {
+            return Err("full ring freed the new frame with no grace period although entries were due");
+        }
+        if ncpus == 1 {
+            if !quarantine_contains(extra) || !pmm::is_page_used_for_test(extra_pfn) {
+                return Err("new frame was not queued in a full ring of due entries");
+            }
+            if STAT_QUARANTINE_OVERFLOW_DRAINED.load(Ordering::Relaxed) == drained_before {
+                return Err("full ring did not release its due entries");
+            }
+        }
+
+        // Next tick releases every remaining filler, each exactly once.
+        on_cpu_tick(t + 1);
+        for &p in &fillers {
+            if quarantine_contains(p) {
+                return Err("filler frame still queued after its grace period");
+            }
+            if ncpus == 1 && pmm::is_page_used_for_test((p / pmm::PAGE_SIZE as u64) as usize) {
+                return Err("filler frame not returned to the allocator");
+            }
+        }
+        if pmm::pmm_free_already_free_count() != double_free_before {
+            return Err("a quarantined frame was freed twice");
+        }
+        Ok(())
+    })();
+
+    // Put back the real stamp (see `test_tick_drain_with_pmm_lock_held`).
+    CPU_LAST_TICK[cpu].store(saved_stamp, Ordering::Relaxed);
+    if prior_flags & (1 << 9) != 0 {
+        unsafe { core::arch::asm!("sti", options(nomem, nostack, preserves_flags)); }
+    }
+    result
+}
+
 /// Diagnostic snapshot for kdb / introspection.
 #[derive(Debug, Clone, Copy)]
 pub struct Stats {
@@ -1306,6 +1672,15 @@ pub struct Stats {
     pub quarantine_released: u64,
     /// Current number of frames held in the quarantine ring.
     pub quarantine_depth: usize,
+    /// Timer-tick drains that left due frames queued because the quarantine
+    /// lock or `PMM_LOCK` was busy (a later tick or `quarantine_free` releases
+    /// them).
+    pub quarantine_tick_deferred: u64,
+    /// Due frames released by `quarantine_free` to make room in a full ring.
+    pub quarantine_overflow_drained: u64,
+    /// Frames freed immediately, without a grace period, because the ring was
+    /// full of entries not yet due.  Should stay 0.
+    pub quarantine_overflow_freed: u64,
     /// H2 diagnostic (firefox-test only): shootdowns declared clean while at
     /// least one target CPU had not yet committed the local invalidation.
     /// Always 0 in non-firefox-test builds.
@@ -1335,6 +1710,9 @@ pub fn stats() -> Stats {
         quarantine_deferred: STAT_QUARANTINE_DEFERRED.load(Ordering::Relaxed),
         quarantine_released: STAT_QUARANTINE_RELEASED.load(Ordering::Relaxed),
         quarantine_depth: STAT_QUARANTINE_DEPTH.load(Ordering::Relaxed),
+        quarantine_tick_deferred: STAT_QUARANTINE_TICK_DEFERRED.load(Ordering::Relaxed),
+        quarantine_overflow_drained: STAT_QUARANTINE_OVERFLOW_DRAINED.load(Ordering::Relaxed),
+        quarantine_overflow_freed: STAT_QUARANTINE_OVERFLOW_FREED.load(Ordering::Relaxed),
         #[cfg(feature = "firefox-test-core")]
         clean_ack_late: STAT_CLEAN_ACK_LATE.load(Ordering::Relaxed),
         #[cfg(not(feature = "firefox-test-core"))]
