@@ -101,10 +101,15 @@ def suite(total=486, fails=(), silent=0, extra_fail_names=(), skipped=None,
     return s + _summary(total - failed, total, skipped=skipped, **kw)
 
 
-def _outcome(index, name, result, fails=1, skips=0, returned="false"):
+def _outcome(index, name, result, fails=1, skips=0, returned="false",
+             fail_names=None, skip_names=()):
+    if fail_names is None:
+        fail_names = [name] if result == "fail" else []
     return (f"[TEST-OUTCOME] {{\"index\":{index},\"name\":\"{name}\","
             f"\"result\":\"{result}\",\"fail_records\":{fails},"
-            f"\"skip_records\":{skips},\"returned\":{returned}}}\n")
+            f"\"skip_records\":{skips},\"returned\":{returned},"
+            f"\"fail_names\":{json.dumps(list(fail_names))},"
+            f"\"skip_names\":{json.dumps(list(skip_names))}}}\n")
 
 
 def suite_v2(total=486, fails=(), skips=(), multi=(), silent=(),
@@ -127,7 +132,8 @@ def suite_v2(total=486, fails=(), skips=(), multi=(), silent=(),
             for nm in names:
                 s += _test(nm, ok=False)
             if outcome_fails is None or nf < outcome_fails:
-                s += _outcome(i, names[0], "fail", fails=len(names))
+                s += _outcome(i, names[0], "fail", fails=len(names),
+                              fail_names=names)
             nf += 1
         else:
             s += (f"[SKIP] {names[0]} {DASH} fixture absent\n[TEST-JSON] "
@@ -135,7 +141,7 @@ def suite_v2(total=486, fails=(), skips=(), multi=(), silent=(),
                   "\"elapsed_ticks\":1}\n")
             if outcome_skips is None or ns < outcome_skips:
                 s += _outcome(i, names[0], "skip", fails=0, skips=1,
-                              returned="true")
+                              returned="true", skip_names=[names[0]])
             ns += 1
     failed, skipped = nf, ns
     passed = total - failed - skipped
@@ -599,6 +605,96 @@ class SkipAndOutcomeTests(unittest.TestCase):
         self.assertEqual(v["exit_code"], 6)
         self.assertIn("counts more than the total", v["reason"])
 
+    # ── Heartbeat interleave (the timer [HB] line inside a record) ──────────
+
+    HB = "[HB] tick=4500 cpu=0 pf=64 sc=401\n"
+
+    def test_heartbeat_inside_an_outcome_line_is_repaired(self):
+        text = suite_v2(skips=["busybox basic", "TCC compile"])
+        cut = '[TEST-OUTCOME] {"index":486,"name":"TCC'
+        self.assertIn(cut, text)
+        text = text.replace(cut, cut + self.HB, 1)
+        v = self._d(text, expected=self.EXPECTED)
+        self.assertEqual(v["exit_code"], 0, v["reason"])
+        self.assertEqual(v["outcome_skipped"], 2)
+
+    def test_heartbeat_inside_a_fail_line_is_repaired(self):
+        text = suite_v2(fails=["pie_elf"])
+        cut = f"[FAIL] pie_"
+        text = text.replace(cut, cut + self.HB, 1)
+        v = self._d(text)
+        self.assertEqual(v["exit_code"], 0, v["reason"])
+        self.assertEqual(v["failed_names"], ["pie_elf"])
+
+    def test_heartbeat_on_its_own_line_is_kept(self):
+        text = suite_v2() + self.HB
+        self.assertEqual(self._d(text)["exit_code"], 0)
+
+    # ── [FAIL] / [SKIP] lines tied to the outcome lines ─────────────────────
+
+    def test_skip_lines_the_kernel_counted_as_passes_fail(self):
+        # The kernel printed [SKIP] but counted the tests as passed (S=0, no
+        # skip outcome lines): the counts agree, the lines betray it.
+        text = suite_v2() + ""
+        text = text.replace(
+            "[TEST-JSON] {\"name\":\"t3\"",
+            f"[SKIP] busybox basic {DASH} fixture absent\n"
+            "[TEST-JSON] {\"name\":\"t3\"", 1)
+        v = self._d(text, expected=self.EXPECTED)
+        self.assertEqual(v["skipped"], 0)
+        self.assertEqual(v["exit_code"], 1)
+        self.assertEqual(v["uncounted_skips"], ["busybox basic"])
+        self.assertIn("did not count", v["reason"])
+
+    def test_lost_fail_line_is_caught_beside_an_allow_listed_failure(self):
+        # Two failing tests; the second one's [FAIL] line is garbled.  One
+        # allow-listed [FAIL] line is still present and the counts agree.
+        text = suite_v2(fails=["pie_elf", "virtio-blk wait modes"])
+        text = text.replace(f"[FAIL] virtio-blk wait modes {DASH} boom\n",
+                            f"[FA\ufffdL] virtio-blk wait modes {DASH} boom\n")
+        v = self._d(text)
+        self.assertEqual(v["failed_names"], ["pie_elf"])
+        self.assertEqual(v["exit_code"], 1)
+        self.assertEqual(v["unlogged_failures"], ["virtio-blk wait modes"])
+        self.assertIn("no readable [FAIL] line", v["reason"])
+
+    def test_fail_outcome_naming_no_failure_fails(self):
+        text = suite_v2(fails=["pie_elf"]).replace(
+            '"fail_names":["pie_elf"]', '"fail_names":[]')
+        v = self._d(text)
+        self.assertEqual(v["exit_code"], 1)
+        self.assertIn("name no failure record", v["reason"])
+
+    def test_outcome_fail_name_is_read_up_to_the_em_dash(self):
+        # test_fail!("a — b", ...) prints "[FAIL] a — b — why"; the line
+        # parser reads "a", so the outcome-listed name must be read alike.
+        text = suite_v2(fails=["pie_elf"]).replace(
+            '"fail_names":["pie_elf"]',
+            '"fail_names":["pie_elf \u2014 sub-check"]')
+        v = self._d(text)
+        self.assertEqual(v["exit_code"], 0, v["reason"])
+
+    def test_lost_skip_line_is_still_gated(self):
+        # The [SKIP] line is gone but the outcome line names the skip: it is
+        # reported, and gated against the list like any other skip.
+        text = suite_v2(skips=["virtio-blk wait modes"]).replace(
+            f"[SKIP] virtio-blk wait modes {DASH} fixture absent\n", "")
+        v = self._d(text, expected=self.EXPECTED)
+        self.assertEqual(v["exit_code"], 1)
+        self.assertEqual(v["unlogged_skips"], ["virtio-blk wait modes"])
+        self.assertEqual(v["unexpected_skips"], ["virtio-blk wait modes"])
+
+    def test_optional_expected_skip_that_did_not_occur_is_silent(self):
+        expected = self.EXPECTED + [{"name": "firefox_oracle",
+                                     "optional": True}]
+        v = self._d(suite_v2(skips=["busybox basic", "TCC compile",
+                                    "glibc hello"]), expected=expected)
+        self.assertEqual(v["exit_code"], 0, v["reason"])
+        self.assertEqual(v["expected_skip_missing"], [])
+        self.assertEqual(v["warnings"], [])
+        v = self._d(suite_v2(skips=["firefox_oracle"]), expected=expected)
+        self.assertEqual(v["exit_code"], 0, v["reason"])
+
     def test_load_expected_skips(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.json"
@@ -611,6 +707,10 @@ class SkipAndOutcomeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cv.load_expected_skips(f)
             f.write_text(json.dumps({"entries": [{"name": "(", "regex": True}]}))
+            with self.assertRaises(ValueError):
+                cv.load_expected_skips(f)
+            f.write_text(json.dumps({"entries": [{"name": "a",
+                                                  "optional": "yes"}]}))
             with self.assertRaises(ValueError):
                 cv.load_expected_skips(f)
 

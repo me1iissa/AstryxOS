@@ -290,7 +290,8 @@ These counts are per record, not per test: a test can emit several records.
 The kernel's own per-test totals are on the summary line
 (`Test Results: P/T passed, S skipped`, failed = T - P - S), and every failed
 or skipped test also gets one `[TEST-OUTCOME] {...}` line from the suite
-ledger in `kernel/src/test_runner.rs`; a test that returns false without
+ledger in `kernel/src/test_runner.rs`, listing its fail and skip record
+names (`fail_names`, `skip_names`); a test that returns false without
 naming itself is named there by the runner.  `scripts/ci_verdict.py` judges
 the run from those, gating failures on `ci/allow-fail.json` and skips on
 `ci/expected-skip.json`.

@@ -51,14 +51,15 @@ macro_rules! test_header {
 
 macro_rules! test_pass {
     ($name:expr) => {{
-        test_println!("[PASS] {}", $name);
+        $crate::test_runner::emit_line(&alloc::format!("[PASS] {}", $name));
         $crate::test_runner::report_test_result($name, true);
     }};
 }
 
 macro_rules! test_fail {
     ($name:expr, $($arg:tt)*) => {{
-        test_println!("[FAIL] {} — {}", $name, format_args!($($arg)*));
+        $crate::test_runner::emit_line(
+            &alloc::format!("[FAIL] {} — {}", $name, format_args!($($arg)*)));
         $crate::test_runner::report_test_result($name, false);
     }};
 }
@@ -68,10 +69,11 @@ macro_rules! test_fail {
 /// only when the test asserts nothing; a test that still checks something
 /// and merely skips one sub-case stays a pass (print the sub-case skip with
 /// `test_println!`).  Prints `[SKIP] name — reason` plus a `"skip"`
-/// [TEST-JSON] record.
+/// [TEST-JSON] record.  The name must not contain " — ".
 macro_rules! test_skip {
     ($name:expr, $($arg:tt)*) => {{
-        test_println!("[SKIP] {} — {}", $name, format_args!($($arg)*));
+        $crate::test_runner::emit_line(
+            &alloc::format!("[SKIP] {} — {}", $name, format_args!($($arg)*)));
         $crate::test_runner::report_test_skip($name);
     }};
 }
@@ -117,26 +119,60 @@ pub fn note_test_header(name: &str) {
     LEDGER.header(name);
 }
 
-fn emit_json_str(s: &str) {
-    // Names never contain quotes in the current suite; the sanitisation below
-    // is defensive in case that changes.
+/// Print `line` plus a newline as one unbroken serial line.
+///
+/// The serial writer holds its lock for a whole call but re-opens the
+/// interrupt window between 16-byte FIFO chunks, so a timer-interrupt
+/// heartbeat could otherwise land inside a long record (`[TEST-JSON] {"name":
+/// "X11 hello[HB] tick=...`) and make it unparseable.  The machine-read
+/// records (`[PASS]`/`[FAIL]`/`[SKIP]`, [TEST-JSON], [TEST-OUTCOME]) are
+/// therefore formatted first and written in one call with interrupts masked.
+pub fn emit_line(line: &str) {
+    let if_was_set = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+    crate::serial_println!("{}", line);
+    if if_was_set {
+        crate::hal::enable_interrupts();
+    }
+}
+
+/// Append `s` to `out` as the body of a JSON string (RFC 8259 §7).
+fn push_json_str(out: &mut alloc::string::String, s: &str) {
+    use core::fmt::Write;
     for ch in s.chars() {
         match ch {
-            '"'  => crate::serial_print!("\\\""),
-            '\\' => crate::serial_print!("\\\\"),
-            '\n' => crate::serial_print!(" "),
-            _    => crate::serial_print!("{}", ch),
+            '"'  => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); }
+            c    => out.push(c),
         }
     }
+}
+
+/// Append `names` to `out` as a JSON array of strings.
+fn push_json_list(out: &mut alloc::string::String, names: &[alloc::string::String]) {
+    out.push('[');
+    for (i, n) in names.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push('"');
+        push_json_str(out, n);
+        out.push('"');
+    }
+    out.push(']');
+}
+
+fn test_json_line(name: &str, result: &str, elapsed: u64) -> alloc::string::String {
+    let mut line = alloc::string::String::from("[TEST-JSON] {\"name\":\"");
+    push_json_str(&mut line, name);
+    line.push_str(&alloc::format!("\",\"result\":\"{}\",\"elapsed_ticks\":{}}}", result, elapsed));
+    line
 }
 
 fn emit_test_json(name: &str, result: &str) {
     let now = crate::sched::total_ticks();
     let prev = LAST_REPORT_TICKS.swap(now, Ordering::Relaxed);
     let elapsed = if prev == 0 { 0 } else { now.saturating_sub(prev) };
-    crate::serial_print!("[TEST-JSON] {{\"name\":\"");
-    emit_json_str(name);
-    crate::serial_println!("\",\"result\":\"{}\",\"elapsed_ticks\":{}}}", result, elapsed);
+    emit_line(&test_json_line(name, result, elapsed));
 }
 
 // ── Suite accounting ────────────────────────────────────────────────────────
@@ -158,7 +194,9 @@ fn emit_test_json(name: &str, result: &str) {
 // fail [TEST-JSON] record.  Every non-pass outcome is also stated once per
 // test as a `[TEST-OUTCOME] {...}` line, so `failed` equals the number of
 // fail outcome lines and `skipped` the number of skip outcome lines, by
-// construction; `passed + failed + skipped == total` always holds.
+// construction; `passed + failed + skipped == total` always holds.  The
+// outcome line also lists the test's fail and skip record names, so the CI
+// gate can tie each `[FAIL]` / `[SKIP]` line to a counted test.
 
 /// One record kind a test can emit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +216,64 @@ pub enum Outcome { Pass, Fail, Skip }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Counts { pub total: u32, pub passed: u32, pub failed: u32, pub skipped: u32 }
 
+/// Most distinct record names kept per test for its outcome line.
+const OUTCOME_NAMES_MAX: usize = 8;
+
+/// What the ledger knows about the open test besides its counters.
+struct OpenTest {
+    /// (name, came from test_header!).
+    name: Option<(alloc::string::String, bool)>,
+    /// Distinct names of its fail / skip records, in order (capped).
+    fail_names: alloc::vec::Vec<alloc::string::String>,
+    skip_names: alloc::vec::Vec<alloc::string::String>,
+}
+
+impl OpenTest {
+    const fn new() -> Self {
+        OpenTest { name: None, fail_names: alloc::vec::Vec::new(), skip_names: alloc::vec::Vec::new() }
+    }
+}
+
+fn push_distinct(list: &mut alloc::vec::Vec<alloc::string::String>, name: &str) {
+    if list.len() < OUTCOME_NAMES_MAX && !list.iter().any(|n| n == name) {
+        list.push(alloc::string::String::from(name));
+    }
+}
+
+/// A closed test: its outcome and everything its outcome line states.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Closed {
+    pub index: u32,
+    pub name: alloc::string::String,
+    pub outcome: Outcome,
+    pub fail_records: u32,
+    pub skip_records: u32,
+    pub returned: bool,
+    /// Names of its fail records, including the runner's own when the test
+    /// failed without naming itself.
+    pub fail_names: alloc::vec::Vec<alloc::string::String>,
+    pub skip_names: alloc::vec::Vec<alloc::string::String>,
+}
+
+impl Closed {
+    /// The `[TEST-OUTCOME] {...}` line printed for a failed or skipped test.
+    /// `fail_names` / `skip_names` let the CI gate tie every `[FAIL]` and
+    /// `[SKIP]` line to a counted test and back.
+    pub fn outcome_line(&self) -> alloc::string::String {
+        let mut line = alloc::format!("[TEST-OUTCOME] {{\"index\":{},\"name\":\"", self.index);
+        push_json_str(&mut line, &self.name);
+        line.push_str(&alloc::format!(
+            "\",\"result\":\"{}\",\"fail_records\":{},\"skip_records\":{},\"returned\":{},\"fail_names\":",
+            match self.outcome { Outcome::Fail => "fail", Outcome::Skip => "skip", Outcome::Pass => "pass" },
+            self.fail_records, self.skip_records, self.returned));
+        push_json_list(&mut line, &self.fail_names);
+        line.push_str(",\"skip_names\":");
+        push_json_list(&mut line, &self.skip_names);
+        line.push('}');
+        line
+    }
+}
+
 /// Per-suite accounting.  `emit = false` gives a silent private instance for
 /// the accounting self-test: it decides outcomes identically but prints
 /// nothing, so its synthetic failures never reach the serial log.
@@ -193,8 +289,7 @@ pub struct Ledger {
     skip_records: AtomicU32,
     /// Failures the ledger had to name itself (silent `false` returns).
     synthesized: AtomicU32,
-    /// (name, came from test_header!) of the open test.
-    name: spin::Mutex<Option<(alloc::string::String, bool)>>,
+    test: spin::Mutex<OpenTest>,
 }
 
 impl Ledger {
@@ -206,7 +301,7 @@ impl Ledger {
             open: AtomicBool::new(false), returned_true: AtomicBool::new(false),
             fail_records: AtomicU32::new(0), skip_records: AtomicU32::new(0),
             synthesized: AtomicU32::new(0),
-            name: spin::Mutex::new(None),
+            test: spin::Mutex::new(OpenTest::new()),
         }
     }
 
@@ -217,7 +312,7 @@ impl Ledger {
         self.returned_true.store(false, Ordering::Release);
         self.fail_records.store(0, Ordering::Release);
         self.skip_records.store(0, Ordering::Release);
-        *self.name.lock() = None;
+        *self.test.lock() = OpenTest::new();
         self.open.store(true, Ordering::Release);
     }
 
@@ -230,33 +325,45 @@ impl Ledger {
 
     pub fn header(&self, name: &str) {
         if !self.open.load(Ordering::Acquire) { return; }
-        let mut slot = self.name.lock();
-        if !matches!(*slot, Some((_, true))) {
-            *slot = Some((alloc::string::String::from(name), true));
+        let mut t = self.test.lock();
+        if !matches!(t.name, Some((_, true))) {
+            t.name = Some((alloc::string::String::from(name), true));
         }
     }
 
     pub fn record(&self, name: &str, kind: Record) {
         if !self.open.load(Ordering::Acquire) { return; }
+        let mut t = self.test.lock();
         match kind {
-            Record::Fail => { self.fail_records.fetch_add(1, Ordering::AcqRel); }
-            Record::Skip => { self.skip_records.fetch_add(1, Ordering::AcqRel); }
+            Record::Fail => {
+                self.fail_records.fetch_add(1, Ordering::AcqRel);
+                push_distinct(&mut t.fail_names, name);
+            }
+            Record::Skip => {
+                self.skip_records.fetch_add(1, Ordering::AcqRel);
+                push_distinct(&mut t.skip_names, name);
+            }
             Record::Pass => {}
         }
-        let mut slot = self.name.lock();
-        if slot.is_none() {
-            *slot = Some((alloc::string::String::from(name), false));
+        if t.name.is_none() {
+            t.name = Some((alloc::string::String::from(name), false));
         }
     }
 
     /// Decide and count the open test's outcome; `None` if no test is open.
     pub fn finish(&self) -> Option<Outcome> {
+        self.finish_closed().map(|c| c.outcome)
+    }
+
+    /// [`Ledger::finish`], returning everything the outcome line states.
+    pub fn finish_closed(&self) -> Option<Closed> {
         if !self.open.swap(false, Ordering::AcqRel) { return None; }
         let fails = self.fail_records.load(Ordering::Acquire);
         let skips = self.skip_records.load(Ordering::Acquire);
         let ret = self.returned_true.load(Ordering::Acquire);
         let index = self.total.load(Ordering::Acquire);
-        let name = match self.name.lock().take() {
+        let t = core::mem::replace(&mut *self.test.lock(), OpenTest::new());
+        let name = match t.name {
             // `[FAIL] name — reason` is split at the first " — ", so a header
             // that contains one would be cut short; use a plain dash.
             Some((n, _)) => n.replace(" \u{2014} ", " - "),
@@ -269,10 +376,13 @@ impl Ledger {
         } else {
             Outcome::Pass
         };
+        let mut fail_names = t.fail_names;
         if outcome == Outcome::Fail && fails == 0 {
             self.synthesized.fetch_add(1, Ordering::AcqRel);
+            push_distinct(&mut fail_names, &name);
             if self.emit {
-                test_println!("[FAIL] {} — test returned failure without naming it", name);
+                emit_line(&alloc::format!(
+                    "[FAIL] {} — test returned failure without naming it", name));
                 emit_test_json(&name, "fail");
             }
         }
@@ -282,15 +392,14 @@ impl Ledger {
             Outcome::Skip => &self.skipped,
         };
         counter.fetch_add(1, Ordering::AcqRel);
+        let closed = Closed {
+            index, name, outcome, fail_records: fails, skip_records: skips,
+            returned: ret, fail_names, skip_names: t.skip_names,
+        };
         if self.emit && outcome != Outcome::Pass {
-            crate::serial_print!("[TEST-OUTCOME] {{\"index\":{},\"name\":\"", index);
-            emit_json_str(&name);
-            crate::serial_println!(
-                "\",\"result\":\"{}\",\"fail_records\":{},\"skip_records\":{},\"returned\":{}}}",
-                match outcome { Outcome::Fail => "fail", Outcome::Skip => "skip", Outcome::Pass => "pass" },
-                fails, skips, ret);
+            emit_line(&closed.outcome_line());
         }
-        Some(outcome)
+        Some(closed)
     }
 
     /// Close the last test and return the totals.
@@ -3970,9 +4079,21 @@ fn test_suite_accounting_ledger() -> bool {
         return false;
     }
 
-    // 1. Returned false and named nothing: failed, and named by the ledger.
+    let names = |v: &[&str]| -> alloc::vec::Vec<alloc::string::String> {
+        v.iter().map(|s| alloc::string::String::from(*s)).collect()
+    };
+    let mut lines_ok = true;
+
+    // 1. Returned false and named nothing: failed, and named by the ledger
+    //    (its outcome line lists the runner's own fail name).
     l.begin(); l.header("silent");
-    check("returned false, no record", l.finish(), Outcome::Fail);
+    let c1 = l.finish_closed();
+    check("returned false, no record", c1.as_ref().map(|c| c.outcome), Outcome::Fail);
+    if c1.as_ref().map(|c| c.fail_names.clone()) != Some(names(&["silent"])) {
+        test_println!("  silent failure: fail_names {:?}, want [\"silent\"] ✗",
+            c1.map(|c| c.fail_names));
+        lines_ok = false;
+    }
     let synth_after_silent = l.synthesized();
 
     // 2. Printed [FAIL] but returned true: failed (the record wins).
@@ -3984,9 +4105,21 @@ fn test_suite_accounting_ledger() -> bool {
     l.begin(); l.record("fixture absent", Record::Skip); l.returned_true();
     check("skip record, returned true", l.finish(), Outcome::Skip);
 
-    // 4. Skipped then failed: failed.
-    l.begin(); l.record("a", Record::Skip); l.record("b", Record::Fail); l.returned_true();
-    check("skip then fail record", l.finish(), Outcome::Fail);
+    // 4. Skipped then failed: failed.  Its outcome line names both records
+    //    (a repeated record name is listed once) and is one valid JSON object.
+    l.begin(); l.header("t4 \"q\" — x");
+    l.record("a", Record::Skip); l.record("b", Record::Fail);
+    l.record("b", Record::Fail); l.returned_true();
+    let c4 = l.finish_closed();
+    check("skip then fail record", c4.as_ref().map(|c| c.outcome), Outcome::Fail);
+    let want4 = "[TEST-OUTCOME] {\"index\":4,\"name\":\"t4 \\\"q\\\" - x\",\"result\":\"fail\",\
+                 \"fail_records\":2,\"skip_records\":1,\"returned\":true,\
+                 \"fail_names\":[\"b\"],\"skip_names\":[\"a\"]}";
+    let got4 = c4.map(|c| c.outcome_line());
+    if got4.as_deref() != Some(want4) {
+        test_println!("  outcome line {:?}, want {:?} ✗", got4, want4);
+        lines_ok = false;
+    }
 
     // 5. Skip record but returned false: failed, named by the ledger.
     l.begin(); l.record("c", Record::Skip);
@@ -4018,8 +4151,8 @@ fn test_suite_accounting_ledger() -> bool {
             synth_after_silent, l.synthesized());
         ok = false;
     }
-    if !ok {
-        test_fail!("suite accounting ledger", "an outcome or total is wrong (see above)");
+    if !ok || !lines_ok {
+        test_fail!("suite accounting ledger", "an outcome, total or outcome line is wrong (see above)");
         return false;
     }
     test_pass!("suite accounting ledger");
@@ -37384,18 +37517,26 @@ fn test_pfh_install_arm_anti_alias_backout() -> bool {
 /// `"0-1\n"` — exactly the regression this guards against.
 /// XSAVE/AVX enablement: the full 256-bit YMM0 must survive a save/restore
 /// round-trip (FXSAVE preserved only the low 128 bits, corrupting AVX state
-/// across context switches).  Skipped as a vacuous pass on a CPU without AVX,
-/// where the FXSAVE fallback is correct.  Intel SDM Vol. 1 §13.
+/// across context switches).  Skipped on a CPU that does not advertise XSAVE
+/// and AVX, where the FXSAVE fallback is correct.  Intel SDM Vol. 1 §13.
 fn test_xsave_avx_ymm_roundtrip() -> bool {
     test_header!("XSAVE/AVX enabled + YMM state round-trips");
 
-    if !crate::arch::x86_64::XSAVE_AVX_ENABLED
-        .load(core::sync::atomic::Ordering::Acquire)
-    {
-        // No AVX on this CPU (e.g. a TCG run): the FXSAVE path is correct and
-        // there is no YMM upper-half to preserve.  Pass vacuously.
-        test_skip!("XSAVE/AVX", "XSAVE/AVX not enabled on this CPU (FXSAVE fallback), no YMM state to check");
+    // CPUID.01H:ECX.XSAVE[bit 26] and .AVX[bit 28] (Intel SDM Vol. 2A,
+    // CPUID): the boot path enables XSAVE/AVX exactly when both are set.
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    let cpu_has = leaf1.ecx & (1 << 26) != 0 && leaf1.ecx & (1 << 28) != 0;
+    let enabled = crate::arch::x86_64::XSAVE_AVX_ENABLED
+        .load(core::sync::atomic::Ordering::Acquire);
+    if !cpu_has {
+        // No XSAVE/AVX on this CPU (e.g. a TCG run): the FXSAVE path is
+        // correct and there is no YMM upper-half to preserve.
+        test_skip!("XSAVE/AVX", "the CPU does not advertise XSAVE and AVX (CPUID.01H:ECX), FXSAVE fallback in use");
         return true;
+    }
+    if !enabled {
+        test_fail!("XSAVE/AVX", "CPUID advertises XSAVE and AVX but the kernel left them disabled");
+        return false;
     }
 
     // 256-bit sentinel, distinct across all four 64-bit lanes so a partial
@@ -40544,7 +40685,7 @@ fn test_getsockname_getpeername_connected_pair() -> bool {
 #[cfg(not(feature = "kdb"))]
 fn test_getsockname_getpeername_connected_pair() -> bool {
     test_header!("getsockname / getpeername — connected TCP pair (kdb-only)");
-    test_pass!("getsockname / getpeername — connected TCP pair (kdb-only stub)");
+    test_skip!("getsockname / getpeername: connected TCP pair", "needs the kdb feature (test_inject_established)");
     true
 }
 
@@ -40665,7 +40806,7 @@ fn test_recvfrom_tcp_returns_peer_4tuple() -> bool {
 #[cfg(not(feature = "kdb"))]
 fn test_recvfrom_tcp_returns_peer_4tuple() -> bool {
     test_header!("recvfrom — TCP peer 4-tuple (kdb-only)");
-    test_pass!("recvfrom — TCP peer 4-tuple (kdb-only stub)");
+    test_skip!("recvfrom: TCP peer 4-tuple", "needs the kdb feature (test_inject_established)");
     true
 }
 
@@ -40863,7 +41004,7 @@ fn test_recvfrom_closewait_reports_eof() -> bool {
 #[cfg(not(feature = "kdb"))]
 fn test_recvfrom_closewait_reports_eof() -> bool {
     test_header!("recvfrom — CLOSE-WAIT EOF (kdb-only)");
-    test_pass!("recvfrom — CLOSE-WAIT EOF (kdb-only stub)");
+    test_skip!("recvfrom: CLOSE-WAIT EOF", "needs the kdb feature (test_inject_established)");
     true
 }
 
@@ -40929,7 +41070,7 @@ fn test_shutdown_tcp_wr_sends_fin() -> bool {
 #[cfg(not(feature = "kdb"))]
 fn test_shutdown_tcp_wr_sends_fin() -> bool {
     test_header!("shutdown — SHUT_WR (kdb-only stub)");
-    test_pass!("shutdown — SHUT_WR (kdb-only stub)");
+    test_skip!("shutdown: SHUT_WR", "needs the kdb feature (test_inject_established)");
     true
 }
 
@@ -40960,7 +41101,7 @@ fn test_shutdown_tcp_rd_returns_eof() -> bool {
 #[cfg(not(feature = "kdb"))]
 fn test_shutdown_tcp_rd_returns_eof() -> bool {
     test_header!("shutdown — SHUT_RD (kdb-only stub)");
-    test_pass!("shutdown — SHUT_RD (kdb-only stub)");
+    test_skip!("shutdown: SHUT_RD", "needs the kdb feature (test_inject_established)");
     true
 }
 
@@ -40989,7 +41130,7 @@ fn test_shutdown_tcp_send_after_wr_epipe() -> bool {
 #[cfg(not(feature = "kdb"))]
 fn test_shutdown_tcp_send_after_wr_epipe() -> bool {
     test_header!("shutdown — SHUT_WR EPIPE (kdb-only stub)");
-    test_pass!("shutdown — SHUT_WR EPIPE (kdb-only stub)");
+    test_skip!("shutdown: SHUT_WR EPIPE", "needs the kdb feature (test_inject_established)");
     true
 }
 
@@ -41021,7 +41162,7 @@ fn test_shutdown_tcp_rdwr_breaks_both() -> bool {
 #[cfg(not(feature = "kdb"))]
 fn test_shutdown_tcp_rdwr_breaks_both() -> bool {
     test_header!("shutdown — SHUT_RDWR (kdb-only stub)");
-    test_pass!("shutdown — SHUT_RDWR (kdb-only stub)");
+    test_skip!("shutdown: SHUT_RDWR", "needs the kdb feature (test_inject_established)");
     true
 }
 
@@ -44186,7 +44327,7 @@ fn test_ahci_per_port_mutex() -> bool {
 
     let topo = crate::drivers::ahci::port_lock_topology();
     if topo.is_empty() {
-        test_skip!("AHCI per-port mutex", "AHCI present but no active ports");
+        test_skip!("AHCI per-port mutex (no active ports)", "AHCI controller present but no port is active");
         return true;
     }
     test_println!("  active ports: {}", topo.len());
@@ -56483,11 +56624,11 @@ fn test_654_bootstrap_stack_reserved() -> bool {
 
     // Under the test harness the live stack may already be higher-half (the
     // firmware stack was replaced before this test runs), in which case
-    // `init` recorded no span.  That is a valid no-op outcome — there is no
-    // firmware stack to protect — so the test passes vacuously.
+    // `init` recorded no span.  There is then no firmware stack to protect
+    // and nothing to check, so the test is skipped (and the CI gate fails on
+    // a skip it does not expect, so a lost span cannot pass silently).
     if first == 0 && last == 0 {
-        test_println!("  no firmware-stack span recorded (higher-half live stack) — vacuous pass");
-        test_pass!(NAME);
+        test_skip!(NAME, "no firmware-stack span recorded (higher-half live stack)");
         return true;
     }
 

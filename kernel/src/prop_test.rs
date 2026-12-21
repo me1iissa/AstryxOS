@@ -150,10 +150,10 @@ where
         // plus the [TEST-JSON] record), so the suite's failure count always
         // matches the failures the log names and the CI verdict can
         // attribute (and, if needed, allow-list) it.
-        crate::serial_println!(
+        crate::test_runner::emit_line(&alloc::format!(
             "[FAIL] {} \u{2014} {} of {} iterations failed",
             name, failures, iterations,
-        );
+        ));
         crate::test_runner::report_test_result(name, false);
     }
     pass

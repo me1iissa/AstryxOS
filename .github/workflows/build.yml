@@ -475,7 +475,8 @@ jobs:
       # prints [SKIP] and is counted as skipped, not passed.  Every [SKIP]
       # name must be listed in ci/expected-skip.json (whole-name match); an
       # unlisted skip fails the job, and a listed skip that did not occur is
-      # reported as a warning.
+      # reported as a warning (except entries marked "optional": skips that
+      # only happen when a non-fatal fixture download failed).
       #
       # Note: we keep using watch-test.py here to preserve historical exit
       # code shape (the CI parser expects the watch-test output banner);
