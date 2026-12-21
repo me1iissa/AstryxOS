@@ -1,6 +1,7 @@
 //! x86_64 architecture-specific code.
 
 pub mod apic;
+pub mod cpu_ctrl;
 // DR0 W-watchpoint plumbing for the W215 Arm-1 CRC walker (and the #582
 // RFLAGS-slot probe).  Gated behind `w215-diag` (the walker) or `582-diag`
 // (the #582 probe) since both consume the shared DR0–DR3 facility.
@@ -27,8 +28,9 @@ pub fn init() {
     idt::init();
     uaccess::self_check();
     irq::init();
-    enable_sse();
-    enable_cpu_security_features();
+    // CR0/CR4/EFER/XCR0 baseline, including SSE/XSAVE and SMEP/SMAP/UMIP —
+    // the same routine every application processor runs in `ap_rust_entry`.
+    cpu_ctrl::init_this_cpu(0);
     crate::serial_println!("[x86_64] Architecture initialized (GDT, IDT, IRQ, SSE, SMEP, SMAP)");
 }
 
@@ -60,8 +62,8 @@ pub fn enable_sse() {
         // OSXSAVE + XCR0(x87|SSE|AVX) so AVX is usable and its state is carried
         // across context switches by XSAVE/XRSTOR (see `fpu_save`/`fpu_restore`).
         //
-        // Runs on every CPU (BSP via `init`, each AP via `ap_rust_entry`);
-        // CR4 and XCR0 are per-logical-processor and do not propagate.
+        // Runs on every CPU via `cpu_ctrl::init_this_cpu`; CR4 and XCR0 are
+        // per-logical-processor and do not propagate.
         //
         // Intel SDM Vol. 1 §13.2-13.3 (XSAVE/XCR0), Vol. 3A §2.6 (OSXSAVE).
         let leaf1 = core::arch::x86_64::__cpuid(1);
@@ -459,7 +461,7 @@ pub unsafe fn fpu_restore_from_user(user_va: u64) -> bool {
 /// reach the instruction).  CWE-200 (Exposure of Sensitive Information
 /// to an Unauthorized Actor) / CWE-203 (Observable Discrepancy).
 ///
-/// Called on the BSP from `init()` and on each AP from `apic::ap_main`.
+/// Called on every CPU from [`cpu_ctrl::init_this_cpu`].
 ///
 /// Mitigates: CVE-2017-7308-class kernel-pointer-corruption exploits
 /// (CWE-119 / CWE-269) by removing the user-mapped-page execution
@@ -470,30 +472,7 @@ pub unsafe fn fpu_restore_from_user(user_va: u64) -> bool {
 /// UMIP closes the kernel-address-leak recon class that those exploits
 /// depend on to locate their target gadgets.
 pub fn enable_cpu_security_features() {
-    let (smep_supported, smap_supported, umip_supported) = unsafe {
-        let ebx: u32;
-        let ecx: u32;
-        // CPUID leaf 7, sub-leaf 0: structured extended feature flags.
-        // EBX bit 7  = SMEP   (Intel SDM Vol. 2A §3.2)
-        // EBX bit 20 = SMAP   (Intel SDM Vol. 2A §3.2)
-        // ECX bit 2  = UMIP   (Intel SDM Vol. 2A §3.2 — leaf 7 ECX flags)
-        // RBX is reserved as the PIC base — save/restore it manually.
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "mov {ebx:e}, ebx",
-            "pop rbx",
-            ebx = out(reg) ebx,
-            inout("eax") 7u32 => _,
-            inout("ecx") 0u32 => ecx,
-            out("edx") _,
-        );
-        (
-            (ebx & (1 << 7))  != 0,
-            (ebx & (1 << 20)) != 0,
-            (ecx & (1 << 2))  != 0,
-        )
-    };
+    let (smep_supported, smap_supported, umip_supported) = security_feature_support();
 
     if !smep_supported {
         crate::serial_println!("[x86_64] SMEP not advertised by CPU — skipping (insecure CPU)");
@@ -538,6 +517,18 @@ pub fn enable_cpu_security_features() {
     } else {
         crate::serial_println!("[x86_64] UMIP not advertised by CPU — skipping");
     }
+}
+
+/// CPUID.(EAX=07H,ECX=00H) support for (SMEP, SMAP, UMIP): EBX bit 7, EBX
+/// bit 20, ECX bit 2 (Intel SDM Vol. 2A, CPUID).  SMAP and UMIP are only
+/// enabled when SMEP is (see [`enable_cpu_security_features`]).
+pub fn security_feature_support() -> (bool, bool, bool) {
+    let l7 = core::arch::x86_64::__cpuid_count(7, 0);
+    (
+        l7.ebx & (1 << 7) != 0,
+        l7.ebx & (1 << 20) != 0,
+        l7.ecx & (1 << 2) != 0,
+    )
 }
 
 /// Diagnostic indicator: set once CR4.UMIP has been written on at least

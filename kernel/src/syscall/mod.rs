@@ -1393,6 +1393,10 @@ pub fn init_ap() {
         let cpu = cpu_index();
         let base = &PER_CPU_SYSCALL[cpu] as *const PerCpuSyscallData as u64;
         crate::hal::wrmsr(0xC000_0102, base);
+
+        // Record what was programmed so a test and the kdb `cpu-state`
+        // query can compare every CPU (arch::x86_64::cpu_ctrl).
+        crate::arch::x86_64::cpu_ctrl::record_msrs(cpu);
     }
 }
 

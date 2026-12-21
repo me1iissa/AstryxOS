@@ -113,6 +113,16 @@
       "tracking": null
     },
     {
+      "name": "CR0.WP: kernel store into a copy-on-write page (AP)",
+      "reason": "CPU count: the kernel-smoke guest has one vCPU, so there is no application processor to pin the probe to; the boot-CPU case runs as the positive control, and the AP case runs on any --smp 2 or larger boot",
+      "tracking": null
+    },
+    {
+      "name": "CR0.WP: kernel store into a private file mapping (AP)",
+      "reason": "CPU count: same as the copy-on-write AP case; the boot-CPU case runs in CI",
+      "tracking": null
+    },
+    {
       "name": "firefox_oracle",
       "reason": "fixture download failed: Firefox ESR is fetched from the Mozilla archive on every CI run by install-firefox.sh, which create-data-disk.sh runs non-fatally; normally present (its failures are on ci/allow-fail.json)",
       "tracking": "#41",

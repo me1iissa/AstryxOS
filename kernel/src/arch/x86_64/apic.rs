@@ -886,6 +886,16 @@ pub fn cpu_count() -> u32 {
     CPU_COUNT.load(Ordering::Relaxed)
 }
 
+/// `true` if logical CPU `cpu` is running the scheduler: the boot CPU
+/// always, an application processor once it has published itself in
+/// [`AP_STARTED`].
+pub fn is_cpu_online(cpu: usize) -> bool {
+    if cpu == BSP_APIC_ID.load(Ordering::Relaxed) as usize {
+        return true;
+    }
+    AP_STARTED.get(cpu).map_or(false, |s| s.load(Ordering::Acquire))
+}
+
 /// Recompute the online-CPU count from the authoritative [`AP_STARTED`]
 /// online flags and republish it into the [`CPU_COUNT`] cache.
 ///
@@ -1547,12 +1557,13 @@ pub extern "C" fn ap_rust_entry() -> ! {
     // Read our APIC ID
     let apic_id = (lapic_read(LAPIC_ID) >> 24) as u8;
 
-    // Enable SSE on this AP (BSP does it in arch::x86_64::init)
-    crate::arch::x86_64::enable_sse();
-    // Enable CR4.SMEP and CR4.SMAP on this AP.  Each CPU has its own CR4,
-    // so the BSP's setting does not propagate.  Per Intel SDM Vol. 3A
-    // §2.5 (CR4 fields) and §4.6 (SMAP semantics).
-    crate::arch::x86_64::enable_cpu_security_features();
+    // Establish this AP's CR0/CR4/EFER/XCR0 baseline — CR0.WP/NE, caching
+    // on, SSE/XSAVE, SMEP/SMAP/UMIP — with the same routine the boot CPU
+    // runs, then verify it and compare it with the boot CPU's record.  INIT
+    // leaves CR0 = 6000_0010H (WP = NE = 0, CD = NW = 1) and CR4 = 0, and
+    // nothing the boot CPU wrote applies here (Intel SDM Vol. 3A §2.5,
+    // §10.1.1).  Interrupts are still disabled (the trampoline's `cli`).
+    crate::arch::x86_64::cpu_ctrl::init_this_cpu(apic_id as usize);
 
     // Enable local APIC
     let apic_base_msr = unsafe { rdmsr(IA32_APIC_BASE_MSR) };
