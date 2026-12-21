@@ -1110,6 +1110,66 @@ extern "C" fn sample_tick_trampoline(
 
 irq_stub!(irq_keyboard_handler, keyboard_interrupt);
 
+/// Per-CPU "inside the timer tick body" marks.  Test builds only.
+#[cfg(feature = "test-mode")]
+static IN_TIMER_INTERRUPT: [core::sync::atomic::AtomicBool; super::apic::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; super::apic::MAX_CPUS];
+
+/// Sets this CPU's [`IN_TIMER_INTERRUPT`] mark for its lifetime (the tick
+/// runs with IF=0, so marks never nest).
+#[cfg(feature = "test-mode")]
+struct TimerInterruptMark(usize);
+
+#[cfg(feature = "test-mode")]
+impl TimerInterruptMark {
+    fn enter(cpu: usize) -> Self {
+        let cpu = cpu.min(super::apic::MAX_CPUS - 1);
+        IN_TIMER_INTERRUPT[cpu].store(true, Ordering::Relaxed);
+        TimerInterruptMark(cpu)
+    }
+}
+
+#[cfg(feature = "test-mode")]
+impl Drop for TimerInterruptMark {
+    fn drop(&mut self) {
+        IN_TIMER_INTERRUPT[self.0].store(false, Ordering::Relaxed);
+    }
+}
+
+/// Stop with a named panic if this CPU is inside the timer tick body.
+///
+/// Called by functions that WAIT for a lock that thread context holds with
+/// interrupts enabled (`THREAD_TABLE`, `POLL_BELL`): from the tick such a wait
+/// can spin forever on a lock held by the code the tick pre-empted.  Checked
+/// unconditionally rather than only when the lock happens to be held, so a
+/// regression is caught on its first call, not on the rare tick that lands in
+/// a critical section.  Compiles to nothing outside test builds.
+#[inline(always)]
+pub fn assert_not_in_timer_interrupt(what: &str) {
+    #[cfg(feature = "test-mode")]
+    {
+        let cpu = super::apic::cpu_index().min(super::apic::MAX_CPUS - 1);
+        if IN_TIMER_INTERRUPT[cpu].load(Ordering::Relaxed) {
+            panic!(
+                "[IRQ/SELF-DEADLOCK] cpu {} called {} from the timer interrupt; it may \
+                 wait for a lock the interrupted code holds — use the non-waiting \
+                 interrupt-context variant",
+                cpu, what,
+            );
+        }
+    }
+    #[cfg(not(feature = "test-mode"))]
+    let _ = what;
+}
+
+/// Test hook: run `f` on this CPU marked as inside the timer tick body, so a
+/// test can drive a tick-time path exactly as the interrupt does.
+#[cfg(feature = "test-mode")]
+pub fn with_timer_interrupt_mark_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _mark = TimerInterruptMark::enter(super::apic::cpu_index());
+    f()
+}
+
 /// Timer interrupt logic.
 extern "C" fn timer_tick() {
     // Bail immediately if a bugcheck is in progress — avoid lock contention.
@@ -1137,6 +1197,11 @@ extern "C" fn timer_tick() {
     if cpu < super::apic::MAX_CPUS {
         TIMER_ISR_PER_CPU[cpu].fetch_add(1, Ordering::Relaxed);
     }
+    // Test builds: mark this CPU as inside the tick body (cleared on drop at
+    // the end of this function) so a waiting lock acquire reached from here
+    // stops with a named panic instead of a silent same-CPU hang.
+    #[cfg(feature = "test-mode")]
+    let _in_tick = TimerInterruptMark::enter(cpu);
 
     // ── Re-arm the TSC-deadline timer (one-shot per write) ──────────────────
     // In TSC-deadline mode (Intel SDM Vol. 3A §11.5.4.1) each write to
@@ -1362,6 +1427,12 @@ extern "C" fn timer_tick() {
     // cycle (the hint is bumped to u64::MAX on fire) so a quiescent
     // armed timer does not incur a tick-cost ring storm.  See
     // `crate::ipc::timerfd::maybe_ring_from_tick`.
+    //
+    // Neither step waits for a lock: system calls hold POLL_BELL and
+    // THREAD_TABLE with interrupts enabled, so this tick may have pre-empted
+    // a holder on this CPU.  A ring that finds either lock busy stays pending
+    // and the retry below (on the next tick, any CPU) delivers it.
+    crate::ipc::waitlist::retry_deferred_ring_from_tick();
     crate::ipc::timerfd::maybe_ring_from_tick(tick);
 
     // Advance TLB quarantine-free grace-period tracking.  Must be called

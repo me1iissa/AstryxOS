@@ -11899,7 +11899,9 @@ fn sys_timerfd_settime(fd_num: u64, flags: u32, new_value_ptr: u64, old_value_pt
 
     // Read new_value itimerspec (32 bytes): interval (16) then value (16).
     if !crate::syscall::validate_user_ptr(new_value_ptr, 32) { return -14; } // EFAULT
+    // SMAP (Intel SDM Vol. 3A §4.6): user-page accesses need EFLAGS.AC=1.
     let (int_sec, int_nsec, val_sec, val_nsec) = unsafe {
+        let _g = crate::arch::x86_64::smap::UserGuard::new();
         let p = new_value_ptr as *const i64;
         let int_sec  = *p.add(0) as u64;
         let int_nsec = *p.add(1) as u64;
@@ -11920,6 +11922,7 @@ fn sys_timerfd_settime(fd_num: u64, flags: u32, new_value_ptr: u64, old_value_pt
                 let old_val_sec  = (old_val_ns / 1_000_000_000) as i64;
                 let old_val_nsec = (old_val_ns % 1_000_000_000) as i64;
                 unsafe {
+                    let _g = crate::arch::x86_64::smap::UserGuard::new();
                     let p = old_value_ptr as *mut i64;
                     *p.add(0) = old_int_sec;
                     *p.add(1) = old_int_nsec;
@@ -11945,6 +11948,7 @@ fn sys_timerfd_gettime(fd_num: u64, curr_value_ptr: u64) -> i64 {
         let val_sec  = (value_ns   / 1_000_000_000) as i64;
         let val_nsec = (value_ns   % 1_000_000_000) as i64;
         unsafe {
+            let _g = crate::arch::x86_64::smap::UserGuard::new();
             let p = curr_value_ptr as *mut i64;
             *p.add(0) = int_sec;
             *p.add(1) = int_nsec;

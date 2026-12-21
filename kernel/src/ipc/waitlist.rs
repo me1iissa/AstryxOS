@@ -127,6 +127,38 @@ impl WaitList {
         self.tids.retain(|&t| t != tid);
         self.tids.len() < before
     }
+
+    /// Interrupt-context wake of every parked TID.  Never waits.
+    ///
+    /// The caller holds the outer wait-list lock, which it must itself have
+    /// taken with `try_lock` if it runs in an interrupt handler.  This takes
+    /// `THREAD_TABLE` with `try_lock` while still holding that outer lock (the
+    /// same `WaitList parent -> THREAD_TABLE` order as `enqueue_self_blocked`,
+    /// and a try-acquire cannot deadlock in any case), flips every parked
+    /// thread to `Ready` and empties the list.
+    ///
+    /// Returns `false` when `THREAD_TABLE` is busy — possibly held by the very
+    /// code the interrupt pre-empted on this CPU.  Nothing has changed in that
+    /// case: every waiter is still parked and still on the list, so the caller
+    /// must record the wake as pending and retry later; it must not drop it.
+    ///
+    /// Usable by any interrupt handler that wakes a wait list (the poll bell
+    /// below, a driver's receive-ready list).
+    pub fn try_wake_all_from_irq(&mut self) -> bool {
+        if self.tids.is_empty() {
+            return true;
+        }
+        let kick = match crate::proc::THREAD_TABLE.try_lock() {
+            Some(mut threads) => flip_ready_locked(&mut threads, &self.tids),
+            None => return false,
+        };
+        self.tids.clear();
+        if kick {
+            // Lock-free, IPI-free: sets this CPU's reschedule flag only.
+            crate::sched::request_reschedule();
+        }
+        true
+    }
 }
 
 /// Flip a batch of TIDs from `Blocked` to `Ready` under a single
@@ -169,10 +201,14 @@ impl WaitList {
 /// runqueue rebalance poke (`sched::percpu`, Perf P2 phase 3c), which pokes
 /// only the CPUs that actually gained work and only once per rebalance
 /// pass rather than once per wake.
+///
+/// Waits for `THREAD_TABLE`: thread context only.  Interrupt handlers use
+/// [`WaitList::try_wake_all_from_irq`] / [`ring_poll_bell_from_irq`].
 pub fn wake_tids(tids: &[u64]) {
     if tids.is_empty() {
         return;
     }
+    crate::arch::x86_64::irq::assert_not_in_timer_interrupt("wake_tids (waits for THREAD_TABLE)");
     let mut threads = crate::proc::THREAD_TABLE.lock();
     let kick = flip_ready_locked(&mut threads, tids);
     drop(threads); // release THREAD_TABLE before the reschedule request
@@ -293,7 +329,107 @@ pub fn try_wake_all_from_irq(list: &spin::Mutex<WaitList>) -> bool {
 // wakes on `wake_tick` (poll timeout), and `ring_poll_bell` flips us
 // back to `Ready` immediately when a writer fires.
 
+/// The global poll bell.
+///
+/// # Interrupt context
+///
+/// Thread context holds this lock with interrupts ENABLED — `wait_poll_event`
+/// keeps it across the caller's readiness re-scan, which takes
+/// `PROCESS_TABLE` — so an interrupt handler must never wait for it: if it
+/// pre-empted a holder on the same CPU, the holder cannot run again until the
+/// handler returns.  Interrupt handlers ring the bell with
+/// [`ring_poll_bell_from_irq`], which only tries the lock (and `THREAD_TABLE`)
+/// and leaves the ring pending for the next timer tick when either is busy.
+/// Acquire it only through [`bell_lock`] / [`bell_try_lock`], which in test
+/// builds record the holding CPU so a same-CPU re-acquire stops with a named
+/// failure instead of a silent hang.
 static POLL_BELL: spin::Mutex<WaitList> = spin::Mutex::new(WaitList::new());
+
+/// CPU index currently holding [`POLL_BELL`], or `usize::MAX` when free.
+/// Test builds only: written after the lock is taken and cleared before it is
+/// released, so a CPU can read its own index here only while it holds it.
+#[cfg(feature = "test-mode")]
+static POLL_BELL_OWNER_CPU: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Guard for [`POLL_BELL`].  Clears the test-build owner record before the
+/// inner guard releases the lock (a `Drop` body runs before its fields drop).
+struct BellGuard {
+    inner: spin::MutexGuard<'static, WaitList>,
+}
+
+impl core::ops::Deref for BellGuard {
+    type Target = WaitList;
+    fn deref(&self) -> &WaitList { &self.inner }
+}
+
+impl core::ops::DerefMut for BellGuard {
+    fn deref_mut(&mut self) -> &mut WaitList { &mut self.inner }
+}
+
+impl Drop for BellGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-mode")]
+        POLL_BELL_OWNER_CPU.store(usize::MAX, Ordering::Release);
+    }
+}
+
+#[inline(always)]
+fn bell_guard(inner: spin::MutexGuard<'static, WaitList>) -> BellGuard {
+    #[cfg(feature = "test-mode")]
+    POLL_BELL_OWNER_CPU.store(crate::arch::x86_64::apic::cpu_index(), Ordering::Release);
+    BellGuard { inner }
+}
+
+/// Take [`POLL_BELL`], waiting if another CPU holds it.  Thread context only.
+///
+/// In test builds a CPU that already holds the bell and tries to take it
+/// again — an interrupt handler over a holder, or plain recursion — can never
+/// make progress, so it stops here with a message naming the CPU.
+#[inline(always)]
+fn bell_lock() -> BellGuard {
+    #[cfg(feature = "test-mode")]
+    {
+        let cpu = crate::arch::x86_64::apic::cpu_index();
+        if POLL_BELL_OWNER_CPU.load(Ordering::Acquire) == cpu {
+            panic!(
+                "[POLL_BELL/SELF-DEADLOCK] cpu {} tried to take POLL_BELL while already holding \
+                 it (interrupts {}); an interrupt-context caller must use ring_poll_bell_from_irq",
+                cpu,
+                if crate::hal::interrupts_enabled() { "enabled" } else { "disabled" },
+            );
+        }
+    }
+    bell_guard(POLL_BELL.lock())
+}
+
+/// Take [`POLL_BELL`] only if it is free right now.  Never waits.
+#[inline(always)]
+fn bell_try_lock() -> Option<BellGuard> {
+    POLL_BELL.try_lock().map(bell_guard)
+}
+
+/// Set when an interrupt-context ring could not take `POLL_BELL` or
+/// `THREAD_TABLE`.  Cleared only by a ring that drains the bell under the
+/// bell lock: the next timer tick on any CPU ([`retry_deferred_ring_from_tick`])
+/// or any thread-context [`ring_poll_bell_for`], whichever comes first.
+///
+/// Why clearing under the bell lock cannot lose a wake: the flag is set only
+/// after a try-acquire failed, i.e. while some holder had the lock, and every
+/// waiter the deferred ring was meant to wake is on the bell list at that
+/// moment.  The list changes only under the lock, a waiter leaves it only by
+/// being woken (a drain) or by returning on its own (`remove_tid`), and a
+/// poller that parks later re-checks readiness under the same lock first
+/// (`wait_poll_event`), so it sees the event the ring announces.  A drain that
+/// clears the flag while holding the lock therefore wakes every waiter the
+/// deferred ring would have woken.  A flag set again during that hold only
+/// costs one redundant ring.
+static BELL_RING_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Interrupt-context rings that found `POLL_BELL` or `THREAD_TABLE` busy and
+/// were left pending (one per failed attempt, retries included).
+pub static BELL_IRQ_RING_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 
 /// Identifies the IPC subsystem that rang the poll bell.  Used to
 /// attribute each ring to a counter so kdb / test instrumentation can
@@ -470,7 +606,7 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
     // floor at resync).
     let wake_tick = caller_deadline.min(resync_tick);
 
-    let mut bell = POLL_BELL.lock();
+    let mut bell = bell_lock();
     // Recheck readiness WHILE HOLDING the bell lock.  If a watched fd
     // became ready in the window between the caller's last scan and
     // now, bail without parking: returning `true` tells the caller to
@@ -497,7 +633,7 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
     // scheduler tick (resync or caller deadline) woke us; if not, a
     // bell ring drained us.  `remove_tid` returns true when the entry
     // was present, so we attribute the wake based on its return.
-    let still_parked = POLL_BELL.lock().remove_tid(tid);
+    let still_parked = bell_lock().remove_tid(tid);
     if still_parked {
         POLL_BELL_RESYNC_WAKES.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -546,9 +682,20 @@ pub fn ring_poll_bell() {
 /// `source`.  The counter is bumped exactly once per call regardless
 /// of how many waiters were drained — kdb sees "this source fired N
 /// times", not "this source woke M waiters".
+///
+/// Waits for `POLL_BELL` and `THREAD_TABLE`: thread context only.  Interrupt
+/// handlers use [`ring_poll_bell_from_irq`].
 pub fn ring_poll_bell_for(source: PollBellSource) {
     BELL_RINGS_BY_SOURCE[source as usize].fetch_add(1, Ordering::Relaxed);
-    let drained = POLL_BELL.lock().drain_all();
+    crate::arch::x86_64::irq::assert_not_in_timer_interrupt(
+        "ring_poll_bell_for (waits for POLL_BELL)");
+    let drained = {
+        let mut bell = bell_lock();
+        // This drain wakes every parked poller, so it also delivers any ring
+        // an interrupt handler had to leave pending (see BELL_RING_PENDING).
+        BELL_RING_PENDING.store(false, Ordering::Release);
+        bell.drain_all()
+    };
     wake_tids(&drained);
 }
 
@@ -566,17 +713,99 @@ pub fn try_ring_poll_bell_from_irq(source: PollBellSource) -> bool {
     try_wake_all_from_irq(&POLL_BELL)
 }
 
+/// Ring the poll bell from an interrupt handler.  Never waits.
+///
+/// Counts the firing for `source` once, then tries to wake every parked
+/// poller with [`bell_try_lock`] and [`WaitList::try_wake_all_from_irq`].  If
+/// either lock is busy nothing is drained: the ring is recorded in
+/// `BELL_RING_PENDING` and delivered by the next timer tick on any CPU
+/// ([`retry_deferred_ring_from_tick`]) or by the next thread-context ring,
+/// whichever comes first.  Returns `true` if the ring was delivered now.
+///
+/// A deferred ring is therefore delivered at least once, and late by at most
+/// one tick per tick on which a lock is still busy: only a lock held
+/// continuously delays it further.  Readiness itself is never deferred — the
+/// pollers re-check their fds when woken — so a late ring delays a wake-up
+/// but cannot change what `poll(2)` / `epoll_wait(2)` report.
+pub fn ring_poll_bell_from_irq(source: PollBellSource) -> bool {
+    BELL_RINGS_BY_SOURCE[source as usize].fetch_add(1, Ordering::Relaxed);
+    BELL_RING_PENDING.store(true, Ordering::Release);
+    deliver_pending_ring_from_irq()
+}
+
+/// Per-tick retry of a ring an interrupt handler had to leave pending.  Called
+/// from the timer tick on every CPU; one relaxed load when nothing is pending.
+#[inline]
+pub fn retry_deferred_ring_from_tick() {
+    if BELL_RING_PENDING.load(Ordering::Relaxed) {
+        deliver_pending_ring_from_irq();
+    }
+}
+
+/// Deliver a pending ring if both locks are free right now.
+fn deliver_pending_ring_from_irq() -> bool {
+    let mut bell = match bell_try_lock() {
+        Some(b) => b,
+        None => {
+            BELL_IRQ_RING_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    };
+    if !bell.try_wake_all_from_irq() {
+        drop(bell);
+        BELL_IRQ_RING_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // Cleared while the bell lock is still held — see BELL_RING_PENDING.
+    BELL_RING_PENDING.store(false, Ordering::Release);
+    drop(bell);
+    true
+}
+
+/// True while an interrupt-context ring is waiting for a retry.
+pub fn deferred_ring_pending() -> bool {
+    BELL_RING_PENDING.load(Ordering::Acquire)
+}
+
 /// Diagnostic hook — number of threads currently parked on the global
 /// poll bell.  Used by the test runner to assert wake-up correctness.
 pub fn poll_bell_waiter_count() -> usize {
-    POLL_BELL.lock().len()
+    bell_lock().len()
+}
+
+/// Test hook: run `f` while holding the poll bell exactly as
+/// `wait_poll_event` holds it across its readiness re-scan.
+#[cfg(feature = "test-mode")]
+pub fn with_poll_bell_held_for_test<R>(f: impl FnOnce(&WaitList) -> R) -> R {
+    let bell = bell_lock();
+    f(&bell)
+}
+
+/// Test hook: is `tid` parked on the poll bell?  `None` if the bell is busy
+/// (try-only, for callers holding a lock that orders after the bell).
+#[cfg(feature = "test-mode")]
+pub fn poll_bell_try_contains_for_test(tid: u64) -> Option<bool> {
+    bell_try_lock().map(|b| b.contains(tid))
+}
+
+/// Test hook: park `tid` on the poll bell (the thread's `THREAD_TABLE` row is
+/// expected to be `Blocked` already), as `wait_poll_event` parks a poller.
+#[cfg(feature = "test-mode")]
+pub fn park_on_poll_bell_for_test(tid: u64) {
+    bell_lock().push_tid_raw(tid);
+}
+
+/// Test hook: is `tid` parked on the poll bell?
+#[cfg(feature = "test-mode")]
+pub fn poll_bell_contains_for_test(tid: u64) -> bool {
+    bell_lock().contains(tid)
 }
 
 /// Diagnostic hook — true if thread `tid` is currently parked on the global
 /// poll bell.  Lets a test wait for one specific thread to park instead of
 /// for any waiter at all.
 pub fn poll_bell_has_waiter(tid: u64) -> bool {
-    POLL_BELL.lock().contains(tid)
+    bell_lock().contains(tid)
 }
 
 /// Snapshot the per-source bell counters and wake-classification

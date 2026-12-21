@@ -1493,6 +1493,16 @@ pub fn run() -> ! {
     total += 1;
     if test_timerfd() { passed += 1; }
 
+    // ── Test 72b: timerfd tick delivery never waits for POLL_BELL/THREAD_TABLE
+
+    total += 1;
+    if test_timerfd_tick_defers_under_held_locks() { passed += 1; }
+
+    // ── Test 72c: timerfd poll/epoll wake-ups through the real paths ────────
+
+    total += 1;
+    if test_timerfd_poll_userspace() { passed += 1; }
+
     // ── Test 73: signalfd — create / is_readable / read ──────────────────────
 
     total += 1;
@@ -26350,6 +26360,280 @@ fn test_timerfd() -> bool {
     }
 
     test_pass!("timerfd — create / settime / gettime / read");
+    true
+}
+
+// ── Test 72b: timerfd tick delivery vs. a held POLL_BELL / THREAD_TABLE ──────
+//
+// The timer tick wakes pollers of an expired timerfd by ringing the poll bell.
+// System calls hold POLL_BELL (`wait_poll_event`, across its readiness
+// re-scan) and THREAD_TABLE with interrupts enabled, so a tick can land on the
+// CPU that holds either; a ring that waited for the lock would spin forever.
+// This drives the tick-time delivery exactly as the interrupt does (interrupts
+// off, the CPU marked as inside the tick) while this CPU holds each lock in
+// turn, and checks: the call returns without waiting, the parked waiter stays
+// parked with the ring pending, the next tick delivers it, and read(2) counts
+// every expiration exactly once — one-shot, several periodic expirations
+// accumulated during the deferral, periodic re-arm afterwards, and a disarm
+// while the ring is pending (timerfd_create(2), timerfd_settime(2)).  A
+// regression stops with a named [IRQ/SELF-DEADLOCK] or
+// [POLL_BELL/SELF-DEADLOCK] panic instead of hanging.
+fn test_timerfd_tick_defers_under_held_locks() -> bool {
+    use crate::ipc::timerfd;
+    const NAME: &str = "timerfd tick delivery defers under a held poll bell or thread table";
+    test_header!(NAME);
+
+    let host_pid = match crate::proc::usermode::create_user_process(
+        "tfd_defer_host", &crate::proc::hello_elf::HELLO_ELF,
+    ) {
+        Ok(p) => p,
+        Err(e) => { test_fail!(NAME, "create_user_process: {:?}", e); return false; }
+    };
+    // Starts Blocked with no deadline; the scheduler is off during this phase,
+    // so the row only ever changes through the wake under test.
+    let tid = match crate::proc::create_thread_blocked(host_pid, "tfd_waiter", 0) {
+        Some(t) => t,
+        None => { test_fail!(NAME, "create_thread_blocked failed"); return false; }
+    };
+    let id = timerfd::create(timerfd::CLOCK_MONOTONIC);
+
+    let irq_was_on = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+    let result = if id == u64::MAX {
+        Err(alloc::string::String::from("timerfd::create returned no slot"))
+    } else {
+        timerfd_tick_defer_body(id, tid)
+    };
+    if irq_was_on { crate::hal::enable_interrupts(); }
+
+    if id != u64::MAX { timerfd::close(id); }
+    { let mut threads = crate::proc::THREAD_TABLE.lock(); threads.retain(|t| t.pid != host_pid); }
+    { let mut procs = crate::proc::PROCESS_TABLE.lock(); procs.retain(|p| p.pid != host_pid); }
+    crate::proc::proc_metrics::unregister(host_pid);
+
+    match result {
+        Ok(()) => { test_pass!(NAME); true }
+        Err(why) => { test_fail!(NAME, "{}", why); false }
+    }
+}
+
+/// Body of Test 72b; runs with interrupts disabled.
+fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::String> {
+    use crate::ipc::{timerfd, waitlist};
+    use crate::proc::{ThreadState, THREAD_TABLE};
+    use alloc::format;
+    use core::sync::atomic::Ordering;
+    const TICK_NS: u64 = 10_000_000;
+
+    let ticks = crate::arch::x86_64::irq::get_ticks;
+    // get_ticks is TSC-derived, so it advances with interrupts off.
+    let wait_until = |t: u64| while ticks() < t { core::hint::spin_loop() };
+    let state_in = |threads: &alloc::vec::Vec<crate::proc::Thread>| {
+        threads.iter().find(|t| t.tid == tid).map(|t| t.state)
+    };
+    let park = || {
+        if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+            t.state = ThreadState::Blocked;
+            t.wake_tick = u64::MAX;
+        }
+        waitlist::park_on_poll_bell_for_test(tid);
+    };
+    // One timer tick's delivery work, as `timer_tick` runs it.
+    let tick = || crate::arch::x86_64::irq::with_timer_interrupt_mark_for_test(|| {
+        waitlist::retry_deferred_ring_from_tick();
+        timerfd::maybe_ring_from_tick(ticks());
+    });
+    // Park the waiter, take the lock, let the timer expire `wait` ticks later
+    // while it is held (so every CPU's tick meets the held lock), drive the
+    // tick: it must return with the waiter still parked and the ring pending.
+    // Then the next tick with the lock free must deliver it.
+    let deferred_then_delivered = |what: &str, hold_bell: bool, wait: u64, before_next_tick: &dyn Fn()|
+        -> Result<(), alloc::string::String>
+    {
+        park();
+        let d0 = waitlist::BELL_IRQ_RING_DEFERRALS.load(Ordering::Relaxed);
+        let (on_bell, st) = if hold_bell {
+            waitlist::with_poll_bell_held_for_test(|bell| {
+                wait_until(ticks() + wait);
+                tick();
+                (Some(bell.contains(tid)), state_in(&THREAD_TABLE.lock()))
+            })
+        } else {
+            let threads = THREAD_TABLE.lock();
+            wait_until(ticks() + wait);
+            tick();
+            // Try-only: THREAD_TABLE -> POLL_BELL is the reverse lock order.
+            (waitlist::poll_bell_try_contains_for_test(tid), state_in(&threads))
+        };
+        if on_bell == Some(false) || st != Some(ThreadState::Blocked) {
+            return Err(format!("{}: waiter changed while the lock was held (on bell {:?}, state {:?})",
+                what, on_bell, st));
+        }
+        if !waitlist::deferred_ring_pending()
+            || waitlist::BELL_IRQ_RING_DEFERRALS.load(Ordering::Relaxed) == d0
+        {
+            return Err(format!("{}: tick did not leave the ring pending", what));
+        }
+        before_next_tick();
+        tick();
+        let st = state_in(&THREAD_TABLE.lock());
+        if st != Some(ThreadState::Ready) {
+            return Err(format!("{}: waiter not woken by the next tick (state {:?})", what, st));
+        }
+        if waitlist::poll_bell_contains_for_test(tid) || waitlist::deferred_ring_pending() {
+            return Err(format!("{}: ring still pending after the next tick", what));
+        }
+        Ok(())
+    };
+    let one_shot_read = |what: &str| match (timerfd::read(id), timerfd::read(id)) {
+        (Ok(1), Err(-11)) => Ok(()),
+        other => Err(format!("{}: read gave {:?}, want Ok(1) then EAGAIN", what, other)),
+    };
+
+    // (1) One-shot expiry while this CPU holds POLL_BELL as wait_poll_event does.
+    timerfd::settime(id, 0, 3 * TICK_NS, 0).ok_or("settime failed")?;
+    deferred_then_delivered("poll bell held", true, 5, &|| {})?;
+    one_shot_read("poll bell held")?;
+    test_println!("  one-shot expiry under a held POLL_BELL: deferred, delivered next tick, count 1 ✓");
+
+    // (2) Same, while this CPU holds THREAD_TABLE as a system call does.
+    timerfd::settime(id, 0, 3 * TICK_NS, 0).ok_or("settime failed")?;
+    deferred_then_delivered("THREAD_TABLE held", false, 5, &|| {})?;
+    one_shot_read("THREAD_TABLE held")?;
+    test_println!("  one-shot expiry under a held THREAD_TABLE: deferred, delivered next tick, count 1 ✓");
+
+    // (3) Periodic, one expiry per tick from t_arm + 3: several accumulate
+    //     during the deferral and read(2) returns each exactly once.
+    let t_lo = ticks();
+    timerfd::settime(id, 0, 3 * TICK_NS, TICK_NS).ok_or("settime failed")?;
+    let t_hi = ticks();
+    deferred_then_delivered("periodic, poll bell held", true, 8, &|| {})?;
+    let r_lo = ticks();
+    let v = timerfd::read(id);
+    let r_hi = ticks();
+    // Expirations at t_arm+3, t_arm+4, ... ≤ now: now - t_arm - 2 of them.
+    let (min, max) = (r_lo.saturating_sub(t_hi + 2), r_hi.saturating_sub(t_lo + 2));
+    match v {
+        Ok(n) if n >= 4 && n >= min && n <= max =>
+            test_println!("  periodic: {} expirations accumulated during the deferral, read once ✓", n),
+        other => return Err(format!("periodic: read gave {:?}, want {}..={} (>= 4)", other, min, max)),
+    }
+    // Periodic re-arm after a deferred delivery: the next period rings.
+    park();
+    wait_until(ticks() + 2);
+    tick();
+    if state_in(&THREAD_TABLE.lock()) != Some(ThreadState::Ready) {
+        return Err(format!("periodic re-arm: next period did not wake the waiter"));
+    }
+    match timerfd::read(id) {
+        Ok(n) if n >= 1 => {}
+        other => return Err(format!("periodic re-arm: read gave {:?}, want >= 1", other)),
+    }
+    test_println!("  periodic re-arm after a deferred delivery rings the next period ✓");
+
+    // (4) Disarm while the ring is pending: the late wake is harmless and the
+    //     disarm still discards the count (timerfd_settime(2)).
+    deferred_then_delivered("disarm while pending", true, 3, &|| {
+        let _ = timerfd::settime(id, 0, 0, 0);
+    })?;
+    match timerfd::read(id) {
+        Err(-11) => {}
+        other => return Err(format!("disarm: read gave {:?}, want EAGAIN", other)),
+    }
+    test_println!("  disarm while a ring is pending: waiter woken, read → EAGAIN ✓");
+    Ok(())
+}
+
+// ── Test 72c: timerfd poll/epoll wake-ups through the real paths ─────────────
+//
+// Runs /disk/bin/timerfd_poll_test (userspace/timerfd_poll_test.c): a periodic
+// timerfd waited on 40 times with poll(2) and 40 times with epoll_wait(2)
+// while a child process churns short-timeout polls and sched_yield.  Every wake
+// must arrive well before the 1 s poll re-scan floor, with a non-zero count,
+// and the counts must add up to the periods elapsed.  Exit status = failed
+// cases; a lost wake shows up as a FAIL line, a hang as the 120 s timeout.
+fn test_timerfd_poll_userspace() -> bool {
+    const NAME: &str = "timerfd poll/epoll wake-ups (userspace)";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/timerfd_poll_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/timerfd_poll_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "timerfd_poll_test", &elf_data, &["timerfd_poll_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => { test_fail!(NAME, "create_user_process_with_args_blocked: {:?}", e); return false; }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let drain = |line: &mut alloc::vec::Vec<u8>| {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    test_println!("  {}", core::str::from_utf8(line).unwrap_or("<non-utf8>"));
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    };
+    let deadline = crate::arch::x86_64::irq::get_ticks() + 120 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain(&mut line);
+        outcome = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
+        };
+        match outcome {
+            Some((crate::proc::ProcessState::Zombie, ..)) | None => break,
+            _ => {}
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    drain(&mut line);
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (state, exit_code, term_signal, parent) = match outcome {
+        Some(o) => o,
+        None => { test_fail!(NAME, "timerfd_poll_test was reaped before its status could be read"); return false; }
+    };
+    if state != crate::proc::ProcessState::Zombie {
+        test_fail!(NAME, "timerfd_poll_test did not finish within 120 s (state={:?})", state);
+        return false;
+    }
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME, "{} failed case(s) (exit_code={}, term_signal={}) — see [TIMERFD_POLL] lines",
+            exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 
