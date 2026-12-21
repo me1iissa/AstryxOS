@@ -1618,6 +1618,11 @@ pub fn run() -> ! {
     total += 1;
     if test_get_ticks_tsc_floor_independent_of_isr() { passed += 1; }
 
+    // ── Test 80b3: the suite's own waits end on elapsed ticks, not yields ────
+
+    total += 1;
+    if test_tick_wait_bounds() { passed += 1; }
+
     // ── Test 80c: vDSO / syscall CLOCK_REALTIME parity + futex deadline ───────
 
     total += 1;
@@ -15627,7 +15632,8 @@ fn test_musl_hello() -> bool {
     let (ready, total) = crate::sched::stats();
     test_println!("  Scheduler stats: {} ready / {} total", ready, total);
 
-    for i in 0..200 {
+    let mut budget = TickBudget::new(500);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -15671,7 +15677,7 @@ fn test_musl_hello() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("Musl hello", "Process did not exit (state={:?})", state);
+        test_fail!("Musl hello", "Process did not exit (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -15878,7 +15884,8 @@ fn test_mmap_syscall() -> bool {
 
     test_println!("  Scheduling mmap_test process...");
 
-    for i in 0..400 {
+    let mut budget = TickBudget::new(500);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -15921,7 +15928,7 @@ fn test_mmap_syscall() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("mmap_test", "Process did not exit (state={:?})", state);
+        test_fail!("mmap_test", "Process did not exit (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -16022,13 +16029,14 @@ fn test_page_aliasing_reproducer() -> bool {
 
     // The test does ~100k page faults across 8 threads, each requiring a
     // demand-paging walk through the page-fault handler.  Empirically this
-    // completes in seconds on KVM but we budget generously for TCG: up to
-    // ~5000 yield iterations with periodic IRQ-on windows.  The deadline
-    // exists only to bound a hung test; a healthy run finishes well before
-    // it expires.
+    // completes in seconds on KVM but we budget generously for TCG: 60 s of
+    // timer ticks.  The deadline exists only to bound a hung test; a healthy
+    // run finishes well before it expires.
     test_println!("  Scheduling alias_test (8 workers, ~100k faults)...");
     let mut last_state_print: u64 = u64::MAX;
-    for i in 0..5000 {
+    let mut budget = TickBudget::new(6_000);
+    while budget.next().is_some() {
+        let i = budget.elapsed();
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -16056,7 +16064,7 @@ fn test_page_aliasing_reproducer() -> bool {
                 };
                 (pstate, alive)
             };
-            test_println!("  yield #{}: proc={} threads_alive={}",
+            test_println!("  tick +{}: proc={} threads_alive={}",
                 i, pstate, n_threads_alive);
         }
         crate::hal::enable_interrupts();
@@ -16084,7 +16092,7 @@ fn test_page_aliasing_reproducer() -> bool {
 
     if state != crate::proc::ProcessState::Zombie {
         test_fail!("alias_test",
-            "Process did not exit within deadline (state={:?}) — possible hang", state);
+            "Process did not exit within deadline (state={:?}; {}) — possible hang", state, budget.why());
         return false;
     }
 
@@ -16200,7 +16208,8 @@ fn test_vdso_userspace_probe() -> bool {
     // on TCG it is slower (every RDTSC + memory load incurs TB overhead)
     // but still comfortably bounded.  Budget generously.
     test_println!("  Scheduling vdso_probe (1000 correctness + 1M cost)...");
-    for i in 0..5000 {
+    let mut budget = TickBudget::new(1_500);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -16233,7 +16242,7 @@ fn test_vdso_userspace_probe() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
     if state != crate::proc::ProcessState::Zombie {
         test_fail!("vdso_probe",
-            "vdso_probe did not exit within deadline (state={:?})", state);
+            "vdso_probe did not exit within deadline (state={:?}; {})", state, budget.why());
         return false;
     }
 
@@ -16348,7 +16357,8 @@ fn test_dynamic_elf() -> bool {
     if !was_active { crate::sched::enable(); }
 
     test_println!("  Scheduling dynamic_hello process...");
-    for i in 0..500 {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -16391,7 +16401,7 @@ fn test_dynamic_elf() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("dynamic_elf", "Process did not exit (state={:?})", state);
+        test_fail!("dynamic_elf", "Process did not exit (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -16455,7 +16465,8 @@ fn test_clone_thread() -> bool {
     if !was_active { crate::sched::enable(); }
 
     test_println!("  Scheduling clone_thread_test...");
-    for i in 0..1000 {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         // Break as soon as the PROCESS is Zombie (all threads Dead).
         let proc_zombie = {
@@ -16506,7 +16517,7 @@ fn test_clone_thread() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("clone_thread", "Process did not reach Zombie (state={:?})", state);
+        test_fail!("clone_thread", "Process did not reach Zombie (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -16952,8 +16963,15 @@ fn test_socket_fd() -> bool {
     if !was_active { crate::sched::enable(); }
 
     test_println!("  Scheduling socket_test...");
-    for i in 0..400 {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
+        let exited = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .is_some_and(|p| p.state == crate::proc::ProcessState::Zombie)
+        };
+        if exited { break; }
         if i % 100 == 0 {
             let state = {
                 let threads = crate::proc::THREAD_TABLE.lock();
@@ -16984,7 +17002,7 @@ fn test_socket_fd() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("socket_fd", "Process did not exit (state={:?})", state);
+        test_fail!("socket_fd", "Process did not exit (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -17066,7 +17084,8 @@ fn test_pie_dynamic_elf() -> bool {
     if !was_active { crate::sched::enable(); }
 
     test_println!("  Scheduling dynamic_hello_pie...");
-    for i in 0..600 {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -17107,7 +17126,7 @@ fn test_pie_dynamic_elf() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("pie_elf", "Process did not exit (state={:?})", state);
+        test_fail!("pie_elf", "Process did not exit (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -23525,7 +23544,8 @@ void _start(void) {\n\
     test_println!("  ticks_start={} deadline={} scheduler_active={}",
         ticks_start, ticks_deadline, crate::sched::is_active());
     let mut tcc_timed_out = true;
-    for i in 0..2000usize {
+    let mut tcc_budget = TickBudget::new(2000);
+    for i in tcc_budget.by_ref() {
         crate::sched::yield_cpu();
         let ticks_now = crate::arch::x86_64::irq::get_ticks();
         let done = {
@@ -23536,11 +23556,6 @@ void _start(void) {\n\
             }
         };
         if done { tcc_timed_out = false; break; }
-        // Check wall-clock deadline (100 Hz ticks).
-        if ticks_now.wrapping_sub(ticks_start) >= 2000 {
-            test_println!("  TCC wait tick-deadline reached at i={} ticks_now={}", i, ticks_now);
-            break;
-        }
         if i % 50 == 0 {
             let st = {
                 let threads = crate::proc::THREAD_TABLE.lock();
@@ -23557,7 +23572,7 @@ void _start(void) {\n\
     if !was_active { crate::sched::disable(); }
 
     if tcc_timed_out {
-        test_fail!("TCC compile", "TCC process did not exit within 20 s (likely argc=0 bug: TCC sees no args and returns immediately without producing output — see Approach B TODO above)");
+        test_fail!("TCC compile", "TCC process did not exit ({}; likely argc=0 bug: TCC sees no args and returns immediately without producing output — see Approach B TODO above)", tcc_budget.why());
         return false;
     }
 
@@ -23632,9 +23647,9 @@ void _start(void) {\n\
     if !was_active2 { crate::sched::enable(); }
 
     test_println!("  Waiting for TCC-compiled hello to run...");
-    let ticks_hello_start = crate::arch::x86_64::irq::get_ticks();
     let mut hello_timed_out = true;
-    for i in 0..1000usize {
+    let mut hello_budget = TickBudget::new(500);
+    for i in hello_budget.by_ref() {
         crate::sched::yield_cpu();
         let ticks_now = crate::arch::x86_64::irq::get_ticks();
         let done = {
@@ -23645,10 +23660,6 @@ void _start(void) {\n\
             }
         };
         if done { hello_timed_out = false; break; }
-        if ticks_now.wrapping_sub(ticks_hello_start) >= 500 {
-            test_println!("  hello wait tick-deadline reached at i={}", i);
-            break;
-        }
         if i % 50 == 0 {
             test_println!("  yield #{} waiting for hello exit ticks={}", i, ticks_now);
         }
@@ -23659,7 +23670,7 @@ void _start(void) {\n\
     if !was_active2 { crate::sched::disable(); }
 
     if hello_timed_out {
-        test_fail!("TCC compile", "tcc63_hello did not exit within 5 s");
+        test_fail!("TCC compile", "tcc63_hello did not exit: {}", hello_budget.why());
         return false;
     }
 
@@ -23774,12 +23785,12 @@ fn test_busybox_basic() -> bool {
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
 
-    let ticks_start = crate::arch::x86_64::irq::get_ticks();
     let mut captured: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     let mut timed_out = true;
 
     test_println!("  Waiting for busybox to exit...");
-    for i in 0..1000usize {
+    let mut bb_budget = TickBudget::new(1000);
+    for i in bb_budget.by_ref() {
         crate::sched::yield_cpu();
 
         // Drain whatever the child wrote since last poll.
@@ -23798,10 +23809,6 @@ fn test_busybox_basic() -> bool {
         if done { timed_out = false; break; }
 
         let ticks_now = crate::arch::x86_64::irq::get_ticks();
-        if ticks_now.wrapping_sub(ticks_start) >= 1000 {
-            test_println!("  tick-deadline reached at i={} ticks={}", i, ticks_now);
-            break;
-        }
         if i % 50 == 0 {
             test_println!("  yield #{} captured={} ticks={}", i, captured.len(), ticks_now);
         }
@@ -23822,7 +23829,8 @@ fn test_busybox_basic() -> bool {
 
     if timed_out {
         crate::ipc::pipe::pipe_close_reader(pipe_id);
-        test_fail!("busybox basic", "busybox did not exit within 10 s (captured {} bytes so far)", captured.len());
+        test_fail!("busybox basic", "busybox did not exit: {} (captured {} bytes so far)",
+            bb_budget.why(), captured.len());
         return false;
     }
 
@@ -26114,6 +26122,9 @@ fn test_x11_render_draw() -> bool {
 
 // ── Test 70: SIGCHLD delivery + free_process_memory on child exit ────────────
 
+/// Bound for the `hello` child to run, exit and post SIGCHLD, in ticks.
+const SIGCHLD_TICKS: u64 = 1_000;
+
 fn test_sigchld_delivery() -> bool {
     test_header!("SIGCHLD delivery + memory cleanup on child exit");
 
@@ -26163,28 +26174,15 @@ fn test_sigchld_delivery() -> bool {
     }
     test_println!("  child.parent_pid = {} ✓", parent_pid);
 
-    // 4. Schedule child to completion.
+    // 4. Schedule child to completion and wait for the SIGCHLD it posts.
+    //    The exit path marks the child Zombie, frees its memory, and only then
+    //    posts SIGCHLD to the parent, after dropping the process-table lock —
+    //    so a Zombie child does not yet imply a pending SIGCHLD.  Waiting for
+    //    the bit itself also covers the memory release that precedes it.
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
 
-    for _ in 0..2000 {
-        crate::sched::yield_cpu();
-        let done = {
-            let procs = crate::proc::PROCESS_TABLE.lock();
-            match procs.iter().find(|p| p.pid == child_pid) {
-                Some(p) => p.state == crate::proc::ProcessState::Zombie,
-                None => true,
-            }
-        };
-        if done { break; }
-        crate::hal::enable_interrupts();
-        for _ in 0..1000 { core::hint::spin_loop(); }
-    }
-
-    if !was_active { crate::sched::disable(); }
-
-    // 5a. Verify SIGCHLD was queued on the mock parent.
-    let sigchld_pending = {
+    let sigchld_pending = || {
         let procs = crate::proc::PROCESS_TABLE.lock();
         procs.iter()
             .find(|p| p.pid == parent_pid)
@@ -26192,9 +26190,19 @@ fn test_sigchld_delivery() -> bool {
             .map(|s| s.pending & (1u64 << crate::signal::SIGCHLD) != 0)
             .unwrap_or(false)
     };
-    test_println!("  SIGCHLD pending on parent: {}", sigchld_pending);
-    if !sigchld_pending {
-        test_fail!("sigchld", "SIGCHLD was not queued on parent PID {}", parent_pid);
+    let wait = tick_wait(SIGCHLD_TICKS, sigchld_pending);
+
+    if !was_active { crate::sched::disable(); }
+
+    // 5a. Verify SIGCHLD was queued on the mock parent.
+    test_println!("  SIGCHLD pending on parent: {}", wait.met());
+    if !wait.met() {
+        let child = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == child_pid).map(|p| p.state)
+        };
+        test_fail!("sigchld", "SIGCHLD was not queued on parent PID {} ({}; child state {:?})",
+            parent_pid, wait.why(), child);
         return false;
     }
     test_println!("  SIGCHLD queued on parent ✓");
@@ -26306,7 +26314,8 @@ fn test_ascension_init() -> bool {
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
 
-    for _ in 0..2000 {
+    let mut budget = TickBudget::new(1_000);
+    for _ in budget.by_ref() {
         crate::sched::yield_cpu();
         let done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -26335,7 +26344,7 @@ fn test_ascension_init() -> bool {
                 true
             }
             Some(p) => {
-                test_fail!("ascension", "Service did not exit (state={:?})", p.state);
+                test_fail!("ascension", "Service did not exit (state={:?}) ({})", p.state, budget.why());
                 false
             }
         }
@@ -28945,7 +28954,8 @@ fn test_win32_pe_process() -> bool {
     if !was_active { crate::sched::enable(); }
 
     test_println!("  Scheduling hello_win32.exe...");
-    for i in 0..600 {
+    let mut budget = TickBudget::new(500);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -28986,7 +28996,7 @@ fn test_win32_pe_process() -> bool {
     test_println!("  Process state: {:?}, exit_code: {}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("win32_pe", "Process did not exit (state={:?})", state);
+        test_fail!("win32_pe", "Process did not exit (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -32639,9 +32649,17 @@ fn test_execve_no_pmm_leak() -> bool {
 
     for iter in 0..ITERS {
         // 1. Create a user process with the hello ELF (initial image).
-        let child_pid = match crate::proc::usermode::create_user_process(
+        //    Created blocked and released below: the child must not run (on
+        //    another CPU) in the address space that step 2 swaps out and frees.
+        //    Pinned to the boot CPU, where this test runs: a CPU with nothing
+        //    else to run idles on the last thread it ran, dead or not, and the
+        //    reaper defers that thread and its kernel stack.  The boot CPU
+        //    always has this test to switch back to.
+        let child_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
             "exec_leak_child",
             elf_data,
+            &["exec_leak_child"],
+            &["HOME=/", "PATH=/bin:/disk/bin"],
         ) {
             Ok(pid) => pid,
             Err(e) => {
@@ -32711,19 +32729,24 @@ fn test_execve_no_pmm_leak() -> bool {
             }
         }
 
+        for t in crate::proc::THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == child_pid) {
+            t.cpu_affinity = Some(0);
+        }
+        crate::proc::unblock_process(child_pid);
+
         // 3. Let the child run to exit (exit_group calls free_process_memory).
-        for _ in 0..2000 {
-            crate::sched::yield_cpu();
-            let done = {
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                match procs.iter().find(|p| p.pid == child_pid) {
-                    Some(p) => p.state == crate::proc::ProcessState::Zombie,
-                    None => true,
-                }
-            };
-            if done { break; }
-            crate::hal::enable_interrupts();
-            for _ in 0..1000 { core::hint::spin_loop(); }
+        //    A child still running would hold pages the leak count then
+        //    blames on exec, so a child that does not exit fails the test.
+        let exit_wait = tick_wait(500, || {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == child_pid)
+                .map_or(true, |p| p.state == crate::proc::ProcessState::Zombie)
+        });
+        if !exit_wait.met() {
+            if !was_active { crate::sched::disable(); }
+            test_fail!("execve_leak", "child {} did not exit (iter {}; {})",
+                child_pid, iter, exit_wait.why());
+            return false;
         }
 
         // 3b. Wait for kstack quiescence before the next iteration.
@@ -32747,11 +32770,28 @@ fn test_execve_no_pmm_leak() -> bool {
         // `entry_is_quiesced`) has advanced by DEAD_STACK_QUIESCE_TICKS + 1
         // beyond a fresh baseline.
         //
-        // Yield twice first to ensure reap_dead_threads_sched() has run and
-        // pushed the child's kstack to the cache before we wait for quiescence.
-        crate::sched::yield_cpu();
-        crate::sched::yield_cpu();
+        // First wait for reap_dead_threads_sched() to have removed the child's
+        // thread and pushed its kstack to the cache.  The Zombie mark comes
+        // before the exiting thread leaves its stack, so this is a wait on
+        // another thread's progress: bounded in ticks, not by a yield count.
+        let reaped = tick_wait(100, || {
+            !crate::proc::THREAD_TABLE.lock().iter().any(|t| t.pid == child_pid)
+        });
+        if !reaped.met() {
+            if !was_active { crate::sched::disable(); }
+            test_fail!("execve_leak", "child {} thread never reaped (iter {}; {})",
+                child_pid, iter, reaped.why());
+            return false;
+        }
         crate::sched::wait_dead_stacks_quiesced();
+        // The cache re-issues an entry once the CPU that last ran the thread
+        // has switched again or, if that CPU has had nothing else to run,
+        // after the 16-tick (DEAD_STACK_QUIESCE_TICKS x 8) idle-CPU margin.
+        // The wait above covers only the 3-tick minimum, so outwait the
+        // margin too; otherwise the next child gets a fresh 64-page stack and
+        // the reclaim lag is counted as a leak.
+        const KSTACK_IDLE_REISSUE_TICKS: u64 = 17;
+        tick_wait(KSTACK_IDLE_REISSUE_TICKS, || false);
 
         let pages_mid = crate::mm::pmm::free_page_count();
         test_println!("  iter {}/{}: child PID {} exited ✓  PMM={} (delta={})",
@@ -34356,8 +34396,8 @@ fn test_glibc_hello_runs() -> bool {
         test_println!("  Thread table has {} entries", threads.len());
     }
 
-    const MAX_YIELDS: usize = 500;
-    for i in 0..MAX_YIELDS {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -34403,7 +34443,7 @@ fn test_glibc_hello_runs() -> bool {
     test_println!("  Process state={:?} exit_code={}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("glibc_hello", "Process did not exit within timeout (state={:?})", state);
+        test_fail!("glibc_hello", "Process did not exit within timeout (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -36019,13 +36059,10 @@ fn test_x11_hello_runs() -> bool {
     // destroys the window and calls exit(0).  We use a tick-based timeout
     // (~80 ticks = 800 ms) to ensure we outlast the sleep, then poll the
     // X11 server and scheduler until the process becomes Zombie.
-    //
-    // We also cap at MAX_YIELDS iterations to prevent an infinite loop in
-    // the event the process hangs rather than exits.
     let t_start = crate::arch::x86_64::irq::get_ticks();
     const MAX_TICKS:  u64  = 200; // 2 seconds at 100 Hz
-    const MAX_YIELDS: usize = 2000;
-    for i in 0..MAX_YIELDS {
+    let mut budget = TickBudget::new(MAX_TICKS);
+    for i in budget.by_ref() {
         // Poll the X11 server on every iteration so it can accept, process setup,
         // handle CreateWindow, MapWindow, and DestroyWindow as the process writes them.
         crate::x11::poll();
@@ -36043,12 +36080,6 @@ fn test_x11_hello_runs() -> bool {
         };
         if proc_done {
             test_println!("  Exited after {} yields ✓", i + 1);
-            break;
-        }
-
-        let elapsed_ticks = crate::arch::x86_64::irq::get_ticks().wrapping_sub(t_start);
-        if elapsed_ticks >= MAX_TICKS {
-            test_println!("  Tick timeout ({} ticks elapsed) — checking final state", elapsed_ticks);
             break;
         }
 
@@ -36089,7 +36120,7 @@ fn test_x11_hello_runs() -> bool {
     test_println!("  Process state={:?} exit_code={}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("x11_hello", "Process did not exit within timeout (state={:?})", state);
+        test_fail!("x11_hello", "Process did not exit within timeout (state={:?}; {})", state, budget.why());
         return false;
     }
 
@@ -36115,7 +36146,8 @@ fn test_x11_hello_runs() -> bool {
 //      /disk/opt/firefox/.  Skips (pass) if neither is present.
 //   2. Writes /tmp/hello.html to the VFS ramdisk.
 //   3. Spawns Firefox with --headless --screenshot /tmp/fx.png file:///tmp/hello.html
-//   4. Schedules it for up to ~60 s (6000 yields) counting Linux syscalls.
+//   4. Schedules it for up to 60 s (6000 ticks) counting Linux syscalls, and
+//      leaves none of the processes it started behind.
 //   5. Reports one of:
 //      - PASS "Firefox runs end-to-end" if exit code 0
 //      - PASS "progress: N syscalls" if N > 50000 (even if crashed)
@@ -36332,7 +36364,7 @@ fn test_firefox_launch_progress() -> bool {
     // Now unblock so the scheduler can run Firefox.
     crate::proc::unblock_process(ff_pid);
 
-    // ── 5. Enable scheduler and spin for up to ~60 s (6000 yields) ───────────
+    // ── 5. Enable scheduler and wait up to 60 s (6000 ticks) ─────────────────
     let was_active = crate::sched::is_active();
     if !was_active {
         crate::sched::enable();
@@ -36340,10 +36372,11 @@ fn test_firefox_launch_progress() -> bool {
 
     test_println!("  Scheduling Firefox for up to 60 s...");
 
-    const MAX_YIELDS: usize = 6000;
+    let mut budget = TickBudget::new(6_000);
+    let mut next_report = 0;
     let mut exited = false;
 
-    for i in 0..MAX_YIELDS {
+    while budget.next().is_some() {
         crate::sched::yield_cpu();
 
         let done = {
@@ -36355,13 +36388,14 @@ fn test_firefox_launch_progress() -> bool {
         };
 
         if done {
-            test_println!("  Firefox exited after {} yields", i + 1);
+            test_println!("  Firefox exited after {} ticks", budget.elapsed());
             exited = true;
             break;
         }
 
-        // Progress log every 500 yields (~5 s)
-        if i % 500 == 0 {
+        // Progress log every 500 ticks (5 s)
+        if budget.elapsed() >= next_report {
+            next_report = budget.elapsed() + 500;
             let sc = crate::syscall::FIREFOX_SYSCALL_COUNT
                 .load(core::sync::atomic::Ordering::Relaxed);
             let state_str = {
@@ -36370,12 +36404,18 @@ fn test_firefox_launch_progress() -> bool {
                     .map(|t| alloc::format!("{:?}", t.state))
                     .unwrap_or_else(|| alloc::string::String::from("gone"))
             };
-            test_println!("  yield #{} firefox={} syscalls={}", i, state_str, sc);
+            test_println!("  tick +{} firefox={} syscalls={}", budget.elapsed(), state_str, sc);
         }
 
         crate::hal::enable_interrupts();
         for _ in 0..1000 { core::hint::spin_loop(); }
     }
+
+    let ff_exit = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == ff_pid).map(|p| p.exit_code);
+    let gone = end_processes_from(ff_pid, 500);
+    test_println!("  processes left by the launch: {}",
+        if gone.met() { alloc::string::String::from("none") } else { gone.why() });
 
     if !was_active {
         crate::sched::disable();
@@ -36397,13 +36437,7 @@ fn test_firefox_launch_progress() -> bool {
     }
 
     // Process exited — check exit code
-    let (exit_code, was_signal) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        match procs.iter().find(|p| p.pid == ff_pid) {
-            Some(p) => (p.exit_code, p.exit_code < 0),
-            None    => (0, false),
-        }
-    };
+    let (exit_code, was_signal) = ff_exit.map_or((0, false), |c| (c, c < 0));
 
     test_println!("  [FIREFOX-ORACLE] exit_code={} signal={}", exit_code, was_signal);
 
@@ -36512,8 +36546,8 @@ fn test_cpp_hello_runs() -> bool {
         test_println!("  Thread table has {} entries", threads.len());
     }
 
-    const MAX_YIELDS: usize = 500;
-    for i in 0..MAX_YIELDS {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         let proc_done = {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -36559,7 +36593,7 @@ fn test_cpp_hello_runs() -> bool {
     test_println!("  Process state={:?} exit_code={}", state, exit_code);
 
     if state != crate::proc::ProcessState::Zombie {
-        test_fail!("cpp_hello", "Process did not exit within timeout (state={:?})", state);
+        test_fail!("cpp_hello", "Process did not exit within timeout (state={:?}) ({})", state, budget.why());
         return false;
     }
 
@@ -40222,12 +40256,13 @@ fn test_smp_blocking_state_ordering() -> bool {
         test_println!("  spawned worker pid={} ✓", pid);
     }
 
-    // Spin-yield for up to 4000 iterations waiting for all workers to finish.
+    // Spin-yield for up to 1000 ticks waiting for all workers to finish.
     // Emit a periodic progress line so a slow CI host does not get killed by
     // the harness's idle-output watchdog (default 30 s) while the workers
     // are still cycling through their sleep_ticks() loop.
     let mut all_done = false;
-    for i in 0..4000u32 {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         crate::hal::enable_interrupts();
         for _ in 0..500u32 { core::hint::spin_loop(); }
@@ -40254,8 +40289,8 @@ fn test_smp_blocking_state_ordering() -> bool {
     let done = DONE_COUNT.load(Ordering::SeqCst);
     if !all_done || done < N_THREADS {
         test_fail!("smp_blocking_state_ordering",
-            "only {}/{} workers completed (scheduler/blocking stall)",
-            done, N_THREADS);
+            "only {}/{} workers completed (scheduler/blocking stall; {})",
+            done, N_THREADS, budget.why());
         return false;
     }
 
@@ -41275,10 +41310,11 @@ fn test_loopback_udp_echo() -> bool {
 
     // Drain the deferred RX queue — feeds the IP packet back into
     // ipv4::handle_ipv4 → udp::handle_udp → bound port queue.
-    crate::net::poll();
+    let mut got = None;
+    poll_net_until(|| { got = udp::recv(PORT); got.is_some() });
 
     // Datagram should now be on the bound port.
-    let dg = match udp::recv(PORT) {
+    let dg = match got {
         Some(d) => d,
         None => {
             udp::unbind(PORT);
@@ -42971,8 +43007,8 @@ fn test_loopback_address_coverage() -> bool {
             "send to 127.255.255.254 did not enqueue (out delta {})", after - before);
         return false;
     }
-    crate::net::poll();
-    let dg = udp::recv(PORT);
+    let mut dg = None;
+    poll_net_until(|| { dg = udp::recv(PORT); dg.is_some() });
     udp::unbind(PORT);
     if dg.is_none() || dg.as_ref().unwrap().data != PAYLOAD {
         test_fail!("loopback_addr_coverage",
@@ -43235,9 +43271,13 @@ fn test_recvfrom_udp_returns_sender_4tuple() -> bool {
     // source IP to the loopback destination, so `udp::handle_udp` will see
     // src_ip=127.0.0.1 once net::poll() drains the queue.
     udp::send([127, 0, 0, 1], CLIENT_PORT, SERVER_PORT, PAYLOAD);
-    crate::net::poll();
+    let mut got = Ok((alloc::vec::Vec::new(), [0; 4], 0));
+    poll_net_until(|| {
+        got = socket::socket_recvfrom(id, usize::MAX);
+        !matches!(&got, Ok((d, _, _)) if d.is_empty())
+    });
 
-    let (data, src_ip, src_port) = match socket::socket_recvfrom(id, usize::MAX) {
+    let (data, src_ip, src_port) = match got {
         Ok(t) => t,
         Err(e) => {
             socket::socket_close(id);
@@ -43349,9 +43389,11 @@ fn test_recvfrom_null_addr_ok() -> bool {
         return false;
     }
     udp::send([127, 0, 0, 1], 50032, PORT, PAYLOAD);
-    crate::net::poll();
-
-    let result = socket::socket_recvfrom(id, usize::MAX);
+    let mut result = Ok((alloc::vec::Vec::new(), [0; 4], 0));
+    poll_net_until(|| {
+        result = socket::socket_recvfrom(id, usize::MAX);
+        !matches!(&result, Ok((d, _, _)) if d.is_empty())
+    });
     socket::socket_close(id);
 
     match result {
@@ -45386,18 +45428,13 @@ fn test_pipe_wake_hook() -> bool {
         "pipe_wake_reader", reader_entry as *const () as u64);
     test_println!("  spawned reader pid={} ✓", reader_pid);
 
-    // Yield enough times for the reader to reach `wait_readable` and park.
-    for _ in 0..32u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..400u32 { core::hint::spin_loop(); }
-    }
-
+    // Wait for the reader to reach `wait_readable` and park.
+    let park_wait = tick_wait(300, || crate::ipc::pipe::debug_reader_waiter_count(pipe_id) >= 1);
     let parked = crate::ipc::pipe::debug_reader_waiter_count(pipe_id);
     if parked != 1 {
         test_fail!("pipe_wake_hook",
-            "expected 1 parked reader, found {} (reader did not enter wait_readable)",
-            parked);
+            "expected 1 parked reader, found {} (reader did not enter wait_readable; {})",
+            parked, park_wait.why());
         if !was_active { crate::sched::disable(); }
         return false;
     }
@@ -45416,16 +45453,8 @@ fn test_pipe_wake_hook() -> bool {
 
     // Wait for reader to re-run and exit.  Bounded loop so we report
     // hang rather than freezing the suite.
-    let mut woke = false;
-    for _ in 0..512u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-        if READER_DONE.load(Ordering::SeqCst) == 1 {
-            woke = true;
-            break;
-        }
-    }
+    let wake_wait = tick_wait(300, || READER_DONE.load(Ordering::SeqCst) == 1);
+    let woke = wake_wait.met();
 
     let outcome = READER_OUTCOME.load(Ordering::SeqCst);
     let leaked = crate::ipc::pipe::debug_reader_waiter_count(pipe_id);
@@ -45440,7 +45469,8 @@ fn test_pipe_wake_hook() -> bool {
 
     if !woke {
         test_fail!("pipe_wake_hook",
-            "reader did not exit after wake_readers_all (lost wakeup; outcome={})", outcome);
+            "reader did not exit after wake_readers_all (lost wakeup; outcome={}; {})",
+            outcome, wake_wait.why());
         return false;
     }
     if outcome != 2 {
@@ -45907,12 +45937,7 @@ fn test_pipe_blocking_write_semantics() -> bool {
         1 /*write*/, wfd4, atomic_buf.as_ptr() as u64, ATOMIC as u64, 0, 0, 0);
 
     DRAIN_STOP.store(1, Ordering::SeqCst);
-    for _ in 0..256u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-        if DRAINED_TOTAL.load(Ordering::SeqCst) >= (PREFILL + ATOMIC) as u64 { break; }
-    }
+    tick_wait(300, || DRAINED_TOTAL.load(Ordering::SeqCst) >= (PREFILL + ATOMIC) as u64);
     let leaked4 = crate::ipc::pipe::debug_writer_waiter_count(pipe_id4);
     let parked = ATOMIC_PARK_OBSERVED.load(Ordering::SeqCst);
     crate::syscall::dispatch_linux_kernel(3, rfd4, 0, 0, 0, 0, 0);
@@ -46037,18 +46062,18 @@ fn test_pipe_blocking_write_semantics() -> bool {
     // stream so we can verify each record is contiguous.
     let mut stream: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(2 * REC);
     let mut chunk5 = [0u8; 256];
-    let mut spins = 0u32;
+    let mut budget5 = TickBudget::new(300);
     // `rfd5` is a BLOCKING read end and this thread holds `wfd5` open itself,
     // so a `read(2)` issued on an empty pipe parks indefinitely and never
     // returns — per pipe(7) the write end is still open, so there is no EOF to
-    // observe.  The bounded give-up below (and its `spins` budget) lives on the
+    // observe.  The bounded give-up below (and its tick budget) lives on the
     // no-data path, so it is only reachable if we decline to issue that
     // blocking read in the first place.  Probe for buffered bytes first: any
     // future defect that leaves a writer unable to produce then fails this
     // sub-test with a diagnosis instead of wedging the whole suite.  Reads
     // still go through the real `read(2)` whenever data is present, preserving
     // the drain -> `wake_writers_all` edge this sub-test exercises.
-    while stream.len() < 2 * REC && spins < 4096 {
+    while stream.len() < 2 * REC && budget5.next().is_some() {
         let rn = if crate::ipc::pipe::pipe_has_data(pipe_id5) {
             crate::syscall::dispatch_linux_kernel(
                 0 /*read*/, rfd5, chunk5.as_mut_ptr() as u64, chunk5.len() as u64, 0, 0, 0)
@@ -46061,7 +46086,6 @@ fn test_pipe_blocking_write_semantics() -> bool {
             crate::sched::yield_cpu();
             crate::hal::enable_interrupts();
             for _ in 0..200u32 { core::hint::spin_loop(); }
-            spins += 1;
             if W5_A_DONE.load(Ordering::SeqCst) == 1
                 && W5_B_DONE.load(Ordering::SeqCst) == 1
                 && !crate::ipc::pipe::pipe_has_data(pipe_id5)
@@ -46085,7 +46109,8 @@ fn test_pipe_blocking_write_semantics() -> bool {
     }
     if stream.len() != 2 * REC {
         test_fail!("pipe_blocking_write",
-            "drained {} bytes from concurrent writers (expected {})", stream.len(), 2 * REC);
+            "drained {} bytes from concurrent writers (expected {}; {})",
+            stream.len(), 2 * REC, budget5.why());
         return false;
     }
     // Atomicity check: each record is all-0xA1 or all-0xB2; with atomicity there
@@ -46150,22 +46175,12 @@ fn test_suspended_process_not_runnable_until_unblocked() -> bool {
 
     // Give the scheduler ample opportunity to run the probe.  A correctly
     // suspended thread is Blocked, so no amount of yielding may run it.
-    for _ in 0..256u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-    }
+    tick_wait(5, || RAN.load(Ordering::SeqCst) != 0);
     let ran_while_suspended = RAN.load(Ordering::SeqCst);
 
     crate::proc::unblock_process(pid);
-    let mut ran_after_unblock = 0u32;
-    for _ in 0..4096u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-        ran_after_unblock = RAN.load(Ordering::SeqCst);
-        if ran_after_unblock == 1 { break; }
-    }
+    let run_wait = tick_wait(300, || RAN.load(Ordering::SeqCst) == 1);
+    let ran_after_unblock = RAN.load(Ordering::SeqCst);
     if !was_active { crate::sched::disable(); }
 
     if ran_while_suspended != 0 {
@@ -46177,7 +46192,8 @@ fn test_suspended_process_not_runnable_until_unblocked() -> bool {
     }
     if ran_after_unblock != 1 {
         test_fail!("suspended_process_gate",
-            "suspended thread never ran after unblock_process (thread stuck Blocked)");
+            "suspended thread never ran after unblock_process (thread stuck Blocked; {})",
+            run_wait.why());
         return false;
     }
     test_println!("  suspended spawn stayed unscheduled, then ran after unblock_process ✓");
@@ -46471,9 +46487,8 @@ fn test_qga_daemon_ping_qga2() -> bool {
 
     // Drain the tx ring until the daemon publishes its reply (or we time out).
     // The daemon's write loop must yield back to the scheduler between
-    // attempts, so we interleave yields with drains.  Budget: 200 yields —
-    // ~2 scheduler quanta, well under the 100ms wall-clock target stated in
-    // the QGA-2 design doc.
+    // attempts, so we interleave yields with drains.  Budget: 3 s of ticks,
+    // which also covers a daemon that has not reached its read loop yet.
     //
     // We track an `avail` watermark and ask test_drain_tx to copy whatever
     // descriptor the daemon most recently published past that mark.  Seed
@@ -46485,8 +46500,8 @@ fn test_qga_daemon_ping_qga2() -> bool {
     let mut avail_watermark = crate::drivers::virtio_serial::stats()
         .map(|s| s.tx_next_avail)
         .unwrap_or(0);
-    let mut budget = 200u32;
-    while budget > 0 {
+    let mut budget = TickBudget::new(300);
+    while budget.next().is_some() {
         let (n, new_watermark) = crate::drivers::virtio_serial::test_drain_tx(
             &mut reply[got..], avail_watermark);
         if n > 0 {
@@ -46497,7 +46512,7 @@ fn test_qga_daemon_ping_qga2() -> bool {
             }
         }
         crate::sched::yield_cpu();
-        budget -= 1;
+        crate::hal::enable_interrupts();
     }
 
     // Restore scheduler state before returning regardless of the outcome.
@@ -46505,7 +46520,7 @@ fn test_qga_daemon_ping_qga2() -> bool {
 
     if got == 0 || !reply[..got].contains(&b'\n') {
         test_fail!("qga_daemon_ping",
-            "no complete reply within budget (got {} bytes)", got);
+            "no complete reply within budget (got {} bytes; {})", got, budget.why());
         return false;
     }
 
@@ -46994,17 +47009,12 @@ fn test_eventfd_wake_hook() -> bool {
         "evfd_wake_reader", reader_entry as *const () as u64);
     test_println!("  spawned reader pid={} ✓", reader_pid);
 
-    for _ in 0..32u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..400u32 { core::hint::spin_loop(); }
-    }
-
+    let park_wait = tick_wait(300, || crate::ipc::eventfd::debug_reader_waiter_count(efd_id) >= 1);
     let parked = crate::ipc::eventfd::debug_reader_waiter_count(efd_id);
     if parked != 1 {
         test_fail!("eventfd_wake_hook",
-            "expected 1 parked reader, found {} (reader did not enter wait_readable)",
-            parked);
+            "expected 1 parked reader, found {} (reader did not enter wait_readable; {})",
+            parked, park_wait.why());
         crate::ipc::eventfd::close(efd_id);
         if !was_active { crate::sched::disable(); }
         return false;
@@ -47021,16 +47031,8 @@ fn test_eventfd_wake_hook() -> bool {
     crate::ipc::eventfd::wake_readers_all(efd_id);
     test_println!("  posted counter += 1 + wake_readers_all ✓");
 
-    let mut woke = false;
-    for _ in 0..512u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-        if READER_DONE.load(Ordering::SeqCst) == 1 {
-            woke = true;
-            break;
-        }
-    }
+    let wake_wait = tick_wait(300, || READER_DONE.load(Ordering::SeqCst) == 1);
+    let woke = wake_wait.met();
 
     let outcome = READER_OUTCOME.load(Ordering::SeqCst);
     let leaked = crate::ipc::eventfd::debug_reader_waiter_count(efd_id);
@@ -47043,7 +47045,8 @@ fn test_eventfd_wake_hook() -> bool {
 
     if !woke {
         test_fail!("eventfd_wake_hook",
-            "reader did not exit after wake_readers_all (lost wakeup; outcome={})", outcome);
+            "reader did not exit after wake_readers_all (lost wakeup; outcome={}; {})",
+            outcome, wake_wait.why());
         return false;
     }
     if outcome != 2 {
@@ -53794,20 +53797,6 @@ fn test_uaccess_clock_getres_hostile_ring3() -> bool {
         core::ptr::write_volatile(word, PATTERN);
         core::ptr::write_volatile(word.add(1), PATTERN);
     }
-    // Pin each probe to the boot CPU: the application processors do not set
-    // CR0.WP yet, and without it a supervisor store to a read-only user page
-    // does not fault (Intel SDM Vol. 3A §4.6), so cases 4 and 7 would depend on
-    // placement.  The fork child in case 7 is not pinned; it only reads memory
-    // shared copy-on-write.
-    let mut pin = |pid: u64, _cr3: u64| {
-        let mut threads = crate::proc::THREAD_TABLE.lock();
-        let mut n = 0;
-        for t in threads.iter_mut().filter(|t| t.pid == pid) {
-            t.cpu_affinity = Some(0);
-            n += 1;
-        }
-        n > 0
-    };
     let (r0, s0, _, j0) = ua::stats();
     let mut resolved_by_case = [0u64; 8];
     let cases = [
@@ -53819,7 +53808,7 @@ fn test_uaccess_clock_getres_hostile_ring3() -> bool {
     for (case, what) in cases.iter().enumerate() {
         let image = crate::proc::uaccess_probe_elf::clock_getres_probe(case as u32, word as u64);
         let before = ua::stats().1;
-        let code = run_pf_probe_with(NAME, "uaccess_probe", &image, &mut pin);
+        let code = run_pf_probe(NAME, "uaccess_probe", &image);
         resolved_by_case[case] = ua::stats().1 - before;
         test_println!("  case {} ({}): exit={:?} resolved +{}", case, what, code, resolved_by_case[case]);
         if code != Some(0) {
@@ -54005,7 +53994,8 @@ fn test_250_sigreturn_preserves_rcx_r11() -> bool {
         crate::sched::enable();
     }
     let mut exit_code: Option<i32> = None;
-    for _ in 0..400 {
+    let mut budget = TickBudget::new(PF_PROBE_TICKS);
+    for _ in budget.by_ref() {
         crate::sched::yield_cpu();
         {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -54029,7 +54019,7 @@ fn test_250_sigreturn_preserves_rcx_r11() -> bool {
     let code = match exit_code {
         Some(c) => c,
         None => {
-            test_fail!("sigreturn RCX/R11", "probe did not exit within 400 yields");
+            test_fail!("sigreturn RCX/R11", "probe did not exit: {}", budget.why());
             return false;
         }
     };
@@ -54053,6 +54043,11 @@ fn test_250_sigreturn_preserves_rcx_r11() -> bool {
     test_pass!("RCX/R11 and their ucontext values survive a fault-delivered signal");
     true
 }
+
+/// Bound for one [`run_pf_probe`] probe to exit: 300 ticks = 3 s.  A probe takes
+/// one fault and exits, 1-2 ticks on one emulated CPU.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+const PF_PROBE_TICKS: u64 = 300;
 
 /// Run one embedded Ring-3 probe (`proc::pf_probe_elf`) under the Linux
 /// personality and return its exit code, or `None` if it did not exit within
@@ -54107,7 +54102,8 @@ fn run_pf_probe_with(
         crate::sched::enable();
     }
     let mut exit_code: Option<i32> = None;
-    for _ in 0..1000 {
+    let mut budget = TickBudget::new(PF_PROBE_TICKS);
+    for _ in budget.by_ref() {
         crate::sched::yield_cpu();
         {
             let procs = crate::proc::PROCESS_TABLE.lock();
@@ -54124,8 +54120,8 @@ fn run_pf_probe_with(
         for _ in 0..1000 { core::hint::spin_loop(); }
     }
     if exit_code.is_none() {
-        test_println!("  {}: pid {} still running after 1000 yields — terminating it",
-            label, user_pid);
+        test_println!("  {}: pid {} still running: {} — terminating it",
+            label, user_pid, budget.why());
         crate::proc::exit_group_pid(user_pid, -9);
     }
     if !was_active {
@@ -55489,17 +55485,187 @@ fn test_251_sigaction_rejects_out_of_range_handler() -> bool {
 
 /// Yield until `done()` holds or `ticks` timer ticks have elapsed; returns the
 /// final `done()`.  The caller must have the scheduler enabled.
-fn yield_until_ticks(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
-    let start = crate::arch::x86_64::irq::get_ticks();
-    loop {
-        if done() { return true; }
-        if crate::arch::x86_64::irq::get_ticks().saturating_sub(start) > ticks {
-            return done();
+fn yield_until_ticks(ticks: u64, done: impl FnMut() -> bool) -> bool {
+    tick_wait(ticks, done).met()
+}
+
+/// Consecutive checks without the tick counter moving after which a wait
+/// gives up and reports a stalled clock.  A live clock advances every 10 ms;
+/// a check costs at least one scheduler pass, so even a fast host makes far
+/// fewer than this many checks in one tick.
+const TICK_WAIT_STALL_CAP: u64 = 200_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TickWaitEnd { Met, TimedOut, ClockStalled }
+
+/// Budget for a wait on ANOTHER thread's or process's progress, measured in
+/// timer ticks (`irq::TICK_HZ` = 100, one tick = 10 ms) rather than in yields.
+/// A yield count is not a time bound: on one CPU a yield hands the CPU to the
+/// awaited thread, but with a second CPU running that thread the yield returns
+/// at once and a thousand of them pass in a few milliseconds.
+///
+/// Iterate it in place of `0..N` (`for i in budget.by_ref() { .. break .. }`):
+/// it yields iteration indices until `limit` ticks have elapsed, or until the
+/// tick counter has not moved for `stall_cap` consecutive checks, so the loop
+/// ends even if the clock is dead; [`Self::why`] then tells the two apart.
+struct TickBudget {
+    clock: fn() -> u64,
+    start: u64,
+    last: u64,
+    limit: u64,
+    stalled: u64,
+    stall_cap: u64,
+    iters: u64,
+    end: Option<TickWaitEnd>,
+}
+
+impl TickBudget {
+    fn new(limit: u64) -> Self {
+        Self::with_clock(limit, crate::arch::x86_64::irq::get_ticks, TICK_WAIT_STALL_CAP)
+    }
+
+    fn with_clock(limit: u64, clock: fn() -> u64, stall_cap: u64) -> Self {
+        let start = clock();
+        TickBudget { clock, start, last: start, limit, stalled: 0, stall_cap, iters: 0, end: None }
+    }
+
+    fn met(&self) -> bool { self.end == Some(TickWaitEnd::Met) }
+
+    /// Ticks between the start of the wait and the last clock reading.
+    fn elapsed(&self) -> u64 { self.last.saturating_sub(self.start) }
+
+    /// Human-readable end of an expired wait, for the failure message.
+    fn why(&self) -> alloc::string::String {
+        if self.end == Some(TickWaitEnd::ClockStalled) {
+            alloc::format!("tick counter stalled: no advance in {} checks ({} of {} ticks elapsed) \
+                            — timer dead, not a slow peer", self.stalled, self.elapsed(), self.limit)
+        } else {
+            alloc::format!("no progress after {} ticks (~{} ms, bound {} ticks)",
+                self.elapsed(), self.elapsed() * 1000 / crate::arch::x86_64::irq::TICK_HZ, self.limit)
+        }
+    }
+}
+
+impl Iterator for TickBudget {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.end.is_some() { return None; }
+        let now = (self.clock)();
+        if now != self.last { self.last = now; self.stalled = 0; } else { self.stalled += 1; }
+        if self.elapsed() >= self.limit {
+            self.end = Some(TickWaitEnd::TimedOut);
+        } else if self.stalled >= self.stall_cap {
+            self.end = Some(TickWaitEnd::ClockStalled);
+        }
+        if self.end.is_some() { return None; }
+        self.iters += 1;
+        Some(self.iters - 1)
+    }
+}
+
+/// Wait until `done()` holds or `ticks` timer ticks have elapsed, yielding
+/// with interrupts enabled between checks.  `done()` is checked first, so a
+/// wait whose condition already holds returns without yielding, and once more
+/// after the budget runs out.  The caller must have the scheduler enabled.
+fn tick_wait(ticks: u64, done: impl FnMut() -> bool) -> TickBudget {
+    tick_wait_with(TickBudget::new(ticks), done)
+}
+
+fn tick_wait_with(mut budget: TickBudget, mut done: impl FnMut() -> bool) -> TickBudget {
+    while budget.next().is_some() {
+        if done() {
+            budget.end = Some(TickWaitEnd::Met);
+            return budget;
         }
         crate::sched::yield_cpu();
         crate::hal::enable_interrupts();
         for _ in 0..200 { core::hint::spin_loop(); }
     }
+    if done() { budget.end = Some(TickWaitEnd::Met); }
+    budget
+}
+
+/// Terminate every live process with PID `first` or later (PIDs are handed out
+/// in increasing order, so: `first` and all it has started) and wait until every
+/// one of their threads is dead, so a test that launches a program which forks
+/// leaves nothing allocating, polling or forking under later tests.  The check
+/// repeats, so a child forked during the sweep is ended too.
+fn end_processes_from(first: crate::proc::Pid, ticks: u64) -> TickBudget {
+    tick_wait(ticks, || {
+        let live: alloc::vec::Vec<_> = crate::proc::PROCESS_TABLE.lock().iter()
+            .filter(|p| p.pid >= first && p.state != crate::proc::ProcessState::Zombie)
+            .map(|p| p.pid).collect();
+        for &pid in &live { crate::proc::exit_group_pid(pid, -9); }
+        live.is_empty() && crate::proc::THREAD_TABLE.lock().iter()
+            .all(|t| t.pid < first || t.state == crate::proc::ThreadState::Dead)
+    })
+}
+
+/// Deliver a loopback datagram a test has just sent: poll the network until
+/// `recv` returns data or 1 s has passed.  One poll is not enough with a second
+/// CPU: another thread's poll may have taken the packet off the loopback queue
+/// and not have put it on the socket yet.
+fn poll_net_until(mut recv: impl FnMut() -> bool) -> bool {
+    tick_wait(100, || { crate::net::poll(); recv() }).met()
+}
+
+/// The test suite's bounded wait ends on elapsed ticks, not on a yield count:
+/// it returns at once when the condition already holds, never before its tick
+/// bound when the condition never holds, and still ends — reporting a stalled
+/// clock, not a slow peer — when the tick counter does not move.
+fn test_tick_wait_bounds() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    test_header!("test-suite waits are bounded by elapsed ticks, not yield counts");
+    const NAME: &str = "tick_wait bounds";
+    let ticks = crate::arch::x86_64::irq::get_ticks;
+
+    // Condition already true: one check, no yield, no tick consumed.
+    let mut calls = 0u32;
+    let b = tick_wait(1_000, || { calls += 1; true });
+    if !b.met() || calls != 1 || b.iters != 1 {
+        test_fail!(NAME, "already-true wait: met={} calls={} iters={}", b.met(), calls, b.iters);
+        return false;
+    }
+
+    // Never true, real clock: ends no earlier than the bound, and not long after.
+    const LIMIT: u64 = 5;
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let t0 = ticks();
+    let b = tick_wait(LIMIT, || false);
+    let took = ticks() - t0;
+    if !was_active { crate::sched::disable(); }
+    if b.end != Some(TickWaitEnd::TimedOut) || b.elapsed() < LIMIT || took < LIMIT || took > LIMIT + 1_000 {
+        test_fail!(NAME, "never-true wait: end={:?} elapsed={} took={} ticks, want TimedOut after {}",
+            b.end, b.elapsed(), took, LIMIT);
+        return false;
+    }
+
+    // Deterministic clock advancing one tick per reading: exactly LIMIT ticks
+    // pass, every check before the bound runs (the wait is not cut short).
+    static FAKE: AtomicU64 = AtomicU64::new(0);
+    fn fake_clock() -> u64 { FAKE.fetch_add(1, Ordering::SeqCst) }
+    FAKE.store(1_000, Ordering::SeqCst);
+    let b = tick_wait_with(TickBudget::with_clock(LIMIT, fake_clock, 1_000), || false);
+    if b.end != Some(TickWaitEnd::TimedOut) || b.elapsed() != LIMIT || b.iters != LIMIT - 1 {
+        test_fail!(NAME, "stepping clock: end={:?} elapsed={} iters={}, want TimedOut at {} after {}",
+            b.end, b.elapsed(), b.iters, LIMIT, LIMIT - 1);
+        return false;
+    }
+
+    // Frozen clock: the wait still ends, after the stall cap, and says why.
+    fn frozen_clock() -> u64 { 42 }
+    const CAP: u64 = 1_000;
+    let b = tick_wait_with(TickBudget::with_clock(LIMIT, frozen_clock, CAP), || false);
+    if b.end != Some(TickWaitEnd::ClockStalled) || b.iters != CAP - 1 || !b.why().contains("stalled") {
+        test_fail!(NAME, "frozen clock: end={:?} iters={} why={}, want ClockStalled after {}",
+            b.end, b.iters, b.why(), CAP - 1);
+        return false;
+    }
+
+    test_println!("  already-true: 1 check; never-true: {} ticks; frozen clock: {}", took, b.why());
+    test_pass!(NAME);
+    true
 }
 
 /// Make every CPU switch threads at least once by running a short kernel
@@ -58534,12 +58700,13 @@ fn test_242_sched_picker_non_idle_precedence() -> bool {
         test_println!("  spawned worker {} pid={} tid={} ✓", i, pid, tid);
     }
 
-    // Wait for all workers to finish.  Budget: 4000 spin iterations with
-    // an explicit yield_cpu() each iteration so the scheduler runs on
-    // this CPU too.  Each iteration also does ~500 spin_loop hints +
-    // an explicit STI window so a slow TCG run still progresses.
+    // Wait for all workers to finish, bounded in ticks, with an explicit
+    // yield_cpu() each iteration so the scheduler runs on this CPU too.
+    // Each iteration also does ~500 spin_loop hints + an explicit STI
+    // window so a slow TCG run still progresses.
     let mut all_done = false;
-    for i in 0..4000u32 {
+    let mut budget = TickBudget::new(1_000);
+    for i in budget.by_ref() {
         crate::sched::yield_cpu();
         crate::hal::enable_interrupts();
         for _ in 0..500u32 { core::hint::spin_loop(); }
@@ -58566,8 +58733,8 @@ fn test_242_sched_picker_non_idle_precedence() -> bool {
                 i, tids[i], RUN_COUNTS[i].load(Ordering::SeqCst), ITERS);
         }
         test_fail!("test242",
-            "only {}/{} workers completed (sched picker may be starving non-idle peers)",
-            done, N_WORKERS);
+            "only {}/{} workers completed (sched picker may be starving non-idle peers; {})",
+            done, N_WORKERS, budget.why());
         return false;
     }
 
@@ -58726,7 +58893,9 @@ fn test_large_tid_threads_run() -> bool {
         crate::proc::is_tid_current_on_any_cpu(tid) || crate::proc::is_tid_on_stack_any_cpu(tid)
     }
     // Released through the reaper (dead-stack cache / gated quarantine) or
-    // already re-issued to a live thread — never dropped on the floor.
+    // already re-issued to a live thread — never dropped on the floor.  Wait
+    // for it: a reaper on another CPU removes the record first and hands the
+    // stack over a little later.
     fn kstack_released(base: u64) -> bool {
         base == 0
             || crate::sched::kstack_held_for_release(base)
@@ -58783,7 +58952,7 @@ fn test_large_tid_threads_run() -> bool {
             held.push((tid, base));
             continue;
         }
-        if !kstack_released(base) {
+        if !yield_until_ticks(100, || kstack_released(base)) {
             test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused)",
                 tid, base);
             return finish(false);
@@ -58801,7 +58970,7 @@ fn test_large_tid_threads_run() -> bool {
                 crate::proc::is_tid_on_stack_any_cpu(tid));
             return finish(false);
         }
-        if !kstack_released(base) {
+        if !yield_until_ticks(100, || kstack_released(base)) {
             test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused)",
                 tid, base);
             return finish(false);
@@ -62421,9 +62590,10 @@ fn test_63b_idle_wait_wiring_liveness() -> bool {
     // Drive the real idle path: each `sched_wait_quantum()` takes the Spin arm
     // (timer_tick_schedule re-Readies the sleeper once get_ticks() >= wake_tick);
     // `yield_cpu()` then lets the readied helper run to flip the flag.  Bounded
-    // by an iteration cap so a regression reports a failure, never a hang.
+    // in ticks so a regression reports a failure, never a hang.
     let mut ran = false;
-    for _ in 0..4000u32 {
+    let mut budget = TickBudget::new(300);
+    for _ in budget.by_ref() {
         crate::arch::x86_64::irq::sched_wait_quantum();
         crate::sched::yield_cpu();
         crate::hal::enable_interrupts();
@@ -62440,7 +62610,7 @@ fn test_63b_idle_wait_wiring_liveness() -> bool {
 
     if !ran {
         test_fail!(NAME, "spin arm did not advance the run queue: helper not re-Readied+run \
-within 4000 iterations (~{} ticks) with the timer 'dead'", elapsed);
+({}) with the timer 'dead'", budget.why());
         return false;
     }
 
@@ -63015,24 +63185,14 @@ fn test_284_due_wake_survives_contention() -> bool {
     // ── Phase 1: let the worker reach its parked Sleeping state ──────────────
     // Drive the scheduler until the worker is observed Sleeping with a
     // far-future wake_tick.  Bounded so a never-parking worker fails fast.
-    let mut parked = false;
-    for _ in 0..2000u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-        let st = {
-            let threads = crate::proc::THREAD_TABLE.lock();
-            threads.iter().find(|t| t.tid == worker_tid)
-                .map(|t| (t.state, t.wake_tick))
-        };
-        if let Some((crate::proc::ThreadState::Sleeping, _wt)) = st {
-            parked = true;
-            break;
-        }
-    }
-    if !parked {
+    let park_wait = tick_wait(300, || {
+        let threads = crate::proc::THREAD_TABLE.lock();
+        threads.iter().find(|t| t.tid == worker_tid)
+            .is_some_and(|t| t.state == crate::proc::ThreadState::Sleeping)
+    });
+    if !park_wait.met() {
         if !was_active { crate::sched::disable(); }
-        test_fail!("test284", "worker never reached Sleeping state");
+        test_fail!("test284", "worker never reached Sleeping state ({})", park_wait.why());
         return false;
     }
     test_println!("  worker parked (Sleeping) ✓");
@@ -63098,16 +63258,7 @@ fn test_284_due_wake_survives_contention() -> bool {
     // Drive the scheduler.  The picker's lock-held drain (and/or the next
     // uncontended tick) must honour the deferred scan, re-Ready the worker,
     // and let it run to set WORKER_RESUMED — within a bounded tick budget.
-    let mut resumed = false;
-    for _ in 0..4000u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-        if WORKER_RESUMED.load(Ordering::SeqCst) {
-            resumed = true;
-            break;
-        }
-    }
+    let resume_wait = tick_wait(300, || WORKER_RESUMED.load(Ordering::SeqCst));
 
     let honored_after = crate::sched::rescan_honored_count();
     test_println!("  rescan_honored: {} -> {} (delta {})",
@@ -63115,10 +63266,10 @@ fn test_284_due_wake_survives_contention() -> bool {
 
     if !was_active { crate::sched::disable(); }
 
-    if !resumed {
+    if !resume_wait.met() {
         test_fail!("test284",
             "worker was NOT re-Readied after a deferred due-wake — wake permanently lost \
-             (this is the SCHEDULER_DEADLOCK regression)");
+             (this is the SCHEDULER_DEADLOCK regression; {})", resume_wait.why());
         return false;
     }
     if honored_after <= honored_before {
@@ -69881,18 +70032,12 @@ fn test_750_oom_killer_does_not_block_on_process_table() -> bool {
     // (the lock becomes acquirable again) and drops the unprovable one (it is
     // acquirable at one specific instant, which no caller can guarantee on an
     // SMP machine with other runnable threads).
-    let mut reacquired = false;
-    for _ in 0..1000 {
-        if crate::proc::PROCESS_TABLE.try_lock().is_some() {
-            reacquired = true;
-            break;
-        }
-        crate::sched::yield_cpu();
-    }
-    if !reacquired {
+    // The bound covers a concurrent process teardown, a few ticks emulated.
+    let wait = tick_wait(300, || crate::proc::PROCESS_TABLE.try_lock().is_some());
+    if !wait.met() {
         test_fail!(NAME,
             "PROCESS_TABLE never became acquirable after invoke_oom_killer returned \
-             (1000 yields) — the bounded path leaked or poisoned it");
+             ({}) — the bounded path leaked or poisoned it", wait.why());
         return false;
     }
 
