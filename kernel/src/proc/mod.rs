@@ -880,10 +880,14 @@ impl Drop for ProcessTableHeldMark {
 /// attempt, whereas a spurious "not held" costs the deadlock this whole change
 /// exists to prevent.
 ///
-/// Read back by [`process_table_held_here`], whose only consumer is
-/// `mm::oom::invoke_oom_killer` — it cannot read the process table through a
-/// lock this CPU already owns, and must not spin waiting for one it will never
-/// release.
+/// Read back by [`process_table_held_here`], which has two consumers, both of
+/// which would otherwise take `PROCESS_TABLE` and so self-deadlock on a table
+/// the running thread already owns:
+/// - `mm::oom::invoke_oom_killer`, which declines to run (it cannot read the
+///   process table, and must not spin waiting for a lock that will never be
+///   released);
+/// - `syscall::preflight_would_deadlock`, which makes the user-write
+///   pre-flight fail open (skip, as before the pre-flight existed).
 #[must_use]
 pub fn mark_process_table_held() -> ProcessTableHeldMark {
     adjust_held_depth(true);
