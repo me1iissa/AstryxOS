@@ -21,6 +21,24 @@ on:
         options: ["1", "2"]
         default: "1"
 
+# Runner image: every job is pinned to ubuntu-24.04, not ubuntu-latest.
+#
+# The test jobs compile the guest's user-mode test programs with the RUNNER's
+# own toolchain (musl-gcc, gcc + glibc) and boot them on an emulated CPU, so
+# the image decides which instructions those programs contain.  When
+# ubuntu-latest moved to 26.04 its packages became the amd64v3 variant
+# (x86-64-v3: AVX2, BMI1/2, FMA, MOVBE, LZCNT).  The emulated guest CPU does
+# not provide that level, so static musl programs died with #UD on a BMI1
+# instruction and the glibc loader with #UD on an AVX one, and tests that had
+# been passing failed with no change to the kernel.
+#
+# To move to a newer image: either build the guest test programs for the
+# baseline x86-64 level, or give the guest a CPU model (and the kernel the
+# XSAVE/AVX enablement) that matches the image's packages; then change the
+# image name on every `runs-on:` below AND the `u2404` token in every cache
+# key, so host-side build artifacts from one image are never restored on
+# another.
+#
 # Cancel in-flight runs on the same PR when a new push lands.  A manual
 # dispatch (e.g. a calibration run) gets a group of its own: otherwise a
 # dispatch on master would cancel master's push CI, and the next merge to
@@ -32,7 +50,7 @@ concurrency:
 jobs:
   cargo-check:
     name: cargo check (fmt + clippy tolerant)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
@@ -51,9 +69,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-check-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-check-${{ runner.os }}-u2404-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-check-${{ runner.os }}-
+            cargo-check-${{ runner.os }}-u2404-
 
       # Check each package with its correct target. The kernel is a no_std bare-metal
       # crate that requires -Zbuild-std; checking it against the host target (linux-gnu)
@@ -128,7 +146,7 @@ jobs:
     # `fail-fast: false` so one broken combo reports without cancelling the
     # others (you want to see every failing combo, not just the first).
     name: feature-combo check (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -167,10 +185,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: feature-combo-${{ runner.os }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          key: feature-combo-${{ runner.os }}-u2404-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
           restore-keys: |
-            feature-combo-${{ runner.os }}-
-            cargo-check-${{ runner.os }}-
+            feature-combo-${{ runner.os }}-u2404-
+            cargo-check-${{ runner.os }}-u2404-
 
       # Same bare-metal invocation as the `cargo-check` job (the kernel is
       # no_std + a custom JSON target and needs -Zbuild-std; checking it against
@@ -199,7 +217,7 @@ jobs:
     # tick->ms derivation, or the marks-sidecar schema silently corrupting the
     # numbers BOTH dashboards display, with no kernel-boot job to catch it.
     name: tooling smoke (host-only dashboards)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
@@ -291,7 +309,7 @@ jobs:
 
   kernel-build:
     name: bootloader + kernel builds
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -315,9 +333,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: kernel-build-${{ runner.os }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          key: kernel-build-${{ runner.os }}-u2404-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
           restore-keys: |
-            kernel-build-${{ runner.os }}-
+            kernel-build-${{ runner.os }}-u2404-
 
       - name: ./build.sh release
         run: bash build.sh release
@@ -330,7 +348,7 @@ jobs:
 
   kernel-smoke:
     name: kernel smoke (QEMU boot + test suite)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: kernel-build
     # Raised from 20 to cover the bounded retry below (up to 3 × 900s boots in
     # the worst all-flake case). The happy path is a single ~3–4 min attempt.
@@ -385,9 +403,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: kernel-build-${{ runner.os }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          key: kernel-build-${{ runner.os }}-u2404-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
           restore-keys: |
-            kernel-build-${{ runner.os }}-
+            kernel-build-${{ runner.os }}-u2404-
 
       # Build the kernel with `test-mode` so the runner dispatches the
       # automated suite instead of launching the shell.  `network-tests`
@@ -570,7 +588,7 @@ jobs:
   # TODO(revert) #714: DELETE this entire job once SMP=2 test-mode boots clean.
   kernel-smoke-smp2:
     name: kernel smoke SMP=2 (non-blocking, W215-expected-red)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: kernel-build
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     continue-on-error: true
@@ -616,9 +634,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: kernel-build-${{ runner.os }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          key: kernel-build-${{ runner.os }}-u2404-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
           restore-keys: |
-            kernel-build-${{ runner.os }}-
+            kernel-build-${{ runner.os }}-u2404-
 
       - name: Build kernel (test-mode)
         run: |
@@ -699,7 +717,7 @@ jobs:
     # expected JSON shape. Previously `qemu-harness-smoke.py` was invoked by
     # nothing and silently rotted (audit MED-6).
     name: qemu-harness smoke (tier 1)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: kernel-build
     timeout-minutes: 20
     steps:
@@ -742,9 +760,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: kernel-build-${{ runner.os }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          key: kernel-build-${{ runner.os }}-u2404-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
           restore-keys: |
-            kernel-build-${{ runner.os }}-
+            kernel-build-${{ runner.os }}-u2404-
 
       - name: Build kernel (test-mode)
         run: |
@@ -802,7 +820,7 @@ jobs:
   calibrate-plan:
     name: calibrate (plan)
     if: github.event_name == 'workflow_dispatch' && inputs.calibrate_runs > 0
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 2
     outputs:
       runs: ${{ steps.plan.outputs.runs }}
@@ -819,7 +837,7 @@ jobs:
     name: calibrate run ${{ matrix.run }} (SMP=${{ inputs.calibrate_smp }})
     needs: [kernel-build, calibrate-plan]
     if: github.event_name == 'workflow_dispatch' && inputs.calibrate_runs > 0
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     continue-on-error: true
     timeout-minutes: 25
     strategy:
@@ -861,9 +879,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: kernel-build-${{ runner.os }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          key: kernel-build-${{ runner.os }}-u2404-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
           restore-keys: |
-            kernel-build-${{ runner.os }}-
+            kernel-build-${{ runner.os }}-u2404-
 
       - name: Build kernel (test-mode)
         run: |
@@ -928,7 +946,7 @@ jobs:
     name: calibrate (report)
     needs: [calibrate-plan, calibrate]
     if: always() && github.event_name == 'workflow_dispatch' && inputs.calibrate_runs > 0
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
