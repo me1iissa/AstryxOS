@@ -850,7 +850,8 @@ pub fn process_table_held_here() -> bool {
 ///
 /// # Scope
 ///
-/// Used ONLY by the `handle_page_fault` acquisitions, which run with IF=0.
+/// Used ONLY by the `handle_page_fault` acquisitions and the INT 0x2E gate's
+/// caller-personality check (`nt::dispatch_nt_int2e`), which run with IF=0.
 /// Every other `PROCESS_TABLE.lock()` site runs with interrupts enabled, where
 /// a plain blocking acquire cannot produce this deadlock: the shootdown IPI is
 /// still serviceable by the ordinary ISR while that CPU spins.  The common

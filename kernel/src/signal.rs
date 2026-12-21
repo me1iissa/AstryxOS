@@ -1218,6 +1218,21 @@ pub unsafe fn deliver_fault_signal_from_isr(
     error_code: u64,
     frame: *mut crate::arch::x86_64::idt::InterruptFrame,
 ) -> bool {
+    deliver_trap_signal_from_isr(signo, si_code, cr2, error_code, 14, frame)
+}
+
+/// [`deliver_fault_signal_from_isr`] for a trap other than #PF: `trapno` is
+/// the IDT vector reported in `uc_mcontext.gregs[REG_TRAPNO]` (Intel SDM
+/// Vol. 3A §6.15).  The ISR frame below `frame` must have the 16-slot layout
+/// of the exception stubs (error code, then RAX..R15).
+pub unsafe fn deliver_trap_signal_from_isr(
+    signo: u8,
+    si_code: i32,
+    cr2: u64,
+    error_code: u64,
+    trapno: u64,
+    frame: *mut crate::arch::x86_64::idt::InterruptFrame,
+) -> bool {
     let pid = crate::proc::current_pid();
     let mut procs = crate::proc::PROCESS_TABLE.lock();
     let proc_entry = match procs.iter_mut().find(|p| p.pid == pid) {
@@ -1441,7 +1456,7 @@ pub unsafe fn deliver_fault_signal_from_isr(
         // REG_CSGSFS (18): pack CS (low 16 b) from InterruptFrame; GS/FS = 0
         uc.gregs[18] = (*frame).cs & 0xFFFF;
         uc.gregs[19] = error_code;  // REG_ERR (page-fault error code bits)
-        uc.gregs[20] = 14;          // REG_TRAPNO = 14 (Intel SDM: #PF is vector 14)
+        uc.gregs[20] = trapno;      // REG_TRAPNO (14 = #PF, 13 = #GP; Intel SDM Vol. 3A §6.15)
         uc.gregs[21] = saved_mask;  // REG_OLDMASK
         uc.gregs[22] = cr2;         // REG_CR2 = faulting virtual address
         // fpregs = NULL (no FPU state; Mozilla does not read it in the fault path)

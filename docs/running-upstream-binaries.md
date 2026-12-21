@@ -39,8 +39,8 @@ scheduler, VFS, IPC, networking, drivers) is shared.
 | Personality | Entry surface | Binaries | Maturity |
 |---|---|---|---|
 | **Linux x86-64** | the `syscall` instruction (per the x86-64 psABI / `SYSCALL` in the Intel SDM Vol. 2) | static ELF, PIE (`ET_DYN`), and fully dynamic ELF via the system's `ld.so` | Real upstream glibc- and musl-linked binaries run end-to-end |
-| **NT / Win32** | software interrupt `INT 0x2E` (the classic NT syscall gate) | PE32+ images | Loader + `KUSER_SHARED_DATA`-style stub subsystem |
-| **Native Aether** | software interrupt `INT 0x2E` (Aether dispatch) | AstryxOS-native programs | First-party calls for the shell, demos, and tooling |
+| **NT / Win32** | software interrupt `INT 0x2E` (the classic NT syscall gate; Win32-personality processes only) | PE32+ images | Loader + `KUSER_SHARED_DATA`-style stub subsystem |
+| **Native Aether** | the `SYSCALL` instruction, with the Aether call numbering | AstryxOS-native programs | First-party calls for the shell, demos, and tooling |
 
 The Linux personality is the most developed because it is the one Firefox
 needs. It dispatches **193+ Linux syscalls** (see

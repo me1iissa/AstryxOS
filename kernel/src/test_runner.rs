@@ -1312,6 +1312,16 @@ pub fn run() -> ! {
     total += 1;
     if test_kernel32_stubs() { passed += 1; }
 
+    // ── Test 62a: INT 0x2E gate — NT personality only, probed pointers ────────
+
+    total += 1;
+    if test_nt_dispatch_previous_mode() { passed += 1; }
+    #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+    {
+        total += 1;
+        if test_nt_int2e_gate() { passed += 1; }
+    }
+
     // ── Test 62b: KUSER_SHARED_DATA layout + live time fields ──────────────────
 
     total += 1;
@@ -20821,9 +20831,11 @@ fn test_pe_loader() -> bool {
         return false;
     }
 
-    // ─── Sub-test 8: dispatch_nt NtQuerySystemTime ───────────────────────────
+    // ─── Sub-test 8: kernel-originated NtQuerySystemTime ─────────────────────
+    // A kernel buffer is legitimate only on the kernel path; the user path
+    // (INT 0x2E) is covered by test_nt_int2e_gate / test_nt_dispatch_previous_mode.
     let mut nt_time: i64 = 0;
-    let status = crate::nt::dispatch_nt(
+    let status = crate::nt::dispatch_nt_kernel(
         crate::nt::NT_QUERY_SYSTEM_TIME,
         core::ptr::addr_of_mut!(nt_time) as u64,
         0, 0, 0, 0,
@@ -20838,9 +20850,9 @@ fn test_pe_loader() -> bool {
         return false;
     }
 
-    // ─── Sub-test 9: dispatch_nt unknown syscall ─────────────────────────────
-    let s_unk = crate::nt::dispatch_nt(0xDEAD, 0, 0, 0, 0, 0);
-    test_println!("  [9] dispatch_nt(0xDEAD): {:#x} (expect STATUS_NOT_IMPLEMENTED)", s_unk);
+    // ─── Sub-test 9: dispatch_nt_kernel unknown syscall ─────────────────────────────
+    let s_unk = crate::nt::dispatch_nt_kernel(0xDEAD, 0, 0, 0, 0, 0);
+    test_println!("  [9] dispatch_nt_kernel(0xDEAD): {:#x} (expect STATUS_NOT_IMPLEMENTED)", s_unk);
     if s_unk != crate::nt::STATUS_NOT_IMPLEMENTED {
         test_fail!("NT dispatch", "expected STATUS_NOT_IMPLEMENTED, got {:#x}", s_unk);
         return false;
@@ -21210,6 +21222,201 @@ fn test_kernel32_stubs() -> bool {
 
     if ok {
         test_pass!("kernel32 console/heap/environment stubs");
+    }
+    ok
+}
+
+// ── Test 62a: INT 0x2E gate — NT personality only, probed pointers ───────────
+
+/// (d) The kernel-originated NT path (`PreviousMode::Kernel`) still writes a
+/// kernel buffer, while the user-mode path refuses kernel-half, straddling
+/// and null pointers with STATUS_ACCESS_VIOLATION without touching memory.
+fn test_nt_dispatch_previous_mode() -> bool {
+    const NAME: &str = "NT dispatch: kernel path trusted, user path probed";
+    test_header!(NAME);
+    use crate::nt::{dispatch_nt, dispatch_nt_kernel, PreviousMode, NT_QUERY_SYSTEM_TIME,
+                    STATUS_SUCCESS, STATUS_ACCESS_VIOLATION};
+    let mut ok = true;
+
+    let mut t: i64 = 0;
+    let s = dispatch_nt_kernel(NT_QUERY_SYSTEM_TIME, core::ptr::addr_of_mut!(t) as u64, 0, 0, 0, 0);
+    test_println!("  kernel path: status={:#x} time={:#x}", s, t);
+    if s != STATUS_SUCCESS || t == 0 {
+        test_fail!(NAME, "kernel path: status {:#x}, time {:#x}", s, t);
+        ok = false;
+    }
+
+    let mut k: i64 = 0x2E2E;
+    let bad = [
+        ("kernel-half", core::ptr::addr_of_mut!(k) as u64),
+        ("straddles the user limit", crate::syscall::USER_VA_LIMIT - 4),
+        ("wraps", u64::MAX - 3),
+        ("null", 0),
+    ];
+    for (what, p) in bad {
+        let s = dispatch_nt(PreviousMode::User, NT_QUERY_SYSTEM_TIME, p, 0, 0, 0, 0);
+        test_println!("  user path, {} {:#x}: status={:#x}", what, p, s);
+        if s != STATUS_ACCESS_VIOLATION {
+            test_fail!(NAME, "user path, {} pointer: expected STATUS_ACCESS_VIOLATION, got {:#x}", what, s);
+            ok = false;
+        }
+    }
+    if k != 0x2E2E {
+        test_fail!(NAME, "user path wrote a kernel buffer: {:#x}", k);
+        ok = false;
+    }
+
+    // Data buffers handed on to the Linux read/write path are probed too:
+    // a kernel-half buffer fails before any fd is touched — FALSE for the
+    // BOOL kernel32 services, STATUS_ACCESS_VIOLATION for the Nt* ones.
+    use crate::nt::{K32_READ_FILE, K32_WRITE_FILE, K32_WRITE_CONSOLE_A, NT_READ_FILE, NT_WRITE_FILE};
+    let mut kbuf = [0x5Au8; 16];
+    let kb = kbuf.as_mut_ptr() as u64;
+    let bufs = [
+        ("ReadFile", dispatch_nt(PreviousMode::User, K32_READ_FILE, 0, kb, 16, 0, 0), 0),
+        ("WriteFile", dispatch_nt(PreviousMode::User, K32_WRITE_FILE, 1, kb, 16, 0, 0), 0),
+        ("WriteConsoleA", dispatch_nt(PreviousMode::User, K32_WRITE_CONSOLE_A, 1, kb, 16, 0, 0), 0),
+        ("NtReadFile", dispatch_nt(PreviousMode::User, NT_READ_FILE, 0, 0, 0, 0, kb), STATUS_ACCESS_VIOLATION),
+        ("NtWriteFile", dispatch_nt(PreviousMode::User, NT_WRITE_FILE, 1, 0, 0, kb, 16), STATUS_ACCESS_VIOLATION),
+    ];
+    for (what, got, want) in bufs {
+        test_println!("  user path, {} kernel buffer: {:#x}", what, got);
+        if got != want {
+            test_fail!(NAME, "user path, {} with a kernel buffer: expected {:#x}, got {:#x}", what, want, got);
+            ok = false;
+        }
+    }
+    if kbuf != [0x5Au8; 16] {
+        test_fail!(NAME, "user path wrote a kernel data buffer");
+        ok = false;
+    }
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
+}
+
+/// Run an INT 0x2E probe (`proc::pf_probe_elf`) with the Linux personality, or
+/// with the Win32 personality when `nt` is true.  With `stdin_pipe`, fd 0 of
+/// the probe is the read end of that pipe.  Returns the exit code (see
+/// [`run_pf_probe`]) and the terminating signal (0 for a normal exit).
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn run_int2e_probe(label: &str, name: &str, image: &[u8], nt: bool, stdin_pipe: Option<u64>) -> (Option<i32>, u8) {
+    let mut probe_pid = 0;
+    let code = run_pf_probe_with(label, name, image, &mut |pid, _cr3| {
+        probe_pid = pid;
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else { return false; };
+        if let Some(id) = stdin_pipe {
+            if p.file_descriptors.is_empty() {
+                p.file_descriptors.push(None);
+            }
+            p.file_descriptors[0] = Some(crate::vfs::FileDescriptor::pipe_read_end(id));
+            crate::ipc::pipe::pipe_add_reader(id);
+        }
+        if nt {
+            p.linux_abi = false;
+            p.subsystem = crate::win32::SubsystemType::Win32;
+        }
+        true
+    });
+    let sig = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == probe_pid).map(|p| p.term_signal).unwrap_or(0);
+    (code, sig)
+}
+
+/// The INT 0x2E gate serves only NT-personality processes, and NT services
+/// write only through probed user pointers.
+///
+/// (a) A Linux-personality program issuing INT 0x2E with a kernel address in
+///     RCX ends by SIGSEGV without a handler, or has SIGSEGV delivered to its
+///     handler with the report of a #GP on the gate (Intel SDM Vol. 3A §6.12.1.1,
+///     §6.13); the kernel word is unchanged either way.
+/// (b) An NT-personality caller passing a kernel address gets
+///     STATUS_ACCESS_VIOLATION, and kernel32!ReadFile into a kernel buffer
+///     from a pipe holding data returns FALSE; the word is unchanged.
+/// (c) An NT-personality caller passing its own stack slot succeeds and the
+///     time is written.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_nt_int2e_gate() -> bool {
+    const NAME: &str = "INT 0x2E: non-NT callers get SIGSEGV, NT pointers are probed";
+    test_header!(NAME);
+    const PATTERN: u64 = 0x5EC0_DE2E_5EC0_DE2E;
+    let word = alloc::boxed::Box::new(PATTERN);
+    let target = &*word as *const u64 as u64;
+    let word_now = || unsafe { core::ptr::read_volatile(target as *const u64) };
+    let mut ok = true;
+
+    // (a) Linux personality, no handler.
+    let (code, sig) = run_int2e_probe(NAME, "int2e_linux",
+        &crate::proc::pf_probe_elf::nt_qst_probe(target), false, None);
+    test_println!("  [a] linux, no handler: exit={:?} signal={} word={:#x}", code, sig, word_now());
+    if code != Some(-13) || sig != crate::signal::SIGSEGV {
+        test_fail!(NAME, "linux caller: expected SIGSEGV death (exit -13, signal 11), got exit {:?} signal {}", code, sig);
+        ok = false;
+    }
+    if word_now() != PATTERN {
+        test_fail!(NAME, "linux caller wrote the kernel word: {:#x}", word_now());
+        ok = false;
+    }
+
+    // (a) Linux personality with a SA_SIGINFO SIGSEGV handler.
+    let (code, sig) = run_int2e_probe(NAME, "int2e_linux_sig",
+        &crate::proc::pf_probe_elf::nt_sig_probe(target), false, None);
+    test_println!("  [a] linux, handler: exit={:?} signal={} word={:#x}", code, sig, word_now());
+    if code != Some(0x42) {
+        test_fail!(NAME, "linux caller with handler: expected exit 0x42 (SIGSEGV, SI_KERNEL, err 0x172, trap 13, RIP at the INT), got {:?}", code);
+        ok = false;
+    }
+    if word_now() != PATTERN {
+        test_fail!(NAME, "linux caller (handler) wrote the kernel word: {:#x}", word_now());
+        ok = false;
+    }
+
+    // (b) NT personality, kernel-half pointer.
+    let (code, sig) = run_int2e_probe(NAME, "int2e_nt_kva",
+        &crate::proc::pf_probe_elf::nt_qst_probe(target), true, None);
+    test_println!("  [b] nt, kernel pointer: exit={:?} signal={} word={:#x}", code, sig, word_now());
+    if code != Some(crate::nt::STATUS_ACCESS_VIOLATION as i32) {
+        test_fail!(NAME, "nt caller, kernel pointer: expected STATUS_ACCESS_VIOLATION, got {:?}", code);
+        ok = false;
+    }
+    if word_now() != PATTERN {
+        test_fail!(NAME, "nt caller wrote the kernel word: {:#x}", word_now());
+        ok = false;
+    }
+
+    // (b) NT personality, kernel32!ReadFile into a kernel-half buffer from a
+    //     pipe that holds data: lpBuffer is probed, so the call fails (FALSE)
+    //     and the pipe data never reaches the kernel word.
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    let _ = crate::ipc::pipe::pipe_write(pipe_id, &0x0BAD_F00D_0BAD_F00Du64.to_le_bytes());
+    let (code, sig) = run_int2e_probe(NAME, "int2e_nt_readfile",
+        &crate::proc::pf_probe_elf::nt_call_probe(crate::nt::K32_READ_FILE as u32, [0, target, 8]),
+        true, Some(pipe_id));
+    crate::ipc::pipe::pipe_close_writer(pipe_id);
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    test_println!("  [b] nt, ReadFile into kernel buffer: exit={:?} signal={} word={:#x}", code, sig, word_now());
+    if code != Some(0) {
+        test_fail!(NAME, "nt caller, ReadFile into a kernel buffer: expected FALSE (exit 0), got {:?}", code);
+        ok = false;
+    }
+    if word_now() != PATTERN {
+        test_fail!(NAME, "nt caller's ReadFile wrote the kernel word: {:#x}", word_now());
+        ok = false;
+    }
+
+    // (c) NT personality, valid user pointer (the probe's own stack slot).
+    let (code, sig) = run_int2e_probe(NAME, "int2e_nt_user",
+        &crate::proc::pf_probe_elf::nt_qst_probe(0), true, None);
+    test_println!("  [c] nt, user pointer: exit={:?} signal={}", code, sig);
+    if code != Some(0) {
+        test_fail!(NAME, "nt caller, user pointer: expected success (exit 0), got {:?}", code);
+        ok = false;
+    }
+
+    if ok {
+        test_pass!(NAME);
     }
     ok
 }

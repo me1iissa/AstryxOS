@@ -80,8 +80,8 @@ browser binary is unmodified.*
 | ABI | Dispatch | Syscalls |
 |-----|----------|----------|
 | Linux x86_64 | `syscall` instruction | 193 handled |
-| Native Aether | `INT 0x2E` | 50+ native calls |
-| Win32 PE32+ | `INT 0x2E` (NT personality) | stub subsystem |
+| Native Aether | `syscall` instruction (Aether numbering) | 50+ native calls |
+| Win32 PE32+ | `INT 0x2E` (Win32-personality processes only) | stub subsystem |
 
 | Filesystem | Access | Notes |
 |------------|--------|-------|
