@@ -668,6 +668,12 @@ pub fn test_disable_for_ticks(ticks: u64) {
     SCHEDULER_ACTIVE.store(false, Ordering::SeqCst);
 }
 
+/// Test-only: drop a pending `test_disable_for_ticks` re-enable.
+#[cfg(feature = "test-mode")]
+pub fn test_cancel_reenable() {
+    TEST_REENABLE_AT_TICK.store(0, Ordering::SeqCst);
+}
+
 /// Test-only: true while a `test_disable_for_ticks` re-enable is pending.
 #[cfg(feature = "test-mode")]
 pub fn test_reenable_pending() -> bool {

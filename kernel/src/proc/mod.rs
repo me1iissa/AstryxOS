@@ -2779,9 +2779,12 @@ pub mod exit_test_hook {
         WATCH_PID.store(pid as u64, Ordering::SeqCst);
         ARM_PID.store(pid as u64, Ordering::SeqCst);
     }
+    /// Also cancels a pending timer re-enable, so a test that gives up
+    /// early cannot have the scheduler re-enabled under a later test.
     pub fn disarm() {
         ARM_PID.store(0, Ordering::SeqCst);
         WATCH_PID.store(0, Ordering::SeqCst);
+        crate::sched::test_cancel_reenable();
     }
     pub(super) fn note(pid: super::Pid, ctr: &AtomicU64) {
         if pid != 0 && WATCH_PID.load(Ordering::SeqCst) == pid as u64 {
@@ -2798,21 +2801,38 @@ pub mod exit_test_hook {
     }
 }
 
-/// Bumped whenever another thread marks a `Running` thread `Dead` (group
-/// exit, reap of a zombie whose thread is still on a CPU); lets the return-to-user check skip its table lookup
+/// Bumped whenever another thread marks a thread `Dead` (group exit, reap of
+/// a zombie's threads); lets the return-to-user check skip its table lookup
 /// unless some kill happened since this CPU last looked.
 static GROUP_KILL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static GROUP_KILL_SEEN: [AtomicU64; crate::arch::x86_64::apic::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::x86_64::apic::MAX_CPUS];
 
-/// Mark `t` Dead on behalf of another thread (group exit, reap).  A `Running`
-/// thread is executing on some CPU right now; bump the epoch so its next
-/// return-to-user check looks it up (`park_if_killed`).  THREAD_TABLE held.
+/// Mark `t` Dead on behalf of another thread (group exit, reap) and bump the
+/// epoch so its next return-to-user check looks it up (`park_if_killed`).
+/// The bump is unconditional: a `Blocked`/`Sleeping` thread can still be
+/// current on a CPU (halted inside `schedule()` with nothing else to run) and
+/// unwind to the system-call return if `schedule()` comes back.  A spurious
+/// bump costs one table lookup per CPU.  THREAD_TABLE held.
 fn mark_dead_by_other(t: &mut Thread) {
-    if t.state == ThreadState::Running {
-        GROUP_KILL_EPOCH.fetch_add(1, Ordering::Release);
-    }
+    GROUP_KILL_EPOCH.fetch_add(1, Ordering::Release);
     t.state = ThreadState::Dead;
+}
+
+/// Move the calling thread `t` into a wait state (`Blocked`/`Sleeping`) with
+/// `wake_tick`, unless another thread has already marked it `Dead`.  A Dead
+/// thread must stay Dead: overwriting the state would let a waker or a
+/// timeout make it runnable again in a process that has been torn down.  On
+/// `false` the caller's `schedule()` switches the Dead thread away for good
+/// (or returns while the scheduler is disabled, and the thread is parked at
+/// its next return-to-user check).  THREAD_TABLE held.
+pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64) -> bool {
+    if t.state == ThreadState::Dead {
+        return false;
+    }
+    t.state = state;
+    t.wake_tick = wake_tick;
+    true
 }
 
 /// Return-to-user check for a thread killed by a sibling's group exit while
@@ -2830,14 +2850,45 @@ pub fn park_if_killed() {
         return;
     }
     GROUP_KILL_SEEN[cpu].store(epoch, Ordering::Relaxed);
-    let tid = current_tid();
-    let dead = THREAD_TABLE.lock().iter()
-        .find(|t| t.tid == tid)
-        .map(|t| t.state == ThreadState::Dead)
-        .unwrap_or(false);
-    if dead {
+    if current_is_dead(current_tid()) {
         park_exited_thread();
     }
+}
+
+fn current_is_dead(tid: Tid) -> bool {
+    THREAD_TABLE.lock().iter()
+        .find(|t| t.tid == tid)
+        .map(|t| t.state == ThreadState::Dead)
+        .unwrap_or(false)
+}
+
+/// Test-only: mark `tid` Dead exactly as a sibling's group exit does.
+#[cfg(feature = "test-mode")]
+pub fn test_mark_dead_by_other(tid: Tid) {
+    if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        mark_dead_by_other(t);
+    }
+}
+
+/// Test-only: record that this CPU has seen every kill so far, as its last
+/// return-to-user check would have.
+#[cfg(feature = "test-mode")]
+pub fn test_kill_check_sync() {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    GROUP_KILL_SEEN[cpu].store(GROUP_KILL_EPOCH.load(Ordering::Acquire), Ordering::Relaxed);
+}
+
+/// Test-only: the decision `park_if_killed` would make on this CPU if `tid`
+/// were the current thread (consumes the epoch like the real check).
+#[cfg(feature = "test-mode")]
+pub fn test_kill_check_would_park(tid: Tid) -> bool {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    let epoch = GROUP_KILL_EPOCH.load(Ordering::Acquire);
+    if GROUP_KILL_SEEN[cpu].load(Ordering::Relaxed) == epoch {
+        return false;
+    }
+    GROUP_KILL_SEEN[cpu].store(epoch, Ordering::Relaxed);
+    current_is_dead(tid)
 }
 
 /// Free all physical memory owned by a process (user page frames + page tables).
@@ -3784,8 +3835,7 @@ pub fn sleep_ticks(ticks: u64) {
             // Sleeping.  A peer CPU that wakes this thread (via the scheduler tick)
             // between the state write and schedule() must not load a stale RSP.
             t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-            t.state = ThreadState::Sleeping;
-            t.wake_tick = current_tick + ticks;
+            enter_wait_unless_dead(t, ThreadState::Sleeping, current_tick + ticks);
         }
     }
 

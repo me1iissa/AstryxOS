@@ -2808,6 +2808,10 @@ pub fn run() -> ! {
     total += 1;
     if test_exit_group_wakes_siblings() { passed += 1; }
 
+    // ── a thread killed by another thread stays Dead across a later wait ──
+    total += 1;
+    if test_killed_thread_not_resurrected_by_sleep() { passed += 1; }
+
     // ── Test 211: get_user_rsp_rbp rejects a stale per-CPU frame (W86) ────
     // Regression guard for the kernel bugcheck observed when the IDT
     // user-mode fatal-exception path called proc::exit_group and the
@@ -15710,6 +15714,10 @@ fn test_exit_never_returns_to_user() -> bool {
         }
     }
     hook::disarm();
+    // disarm() must also cancel a re-enable the injection left pending, or
+    // the timer could turn the scheduler back on under a later test that
+    // disabled it on purpose.
+    let stale_reenable = crate::sched::test_reenable_pending();
     // The injection re-enables itself; restore the caller's state regardless.
     if was_active { crate::sched::enable(); } else { crate::sched::disable(); }
 
@@ -15722,6 +15730,10 @@ fn test_exit_never_returns_to_user() -> bool {
         pid, tid, fired, exits, kills, settled, status);
     let _ = crate::proc::waitpid(parent, pid as i64);
 
+    if stale_reenable {
+        test_fail!(NAME, "disarm left a timer re-enable of the scheduler pending");
+        return false;
+    }
     if fired != 1 {
         test_fail!(NAME, "injection did not fire (fired={}) — exit path not exercised", fired);
         return false;
@@ -15741,6 +15753,16 @@ fn test_exit_never_returns_to_user() -> bool {
             test_fail!(NAME, "expected Zombie with status 0 / no signal, got {:?}", other);
             return false;
         }
+    }
+    // disarm() cancels a pending re-enable however far off it is
+    // (deterministic form of the stale-re-enable check above).
+    crate::sched::test_disable_for_ticks(1_000_000);
+    hook::disarm();
+    let still_pending = crate::sched::test_reenable_pending();
+    if was_active { crate::sched::enable(); } else { crate::sched::disable(); }
+    if still_pending {
+        test_fail!(NAME, "disarm did not cancel a pending timer re-enable");
+        return false;
     }
     test_pass!("exit_group never returns to user mode (scheduler disabled mid-exit)");
     true
@@ -49470,7 +49492,22 @@ fn test_exit_group_wakes_siblings() -> bool {
     // calling exit_group(-13).  Using exit_group_pid lets us drive that
     // teardown from the test runner thread without taking down the runner.
     const FAULT_EXIT_CODE: i64 = -13; // SIGSEGV-vector style
+    // This CPU has "seen" every kill so far, as after its last return to user.
+    crate::proc::test_kill_check_sync();
     crate::proc::exit_group_pid(target_pid, FAULT_EXIT_CODE);
+
+    // (0) The kill of a Blocked sibling must be visible to the return-to-user
+    //     check: a Blocked thread can still be current on a CPU (halted in
+    //     schedule() with nothing else to run) and unwind to the system-call
+    //     return if schedule() comes back.  The check on its CPU must look
+    //     it up and find it Dead, or it re-enters ring 3 after the kill.
+    if !crate::proc::test_kill_check_would_park(sib_a_tid) {
+        test_fail!("exit_group_wakes_siblings",
+            "return-to-user check would not park Blocked sibling tid={} killed by group exit",
+            sib_a_tid);
+        return false;
+    }
+    test_println!("  return-to-user check parks the killed Blocked sibling ✓");
 
     // ── 3. Post-conditions ────────────────────────────────────────────────
     // (a) All three threads transitioned to Dead.
@@ -49563,6 +49600,85 @@ fn test_exit_group_wakes_siblings() -> bool {
     test_println!("  THREAD_TABLE swept for all {} dying-process tids ✓", 3);
 
     test_pass!("exit_group wakes parked sibling threads (W59)");
+    true
+}
+
+/// A thread another thread has marked Dead (a sibling's group exit, a reap)
+/// must stay Dead when it next tries to wait: the block sites must not
+/// overwrite Dead with Blocked/Sleeping, or the timeout/wake path makes it
+/// Ready again and it runs on in a process that has been torn down (POSIX
+/// `_exit(2)`: every thread of the process is terminated).
+///
+/// A kernel worker is marked Dead exactly as a group exit marks a running
+/// sibling, then calls `sleep_ticks(2)`.  Correct behaviour: the sleep does
+/// not resurrect it, `schedule()` switches the Dead thread away for good, and
+/// the code after the sleep never runs.  Deterministic on one CPU or two;
+/// bounded by ticks.
+fn test_killed_thread_not_resurrected_by_sleep() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    const NAME: &str = "killed thread is not resurrected by a later sleep";
+    test_header!(NAME);
+
+    static MARKED: AtomicBool = AtomicBool::new(false);
+    static RESURRECTED: AtomicBool = AtomicBool::new(false);
+    MARKED.store(false, Ordering::SeqCst);
+    RESURRECTED.store(false, Ordering::SeqCst);
+
+    fn worker_entry() {
+        crate::hal::enable_interrupts();
+        crate::proc::test_mark_dead_by_other(crate::proc::current_tid());
+        MARKED.store(true, Ordering::SeqCst);
+        crate::proc::sleep_ticks(2);
+        // Reached only if the sleep turned the Dead thread back into a live one.
+        RESURRECTED.store(true, Ordering::SeqCst);
+        crate::proc::exit_thread(0);
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let pid = crate::proc::create_kernel_process("kill_resurrect", worker_entry as u64);
+    let tid = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+
+    // Let the worker mark itself, sleep, and (if resurrected) run past its
+    // 2-tick deadline: 30 ticks of margin, bounded by wall-clock ticks.
+    let ticks = crate::arch::x86_64::irq::get_ticks;
+    let start = ticks();
+    let mut marked_at = 0u64;
+    while ticks().wrapping_sub(start) < 1000 {
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        if RESURRECTED.load(Ordering::SeqCst) { break; }
+        if marked_at == 0 {
+            if MARKED.load(Ordering::SeqCst) { marked_at = ticks().max(1); }
+        } else if ticks().wrapping_sub(marked_at) >= 30 {
+            break;
+        }
+    }
+    let state = crate::proc::THREAD_TABLE.lock().iter()
+        .find(|t| t.tid == tid).map(|t| t.state);
+    // The worker never runs exit_thread on the correct path; retire its
+    // process record the way exit_thread would for a last thread.
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.state = crate::proc::ProcessState::Zombie;
+    }
+    if !was_active { crate::sched::disable(); }
+    test_println!("  pid={} tid={} marked={} resurrected={} state={:?}", pid, tid,
+        MARKED.load(Ordering::SeqCst), RESURRECTED.load(Ordering::SeqCst), state);
+
+    if marked_at == 0 {
+        test_fail!(NAME, "worker never ran (tid={})", tid);
+        return false;
+    }
+    if RESURRECTED.load(Ordering::SeqCst) {
+        test_fail!(NAME, "sleep_ticks overwrote Dead and the killed thread ran on");
+        return false;
+    }
+    if !matches!(state, None | Some(crate::proc::ThreadState::Dead)) {
+        test_fail!(NAME, "killed thread state {:?} (expected Dead or reaped)", state);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 

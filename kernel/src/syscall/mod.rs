@@ -3372,8 +3372,7 @@ fn set_child_wait_park(tid: crate::proc::Tid, park: bool) {
     let mut threads = crate::proc::THREAD_TABLE.lock();
     if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
         if park {
-            t.state = ThreadState::Blocked;
-            t.wake_tick = WAIT_CHILD_SENTINEL;
+            crate::proc::enter_wait_unless_dead(t, ThreadState::Blocked, WAIT_CHILD_SENTINEL);
         } else if t.wake_tick == WAIT_CHILD_SENTINEL {
             if t.state == ThreadState::Blocked {
                 t.state = ThreadState::Ready;
