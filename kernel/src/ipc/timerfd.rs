@@ -240,9 +240,9 @@ pub fn close(id: u64) {
 /// Safe to call from interrupt context: it never waits for a lock.
 /// System calls hold `POLL_BELL` and `THREAD_TABLE` with interrupts
 /// enabled, so the tick may land on a CPU that holds either; the ring
-/// therefore goes through `ring_poll_bell_from_irq`, which only tries
-/// both locks and, when one is busy, leaves the ring pending for the
-/// next tick on any CPU (or the next thread-context ring).
+/// therefore goes through `try_ring_poll_bell_from_irq`, which only
+/// tries both locks and, when one is busy, leaves the ring pending for
+/// the next tick on any CPU (or the next thread-context flush).
 ///
 /// Delivery invariant: the expiration count itself is never touched
 /// here — `read` / `is_readable` derive it from the tick count under
@@ -269,7 +269,7 @@ pub fn maybe_ring_from_tick(now_tick: u64) {
         .compare_exchange(earliest, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
-        crate::ipc::waitlist::ring_poll_bell_from_irq(
+        crate::ipc::waitlist::try_ring_poll_bell_from_irq(
             crate::ipc::waitlist::PollBellSource::Timerfd);
     }
 }

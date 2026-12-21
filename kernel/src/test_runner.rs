@@ -26422,7 +26422,6 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
     use crate::ipc::{timerfd, waitlist};
     use crate::proc::{ThreadState, THREAD_TABLE};
     use alloc::format;
-    use core::sync::atomic::Ordering;
     const TICK_NS: u64 = 10_000_000;
 
     let ticks = crate::arch::x86_64::irq::get_ticks;
@@ -26451,7 +26450,7 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
         -> Result<(), alloc::string::String>
     {
         park();
-        let d0 = waitlist::BELL_IRQ_RING_DEFERRALS.load(Ordering::Relaxed);
+        let d0 = waitlist::bell_irq_ring_deferrals();
         let (on_bell, st) = if hold_bell {
             waitlist::with_poll_bell_held_for_test(|bell| {
                 wait_until(ticks() + wait);
@@ -26470,7 +26469,7 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
                 what, on_bell, st));
         }
         if !waitlist::deferred_ring_pending()
-            || waitlist::BELL_IRQ_RING_DEFERRALS.load(Ordering::Relaxed) == d0
+            || waitlist::bell_irq_ring_deferrals() == d0
         {
             return Err(format!("{}: tick did not leave the ring pending", what));
         }
@@ -26480,7 +26479,7 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
         if st != Some(ThreadState::Ready) {
             return Err(format!("{}: waiter not woken by the next tick (state {:?})", what, st));
         }
-        if waitlist::poll_bell_contains_for_test(tid) || waitlist::deferred_ring_pending() {
+        if waitlist::poll_bell_has_waiter(tid) || waitlist::deferred_ring_pending() {
             return Err(format!("{}: ring still pending after the next tick", what));
         }
         Ok(())
@@ -26554,14 +26553,14 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
     if !waitlist::deferred_ring_pending() {
         return Err(format!("thread-context flush: tick did not leave the ring pending"));
     }
-    let f0 = waitlist::BELL_THREAD_FLUSHES.load(Ordering::Relaxed);
+    let f0 = waitlist::bell_thread_flushes();
     if !waitlist::wait_poll_event(0, || true) {
         return Err(format!("thread-context flush: wait_poll_event with a ready fd parked"));
     }
     let st = state_in(&THREAD_TABLE.lock());
     // With one CPU (interrupts off here) nothing else can have delivered it;
     // with more, a sibling's real tick may legitimately have got there first.
-    let flushed = waitlist::BELL_THREAD_FLUSHES.load(Ordering::Relaxed) == f0 + 1;
+    let flushed = waitlist::bell_thread_flushes() == f0 + 1;
     if st != Some(ThreadState::Ready) || waitlist::deferred_ring_pending()
         || (crate::arch::x86_64::apic::cpu_count() <= 1 && !flushed)
     {
@@ -26627,7 +26626,7 @@ fn test_timerfd_poll_userspace() -> bool {
             }
         }
     };
-    let deferrals0 = crate::ipc::waitlist::BELL_IRQ_RING_DEFERRALS.load(core::sync::atomic::Ordering::Relaxed);
+    let deferrals0 = crate::ipc::waitlist::bell_irq_ring_deferrals();
     let deadline = crate::arch::x86_64::irq::get_ticks() + 120 * crate::arch::x86_64::irq::TICK_HZ;
     let mut outcome = None;
     // Every process the test forked, recorded while its parent is alive (an
@@ -26664,8 +26663,7 @@ fn test_timerfd_poll_userspace() -> bool {
     if killed != 0 { for _ in 0..20 { crate::sched::yield_cpu(); } }
     crate::ipc::pipe::pipe_close_reader(pipe_id);
     if !was_active { crate::sched::disable(); }
-    let deferred = crate::ipc::waitlist::BELL_IRQ_RING_DEFERRALS
-        .load(core::sync::atomic::Ordering::Relaxed) - deferrals0;
+    let deferred = crate::ipc::waitlist::bell_irq_ring_deferrals() - deferrals0;
     test_println!("  interrupt-context rings deferred during the run: {} (killed {} leftover process(es))",
         deferred, killed);
 
@@ -47011,12 +47009,16 @@ fn test_poll_bell_recheck_under_lock() -> bool {
 // `try_ring_poll_bell_from_irq` must return without spinning when any of the
 // three is held, leave the parked list intact (the waiter's deadline still
 // releases it), count the skip, and drain normally when nothing is held.
+// The poll-bell ring additionally stays pending while the bell is held and
+// the timer tick's retry delivers it once the bell is free, so a skipped
+// interrupt-context bell ring is late, not lost.
 // Interrupts are off for the whole test so a regression that spins hangs
 // here instead of deadlocking at random later.
 fn test_irq_wake_skips_held_locks() -> bool {
     use crate::ipc::waitlist::{
-        irq_wakes_deferred, try_ring_poll_bell_from_irq, try_wake_all_from_irq,
-        wait_poll_event, PollBellSource, WaitList,
+        deferred_ring_pending, irq_wakes_deferred, retry_deferred_ring_from_tick,
+        try_ring_poll_bell_from_irq, try_wake_all_from_irq, wait_poll_event,
+        PollBellSource, WaitList,
     };
     const NAME: &str = "[IPC/WAITLIST] interrupt-context wake skips held locks";
     static LIST: spin::Mutex<WaitList> = spin::Mutex::new(WaitList::new());
@@ -47041,12 +47043,20 @@ fn test_irq_wake_skips_held_locks() -> bool {
     let parked_after_skips = LIST.lock().len();
     // 3. POLL_BELL is held: ring from inside wait_poll_event's readiness
     //    check, which runs under the bell lock; returning true never parks.
+    //    Read the pending mark while the bell is still held: only a drain
+    //    under the bell lock clears it, so no other CPU can have delivered it.
     let mut r_bell = true;
+    let mut pending_while_held = false;
     wait_poll_event(u64::MAX, || {
         r_bell = try_ring_poll_bell_from_irq(PollBellSource::Other);
+        pending_while_held = deferred_ring_pending();
         true
     });
     let d_skipped = irq_wakes_deferred() - d0;
+    // 3b. Bell free again: the timer tick's retry (driven here as the tick
+    //     runs it) delivers the pending ring.
+    crate::arch::x86_64::irq::with_timer_interrupt_mark_for_test(retry_deferred_ring_from_tick);
+    let pending_after_retry = deferred_ring_pending();
     // 4. Nothing held: the list drains.
     let r_free = try_wake_all_from_irq(&LIST);
     let parked_after_free = LIST.lock().len();
@@ -47073,8 +47083,19 @@ poll_bell={}", r_list, r_threads, r_bell);
                    parked_after_free);
         return false;
     }
+    // With one CPU nothing else can ring between the retry and the read; with
+    // more, another interrupt-context ring may legitimately be pending again.
+    if !pending_while_held
+        || (pending_after_retry && crate::arch::x86_64::apic::cpu_count() <= 1)
+    {
+        test_fail!(NAME, "skipped bell ring not kept for delivery: pending while held={} \
+(want true), pending after the tick retry={} (want false)", pending_while_held,
+                   pending_after_retry);
+        return false;
+    }
     test_println!("  held wait list / THREAD_TABLE / POLL_BELL: returned at once, \
-waiter kept, 3 skips counted; uncontended: drained");
+waiter kept, 3 skips counted; skipped bell ring kept pending and delivered by the \
+tick retry; uncontended: drained");
     test_pass!(NAME);
     true
 }
