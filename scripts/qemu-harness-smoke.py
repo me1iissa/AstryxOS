@@ -1259,9 +1259,11 @@ def run_ff_readers_check():
         def __getattr__(self, name):
             return getattr(time, name)
 
-    def _live(cmd, sid, lines, first, period, stop_after=None, **extra):
+    def _live(cmd, sid, lines, first, period, stop_after=None, filler=None,
+              **extra):
         """Start with lines[:first]; emit one more line every `period`
-        virtual seconds (none after `stop_after` lines).  Returns the JSON."""
+        virtual seconds (none after `stop_after` lines, except `filler`, an
+        unrelated kernel line, if given).  Returns the JSON."""
         log = hdir / f"{sid}.serial.log"
         _session(sid, "".join(lines[:first]), pid=os.getpid())
         state = {"n": first, "next": 1000.0 + period}
@@ -1269,9 +1271,14 @@ def run_ff_readers_check():
 
         def emit(t):
             with log.open("ab") as fh:
-                while state["n"] < limit and t >= state["next"]:
-                    fh.write(lines[state["n"]].encode())
-                    state["n"] += 1
+                while t >= state["next"]:
+                    if state["n"] < limit:
+                        fh.write(lines[state["n"]].encode())
+                        state["n"] += 1
+                    elif filler:
+                        fh.write(filler.encode())
+                    else:
+                        break
                     state["next"] += period
         real_time, mod.time = mod.time, _VClock(emit)
         buf = io.StringIO()
@@ -1321,6 +1328,13 @@ def run_ff_readers_check():
           bool(obj) and obj.get("gave_up") == "stalled"
           and obj.get("received") == 50
           and obj.get("stall_window_s") == 2.0, str(obj)[:240])
+    # Unrelated kernel output keeps arriving after the chunks stop: it must
+    # not count as progress.
+    obj = _live("cmd_read_ff_png", "ffpng-stall-noise", ff_lines, hdr + 2,
+                0.2, stop_after=hdr + 41, filler=HB)
+    check("read-ff-png live: other kernel lines do not reset the stall",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 40, str(obj)[:240])
     # read-png (Test 198's [SCREENSHOT-B64] stream) had the same fixed 30 s.
     sb_lines = [f"[SCREENSHOT-B64:{i}/{total}] {d}\r\n"
                 for i, d in enumerate(datas)] + ["[SCREENSHOT-B64-END]\r\n"]
