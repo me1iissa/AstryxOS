@@ -30,6 +30,14 @@ pub fn create_user_thread(
     entry_rdx: u64,
     entry_r8: u64,
 ) -> Option<proc::Tid> {
+    // Capture the parent's register snapshot from the syscall entry frame
+    // before creating anything, so a missing frame fails the clone cleanly.
+    // The child of clone(CLONE_THREAD) must observe the same R9 (and
+    // callee-saves) the parent had at the syscall instruction so that musl's
+    // `__clone` epilogue can dispatch through R9 to the entry function.  See
+    // `crate::syscall::read_fork_user_regs` and the doc on `ForkUserRegs::r9`.
+    let parent_regs = crate::syscall::read_fork_user_regs()?;
+
     // Create the thread as Blocked so the scheduler cannot run it before
     // user_entry_rip / user_entry_rsp / tls_base are set.
     let tid = proc::create_thread_blocked(pid, "clone-child", user_mode_bootstrap as *const () as u64)?;
@@ -38,16 +46,6 @@ pub fn create_user_thread(
         let procs = PROCESS_TABLE.lock();
         procs.iter().find(|p| p.pid == pid)?.cr3
     };
-
-    // Capture the parent's caller-saved register snapshot from the syscall
-    // entry frame.  The child of clone(CLONE_THREAD) must observe the same
-    // R9 (and callee-saves) the parent had at the syscall instruction so
-    // that musl's `__clone` epilogue can dispatch through R9 to the entry
-    // function.  For brand-new processes (which never hit this function)
-    // this would still be valid — they all observe whatever was on the
-    // syscall stack.  See `crate::syscall::read_fork_user_regs` and the
-    // doc on `ForkUserRegs::r9`.
-    let parent_regs = crate::syscall::read_fork_user_regs();
 
     // The creator's floating-point environment (POSIX pthread_create); taken
     // here, in the creator's own system call, where its state is live.

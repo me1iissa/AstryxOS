@@ -1690,6 +1690,12 @@ fn resolve_path_opts(
     if depth > MAX_SYMLINK_DEPTH {
         return Err(VfsError::NotFound); // symlink loop
     }
+    // Test-only: park the armed process here, before the walk reads `path`,
+    // as a slow directory read would (see `syscall::test_park_point`).
+    #[cfg(feature = "test-mode")]
+    if depth == 0 && path.starts_with("/tmp/.cstr-park") {
+        crate::syscall::test_park_point();
+    }
 
     // Per POSIX pathname resolution (IEEE Std 1003.1 §4.13), "." (the
     // current-directory entry) is consumed by the resolver as a no-op

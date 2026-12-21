@@ -911,6 +911,9 @@ pub(crate) struct ThreadCpuState {
     process_table_held: u32,
     #[cfg(feature = "test-mode")]
     kdispatch_depth: u64,
+    /// The thread's system-call entry record (user RIP/RSP and entry-frame
+    /// pointer), read after a possible sleep by clone/fork and sigreturn.
+    syscall_entry: crate::syscall::SyscallEntryState,
 }
 
 /// Detach the running thread's per-CPU-cached state, leaving the slots zero for
@@ -925,6 +928,7 @@ pub(crate) fn stash_thread_cpu_state() -> ThreadCpuState {
             .map_or(0, |d| d.swap(0, core::sync::atomic::Ordering::AcqRel)),
         #[cfg(feature = "test-mode")]
         kdispatch_depth: crate::syscall::kdispatch_depth_swap(0),
+        syscall_entry: crate::syscall::take_entry_state(),
     }
 }
 
@@ -942,6 +946,7 @@ pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
         let stray = crate::syscall::kdispatch_depth_swap(s.kdispatch_depth);
         if stray != 0 { report_thread_cpu_state_violation("dispatch bypass left on CPU", stray); }
     }
+    crate::syscall::restore_entry_state(s.syscall_entry);
 }
 
 /// Acquire `PROCESS_TABLE` from a `#PF` handler running with interrupts

@@ -1206,6 +1206,11 @@ pub fn run() -> ! {
     total += 1;
     if test_wait4_status_userspace() { passed += 1; }
 
+    // ── Test 46d: rename/clone3 state survives a park of the caller ──────
+
+    total += 1;
+    if test_syscall_state_per_thread() { passed += 1; }
+
     total += 1;
     if test_wait_status_encoding() { passed += 1; }
 
@@ -16613,6 +16618,116 @@ fn test_wait4_status_userspace() -> bool {
     true
 }
 
+// ── Test 46d: system-call state belongs to the calling thread (userspace) ───
+//
+// Runs /disk/bin/syscall_state_test (userspace/syscall_state_test.c).  The
+// suite arms `syscall::TEST_PARK_PID` for it, which makes the kernel sleep
+// the program's thread inside rename(2) (after both names are copied in,
+// before the walk) and inside clone3(2) (after clone_args is read, before
+// the child's registers are taken) while a sibling thread makes system
+// calls on the same CPU.  Each call must still act on its own caller's
+// state.  The program also pins pathname-length handling (ENAMETOOLONG at
+// PATH_MAX), execve(2) with nine argument strings, and EFAULT for a
+// pathname in an unmapped page.  Exit status = number of failed cases.
+
+fn test_syscall_state_per_thread() -> bool {
+    const NAME: &str = "syscall state per thread";
+    test_header!("system-call state survives a park of the calling thread (userspace)");
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/syscall_state_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/syscall_state_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "syscall_state_test", &elf_data, &["syscall_state_test", "--bench"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::syscall::TEST_PARK_PID.store(user_pid as u64, core::sync::atomic::Ordering::Release);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut drain = |line: &mut alloc::vec::Vec<u8>| {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    test_println!("  {}", core::str::from_utf8(line).unwrap_or("<non-utf8>"));
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    };
+
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 300 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome: Option<(crate::proc::ProcessState, i32, u8, crate::proc::Pid)> = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain(&mut line);
+        outcome = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
+        };
+        match outcome {
+            Some((crate::proc::ProcessState::Zombie, ..)) | None => break,
+            _ => {}
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    crate::syscall::TEST_PARK_PID.store(0, core::sync::atomic::Ordering::Release);
+    drain(&mut line);
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (state, exit_code, term_signal, parent) = match outcome {
+        Some(o) => o,
+        None => {
+            test_fail!(NAME, "syscall_state_test was reaped before its status could be read");
+            return false;
+        }
+    };
+    if state != crate::proc::ProcessState::Zombie {
+        test_fail!(NAME,
+            "syscall_state_test did not finish within 300 s (state={:?}); the last \
+             [SYSCALL_STATE] line names the case before it", state);
+        return false;
+    }
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME,
+            "{} failed case(s) (exit_code={}, term_signal={}); see [SYSCALL_STATE] FAIL lines",
+            exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 // ── Test 46c: wait status encoding and child selectors (in-kernel) ──────────
 //
 // Pure checks of the pieces wait4/waitid are built from: the <sys/wait.h>
@@ -32007,7 +32122,8 @@ fn test_procfs_self_cwd_readlink() -> bool {
 
     let mut buf = [0u8; 256];
     let path_buf = b"/proc/self/cwd\0";
-    let r = crate::subsys::linux::syscall::dispatch(
+    // Kernel-resident path and buffer: lift the user-range rule.
+    let r = crate::syscall::dispatch_linux_kernel(
         89,
         path_buf.as_ptr() as u64,
         buf.as_mut_ptr() as u64,
@@ -52569,7 +52685,7 @@ fn test_222_syscall_arg_validation_matrix() -> bool {
         // dereference of unmapped user memory.  Futex pointer validation
         // is covered by Test 220 / the lost-wakeup regression tests.)
 
-        // ── Category (A) path strings — read_cstring_from_user validates ────
+        // ── Category (A) path strings — UserCStr::copy_in validates ─────────
         // Fixed in the GAP-CRIT-2 batch (see PR body): the helper now calls
         // `validate_user_ptr(ptr, 1)` and returns an empty slice on failure;
         // every pathname-reading syscall therefore sees an empty path and
@@ -65116,7 +65232,7 @@ fn test_275_pty_syscall_smoke() -> bool {
     const O_RDWR: u64 = 2;
 
     // Path strings need a stable address; null-terminate explicitly because
-    // sys_open_linux's read_cstring_from_user reads until a NUL byte.
+    // the pathname copy-in reads until a NUL byte.
     let ptmx_path = b"/dev/ptmx\0";
 
     // ── Step 1: open /dev/ptmx → master fd ───────────────────────────────
