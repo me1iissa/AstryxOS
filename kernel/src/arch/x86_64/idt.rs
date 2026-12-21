@@ -1618,15 +1618,40 @@ fn install_anon_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> b
 /// rewrite path cannot address — Intel SDM Vol. 3A §4.5) with U/S = 1 (§4.6),
 /// that is not a leaf of the kernel's low 1:1 identity map.  Anything else has
 /// no claim to become user-writable on a write fault.
+///
+/// The entry must also not map one of the kernel's system-wide read-only user
+/// frames (see [`is_global_shared_user_frame`]).  Those are installed without
+/// a VMA or outside page-reference accounting, so neither the absence of a
+/// VMA nor their reference count says anything about who else maps them: a
+/// count of 1 on one of them is not sole ownership, and copying one away
+/// would drop a reference this address space never took.  A store to one is
+/// a store to a read-only special mapping and gets SIGSEGV.
 fn orphan_leaf_ok(cr3: u64, page_addr: u64) -> bool {
     use crate::mm::vmm::{read_leaf, LeafSize, PAGE_USER, ADDR_MASK};
     match read_leaf(cr3, page_addr) {
         Some((pte, LeafSize::Page4K)) => {
+            let phys = pte & ADDR_MASK;
             pte & PAGE_USER != 0
-                && !crate::mm::vmm::is_identity_map_phys(page_addr, pte & ADDR_MASK)
+                && !crate::mm::vmm::is_identity_map_phys(page_addr, phys)
+                && !is_global_shared_user_frame(phys)
         }
         _ => false,
     }
+}
+
+/// True for a physical frame the kernel maps read-only into every (or every
+/// matching) user address space as one shared page: the signal-return
+/// trampoline, the vDSO and vvar pages, and anything inside the kernel image
+/// (KUSER_SHARED_DATA lives in kernel `.bss`).  None of them may ever be
+/// written through a user mapping, and their page-reference counts do not
+/// track their mappers — the trampoline is mapped with no reference at all
+/// while every fork(2) adds one — so they must be recognised by identity, not
+/// by count.
+fn is_global_shared_user_frame(phys: u64) -> bool {
+    let tramp = crate::signal::trampoline_phys();
+    (tramp != 0 && phys == tramp)
+        || crate::proc::vdso::is_vdso_frame(phys)
+        || crate::mm::pmm::is_kernel_static_phys(phys)
 }
 
 fn revalidate_anon_vma_generation(
@@ -1833,7 +1858,8 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
         // Default for a VMA-less orphan page (post-fork CoW): copy-on-write.
         let mut write_action = crate::mm::vma::WriteFaultAction::CopyOnWrite;
         // Set when no VMA vouches for this address: the in-place sub-arm
-        // below must then prove sole ownership itself (see `orphan_leaf_ok`).
+        // below then has only the frame's reference count to go on (see
+        // `orphan_leaf_ok` and the rc == 1 rule there).
         let mut vma_less = false;
         let page_flags = match vm_space.find_vma(faulting_addr) {
             Some(vma) => {
@@ -2048,17 +2074,21 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             }
             return false; // OOM
         } else {
-            // A VMA-less orphan may be made writable in place only when it is
-            // provably private to this address space: a reference count of
-            // exactly 1, held by the PTE we are about to rewrite.  A frame the
-            // page cache holds is never that — the cache keeps its own
-            // reference to every resident frame (`mm::cache::insert`), so a
-            // cache frame mapped here counts at least 2 and took the copy arm
-            // above.  A count of 0 means the frame is outside page-reference
-            // accounting altogether (device, shared-memory segment or kernel
-            // memory), so nothing proves it is ours; refuse rather than grant
-            // write access to it.  A VMA-backed fault keeps the old rule: its
-            // VMA already declared the page writable.
+            // A VMA-less orphan is made writable in place only when its
+            // reference count is exactly 1.  With no VMA, the count is the only
+            // ownership record left, and it is meaningful only for frames whose
+            // mappers are counted (fork's write-protect pass takes one
+            // reference per address space that inherits the leaf).  The
+            // system-wide special frames whose counts do not track mappers —
+            // the signal trampoline, vDSO/vvar and kernel-image frames — were
+            // already refused by `orphan_leaf_ok`.  A frame the page cache
+            // holds never reaches here: the cache keeps its own reference to
+            // every resident frame (`mm::cache::insert`), so a cache frame
+            // mapped here counts at least 2 and took the copy arm above.  A
+            // count of 0 means the frame is outside page-reference accounting
+            // altogether (device, shared-memory segment or kernel memory), so
+            // refuse rather than grant write access to it.  A VMA-backed fault
+            // keeps the old rule: its VMA already declared the page writable.
             if vma_less && crate::mm::refcount::page_ref_count(old_phys) != 1 {
                 return false;
             }
