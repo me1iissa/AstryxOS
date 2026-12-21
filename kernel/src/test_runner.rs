@@ -37652,81 +37652,146 @@ fn test_fpu_initial_state_image_and_load() -> bool {
         return false;
     }
 
+    // The structural check refuses what XRSTOR/FXRSTOR would `#GP` on, so a
+    // creation path that built a bad image stops at attach time.
+    {
+        let mut bad = crate::proc::FpuState::initial();
+        bad.data[26] = 0x01; // MXCSR bit 16 (reserved)
+        let mut refused = !crate::arch::x86_64::fpu_image_is_well_formed(&bad);
+        if crate::arch::x86_64::XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
+            let mut b = crate::proc::FpuState::initial();
+            b.data[512] = 1 << 3; // XSTATE_BV names a component not in XCR0
+            refused &= !crate::arch::x86_64::fpu_image_is_well_formed(&b);
+            let mut b = crate::proc::FpuState::initial();
+            b.data[527] = 0x80; // XCOMP_BV[63]: compacted form
+            refused &= !crate::arch::x86_64::fpu_image_is_well_formed(&b);
+            let mut b = crate::proc::FpuState::initial();
+            b.data[540] = 1; // reserved header byte
+            refused &= !crate::arch::x86_64::fpu_image_is_well_formed(&b);
+        }
+        if !refused {
+            test_fail!("FPU init image", "structural check accepted a malformed image");
+            return false;
+        }
+    }
+
     let avx = crate::arch::x86_64::XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire);
+    let leaky = crate::arch::x86_64::FXSAVE_LEAKS_ERROR_PTRS.load(core::sync::atomic::Ordering::Acquire);
     let if_was_set = crate::hal::interrupts_enabled();
     crate::hal::disable_interrupts();
 
-    // Pollute: MXCSR FF80H (FZ, round toward zero), FCW 0F7FH, one x87
-    // register in use, XMM0/XMM15 all ones, and (AVX) YMM0's upper half.
-    let pollute = |scratch: *mut u32| unsafe {
-        core::arch::asm!(
-            "mov dword ptr [{s}], 0xFF80",
-            "ldmxcsr [{s}]",
-            "mov word ptr [{s}], 0x0F7F",
-            "fldcw [{s}]",
-            "fld1",
-            "pcmpeqb xmm0, xmm0",
-            "pcmpeqb xmm15, xmm15",
-            s = in(reg) scratch,
-            options(nostack),
-        );
-        if avx {
-            core::arch::asm!("vcmpps ymm0, ymm0, ymm0, 0x0F", options(nomem, nostack));
-        }
-    };
-    let mut scratch: u32 = 0;
-    pollute(&mut scratch);
-    unsafe { crate::arch::x86_64::fpu_load_init(); }
-
-    let mut mx: u32 = 0;
-    let mut cw: u16 = 0;
-    let mut env = [0u8; 28];
-    let mut x0 = [0xEEu8; 16];
-    let mut x15 = [0xEEu8; 16];
-    let mut y0_hi = [0u8; 16];
-    unsafe {
-        core::arch::asm!(
-            "stmxcsr [{mx}]",
-            "fnstcw [{cw}]",
-            "movdqu [{x0}], xmm0",
-            "movdqu [{x15}], xmm15",
-            "fnstenv [{env}]",
-            mx = in(reg) &mut mx as *mut u32,
-            cw = in(reg) &mut cw as *mut u16,
-            x0 = in(reg) x0.as_mut_ptr(),
-            x15 = in(reg) x15.as_mut_ptr(),
-            env = in(reg) env.as_mut_ptr(),
-            options(nostack),
-        );
-        if avx {
+    // Pollute: MXCSR FF80H (FZ, round toward zero), FCW 0F7FH, two x87
+    // registers in use (the FILD also sets the x87 last-instruction and
+    // last-data pointers), XMM0/XMM15 all ones, and (AVX) YMM0's upper half.
+    // Returns the FIP/FDP the CPU recorded, as FNSTENV reports them.
+    let pollute = |scratch: *mut u32| -> (u32, u32) {
+        let mut env = [0u8; 28];
+        unsafe {
             core::arch::asm!(
-                "vextractf128 xmm1, ymm0, 1",
-                "movdqu [{y}], xmm1",
-                y = in(reg) y0_hi.as_mut_ptr(),
+                "mov dword ptr [{s}], 0xFF80",
+                "ldmxcsr [{s}]",
+                "mov word ptr [{s}], 0x0F7F",
+                "fldcw [{s}]",
+                "fld1",
+                "fild dword ptr [{s}]",
+                "fnstenv [{e}]",
+                "fldcw [{s}]",
+                "pcmpeqb xmm0, xmm0",
+                "pcmpeqb xmm15, xmm15",
+                s = in(reg) scratch,
+                e = in(reg) env.as_mut_ptr(),
                 options(nostack),
             );
+            if avx {
+                core::arch::asm!("vcmpps ymm0, ymm0, ymm0, 0x0F", options(nomem, nostack));
+            }
+        }
+        (
+            u32::from_le_bytes([env[12], env[13], env[14], env[15]]),
+            u32::from_le_bytes([env[20], env[21], env[22], env[23]]),
+        )
+    };
+    let mut scratch: u32 = 0;
+
+    // Load the initial image over the polluted registers twice: with the
+    // x87 error-pointer scrub as detected for this CPU, and with it forced
+    // on, so the scrub path (needed on AMD parts without XSaveErPtr, which
+    // CI does not have) is shown not to disturb the restored state.
+    for force_scrub in [false, true] {
+        if force_scrub {
+            crate::arch::x86_64::FXSAVE_LEAKS_ERROR_PTRS
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        let (fip_before, fdp_before) = pollute(&mut scratch);
+        unsafe { crate::arch::x86_64::fpu_load_init(); }
+
+        let mut mx: u32 = 0;
+        let mut cw: u16 = 0;
+        let mut env = [0u8; 28];
+        let mut x0 = [0xEEu8; 16];
+        let mut x15 = [0xEEu8; 16];
+        let mut y0_hi = [0u8; 16];
+        unsafe {
+            core::arch::asm!(
+                "stmxcsr [{mx}]",
+                "fnstcw [{cw}]",
+                "movdqu [{x0}], xmm0",
+                "movdqu [{x15}], xmm15",
+                "fnstenv [{env}]",
+                mx = in(reg) &mut mx as *mut u32,
+                cw = in(reg) &mut cw as *mut u16,
+                x0 = in(reg) x0.as_mut_ptr(),
+                x15 = in(reg) x15.as_mut_ptr(),
+                env = in(reg) env.as_mut_ptr(),
+                options(nostack),
+            );
+            if avx {
+                core::arch::asm!(
+                    "vextractf128 xmm1, ymm0, 1",
+                    "movdqu [{y}], xmm1",
+                    y = in(reg) y0_hi.as_mut_ptr(),
+                    options(nostack),
+                );
+            }
+            crate::arch::x86_64::fpu_load_init();
+        }
+        crate::arch::x86_64::FXSAVE_LEAKS_ERROR_PTRS
+            .store(leaky, core::sync::atomic::Ordering::Release);
+        let ftw = u16::from_le_bytes([env[8], env[9]]);
+        let fip = u32::from_le_bytes([env[12], env[13], env[14], env[15]]);
+        let fdp = u32::from_le_bytes([env[20], env[21], env[22], env[23]]);
+
+        test_println!(
+            "  after init load (scrub forced={} detected={}): mxcsr={:#x} fcw={:#x} ftw={:#x} xmm0={:02x?} xmm15={:02x?} ymm0.hi={:02x?} (avx={}) fip {:#x}->{:#x} fdp {:#x}->{:#x}",
+            force_scrub, leaky, mx, cw, ftw, x0, x15, y0_hi, avx, fip_before, fip, fdp_before, fdp
+        );
+        if mx != 0x1F80 || cw != 0x037F || ftw != 0xFFFF || x0 != [0u8; 16] || x15 != [0u8; 16]
+            || y0_hi != [0u8; 16]
+        {
+            if if_was_set { crate::hal::enable_interrupts(); }
+            test_fail!("FPU init load", "registers not in the initial state after fpu_load_init");
+            return false;
+        }
+        // The previous owner's last x87 instruction and operand addresses
+        // must not survive the load (no information leak).  Vacuous when the
+        // CPU did not record them (fip/fdp_before == 0).
+        if (fip_before != 0 && fip == fip_before) || (fdp_before != 0 && fdp == fdp_before) {
+            if if_was_set { crate::hal::enable_interrupts(); }
+            test_fail!("FPU init load", "x87 error pointers of the polluting code survived the load");
+            return false;
         }
     }
-    let ftw = u16::from_le_bytes([env[8], env[9]]);
 
     // A child created by a kernel-only caller while the registers hold the
     // pattern must get the initial image, not the pattern.
     pollute(&mut scratch);
     let child = crate::proc::fpu_state_for_child();
-    let child_is_init = child.data[..] == img.data[..];
+    let child_is_init = child.data[..] == img.data[..]
+        && crate::arch::x86_64::fpu_image_is_well_formed(&child);
     unsafe { crate::arch::x86_64::fpu_load_init(); }
     if if_was_set { crate::hal::enable_interrupts(); }
 
-    test_println!(
-        "  after init load: mxcsr={:#x} fcw={:#x} ftw={:#x} xmm0={:02x?} xmm15={:02x?} ymm0.hi={:02x?} (avx={}) child_is_init={}",
-        mx, cw, ftw, x0, x15, y0_hi, avx, child_is_init
-    );
-    if mx != 0x1F80 || cw != 0x037F || ftw != 0xFFFF || x0 != [0u8; 16] || x15 != [0u8; 16]
-        || y0_hi != [0u8; 16]
-    {
-        test_fail!("FPU init load", "registers not in the initial state after fpu_load_init");
-        return false;
-    }
+    test_println!("  child of a kernel-only caller is the initial image: {}", child_is_init);
     if !child_is_init {
         test_fail!("FPU init load", "child of a kernel-only caller inherited live registers");
         return false;
@@ -51414,17 +51479,20 @@ fn fpu_probe_wait(pid_of: &dyn Fn() -> Option<crate::proc::Pid>, ticks: u64) -> 
 ///   * a new program image sees the System V AMD64 psABI §3.4.1 initial
 ///     state (MXCSR 1F80H, x87 control word 037FH, empty x87 stack, XMM0-15
 ///     zero) even though another process has just loaded a recognisable
-///     pattern, MXCSR FF80H and FCW 0F7FH and yielded, and the kernel thread
-///     that creates it holds the same pattern in the registers;
-///   * a fork(2) child sees its parent's MXCSR, control word and XMM pattern
-///     (the child is a duplicate of the caller);
+///     pattern, MXCSR 9F80H and FCW 027FH and yielded, and the kernel thread
+///     that creates it holds the same control state in the registers;
+///   * a fork(2) child sees its parent's MXCSR FF80H, control word 0F7FH and
+///     XMM pattern as they were at the fork (the child is a duplicate of the
+///     caller), although the parent loads the 9F80H/027FH state right after
+///     fork returns and every other runnable thread holds it too;
 ///   * a clone(2) CLONE_THREAD child sees its creator's MXCSR and control
-///     word (POSIX `pthread_create`: the floating-point environment is
-///     inherited from the creator);
+///     word as they were at the clone (POSIX `pthread_create`: the
+///     floating-point environment is inherited from the creator), under the
+///     same post-clone scramble;
 ///   * an image started by execve(2) from a polluted process sees the initial
 ///     state, not the replaced image's registers.
-/// Before the fix the new image ran with whatever the CPU last held: exit
-/// code 1 (MXCSR FF80H) is the signature.
+/// Before the fix every one of these ran with whatever the CPU last held:
+/// exit code 1 (MXCSR 9F80H instead of the expected value) is the signature.
 #[cfg(feature = "test-mode")]
 fn test_fpu_ring3_new_thread_state() -> bool {
     test_header!("FPU/SSE state at the first Ring-3 instruction (psABI §3.4.1, fork(2), clone(2))");
@@ -51438,18 +51506,22 @@ fn test_fpu_ring3_new_thread_state() -> bool {
         crate::sched::enable();
     }
 
-    // Polluter: loads the pattern and keeps yielding.
+    // Polluter: loads the `scramble` state (MXCSR 9F80H, FCW 027FH, its own
+    // XMM pattern) and keeps yielding.
     let polluter = fpu_probe_spawn(&["fpu_pollute", "p"]);
     for _ in 0..20 { crate::sched::yield_cpu(); }
 
-    // Hold the same pattern in this thread's registers, so the probe's first
-    // dispatch follows a polluted CPU whichever thread runs before it.
+    // Hold the same control state in this thread's registers, so a child's
+    // first dispatch follows a scrambled CPU whichever thread runs before it.
+    // It differs from the fork/thread creators' `pollute` state (MXCSR FF80H,
+    // FCW 0F7FH), so a child that inherits these registers instead of its
+    // creator's fails.
     let mut scratch: u32 = 0;
     unsafe {
         core::arch::asm!(
-            "mov dword ptr [{s}], 0xFF80",
+            "mov dword ptr [{s}], 0x9F80",
             "ldmxcsr [{s}]",
-            "mov word ptr [{s}], 0x0F7F",
+            "mov word ptr [{s}], 0x027F",
             "fldcw [{s}]",
             "fld1",
             "pcmpeqb xmm0, xmm0",

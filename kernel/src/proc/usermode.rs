@@ -57,7 +57,7 @@ pub fn create_user_thread(
     {
         let mut threads = THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-            t.fpu_state      = Some(fpu);
+            proc::attach_fpu_state(t, fpu);
             // Route the first dispatch through the scheduler's first-run FPU
             // load, so the copied state is live from the thread's first
             // instruction (see `sched::schedule`).
@@ -230,7 +230,7 @@ fn create_user_process_impl(
     {
         let mut threads = THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.pid == pid) {
-            t.fpu_state = Some(fpu);
+            proc::attach_fpu_state(t, fpu);
             t.user_entry_rip = entry_rip;
             t.user_entry_rsp = entry_rsp;
             t.context.cr3 = user_cr3;
@@ -429,23 +429,18 @@ pub fn user_mode_bootstrap() {
     // thread's registers.  Interrupts stay off from here to IRETQ (which sets
     // IF from the frame): a preemption between "attach the area" and "load
     // it" would otherwise save foreign register contents into the new area.
-    // The image is checked before XRSTOR/FXRSTOR, which would `#GP` in Ring 0
-    // on a malformed one.
+    // Every image is checked where it is attached (`proc::attach_fpu_state`)
+    // and again by the scheduler before its first restore; the initial image
+    // attached here is well-formed by construction.
     crate::hal::disable_interrupts();
     {
         let tid = proc::current_tid();
         let mut threads = THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-            let fpu = t
-                .fpu_state
-                .get_or_insert_with(|| alloc::boxed::Box::new(proc::FpuState::initial()));
-            if !crate::arch::x86_64::fpu_image_is_well_formed(fpu) {
-                crate::serial_println!(
-                    "[BOOT] tid={} malformed FPU image at first entry; using the initial state",
-                    tid
-                );
-                **fpu = proc::FpuState::initial();
+            if t.fpu_state.is_none() {
+                proc::attach_fpu_state(t, alloc::boxed::Box::new(proc::FpuState::initial()));
             }
+            let fpu = t.fpu_state.as_ref().unwrap();
             unsafe { crate::arch::x86_64::fpu_restore(fpu.data.as_ptr()); }
         } else {
             unsafe { crate::arch::x86_64::fpu_load_init(); }

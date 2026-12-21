@@ -2941,6 +2941,15 @@ was_emergency_4k={}",
                 .find(|t| t.tid == next_tid)
                 .and_then(|t| t.fpu_state.as_ref())
             {
+                // Attach time checked the image; it has only been written by
+                // XSAVE/FXSAVE or replaced by the initial image since.  A
+                // malformed one here would `#GP` in Ring 0 inside XRSTOR,
+                // so stop with the thread named instead.  First runs only.
+                assert!(
+                    crate::arch::x86_64::fpu_image_is_well_formed(fpu),
+                    "tid={} malformed FPU image at first dispatch",
+                    next_tid,
+                );
                 unsafe { crate::arch::x86_64::fpu_restore(fpu.data.as_ptr()); }
             }
         }

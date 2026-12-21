@@ -99,7 +99,66 @@ pub fn enable_sse() {
             );
             XSAVE_AVX_ENABLED.store(true, core::sync::atomic::Ordering::Release);
         }
+
+        // ── x87 error-pointer leak (AMD) ───────────────────────────────────
+        // On AMD processors that do not report CPUID Fn8000_0008_EBX[2]
+        // (XSaveErPtr), FXSAVE/FXRSTOR and the x87 part of XSAVE/XRSTOR save
+        // and restore the last-instruction and last-data pointers (FIP, FDP)
+        // and the opcode (FOP) only while an unmasked x87 exception is
+        // pending (FSW.ES = 1).  Otherwise a restore leaves the previous
+        // thread's values in place, readable with FNSTENV/FXSAVE (AMD64 APM
+        // Vol. 5, FXSAVE/FXRSTOR; CPUID Fn8000_0008_EBX).  `fpu_restore`
+        // overwrites them with fixed values first on such a CPU.
+        if cpu_leaks_x87_error_pointers() {
+            FXSAVE_LEAKS_ERROR_PTRS.store(true, core::sync::atomic::Ordering::Release);
+        }
     }
+}
+
+/// `true` on an AMD processor (family 6 or later) whose FXRSTOR/XRSTOR leave
+/// FIP/FDP/FOP untouched unless FSW.ES = 1: CPUID Fn8000_0008_EBX[2]
+/// (XSaveErPtr, "always save/restore error pointers") is clear.
+fn cpu_leaks_x87_error_pointers() -> bool {
+    let l0 = core::arch::x86_64::__cpuid(0);
+    let l1 = core::arch::x86_64::__cpuid(1);
+    let lx = core::arch::x86_64::__cpuid(0x8000_0000);
+    // "AuthenticAMD" in EBX, EDX, ECX order.
+    let amd = l0.ebx == 0x6874_7541 && l0.edx == 0x6974_6E65 && l0.ecx == 0x444D_4163;
+    if !amd {
+        return false;
+    }
+    let base_family = (l1.eax >> 8) & 0xF;
+    let family = if base_family == 0xF { base_family + ((l1.eax >> 20) & 0xFF) } else { base_family };
+    let xsave_err_ptr = lx.eax >= 0x8000_0008
+        && core::arch::x86_64::__cpuid(0x8000_0008).ebx & (1 << 2) != 0;
+    family >= 6 && !xsave_err_ptr
+}
+
+/// Set at boot when [`cpu_leaks_x87_error_pointers`] holds; [`fpu_restore`]
+/// then puts FIP/FDP/FOP in a fixed state before every restore so that no
+/// thread can read another thread's last x87 instruction and operand
+/// addresses.  `pub` so a test can force the scrub path on any CPU.
+pub static FXSAVE_LEAKS_ERROR_PTRS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Operand of the dummy x87 load that overwrites FIP/FDP/FOP: a fixed,
+/// kernel-owned address, so the values left behind reveal nothing.
+static X87_SCRUB_OPERAND: u32 = 0;
+
+/// Put the x87 error pointers in a fixed state: FNCLEX clears any pending
+/// exception (so the load cannot raise one), EMMS marks every x87 register
+/// empty (so the load cannot overflow the stack), and FILD then sets FIP,
+/// FDP and FOP to this code and `X87_SCRUB_OPERAND`.  The restore that
+/// follows replaces every other x87 field.
+#[inline(always)]
+unsafe fn x87_scrub_error_pointers() {
+    core::arch::asm!(
+        "fnclex",
+        "emms",
+        "fild dword ptr [{}]",
+        in(reg) &X87_SCRUB_OPERAND as *const u32,
+        options(nostack, readonly, preserves_flags),
+    );
 }
 
 /// `true` once XSAVE + AVX have been enabled (CR4.OSXSAVE + XCR0) on the boot
@@ -156,6 +215,9 @@ pub unsafe fn fpu_save(area: *mut u8) {
 /// initial state, it loads MXCSR = 0).  Intel SDM Vol. 1 §13.8.
 #[inline]
 pub unsafe fn fpu_restore(area: *const u8) {
+    if FXSAVE_LEAKS_ERROR_PTRS.load(core::sync::atomic::Ordering::Relaxed) {
+        x87_scrub_error_pointers();
+    }
     if XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
         core::arch::asm!(
             "xrstor [{}]",

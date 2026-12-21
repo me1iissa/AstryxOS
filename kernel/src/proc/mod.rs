@@ -521,11 +521,25 @@ pub fn fpu_reset_for_exec() {
     }
 }
 
+/// Attach `fpu` as `t`'s save area, checking it first.  XRSTOR/FXRSTOR
+/// `#GP` in Ring 0 on a malformed image (Intel SDM Vol. 1 §10.5.1.1, §13.8),
+/// and the scheduler's first-run restore would be the first to load it, so a
+/// bad image is refused here, where the creation path that built it is still
+/// on the stack, rather than at a later context switch.
+pub fn attach_fpu_state(t: &mut Thread, fpu: alloc::boxed::Box<FpuState>) {
+    assert!(
+        crate::arch::x86_64::fpu_image_is_well_formed(&fpu),
+        "tid={} pid={}: malformed FPU image at thread creation",
+        t.tid, t.pid,
+    );
+    t.fpu_state = Some(fpu);
+}
+
 /// Publish a freshly built user thread with its FPU state attached.  The
 /// state is attached before the thread enters `THREAD_TABLE`, so no CPU can
 /// dispatch it without one.
 fn push_user_thread(mut t: Thread, fpu: alloc::boxed::Box<FpuState>) {
-    t.fpu_state = Some(fpu);
+    attach_fpu_state(&mut t, fpu);
     THREAD_TABLE.lock().push(t);
 }
 
