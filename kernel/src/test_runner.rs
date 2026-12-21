@@ -51780,27 +51780,73 @@ fn test_251_sigaction_rejects_out_of_range_handler() -> bool {
     true
 }
 
-/// Thread IDs from `tids` still present in THREAD_TABLE after giving the
-/// scheduler's reaper up to ~1 s to run.  A reaped process's Dead thread
-/// records are removed by the reaper (which also releases their kernel
-/// stacks), not by `waitpid` or the orphan sweep, so callers asserting "the
-/// threads are gone" must let it run first.
-fn tids_left_after_reaper(tids: &[u64]) -> alloc::vec::Vec<u64> {
-    let was_active = crate::sched::is_active();
-    if !was_active { crate::sched::enable(); }
+/// Yield until `done()` holds or `ticks` timer ticks have elapsed; returns the
+/// final `done()`.  The caller must have the scheduler enabled.
+fn yield_until_ticks(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
     let start = crate::arch::x86_64::irq::get_ticks();
-    let left = loop {
-        let left: alloc::vec::Vec<u64> = {
-            let threads = crate::proc::THREAD_TABLE.lock();
-            tids.iter().filter(|&&t| threads.iter().any(|th| th.tid == t)).copied().collect()
-        };
-        if left.is_empty() || crate::arch::x86_64::irq::get_ticks().saturating_sub(start) > 100 {
-            break left;
+    loop {
+        if done() { return true; }
+        if crate::arch::x86_64::irq::get_ticks().saturating_sub(start) > ticks {
+            return done();
         }
         crate::sched::yield_cpu();
         crate::hal::enable_interrupts();
         for _ in 0..200 { core::hint::spin_loop(); }
+    }
+}
+
+/// Make every CPU switch threads at least once by running a short kernel
+/// thread pinned to each (bounded by `ticks`; false if one did not run), then
+/// reap them.  A CPU with nothing to run idles on the last thread it ran, and
+/// the reaper rightly defers that thread; new work moves the CPU off it.
+fn run_pinned_thread_on_every_cpu(ticks: u64) -> bool {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    fn pinned() {
+        crate::hal::enable_interrupts();
+        RAN.fetch_add(1, Ordering::SeqCst);
+        crate::proc::exit_thread(0);
+    }
+    let ncpus = (crate::arch::x86_64::apic::cpu_count() as usize).max(1);
+    let base = RAN.load(Ordering::SeqCst);
+    let mut pids: alloc::vec::Vec<crate::proc::Pid> = alloc::vec::Vec::new();
+    for cpu in 0..ncpus {
+        let pid = crate::proc::create_kernel_process_suspended("cpu_pinned", pinned as u64);
+        if let Some(t) = crate::proc::THREAD_TABLE.lock().iter_mut().find(|t| t.pid == pid) {
+            t.cpu_affinity = Some(cpu as u8);
+        }
+        crate::proc::unblock_process(pid);
+        pids.push(pid);
+    }
+    let all_ran = yield_until_ticks(ticks, || RAN.load(Ordering::SeqCst) >= base + pids.len());
+    for &pid in &pids {
+        let zombie_parent = || crate::proc::PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid && p.state == crate::proc::ProcessState::Zombie)
+            .map(|p| p.parent_pid);
+        yield_until_ticks(ticks, || zombie_parent().is_some());
+        if let Some(parent) = zombie_parent() {
+            let _ = crate::proc::waitpid(parent, pid as i64);
+        }
+    }
+    all_ran
+}
+
+/// Thread IDs from `tids` still in THREAD_TABLE after giving the reaper ~1 s,
+/// then (if any remain) making every CPU switch once and giving it ~1 s more.
+/// The reaper, not `waitpid` or the orphan sweep, removes Dead records (and
+/// releases their kernel stacks), so "the threads are gone" must wait for it.
+fn tids_left_after_reaper(tids: &[u64]) -> alloc::vec::Vec<u64> {
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let left_now = || -> alloc::vec::Vec<u64> {
+        let threads = crate::proc::THREAD_TABLE.lock();
+        tids.iter().filter(|&&t| threads.iter().any(|th| th.tid == t)).copied().collect()
     };
+    if !yield_until_ticks(100, || left_now().is_empty()) {
+        run_pinned_thread_on_every_cpu(300);
+        yield_until_ticks(100, || left_now().is_empty());
+    }
+    let left = left_now();
     if !was_active { crate::sched::disable(); }
     left
 }
@@ -54877,14 +54923,19 @@ fn test_idle_role_classification() -> bool {
                     }
                 }
                 IdleRole::Ap => {
+                    // AP idle IDs come from the reserved top of the ID space, so
+                    // AP bring-up consumes no ordinary ID (gettid(2): TID 1 stays
+                    // PID 1's main thread) and the allocator can never return one.
                     let ok = t.is_idle() && t.is_idle_class() && t.pid == 0
+                        && t.tid >= crate::proc::AP_IDLE_TID_FLOOR
+                        && crate::proc::test_advance_tid_allocator(0) < crate::proc::AP_IDLE_TID_FLOOR
                         && t.state != ThreadState::Dead
                         && t.mirror_slot.is_none()
                         && t.cpu_affinity.is_some();
                     if !ok {
                         let tid = t.tid;
                         drop(threads);
-                        test_fail!(NAME, "AP idle tid={} malformed (class/pid/state/mirror/pin)", tid);
+                        test_fail!(NAME, "AP idle tid={:#x} malformed (class/pid/reserved-ID/state/mirror/pin)", tid);
                         return false;
                     }
                     ap_cpus.push(t.cpu_affinity.unwrap_or(0));
@@ -54931,19 +54982,25 @@ fn test_idle_role_classification() -> bool {
 
 fn test_large_tid_threads_run() -> bool {
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use crate::proc::{ProcessState, ThreadState, Tid, Pid};
+    use crate::proc::{ProcessState, Tid, Pid};
     const NAME: &str = "sched: threads with IDs >= 4096 run, are reaped, release kstacks";
     test_header!(NAME);
 
     // Each kernel worker records its own TID here when it runs.
     static RAN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
     static RAN_N: AtomicUsize = AtomicUsize::new(0);
+    // Workers not published as on their CPU's kernel stack at first run.
+    static NOT_ONSTACK: AtomicUsize = AtomicUsize::new(0);
     for s in RAN.iter() { s.store(0, Ordering::SeqCst); }
     RAN_N.store(0, Ordering::SeqCst);
+    NOT_ONSTACK.store(0, Ordering::SeqCst);
 
     fn worker() {
-        crate::hal::enable_interrupts();
         let me = crate::proc::current_tid();
+        if !crate::proc::is_tid_on_stack_any_cpu(me) {
+            NOT_ONSTACK.fetch_add(1, Ordering::SeqCst);
+        }
+        crate::hal::enable_interrupts();
         let i = RAN_N.fetch_add(1, Ordering::SeqCst);
         if i < RAN.len() { RAN[i].store(me, Ordering::SeqCst); }
         crate::proc::exit_thread(0);
@@ -54957,11 +55014,9 @@ fn test_large_tid_threads_run() -> bool {
     fn record_present(tid: Tid) -> bool {
         crate::proc::THREAD_TABLE.lock().iter().any(|t| t.tid == tid)
     }
-    // A Dead thread some CPU is still current on (reaping correctly deferred).
-    fn parked_dead(tid: Tid) -> bool {
-        crate::proc::is_tid_current_on_any_cpu(tid)
-            && crate::proc::THREAD_TABLE.lock().iter()
-                .any(|t| t.tid == tid && t.state == ThreadState::Dead)
+    // A CPU is current on / on the kernel stack of `tid`: reaping is deferred.
+    fn cpu_holds(tid: Tid) -> bool {
+        crate::proc::is_tid_current_on_any_cpu(tid) || crate::proc::is_tid_on_stack_any_cpu(tid)
     }
     // Released through the reaper (dead-stack cache / gated quarantine) or
     // already re-issued to a live thread — never dropped on the floor.
@@ -54969,19 +55024,6 @@ fn test_large_tid_threads_run() -> bool {
         base == 0
             || crate::sched::kstack_held_for_release(base)
             || crate::proc::THREAD_TABLE.lock().iter().any(|t| t.kernel_stack_base == base)
-    }
-    // Yield until `done()` or `ticks` timer ticks have elapsed (the bound).
-    fn wait_ticks(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
-        let start = crate::arch::x86_64::irq::get_ticks();
-        loop {
-            if done() { return true; }
-            if crate::arch::x86_64::irq::get_ticks().saturating_sub(start) > ticks {
-                return done();
-            }
-            crate::sched::yield_cpu();
-            crate::hal::enable_interrupts();
-            for _ in 0..200 { core::hint::spin_loop(); }
-        }
     }
 
     let ncpus = crate::arch::x86_64::apic::cpu_count().max(1) as u64;
@@ -55005,7 +55047,7 @@ fn test_large_tid_threads_run() -> bool {
 
     // ── Kernel threads: one per target ID, created and checked in turn. ──
     let mut covered: alloc::vec::Vec<Tid> = alloc::vec::Vec::new();
-    let mut deferred: alloc::vec::Vec<(Tid, u64)> = alloc::vec::Vec::new();
+    let mut held: alloc::vec::Vec<(Tid, u64)> = alloc::vec::Vec::new();
     while covered.last().map_or(true, |&t| t < last) {
         let pid = crate::proc::create_kernel_process("large_tid_worker", worker as u64);
         let (tid, base) = {
@@ -55015,7 +55057,7 @@ fn test_large_tid_threads_run() -> bool {
         };
         covered.push(tid);
         // Run to completion within 5 s.
-        if !wait_ticks(500, || ran(tid) && zombie(pid).is_some()) {
+        if !yield_until_ticks(500, || ran(tid) && zombie(pid).is_some()) {
             test_fail!(NAME, "kernel thread tid={} (pid {}) never ran to exit within 500 ticks", tid, pid);
             return finish(false);
         }
@@ -55027,13 +55069,11 @@ fn test_large_tid_threads_run() -> bool {
             test_fail!(NAME, "waitpid did not reap kernel process pid {}", pid);
             return finish(false);
         }
-        // On SMP a worker that exited on an otherwise idle CPU stays that CPU's
-        // current thread until the CPU gets new work; the reaper must defer it
-        // (its kernel stack is in use).  Re-check those after the loop, when
-        // the later workers have given every CPU something else to run.
-        wait_ticks(300, || !record_present(tid) || parked_dead(tid));
+        // The reaper removes the record and releases the stack unless a CPU
+        // still holds it (an idle CPU stays on the last thread it ran).
+        yield_until_ticks(300, || !record_present(tid) || cpu_holds(tid));
         if record_present(tid) {
-            deferred.push((tid, base));
+            held.push((tid, base));
             continue;
         }
         if !kstack_released(base) {
@@ -55042,12 +55082,16 @@ fn test_large_tid_threads_run() -> bool {
             return finish(false);
         }
     }
-    let last_worker = covered.last().copied().unwrap_or(0);
-    for &(tid, base) in &deferred {
-        wait_ticks(300, || !record_present(tid) || (tid == last_worker && parked_dead(tid)));
-        if record_present(tid) {
-            if tid == last_worker && parked_dead(tid) { continue; }
-            test_fail!(NAME, "Dead thread tid={} was never reaped", tid);
+    // Held ones: move every CPU off them (after the target IDs are taken).
+    if !held.is_empty() && !run_pinned_thread_on_every_cpu(500) {
+        test_fail!(NAME, "a CPU-pinned kernel thread did not run within 500 ticks");
+        return finish(false);
+    }
+    for &(tid, base) in &held {
+        if !yield_until_ticks(300, || !record_present(tid)) {
+            test_fail!(NAME, "Dead thread tid={} was never reaped (current on a CPU: {}, on a \
+                CPU's kernel stack: {})", tid, crate::proc::is_tid_current_on_any_cpu(tid),
+                crate::proc::is_tid_on_stack_any_cpu(tid));
             return finish(false);
         }
         if !kstack_released(base) {
@@ -55055,6 +55099,12 @@ fn test_large_tid_threads_run() -> bool {
                 tid, base);
             return finish(false);
         }
+    }
+    let not_onstack = NOT_ONSTACK.load(Ordering::SeqCst);
+    if not_onstack != 0 {
+        test_fail!(NAME, "{} first-run kernel thread(s) were not published as on their CPU's \
+            kernel stack", not_onstack);
+        return finish(false);
     }
     for &t in &targets {
         if !covered.contains(&t) {
@@ -55085,7 +55135,7 @@ fn test_large_tid_threads_run() -> bool {
         return finish(false);
     }
     // Generous bound for an emulated (TCG) guest: 30 s.
-    if !wait_ticks(3000, || zombie(user_pid).is_some()) {
+    if !yield_until_ticks(3000, || zombie(user_pid).is_some()) {
         let tid_hi = crate::proc::test_advance_tid_allocator(0);
         test_fail!(NAME, "user process pid {} (tids {}..{}) did not exit within 3000 ticks — \
             a fork/clone/vfork child with a large TID never ran", user_pid, tid_lo, tid_hi);
@@ -55114,28 +55164,14 @@ fn test_large_tid_threads_run() -> bool {
         return finish(false);
     }
     let _ = crate::proc::waitpid(parent, user_pid as i64);
-    // Every thread of the probe (and its children) must be reaped.  The one
-    // exception the reaper is required to defer is a Dead thread some CPU is
-    // still current on: the last thread an otherwise idle CPU ran stays that
-    // CPU's current thread (halted in the scheduler) until new work arrives,
-    // and its kernel stack must not be released while the CPU is on it.
-    let pending = |t: &crate::proc::Thread| {
-        t.tid >= tid_lo && t.tid < tid_hi
-            && !(t.state == ThreadState::Dead && crate::proc::is_tid_current_on_any_cpu(t.tid))
-    };
-    let all_reaped = wait_ticks(300, || {
-        !crate::proc::THREAD_TABLE.lock().iter().any(|t| pending(t))
-    });
-    let held: alloc::vec::Vec<Tid> = crate::proc::THREAD_TABLE.lock().iter()
-        .filter(|t| t.tid >= tid_lo && t.tid < tid_hi).map(|t| t.tid).collect();
-    let counts = crate::proc::process_thread_counts(user_pid);
-    if !all_reaped || counts.map_or(true, |(total, live)| live != 0 || total > held.len()) {
-        test_fail!(NAME, "probe threads {}..{} not all reaped (left {:?}, counts {:?})",
-            tid_lo, tid_hi, held, counts);
+    // Every thread of the probe and its children must be reaped.
+    let probe: alloc::vec::Vec<Tid> = (tid_lo..tid_hi).collect();
+    let left = tids_left_after_reaper(&probe);
+    if !left.is_empty() {
+        test_fail!(NAME, "probe threads {}..{} not all reaped (left {:?})", tid_lo, tid_hi, left);
         return finish(false);
     }
-    test_println!("  user process + fork/clone/vfork children ran and were reaped \
-        (still current on an idle CPU, reap deferred: {:?}) ✓", held);
+    test_println!("  user process + fork/clone/vfork children ran and were reaped ✓");
     test_pass!(NAME);
     finish(true)
 }

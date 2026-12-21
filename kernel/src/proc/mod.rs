@@ -686,21 +686,34 @@ pub struct Process {
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 /// Next TID counter.  The single source of thread IDs: it starts at 1 (TID 0
 /// is the boot idle thread, built before any allocation), only ever increases,
-/// and never wraps or reuses an ID, so every ID it returns is unique.  The AP
-/// idle threads draw from it too ([`alloc_tid`]), which is what keeps their IDs
-/// disjoint from every other thread's without reserving a numeric range.
+/// and never wraps or reuses an ID, so every ID it returns is unique.
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 
-/// Allocate a fresh, never-before-used thread ID.
-pub fn alloc_tid() -> Tid {
-    NEXT_TID.fetch_add(1, Ordering::Relaxed)
+/// Lowest thread ID reserved for the AP idle threads ([`ap_idle_tid`]).  The
+/// allocator above counts up from 1 by one per thread; reaching this value
+/// would take more than 500 years at a billion thread creations per second, so
+/// no allocated ID can ever collide with a reserved one and the allocator needs
+/// no skip logic.  Reservation is the ONLY meaning this range has: no
+/// scheduling, reaping or reporting decision reads it (see [`IdleRole`]).
+pub const AP_IDLE_TID_FLOOR: Tid = Tid::MAX - u32::MAX as Tid;
+
+/// Thread ID of the idle thread of the AP with local APIC ID `apic_id`.
+///
+/// Taken from the reserved top of the ID space rather than from the allocator
+/// so that bringing an AP online does not consume an ordinary ID: the first
+/// process's main thread keeps TID 1 = PID 1, as gettid(2) describes for a
+/// single-threaded process.
+pub fn ap_idle_tid(apic_id: u32) -> Tid {
+    Tid::MAX - apic_id as Tid
 }
 
 /// Test-only: advance the thread-ID allocator so the next ID it returns is at
-/// least `next`.  Never moves it backwards, so uniqueness is preserved.
-/// Returns the allocator's value after the call.
+/// least `next`.  Never moves it backwards, so uniqueness is preserved, and
+/// never into the reserved AP idle range.  Returns the allocator's value after
+/// the call.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 pub fn test_advance_tid_allocator(next: Tid) -> Tid {
+    let next = next.min(AP_IDLE_TID_FLOOR - 1);
     let prev = NEXT_TID.fetch_max(next, Ordering::Relaxed);
     if prev > next { prev } else { next }
 }

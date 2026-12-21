@@ -3030,8 +3030,9 @@ was_emergency_4k={}",
     // generation so any dead stack whose `last_cpu` is this CPU (and which
     // was reaped before this switch) becomes eligible for recycle — it is
     // now proven that this CPU is no longer on the recycled stack VA.  See
-    // `CPU_SWITCH_GEN` / `note_switch_completed`.  (First-run threads jump
-    // to `user_mode_bootstrap` and never reach this line; they bump there.)
+    // `CPU_SWITCH_GEN` / `note_switch_completed`.  (First-run threads never
+    // reach this line; their trampolines — `user_mode_bootstrap`,
+    // `thread_entry_trampoline`, `ret_from_fork_asm` — do it instead.)
     note_switch_completed();
 
     // ── #582 diagnostic: arm a DR0 write-watch on the DEPARTED victim's

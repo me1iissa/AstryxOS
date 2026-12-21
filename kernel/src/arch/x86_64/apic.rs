@@ -1587,9 +1587,10 @@ pub extern "C" fn ap_rust_entry() -> ! {
     }
 
     // Create an idle thread for this AP so the scheduler can track it.  Its
-    // TID comes from the ordinary allocator, so it can never collide with any
-    // other thread's; idle-ness is carried by `idle_role`, not by the ID.
-    let ap_idle_tid = crate::proc::alloc_tid();
+    // TID comes from the reserved top of the ID space, which the allocator can
+    // never reach, so it never collides with any other thread's and does not
+    // shift the ordinary IDs; idle-ness is carried by `idle_role`, not the ID.
+    let ap_idle_tid = crate::proc::ap_idle_tid(apic_id as u32);
     {
         use crate::proc::{Thread, ThreadState, CpuContext, IdleRole, THREAD_TABLE, PRIORITY_IDLE};
         let ap_thread = Thread {
