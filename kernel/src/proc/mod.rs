@@ -29,6 +29,10 @@ pub mod sigreturn_regs_elf;
 // Ring-3 probes for the page-fault user/kernel address split; test-only.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 pub mod pf_probe_elf;
+// Ring-3 probe for the FPU/SSE state new threads and images start with;
+// test-only.
+#[cfg(feature = "test-mode")]
+pub mod fpu_init_elf;
 pub mod proc_metrics;
 #[cfg(feature = "qga")]
 pub mod qga_elf;
@@ -422,8 +426,15 @@ pub fn apply_wake_boost(t: &mut Thread) {
 /// required by XSAVE (Intel SDM Vol. 1 §13.7); sized to `XSAVE_AREA_SIZE` and
 /// verified >= the CPUID.0DH area size at boot.  On a CPU without AVX the FPU
 /// path falls back to FXSAVE/FXRSTOR, which use only the first 512 bytes.  A
-/// freshly zeroed area is a valid initial state for both XRSTOR (header
-/// XSTATE_BV=0 → init all components) and FXRSTOR.
+/// freshly zeroed area is a scratch buffer, NOT the initial state (it would
+/// load MXCSR = 0, every SIMD exception unmasked); use [`FpuState::initial`].
+///
+/// Lifecycle: a kernel-only thread has `fpu_state == None` and the scheduler
+/// neither saves nor restores FPU state for it (the kernel is built
+/// soft-float, so kernel code never touches x87/SSE/AVX).  A thread gains a
+/// save area before its first Ring-3 instruction — the creator's state copied
+/// at fork/vfork/clone time, or [`FpuState::initial`] for a new program image
+/// — and keeps it for life.
 #[repr(C, align(64))]
 pub struct FpuState {
     pub data: [u8; crate::arch::x86_64::XSAVE_AREA_SIZE],
@@ -433,6 +444,103 @@ impl FpuState {
     pub fn new_zeroed() -> Self {
         Self { data: [0u8; crate::arch::x86_64::XSAVE_AREA_SIZE] }
     }
+
+    /// The architectural initial state (FCW 037FH, MXCSR 1F80H, every
+    /// register and XSAVE component in its init configuration).  See
+    /// `arch::x86_64::FPU_INIT_IMAGE` for the layout rationale.
+    pub const fn initial() -> Self {
+        let mut data = [0u8; crate::arch::x86_64::XSAVE_AREA_SIZE];
+        let fcw = crate::arch::x86_64::FCW_INIT.to_le_bytes();
+        data[0] = fcw[0];
+        data[1] = fcw[1];
+        let mxcsr = crate::arch::x86_64::MXCSR_INIT.to_le_bytes();
+        data[24] = mxcsr[0];
+        data[25] = mxcsr[1];
+        data[26] = mxcsr[2];
+        data[27] = mxcsr[3];
+        Self { data }
+    }
+}
+
+/// FPU state for a user thread created by fork/vfork/clone from the calling
+/// thread: an exact copy of the caller's live x87/SSE/AVX state.
+///
+/// fork(2) makes the child a duplicate of the caller, and POSIX
+/// `pthread_create` requires a new thread to inherit the creator's
+/// floating-point environment (MXCSR, x87 control/status word).  The vector
+/// and x87 data registers are caller-saved across a call (System V AMD64
+/// psABI §3.2.1), so a new thread cannot depend on their contents; copying
+/// them along with the control state keeps one code path, costs a single
+/// XSAVE, and exposes nothing the creator could not already read.
+///
+/// Must be called in the creator's own system-call context: the kernel is
+/// built soft-float, so the caller's user FPU state is live in the registers
+/// for the whole system call (the scheduler restores it on every switch-in).
+/// When the caller is a kernel-only thread (`fpu_state == None`, e.g. an
+/// in-kernel test driving a creation path) the registers belong to no one we
+/// may copy from, so the child gets the initial state instead.
+pub fn fpu_state_for_child() -> alloc::boxed::Box<FpuState> {
+    let me = current_tid();
+    let caller_is_user = THREAD_TABLE
+        .lock()
+        .iter()
+        .find(|t| t.tid == me)
+        .map_or(false, |t| t.fpu_state.is_some());
+    if !caller_is_user {
+        return alloc::boxed::Box::new(FpuState::initial());
+    }
+    let mut child = alloc::boxed::Box::new(FpuState::new_zeroed());
+    // SAFETY: `child` is a 64-byte-aligned XSAVE_AREA_SIZE buffer we own.
+    unsafe { crate::arch::x86_64::fpu_save(child.data.as_mut_ptr()); }
+    child
+}
+
+/// Give the calling thread the initial FPU state for a new program image
+/// (execve(2); System V AMD64 psABI §3.4.1): FCW 037FH, MXCSR 1F80H, every
+/// x87/vector register and XSAVE component in its init configuration.  The
+/// state is loaded into the registers, which the return to Ring 3 carries to
+/// the new image, and into the thread's save area.  Interrupts are held off
+/// so a preemption cannot save the old image's registers over the new area.
+pub fn fpu_reset_for_exec() {
+    let was_enabled = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+    {
+        let me = current_tid();
+        let mut threads = THREAD_TABLE.lock();
+        if let Some(t) = threads.iter_mut().find(|t| t.tid == me) {
+            let fpu = t
+                .fpu_state
+                .get_or_insert_with(|| alloc::boxed::Box::new(FpuState::initial()));
+            **fpu = FpuState::initial();
+        }
+        // SAFETY: the registers belong to the calling thread.
+        unsafe { crate::arch::x86_64::fpu_load_init(); }
+    }
+    if was_enabled {
+        crate::hal::enable_interrupts();
+    }
+}
+
+/// Attach `fpu` as `t`'s save area, checking it first.  XRSTOR/FXRSTOR
+/// `#GP` in Ring 0 on a malformed image (Intel SDM Vol. 1 §10.5.1.1, §13.8),
+/// and the scheduler's first-run restore would be the first to load it, so a
+/// bad image is refused here, where the creation path that built it is still
+/// on the stack, rather than at a later context switch.
+pub fn attach_fpu_state(t: &mut Thread, fpu: alloc::boxed::Box<FpuState>) {
+    assert!(
+        crate::arch::x86_64::fpu_image_is_well_formed(&fpu),
+        "tid={} pid={}: malformed FPU image at thread creation",
+        t.tid, t.pid,
+    );
+    t.fpu_state = Some(fpu);
+}
+
+/// Publish a freshly built user thread with its FPU state attached.  The
+/// state is attached before the thread enters `THREAD_TABLE`, so no CPU can
+/// dispatch it without one.
+fn push_user_thread(mut t: Thread, fpu: alloc::boxed::Box<FpuState>) {
+    attach_fpu_state(&mut t, fpu);
+    THREAD_TABLE.lock().push(t);
 }
 
 /// Process Control Block (PCB).
@@ -3970,7 +4078,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
     };
 
     PROCESS_TABLE.lock().push(child_proc);
-    THREAD_TABLE.lock().push(child_thread);
+    push_user_thread(child_thread, fpu_state_for_child());
     proc_metrics::register(child_pid);
 
     crate::serial_println!(
@@ -4223,7 +4331,7 @@ pub fn fork_process_share_vm(
     };
 
     PROCESS_TABLE.lock().push(child_proc);
-    THREAD_TABLE.lock().push(child_thread);
+    push_user_thread(child_thread, fpu_state_for_child());
     proc_metrics::register(child_pid);
 
     crate::serial_println!(
@@ -5046,7 +5154,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
     };
 
     PROCESS_TABLE.lock().push(child_proc);
-    THREAD_TABLE.lock().push(child_thread);
+    push_user_thread(child_thread, fpu_state_for_child());
     proc_metrics::register(child_pid);
     note_if_emergency_kstack(child_pid, child_tid, stack_base, kstack_span);
     note_kstack_alloc(child_pid, child_tid, stack_base, kstack_span);

@@ -2387,7 +2387,7 @@ was_emergency_4k={}",
     // cli`: the dying/sleeping vCPU halts so the OTHER vCPU is not
     // starved competing for host CPU time under TCG, and the timer ISR
     // wakes us on the next tick.
-    let (next_tid, next_rsp, next_pid, next_kstack_top, _next_first_run) = 'pick: loop {
+    let (next_tid, next_rsp, next_pid, next_kstack_top, next_first_run) = 'pick: loop {
         // Re-establish IF=0 at the top of every iteration.  The wait
         // paths below execute `sti; hlt; cli` which leaves IF=0 on
         // return — this disable_interrupts() call is defence in depth
@@ -2905,11 +2905,13 @@ was_emergency_4k={}",
     static DEAD_VALID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     let (old_rsp_ptr, ctx_valid_ptr) = {
         let mut threads = THREAD_TABLE.lock();
-        if let Some(cur) = threads.iter_mut().find(|t| t.tid == current_tid) {
+        let ptrs = if let Some(cur) = threads.iter_mut().find(|t| t.tid == current_tid) {
             // ── FPU/SSE state save for outgoing thread ─────────────────────
-            if cur.fpu_state.is_none() {
-                cur.fpu_state = Some(alloc::boxed::Box::new(proc::FpuState::new_zeroed()));
-            }
+            // Only threads that own user FPU state are saved.  A kernel-only
+            // thread (`fpu_state == None`) never touches x87/SSE/AVX — the
+            // kernel is built soft-float — so it pays no save area and no
+            // XSAVE.  User threads get their area before their first Ring-3
+            // instruction (see `proc::FpuState`).
             if let Some(ref mut fpu) = cur.fpu_state {
                 // XSAVE (x87+SSE+AVX) when AVX is enabled, else FXSAVE.  The
                 // legacy path saved only x87+SSE, silently dropping the AVX
@@ -2923,7 +2925,35 @@ was_emergency_4k={}",
         } else {
             // Thread already cleaned up — use throwaway storage.
             (&mut _dead_rsp as *mut u64, DEAD_VALID.as_ptr())
+        };
+        // ── FPU state load for a FIRST-RUN incoming thread ─────────────────
+        // A first-run thread does not return through the post-switch
+        // restore below: `switch_context` lands it in its entry function
+        // with interrupts enabled.  Load its state now, after the outgoing
+        // save, so the registers hold the incoming thread's own state from
+        // its first instruction on — a preemption before
+        // `user_mode_bootstrap` runs then saves the right contents.  Runs on
+        // whichever CPU picked the thread, so a first run away from the
+        // creating CPU is covered.  Not on the common (resume) path.
+        if next_first_run {
+            if let Some(fpu) = threads
+                .iter()
+                .find(|t| t.tid == next_tid)
+                .and_then(|t| t.fpu_state.as_ref())
+            {
+                // Attach time checked the image; it has only been written by
+                // XSAVE/FXSAVE or replaced by the initial image since.  A
+                // malformed one here would `#GP` in Ring 0 inside XRSTOR,
+                // so stop with the thread named instead.  First runs only.
+                assert!(
+                    crate::arch::x86_64::fpu_image_is_well_formed(fpu),
+                    "tid={} malformed FPU image at first dispatch",
+                    next_tid,
+                );
+                unsafe { crate::arch::x86_64::fpu_restore(fpu.data.as_ptr()); }
+            }
         }
+        ptrs
     };
 
     // SAFETY: old_rsp_ptr and new_rsp are valid. switch_context saves/restores

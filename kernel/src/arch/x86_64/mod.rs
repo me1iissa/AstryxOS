@@ -99,7 +99,66 @@ pub fn enable_sse() {
             );
             XSAVE_AVX_ENABLED.store(true, core::sync::atomic::Ordering::Release);
         }
+
+        // ── x87 error-pointer leak (AMD) ───────────────────────────────────
+        // On AMD processors that do not report CPUID Fn8000_0008_EBX[2]
+        // (XSaveErPtr), FXSAVE/FXRSTOR and the x87 part of XSAVE/XRSTOR save
+        // and restore the last-instruction and last-data pointers (FIP, FDP)
+        // and the opcode (FOP) only while an unmasked x87 exception is
+        // pending (FSW.ES = 1).  Otherwise a restore leaves the previous
+        // thread's values in place, readable with FNSTENV/FXSAVE (AMD64 APM
+        // Vol. 5, FXSAVE/FXRSTOR; CPUID Fn8000_0008_EBX).  `fpu_restore`
+        // overwrites them with fixed values first on such a CPU.
+        if cpu_leaks_x87_error_pointers() {
+            FXSAVE_LEAKS_ERROR_PTRS.store(true, core::sync::atomic::Ordering::Release);
+        }
     }
+}
+
+/// `true` on an AMD processor (family 6 or later) whose FXRSTOR/XRSTOR leave
+/// FIP/FDP/FOP untouched unless FSW.ES = 1: CPUID Fn8000_0008_EBX[2]
+/// (XSaveErPtr, "always save/restore error pointers") is clear.
+fn cpu_leaks_x87_error_pointers() -> bool {
+    let l0 = core::arch::x86_64::__cpuid(0);
+    let l1 = core::arch::x86_64::__cpuid(1);
+    let lx = core::arch::x86_64::__cpuid(0x8000_0000);
+    // "AuthenticAMD" in EBX, EDX, ECX order.
+    let amd = l0.ebx == 0x6874_7541 && l0.edx == 0x6974_6E65 && l0.ecx == 0x444D_4163;
+    if !amd {
+        return false;
+    }
+    let base_family = (l1.eax >> 8) & 0xF;
+    let family = if base_family == 0xF { base_family + ((l1.eax >> 20) & 0xFF) } else { base_family };
+    let xsave_err_ptr = lx.eax >= 0x8000_0008
+        && core::arch::x86_64::__cpuid(0x8000_0008).ebx & (1 << 2) != 0;
+    family >= 6 && !xsave_err_ptr
+}
+
+/// Set at boot when [`cpu_leaks_x87_error_pointers`] holds; [`fpu_restore`]
+/// then puts FIP/FDP/FOP in a fixed state before every restore so that no
+/// thread can read another thread's last x87 instruction and operand
+/// addresses.  `pub` so a test can force the scrub path on any CPU.
+pub static FXSAVE_LEAKS_ERROR_PTRS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Operand of the dummy x87 load that overwrites FIP/FDP/FOP: a fixed,
+/// kernel-owned address, so the values left behind reveal nothing.
+static X87_SCRUB_OPERAND: u32 = 0;
+
+/// Put the x87 error pointers in a fixed state: FNCLEX clears any pending
+/// exception (so the load cannot raise one), EMMS marks every x87 register
+/// empty (so the load cannot overflow the stack), and FILD then sets FIP,
+/// FDP and FOP to this code and `X87_SCRUB_OPERAND`.  The restore that
+/// follows replaces every other x87 field.
+#[inline(always)]
+unsafe fn x87_scrub_error_pointers() {
+    core::arch::asm!(
+        "fnclex",
+        "emms",
+        "fild dword ptr [{}]",
+        in(reg) &X87_SCRUB_OPERAND as *const u32,
+        options(nostack, readonly, preserves_flags),
+    );
 }
 
 /// `true` once XSAVE + AVX have been enabled (CR4.OSXSAVE + XCR0) on the boot
@@ -151,10 +210,14 @@ pub unsafe fn fpu_save(area: *mut u8) {
 ///
 /// # Safety
 /// `area` must point to a readable, 64-byte-aligned XSAVE/FXSAVE image of at
-/// least `XSAVE_AREA_SIZE` bytes produced by [`fpu_save`] (or a zeroed area,
-/// which XRSTOR interprets as the initial state).  Intel SDM Vol. 1 §13.8.
+/// least `XSAVE_AREA_SIZE` bytes produced by [`fpu_save`] (or
+/// [`FPU_INIT_IMAGE`] for the initial state — a zeroed area is NOT the
+/// initial state, it loads MXCSR = 0).  Intel SDM Vol. 1 §13.8.
 #[inline]
 pub unsafe fn fpu_restore(area: *const u8) {
+    if FXSAVE_LEAKS_ERROR_PTRS.load(core::sync::atomic::Ordering::Relaxed) {
+        x87_scrub_error_pointers();
+    }
     if XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
         core::arch::asm!(
             "xrstor [{}]",
@@ -170,6 +233,69 @@ pub unsafe fn fpu_restore(area: *const u8) {
             options(nostack, preserves_flags),
         );
     }
+}
+
+/// x87 FPU control word a new program image starts with: every x87 exception
+/// masked, 64-bit (double extended) precision, round to nearest.  This is the
+/// value FNINIT loads (Intel SDM Vol. 1 §8.1.5) and the one the System V
+/// AMD64 psABI §3.4.1 specifies for process entry.
+pub const FCW_INIT: u16 = 0x037F;
+
+/// MXCSR a new program image starts with: every SIMD floating-point exception
+/// masked, round to nearest, FTZ/DAZ clear, no flags raised (Intel SDM Vol. 1
+/// §10.2.3.1 power-up value; System V AMD64 psABI §3.4.1).
+pub const MXCSR_INIT: u32 = 0x1F80;
+
+/// The architectural initial FPU/SSE/AVX state as a save image that both
+/// [`fpu_restore`] paths accept.
+///
+/// * FXRSTOR (no XSAVE): FCW = `FCW_INIT`, FSW = 0, abridged tag word = 0
+///   (every x87 register empty), MXCSR = `MXCSR_INIT`, ST0-7 and XMM0-15 = 0.
+/// * XRSTOR (standard form): the header's XSTATE_BV is 0, so every state
+///   component enabled in XCR0 is put in its initial configuration (x87 init
+///   has FCW = 037FH; SSE and AVX init zero XMM0-15 and the YMM upper halves),
+///   and MXCSR is loaded from the legacy region because RFBM[1] is set.
+///   Intel SDM Vol. 1 §13.6 (init values) and §13.8.1 (standard-form XRSTOR).
+///
+/// An all-zero image is NOT this state: it loads MXCSR = 0 and, on the FXRSTOR
+/// path, FCW = 0 — every floating-point exception unmasked.
+pub static FPU_INIT_IMAGE: crate::proc::FpuState = crate::proc::FpuState::initial();
+
+/// Load the architectural initial FPU/SSE/AVX state into this CPU's registers.
+///
+/// # Safety
+/// Clobbers the live x87/SSE/AVX registers; the caller must own them (they
+/// belong to the current thread, or no thread needs them).
+#[inline]
+pub unsafe fn fpu_load_init() {
+    fpu_restore(FPU_INIT_IMAGE.data.as_ptr());
+}
+
+/// Cheap structural check that `image` is safe to hand to [`fpu_restore`]:
+/// MXCSR has no reserved bit set (Intel SDM Vol. 1 §10.5.1.1) and, on the
+/// XSAVE path, the header names only XCR0 components in standard form
+/// (§13.8 `#GP` conditions).  XRSTOR/FXRSTOR fault in Ring 0 on a malformed
+/// image, so a creation path asserts this before the first restore.
+pub fn fpu_image_is_well_formed(image: &crate::proc::FpuState) -> bool {
+    let d = &image.data;
+    let mxcsr = u32::from_le_bytes([d[24], d[25], d[26], d[27]]);
+    if mxcsr & 0xFFFF_0000 != 0 {
+        return false;
+    }
+    if XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&d[512..520]);
+        let xstate_bv = u64::from_le_bytes(b);
+        b.copy_from_slice(&d[520..528]);
+        let xcomp_bv = u64::from_le_bytes(b);
+        if xstate_bv & !(XCR0_X87 | XCR0_SSE | XCR0_AVX) != 0 || xcomp_bv != 0 {
+            return false;
+        }
+        if d[528..576].iter().any(|&x| x != 0) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Restore FPU/SSE/AVX state from a **user-supplied** XSAVE image (the

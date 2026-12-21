@@ -49,10 +49,19 @@ pub fn create_user_thread(
     // doc on `ForkUserRegs::r9`.
     let parent_regs = crate::syscall::read_fork_user_regs();
 
+    // The creator's floating-point environment (POSIX pthread_create); taken
+    // here, in the creator's own system call, where its state is live.
+    let fpu = proc::fpu_state_for_child();
+
     // Populate the run-time fields and mark the thread Ready in one lock region.
     {
         let mut threads = THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
+            proc::attach_fpu_state(t, fpu);
+            // Route the first dispatch through the scheduler's first-run FPU
+            // load, so the copied state is live from the thread's first
+            // instruction (see `sched::schedule`).
+            t.first_run      = true;
             t.user_entry_rip = user_rip;
             t.user_entry_rsp = user_rsp;
             t.user_entry_rdx = entry_rdx;
@@ -211,12 +220,17 @@ fn create_user_process_impl(
         }
     }
 
+    // A new program image starts with the initial FPU state (System V AMD64
+    // psABI §3.4.1), never with whatever another thread left in the registers.
+    let fpu = alloc::boxed::Box::new(proc::FpuState::initial());
+
     // Patch the thread's user-mode entry info and CR3.
     // Mark Ready only if start_ready — callers that need post-spawn setup
     // (e.g. pipe attachment) pass false and call unblock_process() later.
     {
         let mut threads = THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.pid == pid) {
+            proc::attach_fpu_state(t, fpu);
             t.user_entry_rip = entry_rip;
             t.user_entry_rsp = entry_rsp;
             t.context.cr3 = user_cr3;
@@ -404,6 +418,33 @@ pub fn user_mode_bootstrap() {
     // Set GS.base to TEB address for Win32 threads.
     if gs_base != 0 {
         unsafe { proc::write_gs_base(gs_base); }
+    }
+
+    // Load this thread's FPU/SSE/AVX state for its first Ring-3 instruction.
+    //
+    // Creation attached one (`FpuState::initial()` for a new program image,
+    // the creator's copy for fork/vfork/clone) and the scheduler loaded it
+    // before dispatching us; this is the backstop for any Ring-3 entry path
+    // that did not attach one, so no thread ever reaches Ring 3 with another
+    // thread's registers.  Interrupts stay off from here to IRETQ (which sets
+    // IF from the frame): a preemption between "attach the area" and "load
+    // it" would otherwise save foreign register contents into the new area.
+    // Every image is checked where it is attached (`proc::attach_fpu_state`)
+    // and again by the scheduler before its first restore; the initial image
+    // attached here is well-formed by construction.
+    crate::hal::disable_interrupts();
+    {
+        let tid = proc::current_tid();
+        let mut threads = THREAD_TABLE.lock();
+        if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
+            if t.fpu_state.is_none() {
+                proc::attach_fpu_state(t, alloc::boxed::Box::new(proc::FpuState::initial()));
+            }
+            let fpu = t.fpu_state.as_ref().unwrap();
+            unsafe { crate::arch::x86_64::fpu_restore(fpu.data.as_ptr()); }
+        } else {
+            unsafe { crate::arch::x86_64::fpu_load_init(); }
+        }
     }
 
     // Jump to user mode via IRETQ. This never returns.
