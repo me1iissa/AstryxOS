@@ -30,6 +30,14 @@ const LAPIC_ISR_BASE: u32 = 0x100;
 /// The vector the LAPIC timer is programmed to deliver on, on every CPU.
 pub const TIMER_VECTOR: u8 = 32;
 
+/// The vector the IO-APIC routes ISA IRQ1 (PS/2 keyboard) to.  Equal to the
+/// 8259's remapped IRQ1 slot, so the same IDT gate serves either controller.
+pub const KEYBOARD_VECTOR: u8 = 33;
+
+/// The vector the IO-APIC routes ISA IRQ12 (PS/2 mouse) to.  Equal to the
+/// 8259's remapped IRQ12 slot, so the same IDT gate serves either controller.
+pub const MOUSE_VECTOR: u8 = 44;
+
 /// LVT Timer register mode field (bits 18:17), Intel SDM Vol. 3A §11.5.1 /
 /// §11.5.4.1.  `00b` one-shot, `01b` periodic (bit 17), `10b` TSC-deadline
 /// (bit 18).  We use periodic by default and TSC-deadline when the CPU
@@ -493,23 +501,23 @@ fn init_ioapic() {
         max_entries + 1
     );
 
-    // Route keyboard IRQ (ISA IRQ1) to BSP at vector 33
+    // Route keyboard IRQ (ISA IRQ1) to BSP at KEYBOARD_VECTOR
     let bsp_id = BSP_APIC_ID.load(Ordering::Relaxed);
 
-    // Map ISA IRQ 1 (keyboard) → vector 33, to BSP
-    ioapic_route_irq(1, 33, bsp_id);
+    // Map ISA IRQ 1 (keyboard) → KEYBOARD_VECTOR, to BSP
+    ioapic_route_irq(1, KEYBOARD_VECTOR, bsp_id);
 
     crate::serial_println!(
-        "[APIC] I/O APIC: IRQ1 (keyboard) → vector 33, APIC ID {}",
-        bsp_id
+        "[APIC] I/O APIC: IRQ1 (keyboard) → vector {}, APIC ID {}",
+        KEYBOARD_VECTOR, bsp_id
     );
 
-    // Map ISA IRQ 12 (mouse) → vector 44, to BSP
-    ioapic_route_irq(12, 44, bsp_id);
+    // Map ISA IRQ 12 (mouse) → MOUSE_VECTOR, to BSP
+    ioapic_route_irq(12, MOUSE_VECTOR, bsp_id);
 
     crate::serial_println!(
-        "[APIC] I/O APIC: IRQ12 (mouse) → vector 44, APIC ID {}",
-        bsp_id
+        "[APIC] I/O APIC: IRQ12 (mouse) → vector {}, APIC ID {}",
+        MOUSE_VECTOR, bsp_id
     );
 }
 

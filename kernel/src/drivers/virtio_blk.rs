@@ -1066,6 +1066,14 @@ static IRQ_VQ_VIRT: AtomicU64 = AtomicU64::new(0);
 static IRQ_QUEUE_SIZE: AtomicU16 = AtomicU16::new(0);
 static IRQ_IO_BASE: AtomicU16 = AtomicU16::new(0);
 
+/// IO-APIC input (PCI interrupt line) routed by `arm_irq`; 0 = not armed.
+static ARMED_IRQ_LINE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The PCI INTx line this driver routed, or 0 if its interrupt is not armed.
+pub fn armed_irq_line() -> u8 {
+    ARMED_IRQ_LINE.load(Ordering::Acquire)
+}
+
 /// Last-used-ring index observed by the ISR.  The submit path reads it via
 /// [`Ordering::Acquire`] after waking to confirm a completion happened, and
 /// the ISR uses it to detect newly-completed requests across IRQ events.
@@ -1331,6 +1339,9 @@ pub fn arm_irq() {
     // Route the GSI through the IO-APIC.  PCI INTx is level-triggered,
     // active-low — use the level helper.
     let bsp_id = crate::arch::x86_64::apic::bsp_apic_id();
+    // Published before the route: the line may already be asserted, and a
+    // sharer's stub must see it from the first delivery.
+    ARMED_IRQ_LINE.store(irq_line, Ordering::Release);
     crate::arch::x86_64::apic::ioapic_route_irq_level(irq_line, VIRTIO_BLK_IRQ_VECTOR, bsp_id);
 
     // Drain any stale ISR bit so the first real completion isn't masked
@@ -1447,6 +1458,18 @@ pub fn quarantine_counts() -> (u64, u64) {
 /// waiter's polled fallback in [`wait_completion`] picks the completion
 /// up on its next iteration.
 pub(crate) fn handle_irq() {
+    service_irq();
+
+    // 3. EOI.
+    if crate::arch::x86_64::apic::is_enabled() {
+        crate::arch::x86_64::apic::lapic_eoi();
+    }
+}
+
+/// Steps 1-2 of [`handle_irq`] without the EOI: acknowledge the device and
+/// drain completions.  Also called from another device's interrupt stub when
+/// the two share an INTx line ([`armed_irq_line`]).
+pub(crate) fn service_irq() {
     TOTAL_IRQS.fetch_add(1, Ordering::Relaxed);
     let io_base = IRQ_IO_BASE.load(Ordering::Acquire);
     let qs = IRQ_QUEUE_SIZE.load(Ordering::Acquire);
@@ -1475,11 +1498,6 @@ pub(crate) fn handle_irq() {
         // entries — probably already serviced by a previous IRQ or by
         // the polled fallback in `wait_completion`.
         SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
-    }
-
-    // 3. EOI.
-    if crate::arch::x86_64::apic::is_enabled() {
-        crate::arch::x86_64::apic::lapic_eoi();
     }
 }
 

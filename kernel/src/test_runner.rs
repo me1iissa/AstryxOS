@@ -613,6 +613,10 @@ pub fn run() -> ! {
     total += 1;
     if test_poll_bell_recheck_under_lock() { passed += 1; }
 
+    // ── Interrupt-context wake skips held wait-list/thread-table locks ───
+    total += 1;
+    if test_irq_wake_skips_held_locks() { passed += 1; }
+
     // ── Test 0bc: POLLHUP on pipe read-end after writer close ─────────────
     total += 1;
     if test_pipe_pollhup_on_writer_close() { passed += 1; }
@@ -654,6 +658,10 @@ pub fn run() -> ! {
     // ── Test 0bb: SERIAL per-CPU re-entry guard ──────────────────────────
     total += 1;
     if test_serial_reentry_guard() { passed += 1; }
+
+    // ── SERIAL: port holders without the re-entry guard mask interrupts ──
+    total += 1;
+    if test_serial_port_holders_mask_interrupts() { passed += 1; }
 
     // ── Test 0bd: per-process activity metrics — bucketing + snapshot ────
     total += 1;
@@ -2931,6 +2939,12 @@ pub fn run() -> ! {
     // so the stale-in-service recovery must not have needed to fire at all.
     total += 1;
     if test_741_no_timer_eoi_lost_this_boot() { passed += 1; }
+
+    // ── IDT vector inventory: one handler per vector ──
+    // No two gates share a vector (virtio-serial once shared 0x2E with the NT
+    // system-call gate, which replaced its handler).
+    total += 1;
+    if test_idt_vector_inventory_one_handler_each() { passed += 1; }
 
     // ── Test 744: a range whose teardown is in flight is not handed out ──
     // munmap removes the VMA records under the process lock and clears the
@@ -45973,6 +45987,85 @@ fn test_poll_bell_recheck_under_lock() -> bool {
     true
 }
 
+// ── Interrupt-context wake never spins on a held lock ───────────────────────
+//
+// The virtio-serial ISR wakes `read_blocking` sleepers (RX_WAITERS) and
+// pollers (POLL_BELL).  System calls hold those lists and `THREAD_TABLE` with
+// interrupts enabled — `read_blocking` holds RX_WAITERS across
+// `enqueue_self_blocked`, which takes THREAD_TABLE, and `wait_poll_event`
+// holds POLL_BELL across its readiness rescan — so on the interrupted CPU a
+// spinning ISR never gets the lock back.  `try_wake_all_from_irq` and
+// `try_ring_poll_bell_from_irq` must return without spinning when any of the
+// three is held, leave the parked list intact (the waiter's deadline still
+// releases it), count the skip, and drain normally when nothing is held.
+// Interrupts are off for the whole test so a regression that spins hangs
+// here instead of deadlocking at random later.
+fn test_irq_wake_skips_held_locks() -> bool {
+    use crate::ipc::waitlist::{
+        irq_wakes_deferred, try_ring_poll_bell_from_irq, try_wake_all_from_irq,
+        wait_poll_event, PollBellSource, WaitList,
+    };
+    const NAME: &str = "[IPC/WAITLIST] interrupt-context wake skips held locks";
+    static LIST: spin::Mutex<WaitList> = spin::Mutex::new(WaitList::new());
+    const FAKE_TID: u64 = u64::MAX - 11;
+    test_header!(NAME);
+
+    let if_was_set = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+    let d0 = irq_wakes_deferred();
+    LIST.lock().push_tid_raw(FAKE_TID);
+
+    // 1. The wait list itself is held (read_blocking's enqueue/remove).
+    let r_list = {
+        let _held = LIST.lock();
+        try_wake_all_from_irq(&LIST)
+    };
+    // 2. THREAD_TABLE is held (enqueue_self_blocked, most system calls).
+    let r_threads = {
+        let _held = crate::proc::THREAD_TABLE.lock();
+        try_wake_all_from_irq(&LIST)
+    };
+    let parked_after_skips = LIST.lock().len();
+    // 3. POLL_BELL is held: ring from inside wait_poll_event's readiness
+    //    check, which runs under the bell lock; returning true never parks.
+    let mut r_bell = true;
+    wait_poll_event(u64::MAX, || {
+        r_bell = try_ring_poll_bell_from_irq(PollBellSource::Other);
+        true
+    });
+    let d_skipped = irq_wakes_deferred() - d0;
+    // 4. Nothing held: the list drains.
+    let r_free = try_wake_all_from_irq(&LIST);
+    let parked_after_free = LIST.lock().len();
+    LIST.lock().remove_tid(FAKE_TID);
+    if if_was_set {
+        crate::hal::enable_interrupts();
+    }
+
+    if r_list || r_threads || r_bell {
+        test_fail!(NAME, "a held lock was reported as woken: list={} thread_table={} \
+poll_bell={}", r_list, r_threads, r_bell);
+        return false;
+    }
+    // The counter is global and interrupts are masked only on this CPU, so
+    // an interrupt-context caller on another CPU may add skips of its own
+    // while this test runs: the three skips made here are a lower bound.
+    if parked_after_skips != 1 || d_skipped < 3 {
+        test_fail!(NAME, "skipped wakes changed the list or the count: parked={} \
+(want 1), deferred={} (want at least 3)", parked_after_skips, d_skipped);
+        return false;
+    }
+    if !r_free || parked_after_free != 0 {
+        test_fail!(NAME, "uncontended wake: returned {}, {} still parked", r_free,
+                   parked_after_free);
+        return false;
+    }
+    test_println!("  held wait list / THREAD_TABLE / POLL_BELL: returned at once, \
+waiter kept, 3 skips counted; uncontended: drained");
+    test_pass!(NAME);
+    true
+}
+
 // ── Test 0bc: POLLHUP on pipe read-end after writer close ───────────────────
 //
 // Verifies the helper state that `poll_revents` consumes per POSIX
@@ -46439,6 +46532,54 @@ fn test_serial_reentry_guard() -> bool {
     test_println!("  subsequent normal serial_println! succeeded ✓");
 
     test_pass!("SERIAL per-CPU re-entry guard");
+    true
+}
+
+// ── SERIAL: port holders without the re-entry guard mask interrupts ─────────
+//
+// `try_read_byte` (polled in a loop by the shell) and `stop` (the shutdown
+// sweep) take the COM1 lock without the per-CPU re-entry guard that
+// `_serial_print` uses.  Held with IF=1, an interrupt handler that prints on
+// the same CPU — the virtio-serial ISR logs every host port open/close —
+// spins forever on the lock its own interrupted context holds.  Both go
+// through `with_port_irqs_off`; this checks it runs its body with interrupts
+// off and restores IF exactly, from either starting state, and that the two
+// holders return with IF restored.
+fn test_serial_port_holders_mask_interrupts() -> bool {
+    use crate::drivers::serial::{stop, try_read_byte, with_port_irqs_off};
+    use crate::hal::{disable_interrupts, enable_interrupts, interrupts_enabled};
+    const NAME: &str = "[SERIAL] unguarded port holders run with interrupts off";
+    test_header!(NAME);
+
+    let entry_if = interrupts_enabled();
+    let restore = |on: bool| if on { enable_interrupts() } else { disable_interrupts() };
+    for start_if in [true, false] {
+        restore(start_if);
+        let inside = with_port_irqs_off(|_| interrupts_enabled());
+        let after = interrupts_enabled();
+        restore(entry_if);
+        if inside || after != start_if {
+            test_fail!(NAME, "start IF={}: IF inside the port hold={}, after={}",
+                       start_if, inside, after);
+            return false;
+        }
+    }
+    enable_interrupts();
+    let _ = try_read_byte();
+    let after_read = interrupts_enabled();
+    // `stop` prints "[SERIAL] stop: flushing TX..." and only drains the TX
+    // FIFO; that line is expected here, mid-suite, and the port keeps working.
+    stop();
+    let after_stop = interrupts_enabled();
+    restore(entry_if);
+    if !after_read || !after_stop {
+        test_fail!(NAME, "IF not restored: after try_read_byte={}, after stop={}",
+                   after_read, after_stop);
+        return false;
+    }
+    test_println!("  body runs with IF=0 and IF is restored from both states; \
+try_read_byte and stop restore IF=1");
+    test_pass!(NAME);
     true
 }
 
@@ -60271,6 +60412,67 @@ EOI was lost this boot", stale);
 
     test_println!("  0 stale in-service timer vectors recovered — the timer LVT \
 is armed only after the LAPIC is the acknowledged controller");
+    test_pass!(NAME);
+    true
+}
+
+// ── IDT vector inventory: one handler per vector ────────────────────────────
+//
+// An IDT entry holds one handler, so two installs on one vector leave only the
+// last.  The virtio-serial INTx vector was 46 = 0x2E, the NT system-call gate,
+// which replaced the driver's gate: its interrupt entered the system-call stub,
+// was never acknowledged or EOI'd, and the in-service vector then masked the
+// timer and every other class-2 device interrupt on that CPU (Intel SDM
+// Vol. 3A §11.8.3.1).  Walks the gate table `idt::init` installs and the live
+// IDT: every vector claimed once, every claimed entry holds its own handler,
+// nothing installed outside the table, and virtio-serial off both system-call
+// gates.  Runs in every build; the driver itself is `qga`-only.
+fn test_idt_vector_inventory_one_handler_each() -> bool {
+    use crate::arch::x86_64::idt::{self, GATES};
+    use crate::arch::x86_64::irq::{irq_virtio_serial_handler, VIRTIO_SERIAL_VECTOR};
+    const NAME: &str = "[ARCH/IDT] one handler per vector, virtio-serial off the syscall gates";
+    test_header!(NAME);
+
+    for (i, a) in GATES.iter().enumerate() {
+        if let Some(b) = GATES[i + 1..].iter().find(|b| b.vector == a.vector) {
+            test_fail!(NAME, "vector {:#x} claimed by both '{}' and '{}'", a.vector, a.name, b.name);
+            return false;
+        }
+    }
+    for g in GATES {
+        let want = idt::gate_address(g.handler);
+        match idt::installed_handler(g.vector) {
+            Some(got) if got == want => {}
+            got => {
+                test_fail!(NAME, "vector {:#x} ('{}') holds {:x?}, expected {:#x}",
+                           g.vector, g.name, got, want);
+                return false;
+            }
+        }
+    }
+    for v in 0..=255u8 {
+        if let Some(h) = idt::installed_handler(v) {
+            if !GATES.iter().any(|g| g.vector == v) {
+                test_fail!(NAME, "vector {:#x} holds {:#x} but is not in the gate table", v, h);
+                return false;
+            }
+        }
+    }
+    for gate_vec in [idt::INT80_SYSCALL_VECTOR, idt::NT_SYSCALL_VECTOR] {
+        if VIRTIO_SERIAL_VECTOR == gate_vec {
+            test_fail!(NAME, "virtio-serial vector {:#x} is a system-call gate", gate_vec);
+            return false;
+        }
+    }
+    let vs = idt::installed_handler(VIRTIO_SERIAL_VECTOR);
+    if vs != Some(idt::gate_address(irq_virtio_serial_handler)) {
+        test_fail!(NAME, "virtio-serial vector {:#x} holds {:x?}, not the driver's stub",
+                   VIRTIO_SERIAL_VECTOR, vs);
+        return false;
+    }
+
+    test_println!("  {} gates, all vectors distinct and installed as declared; \
+virtio-serial on {:#x}", GATES.len(), VIRTIO_SERIAL_VECTOR);
     test_pass!(NAME);
     true
 }

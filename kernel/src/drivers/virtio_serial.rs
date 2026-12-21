@@ -59,7 +59,9 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::hal;
-use crate::ipc::waitlist::{ring_poll_bell, wake_tids, WaitList};
+use crate::ipc::waitlist::{
+    try_ring_poll_bell_from_irq, try_wake_all_from_irq, PollBellSource, WaitList,
+};
 use crate::mm::pmm;
 
 // ── Virtio PCI Constants ────────────────────────────────────────────────────
@@ -353,7 +355,7 @@ static VIRTIO_SERIAL_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static IRQS_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Wait list of threads parked in `read_blocking()` waiting for the ISR
-/// to deposit bytes into `rx_ring`.  Woken via `wake_tids` from the IRQ
+/// to deposit bytes into `rx_ring`.  Woken via `try_wake_all_from_irq` from the IRQ
 /// path; the global poll bell is also rung so any `poll`/`epoll_wait`
 /// caller watching the vport re-evaluates.
 static RX_WAITERS: Mutex<WaitList> = Mutex::new(WaitList::new());
@@ -364,6 +366,20 @@ static RX_WAITERS: Mutex<WaitList> = Mutex::new(WaitList::new());
 /// the device mutex's spinlock briefly, and we want the IRQ to be
 /// serviceable immediately regardless.
 static IRQ_IO_BASE: AtomicU16 = AtomicU16::new(0);
+
+/// The device's PCI INTx line, published by `init` as soon as the device is
+/// live; 0 = no device.  Published at init rather than in `arm_irq` because
+/// the device can assert a line it shares with virtio-blk before this
+/// driver's own `arm_irq` runs: virtio-blk routes the pin first, and its
+/// stub must already acknowledge this device too, or the level-triggered
+/// line re-fires without end until this driver is armed.
+static ARMED_IRQ_LINE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The PCI INTx line this device asserts, or 0 if there is no device.
+pub fn armed_irq_line() -> u8 {
+    ARMED_IRQ_LINE.load(Ordering::Acquire)
+}
+
 /// Total ISR entries.  Diagnostic counter.
 static TOTAL_IRQS: AtomicU64 = AtomicU64::new(0);
 /// ISR entries that found no new used-ring progress.  Non-zero in steady
@@ -391,9 +407,9 @@ struct LoopbackHandles {
 #[cfg(feature = "qga")]
 static LOOPBACK: Mutex<Option<LoopbackHandles>> = Mutex::new(None);
 
-// VIRTIO_SERIAL_IRQ_VECTOR is defined further down inside the IRQ wiring
-// block, alongside `arm_irq()` and `handle_irq()`.  Vectors 32-45 are
-// taken by timer, keyboard, e1000, mouse, virtio-blk; we use 46.
+// VIRTIO_SERIAL_IRQ_VECTOR is re-exported further down inside the IRQ wiring
+// block, alongside `arm_irq()` and `handle_irq()`; its value (0x2A) is
+// defined in `arch/x86_64/irq.rs`, and the IDT gate table owns the inventory.
 
 // ── PCI Discovery ───────────────────────────────────────────────────────────
 
@@ -668,8 +684,11 @@ pub fn init() -> bool {
         io_base, dev.rxq.queue_size, dev.txq.queue_size, dev.rxq.phys, dev.txq.phys
     );
 
+    let irq_line = dev.pci_irq_line;
     *VIRTIO_SERIAL.lock() = Some(dev);
     IRQ_IO_BASE.store(io_base, Ordering::Release);
+    // After IRQ_IO_BASE: a sharer's stub that sees the line reads the ISR.
+    ARMED_IRQ_LINE.store(irq_line, Ordering::Release);
     VIRTIO_SERIAL_AVAILABLE.store(true, Ordering::Release);
     true
 }
@@ -782,10 +801,10 @@ unsafe fn pump_control_rx(dev: &mut VirtioSerialDevice) -> u32 {
 
 // ── IRQ Wiring ──────────────────────────────────────────────────────────────
 
-/// IRQ vector reserved for virtio-serial in the IDT.  Allocated alongside
-/// the other PCI INTx vectors at the top of `irq.rs`; kept in sync with
-/// the `IDT[46].set_handler(...)` call in `arch/x86_64/idt.rs`.
-pub const VIRTIO_SERIAL_IRQ_VECTOR: u8 = 46;
+/// IRQ vector reserved for virtio-serial in the IDT.  Defined once in
+/// `arch/x86_64/irq.rs`, where the IDT gate table (`idt.rs` `GATES`) also
+/// takes it, so the routed vector and the installed gate cannot diverge.
+pub const VIRTIO_SERIAL_IRQ_VECTOR: u8 = crate::arch::x86_64::irq::VIRTIO_SERIAL_VECTOR;
 
 /// Route the virtio-serial legacy INTx line through the IO-APIC, disable
 /// any MSI-X capability the firmware may have left armed, and flip
@@ -840,6 +859,7 @@ pub fn arm_irq() {
     // Route the GSI through the IO-APIC.  PCI INTx is level-triggered,
     // active-low — use the level helper.
     let bsp_id = crate::arch::x86_64::apic::bsp_apic_id();
+    // ARMED_IRQ_LINE was already published by `init`, before any route.
     crate::arch::x86_64::apic::ioapic_route_irq_level(irq_line, VIRTIO_SERIAL_IRQ_VECTOR, bsp_id);
 
     // Drain any stale ISR bit so the first real completion isn't masked
@@ -926,8 +946,19 @@ fn disable_msix(bus: u8, device: u8, function: u8) {
 /// and the wake is deferred to the next ISR entry.  The bounded
 /// re-arm interval is one timer tick because `read_blocking()`'s wake
 /// fires whenever new bytes land — a single missed wake is harmless
-/// (the next host write or replenish kick re-fires the IRQ).
+/// (the next host write or replenish kick re-fires the IRQ).  Every lock
+/// this handler takes is tried, never spun on: the wait-list and thread
+/// table locks are held with interrupts enabled by system calls on this
+/// same CPU.
 pub(crate) fn handle_irq() {
+    service_irq();
+    eoi();
+}
+
+/// Steps 1-3 of [`handle_irq`] without the EOI.  Also called from another
+/// device's interrupt stub when the two share an INTx line
+/// ([`armed_irq_line`]).
+pub(crate) fn service_irq() {
     TOTAL_IRQS.fetch_add(1, Ordering::Relaxed);
     let io_base = IRQ_IO_BASE.load(Ordering::Acquire);
 
@@ -986,13 +1017,18 @@ pub(crate) fn handle_irq() {
         SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
     }
 
-    // 3. Wake parked readers if we deposited bytes.
+    // 3. Wake parked readers if we deposited bytes.  Locks are only tried:
+    //    `read_blocking` holds RX_WAITERS (and THREAD_TABLE inside it) and
+    //    `wait_poll_event` holds POLL_BELL with interrupts enabled, so on
+    //    this CPU the holder may be the context this interrupt preempted.
+    //    A skipped wake is recovered by the waiter's own deadline.
     if woke_any {
-        let drained = RX_WAITERS.lock().drain_all();
-        wake_tids(&drained);
-        ring_poll_bell();
+        try_wake_all_from_irq(&RX_WAITERS);
+        try_ring_poll_bell_from_irq(PollBellSource::Other);
     }
+}
 
+fn eoi() {
     // 4. EOI.
     if crate::arch::x86_64::apic::is_enabled() {
         crate::arch::x86_64::apic::lapic_eoi();
@@ -1166,7 +1202,7 @@ pub fn read_blocking(out: &mut [u8]) -> usize {
             continue;
         }
         // Park ourselves on the wait list.  Wake source is the ISR's
-        // `wake_tids` call after it deposits into `rx_ring`; a 10-tick
+        // `try_wake_all_from_irq` call after it deposits into `rx_ring`; a 10-tick
         // ceiling matches the global poll-bell resync interval so a
         // hypothetical missed wake recovers within 100 ms.
         let tid = crate::proc::current_tid();
@@ -1178,7 +1214,7 @@ pub fn read_blocking(out: &mut [u8]) -> usize {
         }
         crate::sched::schedule();
         // Drop any stale entry — we may have been woken via the
-        // scheduler tick rather than via the ISR's `wake_tids`.
+        // scheduler tick rather than via the ISR's wake.
         RX_WAITERS.lock().remove_tid(tid);
     }
 }

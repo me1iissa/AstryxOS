@@ -452,6 +452,17 @@ pub fn percpu_timer_rearm_count() -> u64 {
 /// keeps each handler body independent (Intel SDM Vol. 3A §10.6.1).
 pub const TIMER_WAKE_VECTOR: u8 = 0xF3;
 
+/// IDT vector for the virtio-serial PCI INTx line (the guest-agent
+/// transport, `qga` builds).  Lives here rather than in the driver so the
+/// IDT gate table can name it in every build; the driver re-exports it as
+/// `VIRTIO_SERIAL_IRQ_VECTOR` and routes its IO-APIC pin to it.
+///
+/// 0x2A: free, and in priority class 2 with the other device interrupts
+/// (Intel SDM Vol. 3A §11.8.3.1).  It must NOT be 0x2E: that is the NT
+/// system-call gate, and an IDT entry holds one handler, so sharing the
+/// vector made the gate silently replace this driver's handler.
+pub const VIRTIO_SERIAL_VECTOR: u8 = 0x2A;
+
 /// Number of timer-wake IPIs SENT (a live CPU poked a sibling whose timer ISR
 /// went stale) and RECEIVED.  Diagnostic-only; a non-zero `sent` under SMP is
 /// the signature of the dead-sibling-LAPIC self-heal driving the poke.
@@ -1479,6 +1490,21 @@ extern "C" fn tlb_shootdown_interrupt() {
     crate::mm::tlb::handle_shootdown_ipi();
 }
 
+// ── Shared level-triggered INTx line (virtio-blk + virtio-serial) ──────────
+//
+// Invariant for the two stubs below.  When both devices share one PCI INTx
+// line (`virtio_intx_shared`, `qga` builds only), the IO-APIC entry
+// for that pin targets one vector, and whichever stub it reaches reads and
+// acknowledges BOTH devices' ISR status registers (read-to-clear, virtio 1.0
+// §4.1.4.5) and drains both used rings BEFORE its single LAPIC EOI.  The EOI
+// is what clears the pin's Remote IRR (Intel SDM Vol. 3A §11.8.5); a device
+// whose status were still set at that point would keep the level line
+// asserted and the vector would re-fire at once.  When only one device has
+// work, the other's `service_irq` reads a zero status, finds no new used
+// entries and returns (one port read plus its `TOTAL_IRQS` count).  When the
+// lines differ, or in a build without `qga`, each stub services only its own
+// device and EOIs once, exactly as before the line could be shared.
+
 /// Virtio-blk PCI INTx interrupt logic.
 ///
 /// Per virtio 1.0 §4.1.4.5 we ack the device by reading its ISR status
@@ -1487,6 +1513,10 @@ extern "C" fn tlb_shootdown_interrupt() {
 /// only routes to it.
 extern "C" fn virtio_blk_interrupt() {
     crate::perf::record_interrupt(crate::drivers::virtio_blk::VIRTIO_BLK_IRQ_VECTOR);
+    #[cfg(feature = "qga")]
+    if virtio_intx_shared() {
+        crate::drivers::virtio_serial::service_irq();
+    }
     crate::drivers::virtio_blk::handle_irq();
     // EOI is sent by handle_irq itself (LAPIC) — keep this stub narrow so
     // the ack-then-EOI ordering matches the rest of the device's spec
@@ -1500,16 +1530,31 @@ extern "C" fn virtio_blk_interrupt() {
 /// sequence; this stub exists purely to route the IDT vector.
 extern "C" fn virtio_serial_interrupt() {
     // The virtio_serial driver module is only compiled with `--features qga`;
-    // when absent, IDT[46] is still wired (idt.rs) so the stub stays present,
-    // but it must not reference the missing module.  No-op in that build —
+    // when absent, its IDT gate is still wired (idt.rs `GATES`) so the stub
+    // stays present, but it must not reference the missing module.  No-op in that build —
     // QEMU only fires this vector when a virtio-serial device is exposed,
     // which is itself gated by the host launching with `-device virtio-serial`
     // (QGA feature only).
     #[cfg(feature = "qga")]
     {
-        crate::perf::record_interrupt(crate::drivers::virtio_serial::VIRTIO_SERIAL_IRQ_VECTOR);
+        crate::perf::record_interrupt(VIRTIO_SERIAL_VECTOR);
+        if virtio_intx_shared() {
+            crate::drivers::virtio_blk::service_irq();
+        }
         crate::drivers::virtio_serial::handle_irq();
     }
+}
+
+/// True when virtio-blk has routed its PCI INTx line and virtio-serial's
+/// device asserts the same line (published at its init, before any route).  INTx lines are shareable (PCI Local Bus Specification 3.0 §2.2.6)
+/// and the IO-APIC entry for a line targets one vector, so whichever stub
+/// that vector reaches must acknowledge BOTH devices before its single EOI;
+/// otherwise the other device keeps the level-triggered line asserted and
+/// the vector re-fires without end.
+#[cfg(feature = "qga")]
+fn virtio_intx_shared() -> bool {
+    let line = crate::drivers::virtio_blk::armed_irq_line();
+    line != 0 && line == crate::drivers::virtio_serial::armed_irq_line()
 }
 
 /// E1000 NIC interrupt logic.

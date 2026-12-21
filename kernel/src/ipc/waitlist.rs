@@ -174,8 +174,20 @@ pub fn wake_tids(tids: &[u64]) {
     if tids.is_empty() {
         return;
     }
-    let cur_tid = crate::proc::current_tid();
     let mut threads = crate::proc::THREAD_TABLE.lock();
+    let kick = flip_ready_locked(&mut threads, tids);
+    drop(threads); // release THREAD_TABLE before the reschedule request
+    if kick {
+        crate::sched::request_reschedule();
+    }
+}
+
+/// Flip every `Blocked` thread in `tids` to `Ready` with the wake boost,
+/// under a `THREAD_TABLE` hold the caller owns.  Returns true when a woken
+/// thread now outranks the current one (the caller then requests a
+/// reschedule after releasing `THREAD_TABLE`).
+fn flip_ready_locked(threads: &mut [crate::proc::Thread], tids: &[u64]) -> bool {
+    let cur_tid = crate::proc::current_tid();
     let cur_prio = threads
         .iter()
         .find(|th| th.tid == cur_tid)
@@ -196,10 +208,68 @@ pub fn wake_tids(tids: &[u64]) {
             }
         }
     }
-    drop(threads); // release THREAD_TABLE before the reschedule request
-    if any_woken && max_woken_prio > cur_prio {
+    any_woken && max_woken_prio > cur_prio
+}
+
+/// Interrupt-context wakes that found a lock held and were skipped.
+static IRQ_WAKES_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Number of [`try_wake_all_from_irq`] / [`try_ring_poll_bell_from_irq`]
+/// calls, from any caller, that found a lock held and woke nobody.  Also
+/// reported by the kdb `bell-stats` op as `irq_wakes_deferred`.
+pub fn irq_wakes_deferred() -> u64 {
+    IRQ_WAKES_DEFERRED.load(Ordering::Relaxed)
+}
+
+/// Wake every thread parked on `list`, from interrupt context (any device
+/// handler, the timer tick, an IPI handler).
+///
+/// Why only *try*: an interrupt handler must never spin on a plain spin
+/// lock.  Thread context holds wait-list locks and `THREAD_TABLE` with
+/// interrupts enabled, so on the CPU that took the interrupt the holder may
+/// be the very context it preempted, which can never run to release it.
+///
+/// What is tried, in order: the `list` lock, then `THREAD_TABLE` (the order
+/// [`WaitList::enqueue_self_blocked`] takes them, so no inversion).  If
+/// `list` is empty after the first lock, nothing else is tried and the call
+/// returns true.
+///
+/// Return value: true means every thread on the list that was still
+/// `Blocked` was made `Ready` (with the usual wake boost) and the list is
+/// now empty.  False means a lock was held: the list
+/// is left exactly as it was, nobody was woken, and [`irq_wakes_deferred`]
+/// was incremented.  It never blocks or spins in either case.
+///
+/// Caller contract, so a false return does not lose the wake: every waiter
+/// on a list that is woken through this function must park with a finite
+/// `wake_tick` deadline (as `enqueue_self_blocked` and `wait_poll_event`
+/// do) and re-check its condition when that deadline releases it; or the
+/// caller must retry later itself (for example from its next tick) when it
+/// sees false.  The skipped wake then costs latency, never a lost wake-up.
+///
+/// Nothing is allocated or freed: the list is cleared in place and keeps
+/// its capacity.  A reschedule is requested after both locks are released
+/// when a woken thread outranks the current one.
+pub fn try_wake_all_from_irq(list: &spin::Mutex<WaitList>) -> bool {
+    let Some(mut wl) = list.try_lock() else {
+        IRQ_WAKES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    if wl.is_empty() {
+        return true;
+    }
+    let Some(mut threads) = crate::proc::THREAD_TABLE.try_lock() else {
+        IRQ_WAKES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let kick = flip_ready_locked(&mut threads, &wl.tids);
+    wl.tids.clear(); // keeps the capacity: no free in interrupt context
+    drop(threads);
+    drop(wl);
+    if kick {
         crate::sched::request_reschedule();
     }
+    true
 }
 
 // ── Global poll/select/epoll wake-bell ────────────────────────────────────────
@@ -408,7 +478,11 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
     // re-evaluate and return ready, and because we never enqueued there
     // is nothing to clean up.  A writer racing here is serialized on
     // `POLL_BELL` — it either ran before us (we observe ready) or after
-    // us (we are enqueued and it drains us).
+    // us (we are enqueued and it drains us).  The one exception is an
+    // interrupt-context ringer (`try_ring_poll_bell_from_irq`), which
+    // skips the ring when it finds `POLL_BELL` or `THREAD_TABLE` held;
+    // the poller's park deadline (at most `RESYNC_INTERVAL_TICKS`, about
+    // 1 s) then bounds how long that readiness goes unnoticed.
     if ready_now() {
         drop(bell);
         return true;
@@ -477,6 +551,20 @@ pub fn ring_poll_bell_for(source: PollBellSource) {
     BELL_RINGS_BY_SOURCE[source as usize].fetch_add(1, Ordering::Relaxed);
     let drained = POLL_BELL.lock().drain_all();
     wake_tids(&drained);
+}
+
+/// [`ring_poll_bell_for`] for interrupt context: wakes every thread parked
+/// on the global poll bell through [`try_wake_all_from_irq`], so it tries
+/// `POLL_BELL` then `THREAD_TABLE` and never spins on either.  `source` is
+/// counted in `BELL_RINGS_BY_SOURCE` whether or not the wake happened.
+///
+/// False means a lock was held and no poller was woken; the pollers stay
+/// parked until the resync deadline `wait_poll_event` parks them with
+/// releases them to rescan, or the caller retries.  Same contract as
+/// [`try_wake_all_from_irq`]: no allocation, no free, no spinning.
+pub fn try_ring_poll_bell_from_irq(source: PollBellSource) -> bool {
+    BELL_RINGS_BY_SOURCE[source as usize].fetch_add(1, Ordering::Relaxed);
+    try_wake_all_from_irq(&POLL_BELL)
 }
 
 /// Diagnostic hook — number of threads currently parked on the global
