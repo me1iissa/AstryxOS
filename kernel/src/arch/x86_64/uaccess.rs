@@ -328,12 +328,12 @@ pub fn classify_kernel_fault(rip_in_table: bool, error_code: u64, cr2: u64) -> K
 }
 
 // ── Observability ─────────────────────────────────────────────────────────
-/// Faults at a table RIP that were redirected to a landing pad (EFAULT).
+/// Faults at a table RIP that were redirected to a landing pad.
 pub static REDIRECTS: AtomicU64 = AtomicU64::new(0);
 /// Faults at a table RIP that the resolver satisfied (demand paging, CoW).
 pub static RESOLVED: AtomicU64 = AtomicU64::new(0);
-/// Unresolved faults given one more attempt before redirecting (see
-/// [`on_unresolved`]).
+/// Transfers the API re-issued after a redirect (see
+/// `crate::mm::uaccess::transfer_with_retry`).
 pub static RETRIES: AtomicU64 = AtomicU64::new(0);
 /// User operands rejected by the API range check (no access attempted).
 pub static RANGE_REJECTS: AtomicU64 = AtomicU64::new(0);
@@ -344,56 +344,30 @@ pub fn stats() -> (u64, u64, u64, u64) {
      RETRIES.load(Ordering::Relaxed), RANGE_REJECTS.load(Ordering::Relaxed))
 }
 
-// ── Second-chance record ──────────────────────────────────────────────────
-//
-// Some of the resolver's refusals are transient: a sibling CPU replaced the
-// faulting VMA while this fault was between its lookup and its install (the
-// generation-abort and post-I/O revalidation arms), a bounded MOUNTS spin
-// expired, or the allocator was momentarily empty.  A ring-3 access recovers
-// from those by faulting again; turning the first refusal into EFAULT would
-// fail a system call that a retry would have satisfied.  So the first refusal
-// at a given (thread, RIP, page) re-executes the instruction, and only a
-// second consecutive refusal at the same triple is redirected.  A permanent
-// refusal (no VMA, PROT mismatch, no process) costs one extra resolver pass.
-// The record is per CPU and written only by that CPU with interrupts off (the
-// #PF gate), so Relaxed is sufficient.
-const MAX_CPUS: usize = crate::arch::x86_64::apic::MAX_CPUS;
-static LAST_TID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
-static LAST_RIP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static LAST_PAGE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-
 /// The resolver satisfied a fault at a table RIP.
 pub fn note_resolved() {
     RESOLVED.fetch_add(1, Ordering::Relaxed);
-    let cpu = crate::arch::x86_64::apic::cpu_index() % MAX_CPUS;
-    LAST_TID[cpu].store(u64::MAX, Ordering::Relaxed);
 }
 
-/// The resolver refused a fault classified [`KernelFaultAction::ResolveOrRedirect`].
-/// Either leaves the frame untouched (second chance) or points it at the
-/// landing pad with EFLAGS.AC cleared.  Returns false only if `rip` has no
-/// table entry, which the classification has already excluded.
-pub fn on_unresolved(rip: &mut u64, rflags: &mut u64, cr2: u64) -> bool {
-    let pad = match fixup_for(*rip) {
-        Some(p) => p,
-        None => return false,
-    };
-    let cpu = crate::arch::x86_64::apic::cpu_index() % MAX_CPUS;
-    let tid = crate::proc::current_tid();
-    let page = cr2 & !0xFFF;
-    let repeat = LAST_TID[cpu].load(Ordering::Relaxed) == tid
-        && LAST_RIP[cpu].load(Ordering::Relaxed) == *rip
-        && LAST_PAGE[cpu].load(Ordering::Relaxed) == page;
-    if !repeat {
-        LAST_TID[cpu].store(tid, Ordering::Relaxed);
-        LAST_RIP[cpu].store(*rip, Ordering::Relaxed);
-        LAST_PAGE[cpu].store(page, Ordering::Relaxed);
-        RETRIES.fetch_add(1, Ordering::Relaxed);
-        return true;
+/// The resolver refused a fault classified [`KernelFaultAction::ResolveOrRedirect`]:
+/// point the frame at the landing pad with EFLAGS.AC cleared.  Returns false
+/// only if `rip` has no table entry, which the classification has already
+/// excluded.
+///
+/// No state is kept here.  Some refusals are transient (a sibling replaced
+/// the VMA between the lookup and the install, the post-I/O revalidation, a
+/// bounded lock spin, momentary exhaustion); the API absorbs those by
+/// re-issuing the untransferred remainder once from its own stack frame, so
+/// the retry budget belongs to one call of one thread, whatever CPU it runs
+/// on and however often the resolver yields.
+pub fn on_unresolved(rip: &mut u64, rflags: &mut u64) -> bool {
+    match fixup_for(*rip) {
+        Some(pad) => {
+            REDIRECTS.fetch_add(1, Ordering::Relaxed);
+            *rip = pad;
+            *rflags &= !(1u64 << 18); // EFLAGS.AC
+            true
+        }
+        None => false,
     }
-    LAST_TID[cpu].store(u64::MAX, Ordering::Relaxed);
-    REDIRECTS.fetch_add(1, Ordering::Relaxed);
-    *rip = pad;
-    *rflags &= !(1u64 << 18); // EFLAGS.AC
-    true
 }

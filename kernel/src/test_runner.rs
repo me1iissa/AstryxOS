@@ -51164,6 +51164,34 @@ fn test_uaccess_mechanism() -> bool {
         check!(got == want, "truth row {}: ({}, {:#x}, {:#x}) -> {:?}, want {:?}", i, t, ec, cr2, got, want);
     }
 
+    // 2b. Retry rule (pure; scripted attempts return "bytes not transferred"
+    //     of the remainder).  The retry budget is local to one call: a
+    //     transient refusal is retried, two refusals at the same byte are
+    //     final, progress earns a fresh retry, and nothing carries over from
+    //     an earlier call.
+    let scripts: [(&[usize], usize, &[usize]); 5] = [
+        (&[0], 0, &[0]),               // clean transfer
+        (&[8, 0], 0, &[0, 8]),         // transient refusal at byte 8, retried
+        (&[8, 8], 8, &[0, 8]),         // permanent refusal: exactly one retry
+        (&[8, 4, 4], 4, &[0, 8, 12]),  // progress, then a permanent refusal
+        (&[8, 0], 0, &[0, 8]),         // same as row 1 again: no stale state
+    ];
+    for (i, &(script, want, offs)) in scripts.iter().enumerate() {
+        let mut seen = [usize::MAX; 4];
+        let mut k = 0;
+        let left = u::transfer_with_retry(16, |off| {
+            if k < seen.len() { seen[k] = off; }
+            k += 1;
+            *script.get(k - 1).unwrap_or(&0) // an extra attempt ends the loop; offsets expose it
+        });
+        let k = k.min(seen.len());
+        check!(left == want && &seen[..k] == offs, "retry row {}: left {} offsets {:?}", i, left, &seen[..k]);
+    }
+    // Kernel-operand rule: wholly in the kernel half.
+    check!(u::kernel_operand_ok(0xFFFF_8000_0000_0000, 8) && u::kernel_operand_ok(u64::MAX - 7, 8)
+        && !u::kernel_operand_ok(u64::MAX - 7, 9) && !u::kernel_operand_ok(0x0010_0000, 8)
+        && !u::kernel_operand_ok(lim, 8), "kernel-operand rule");
+
     // 3. Range rejections never touch memory.
     let rej0 = ua::RANGE_REJECTS.load(core::sync::atomic::Ordering::Relaxed);
     check!(u::copy_out_user(0xFFFF_8000_0010_0000, &[0u8; 8]) == Err(E::BadRange), "kernel VA accepted");
@@ -51183,6 +51211,10 @@ fn test_uaccess_mechanism() -> bool {
     test_println!("  cr3={:#x} CR0.WP={} SMAP={}", cr3, (cr0 >> 16) & 1,
         crate::arch::x86_64::smap::SMAP_ENABLED.load(core::sync::atomic::Ordering::Relaxed));
     let cr3 = cr3 & crate::mm::vmm::ADDR_MASK;
+    if cr3 != crate::mm::vmm::get_kernel_cr3() & crate::mm::vmm::ADDR_MASK {
+        test_fail!(NAME, "not on the kernel page tables (cr3 {:#x})", cr3);
+        return false;
+    }
     if crate::mm::vmm::read_leaf(cr3, VA).is_some() || crate::mm::vmm::read_leaf(cr3, VA + 0x1000).is_some() {
         test_fail!(NAME, "boundary pages {:#x}/{:#x} are not both absent", VA, VA + 0x1000);
         return false;
@@ -51230,6 +51262,43 @@ fn test_uaccess_mechanism() -> bool {
     let red = ua::REDIRECTS.load(core::sync::atomic::Ordering::Relaxed) - red0;
     // copy_out ×3 (rep, then the bytewise resume), copy_in, zero, get/put, strncpy.
     check!(red >= 8, "redirect counter moved by only {}", red);
+    // A permanent refusal costs exactly one retry, every time (no history).
+    for _ in 0..2 {
+        let (r0, _, t0, _) = ua::stats();
+        let res = u::put_user_u64(end, 7);
+        let (r1, _, t1, _) = ua::stats();
+        check!(res.is_err() && r1 - r0 == 2 && t1 - t0 == 1,
+            "permanent refusal: redirects +{} retries +{}, want +2/+1", r1 - r0, t1 - t0);
+    }
+
+    // 4b. Nesting inside an open SMAP bracket: AC must survive a successful
+    //     call and a redirected one.  Set through POPFQ so the redirect case
+    //     is exercised without SMAP too (the handler clears the saved AC).
+    let (ac_ok, ac_fault, ac_copy) = unsafe {
+        crate::arch::x86_64::smap::reopen_ac();
+        let a = u::put_user_u32(end - 4, 1) == Ok(()) && crate::arch::x86_64::smap::ac_is_set();
+        let b = u::put_user_u64(end, 1).is_err() && crate::arch::x86_64::smap::ac_is_set();
+        let c = u::copy_out_user(end - 8, &src[..16]).is_err() && crate::arch::x86_64::smap::ac_is_set();
+        core::arch::asm!("pushfq", "and dword ptr [rsp], {m}", "popfq", m = const !(1u32 << 18) as i32);
+        (a, b, c)
+    };
+    check!(ac_ok && ac_fault && ac_copy && !crate::arch::x86_64::smap::ac_is_set(),
+        "AC not preserved under an open bracket: ok {} fault {} copy {}", ac_ok, ac_fault, ac_copy);
+
+    // 4c. A string that reaches the limit without a NUL is refused, not
+    //     reported as a full-length copy.  Same code as strncpy_in_user with
+    //     the limit placed at this boundary (the page above it is absent).
+    unsafe { core::ptr::write_bytes(fb.add(4092), b'x', 4); }
+    let mut s8 = [0u8; 8];
+    let j0 = ua::RANGE_REJECTS.load(core::sync::atomic::Ordering::Relaxed);
+    check!(u::strncpy_in_user_below(&mut s8, end - 4, end) == Err(E::Fault { not_copied: 0 }),
+        "strncpy ran into the limit without a NUL and was accepted");
+    check!(ua::RANGE_REJECTS.load(core::sync::atomic::Ordering::Relaxed) - j0 == 1,
+        "limit-clamped strncpy not counted as a range reject");
+    check!(u::strncpy_in_user_below(&mut s8[..4], end - 4, end) == Ok(4), "strncpy bounded by dst at the limit");
+    unsafe { core::ptr::copy_nonoverlapping(b"ab\0".as_ptr(), fb.add(4092), 3); }
+    check!(u::strncpy_in_user_below(&mut s8, end - 4, end) == Ok(2) && &s8[..3] == b"ab\0",
+        "strncpy short string at the limit");
 
     crate::mm::vmm::unmap_page_in(cr3, VA);
     crate::mm::vmm::invlpg(VA);
@@ -51263,7 +51332,22 @@ fn test_uaccess_clock_getres_hostile_ring3() -> bool {
         core::ptr::write_volatile(word, PATTERN);
         core::ptr::write_volatile(word.add(1), PATTERN);
     }
+    // Pin each probe to the boot CPU: the application processors do not set
+    // CR0.WP yet, and without it a supervisor store to a read-only user page
+    // does not fault (Intel SDM Vol. 3A §4.6), so cases 4 and 7 would depend on
+    // placement.  The fork child in case 7 is not pinned; it only reads memory
+    // shared copy-on-write.
+    let mut pin = |pid: u64, _cr3: u64| {
+        let mut threads = crate::proc::THREAD_TABLE.lock();
+        let mut n = 0;
+        for t in threads.iter_mut().filter(|t| t.pid == pid) {
+            t.cpu_affinity = Some(0);
+            n += 1;
+        }
+        n > 0
+    };
     let (r0, s0, _, j0) = ua::stats();
+    let mut resolved_by_case = [0u64; 8];
     let cases = [
         "controls only", "kernel-half address", "non-canonical address",
         "unmapped user page", "read-only user page", "range straddling a hole",
@@ -51272,8 +51356,10 @@ fn test_uaccess_clock_getres_hostile_ring3() -> bool {
     let mut ok = true;
     for (case, what) in cases.iter().enumerate() {
         let image = crate::proc::uaccess_probe_elf::clock_getres_probe(case as u32, word as u64);
-        let code = run_pf_probe(NAME, "uaccess_probe", &image);
-        test_println!("  case {} ({}): exit={:?}", case, what, code);
+        let before = ua::stats().1;
+        let code = run_pf_probe_with(NAME, "uaccess_probe", &image, &mut pin);
+        resolved_by_case[case] = ua::stats().1 - before;
+        test_println!("  case {} ({}): exit={:?} resolved +{}", case, what, code, resolved_by_case[case]);
         if code != Some(0) {
             test_fail!(NAME, "case {} ({}): probe exit {:?}, want 0 (see uaccess_probe_elf)", case, what, code);
             ok = false;
@@ -51288,11 +51374,15 @@ fn test_uaccess_clock_getres_hostile_ring3() -> bool {
     }
     let (r1, s1, _, j1) = ua::stats();
     test_println!("  redirects +{} resolved +{} range-rejects +{}", r1 - r0, s1 - s0, j1 - j0);
-    // Cases 3-5 fault and redirect; 0 and 7 resolve (demand-zero, CoW); 1, 2
-    // and 6 are refused by the range check before any access.
-    if r1 - r0 < 3 || s1 - s0 < 2 || j1 - j0 < 3 {
-        test_fail!(NAME, "counters did not move as expected: redirects +{} resolved +{} rejects +{}",
-            r1 - r0, s1 - s0, j1 - j0);
+    // Cases 3-5 fault and redirect; 1, 2 and 6 are refused by the range check
+    // before any access.  Every case resolves the demand-zero control; case 7
+    // must resolve at least one more (the parent's copy-on-write store at a
+    // user-access instruction) than the controls-only case 0.
+    if r1 - r0 < 3 || j1 - j0 < 3 || resolved_by_case[0] < 1
+        || resolved_by_case[7] < resolved_by_case[0] + 1
+    {
+        test_fail!(NAME, "counters did not move as expected: redirects +{} rejects +{} resolved per case {:?}",
+            r1 - r0, j1 - j0, resolved_by_case);
         ok = false;
     }
     if ok {

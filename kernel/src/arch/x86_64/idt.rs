@@ -758,9 +758,9 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
         }
 
         if uaccess_recoverable
-            && crate::arch::x86_64::uaccess::on_unresolved(&mut frame.rip, &mut frame.rflags, cr2)
+            && crate::arch::x86_64::uaccess::on_unresolved(&mut frame.rip, &mut frame.rflags)
         {
-            return; // retried once, or resumed at the landing pad
+            return; // resumed at the landing pad
         }
 
         // Unresolvable — print diagnostics

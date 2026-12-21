@@ -10,15 +10,31 @@
 //! and surfaces here as [`UserAccessError::Fault`], which a system call
 //! reports as `EFAULT` (POSIX.1-2017 errno definitions; e.g. clock_getres(2)).
 //!
-//! Locking rule for callers: do not hold `PROCESS_TABLE` (or any lock the
-//! page-fault resolver takes) across a call — a fault taken with it held
-//! cannot be resolved.  Lock-ownership tracking is not part of this step.
+//! Rules for callers:
+//! * Locking: do not hold `PROCESS_TABLE` (or any lock the page-fault
+//!   resolver takes) across a call — a fault taken with it held cannot be
+//!   resolved.  Lock-ownership tracking is not part of this step.
+//! * SMAP: a call may be made inside an open `smap::UserGuard` bracket.  The
+//!   routines clear EFLAGS.AC on every exit, so each function here samples
+//!   AC first and re-opens the bracket afterwards ([`nest_safe`]).
+//! * Kernel operand: the kernel-side buffer must lie in the kernel half.  The
+//!   #PF decision treats a fault at or above the user limit as fatal because
+//!   only the kernel operand can be there; a kernel buffer in the user half
+//!   (the low identity map, a truncated pointer) would instead be silently
+//!   redirected, so the functions here refuse one with a panic.
+//! * Transient refusals: a fault the resolver refuses only momentarily (a
+//!   racing VMA change, the post-I/O revalidation, a bounded lock spin,
+//!   exhaustion) is absorbed by re-issuing the remainder once from this
+//!   call's own stack frame ([`transfer_with_retry`]); a second refusal at
+//!   the same byte is final.
 //!
 //! These are distinct from, and do not replace yet, the older
 //! `crate::syscall::copy_to_user` and the destination pre-flight helpers.
 //! Those check the mapping before an unprotected access, which is racy
 //! against a concurrent unmap; the routines here need no pre-flight because
 //! the access itself is recoverable, so they will subsume both.
+
+use core::sync::atomic::Ordering::Relaxed;
 
 use crate::arch::x86_64::uaccess as raw;
 
@@ -46,9 +62,58 @@ fn check(ptr: u64, len: usize) -> Result<(), UserAccessError> {
     if crate::syscall::validate_user_or_kdispatch_ptr(ptr, len) {
         Ok(())
     } else {
-        raw::RANGE_REJECTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        raw::RANGE_REJECTS.fetch_add(1, Relaxed);
         Err(UserAccessError::BadRange)
     }
+}
+
+/// First kernel-half address (canonical upper half, Intel SDM Vol. 1 §3.3.7.1).
+const KERNEL_HALF: u64 = 0xFFFF_8000_0000_0000;
+
+/// Whether `[ptr, ptr + len)` lies wholly in the kernel half (it may end
+/// exactly at the top of the address space).
+pub(crate) fn kernel_operand_ok(ptr: u64, len: usize) -> bool {
+    ptr >= KERNEL_HALF && (len as u64) <= 0u64.wrapping_sub(ptr)
+}
+
+/// Refuse a kernel operand outside the kernel half (see the module rules).
+/// Skipped under the test-only dispatch bypass, where both operands are
+/// kernel memory and the user-half rule does not apply.
+fn kcheck(ptr: *const u8, len: usize) {
+    if !crate::syscall::user_ptr_check_bypassed() && !kernel_operand_ok(ptr as u64, len) {
+        panic!("[UACCESS] kernel operand {:#x}+{} is not in the kernel half", ptr as u64, len);
+    }
+}
+
+/// Run one transfer without disturbing an enclosing SMAP bracket: if AC was
+/// set on entry, set it again after the routine's exit CLAC (or a redirect)
+/// cleared it.
+#[inline(always)]
+fn nest_safe<T>(f: impl FnOnce() -> T) -> T {
+    let outer = crate::arch::x86_64::smap::ac_is_set();
+    let r = f();
+    if outer {
+        // SAFETY: restores the AC=1 state the caller already held.
+        unsafe { crate::arch::x86_64::smap::reopen_ac() };
+    }
+    r
+}
+
+/// Drive `op(offset)`, which transfers bytes `offset..total` of a request
+/// and returns how many of them it did NOT transfer, until the request is
+/// complete or two attempts in a row stop at the same byte.  Returns the
+/// final count not transferred.  The only state is local to this call, so a
+/// retry is never lost or spent by another thread, another CPU, or an earlier
+/// call.  Terminates: every further attempt follows strict progress.
+pub(crate) fn transfer_with_retry(total: usize, mut op: impl FnMut(usize) -> usize) -> usize {
+    let mut left = op(0);
+    let mut prev = usize::MAX; // `left <= total < usize::MAX` after the range check
+    while left != 0 && left != prev {
+        prev = left;
+        raw::RETRIES.fetch_add(1, Relaxed);
+        left = op(total - left);
+    }
+    left
 }
 
 fn done(not_copied: usize) -> Result<(), UserAccessError> {
@@ -61,9 +126,13 @@ pub fn copy_out_user(dst: u64, src: &[u8]) -> Result<(), UserAccessError> {
         return Ok(());
     }
     check(dst, src.len())?;
+    kcheck(src.as_ptr(), src.len());
+    let n = src.len();
     // SAFETY: `src` is a valid kernel slice; `dst` was range-checked and any
     // fault on it is recovered by the exception table.
-    done(unsafe { raw::astryx_uaccess_copy(dst as *mut u8, src.as_ptr(), src.len()) })
+    done(nest_safe(|| transfer_with_retry(n, |off| unsafe {
+        raw::astryx_uaccess_copy((dst + off as u64) as *mut u8, src.as_ptr().add(off), n - off)
+    })))
 }
 
 /// Copy `dst.len()` bytes from user address `src` into `dst`.  On a fault the
@@ -73,8 +142,13 @@ pub fn copy_in_user(dst: &mut [u8], src: u64) -> Result<(), UserAccessError> {
         return Ok(());
     }
     check(src, dst.len())?;
+    kcheck(dst.as_ptr(), dst.len());
+    let n = dst.len();
+    let d = dst.as_mut_ptr();
     // SAFETY: as for `copy_out_user`, with the roles swapped.
-    done(unsafe { raw::astryx_uaccess_copy(dst.as_mut_ptr(), src as *const u8, dst.len()) })
+    done(nest_safe(|| transfer_with_retry(n, |off| unsafe {
+        raw::astryx_uaccess_copy(d.add(off), (src + off as u64) as *const u8, n - off)
+    })))
 }
 
 /// Zero `len` bytes at user address `dst`.
@@ -84,55 +158,87 @@ pub fn zero_user(dst: u64, len: usize) -> Result<(), UserAccessError> {
     }
     check(dst, len)?;
     // SAFETY: range-checked user destination; faults are recovered.
-    done(unsafe { raw::astryx_uaccess_zero(dst as *mut u8, len) })
+    done(nest_safe(|| transfer_with_retry(len, |off| unsafe {
+        raw::astryx_uaccess_zero((dst + off as u64) as *mut u8, len - off)
+    })))
 }
 
 /// Copy a NUL-terminated string of at most `dst.len()` bytes from user
 /// address `src`.  Returns its length (the NUL is stored), or `dst.len()` if
 /// no NUL occurs within `dst.len()` bytes.  The range check covers only the
 /// bytes actually read, so a short string near the end of the user half is
-/// accepted; a fault reports `not_copied = 0` because the length is unknown.
+/// accepted; a string that reaches the user limit without a NUL is a fault,
+/// exactly as the next byte would have been.  A fault reports
+/// `not_copied = 0` because the length is unknown.
 pub fn strncpy_in_user(dst: &mut [u8], src: u64) -> Result<usize, UserAccessError> {
+    strncpy_in_user_below(dst, src, crate::syscall::USER_VA_LIMIT)
+}
+
+/// [`strncpy_in_user`] with the end of the readable range as a parameter, so
+/// the limit rule can be tested at a boundary the test builds itself.
+pub(crate) fn strncpy_in_user_below(dst: &mut [u8], src: u64, limit: u64) -> Result<usize, UserAccessError> {
     if dst.is_empty() {
         return Ok(0);
     }
     let max = if crate::syscall::user_ptr_check_bypassed() {
         dst.len() // in-kernel test dispatch: a kernel source is legitimate
     } else {
-        (crate::syscall::USER_VA_LIMIT.saturating_sub(src) as usize).min(dst.len())
+        (limit.saturating_sub(src) as usize).min(dst.len())
     };
     check(src, max.max(1))?;
+    kcheck(dst.as_ptr(), dst.len());
+    let d = dst.as_mut_ptr();
+    let mut r = -1isize;
     // SAFETY: the read is bounded by `max`, which keeps it below the limit.
-    let r = unsafe { raw::astryx_uaccess_strncpy(dst.as_mut_ptr(), src as *const u8, max) };
-    if r < 0 { Err(UserAccessError::Fault { not_copied: 0 }) } else { Ok(r as usize) }
+    nest_safe(|| transfer_with_retry(1, |_| {
+        r = unsafe { raw::astryx_uaccess_strncpy(d, src as *const u8, max) };
+        (r < 0) as usize
+    }));
+    if r < 0 {
+        return Err(UserAccessError::Fault { not_copied: 0 });
+    }
+    if r as usize == max && max < dst.len() {
+        // No NUL before the limit: at the user limit the string continues
+        // into the non-canonical hole.  Refused by the range rule.
+        raw::RANGE_REJECTS.fetch_add(1, Relaxed);
+        return Err(UserAccessError::Fault { not_copied: 0 });
+    }
+    Ok(r as usize)
+}
+
+/// One single-`mov` routine (`0` ok, `1` fault) under the retry rule.
+fn word(size: usize, op: impl Fn() -> u64) -> Result<(), UserAccessError> {
+    done(nest_safe(|| transfer_with_retry(size, |_| op() as usize * size)))
 }
 
 /// Store one `u64` at user address `dst` with a single access.
 pub fn put_user_u64(dst: u64, value: u64) -> Result<(), UserAccessError> {
     check(dst, 8)?;
     // SAFETY: range-checked user destination; faults are recovered.
-    done(unsafe { raw::astryx_uaccess_put_u64(dst as *mut u64, value) } as usize * 8)
+    word(8, || unsafe { raw::astryx_uaccess_put_u64(dst as *mut u64, value) })
 }
 
 /// Store one `u32` at user address `dst` with a single access.
 pub fn put_user_u32(dst: u64, value: u32) -> Result<(), UserAccessError> {
     check(dst, 4)?;
     // SAFETY: as for `put_user_u64`.
-    done(unsafe { raw::astryx_uaccess_put_u32(dst as *mut u32, value) } as usize * 4)
+    word(4, || unsafe { raw::astryx_uaccess_put_u32(dst as *mut u32, value) })
 }
 
 /// Load one `u64` from user address `src` with a single access.
 pub fn get_user_u64(src: u64) -> Result<u64, UserAccessError> {
     check(src, 8)?;
-    let mut v = 0u64;
+    let v = core::cell::Cell::new(0u64);
+    kcheck(v.as_ptr() as *const u8, 8);
     // SAFETY: range-checked user source; `v` is a kernel local.
-    done(unsafe { raw::astryx_uaccess_get_u64(&mut v, src as *const u64) } as usize * 8).map(|_| v)
+    word(8, || unsafe { raw::astryx_uaccess_get_u64(v.as_ptr(), src as *const u64) }).map(|_| v.get())
 }
 
 /// Load one `u32` from user address `src` with a single access.
 pub fn get_user_u32(src: u64) -> Result<u32, UserAccessError> {
     check(src, 4)?;
-    let mut v = 0u32;
+    let v = core::cell::Cell::new(0u32);
+    kcheck(v.as_ptr() as *const u8, 4);
     // SAFETY: as for `get_user_u64`.
-    done(unsafe { raw::astryx_uaccess_get_u32(&mut v, src as *const u32) } as usize * 4).map(|_| v)
+    word(4, || unsafe { raw::astryx_uaccess_get_u32(v.as_ptr(), src as *const u32) }).map(|_| v.get())
 }

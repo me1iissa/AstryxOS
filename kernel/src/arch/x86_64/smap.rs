@@ -144,6 +144,28 @@ unsafe fn rflags() -> u64 {
     f
 }
 
+/// Whether EFLAGS.AC is set on the executing CPU (an open user-access
+/// bracket when SMAP is enabled).
+#[inline(always)]
+pub(crate) fn ac_is_set() -> bool {
+    // SAFETY: reads RFLAGS only.
+    unsafe { rflags() & RFLAGS_AC != 0 }
+}
+
+/// Set EFLAGS.AC through POPFQ, which works with or without CR4.SMAP (STAC
+/// raises #UD without it; Intel SDM Vol. 2A).  Used only to re-open a bracket
+/// the caller already held, after a fault-recoverable user-access routine
+/// (`arch::x86_64::uaccess`) has cleared AC on its way out.
+///
+/// # Safety
+///
+/// Lifts SMAP enforcement like [`stac_if_smap`]; call it only to restore an
+/// AC=1 state sampled with [`ac_is_set`] in the same bracket.
+#[inline(always)]
+pub(crate) unsafe fn reopen_ac() {
+    core::arch::asm!("pushfq", "or dword ptr [rsp], {ac}", "popfq", ac = const RFLAGS_AC);
+}
+
 /// RAII bracket for a user-pointer access region.  Sets AC on
 /// construction (when SMAP is active **and AC was not already set**)
 /// and clears it on drop, including on a panic / fault unwind exit
