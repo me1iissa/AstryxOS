@@ -18878,14 +18878,22 @@ fn blkc_helper_entry() {
     // only the connecting thread itself on the bell counts.
     let conn_tid = BLKC_CONN_TID.load(Ordering::SeqCst);
     let t1 = ticks();
-    while ticks() < t1 + 300 && BLKC_DONE.load(Ordering::SeqCst) == 0 {
+    // Sample before testing the deadline, so a stall of this thread cannot
+    // end the watch without a single look.
+    loop {
         if crate::ipc::waitlist::poll_bell_has_waiter(conn_tid) {
             BLKC_PARKED_SEEN.store(1, Ordering::SeqCst);
             break;
         }
+        if BLKC_DONE.load(Ordering::SeqCst) != 0 || ticks() >= t1 + 1000 { break; }
         blkc_pause();
     }
-    for _ in 0..20 { blkc_pause(); }
+    for _ in 0..20 {
+        blkc_pause();
+        if crate::ipc::waitlist::poll_bell_has_waiter(conn_tid) {
+            BLKC_PARKED_SEEN.store(1, Ordering::SeqCst);
+        }
+    }
     // Make room: take the first queued connection.  Mark it BEFORE the
     // accept, whose bell ring may let the connect run before we continue.
     BLKC_ACCEPTED.store(1, Ordering::SeqCst);
@@ -19015,14 +19023,22 @@ fn pinc_helper_entry() {
     // Only the connecting thread itself parked on the bell counts.
     let conn_tid = PINC_CONN_TID.load(Ordering::SeqCst);
     let t1 = ticks();
-    while ticks() < t1 + 300 && PINC_DONE.load(Ordering::SeqCst) == 0 {
+    // Sample before testing the deadline, so a stall of this thread cannot
+    // end the watch without a single look.
+    loop {
         if crate::ipc::waitlist::poll_bell_has_waiter(conn_tid) {
             PINC_PARKED_SEEN.store(1, Ordering::SeqCst);
             break;
         }
+        if PINC_DONE.load(Ordering::SeqCst) != 0 || ticks() >= t1 + 1000 { break; }
         blkc_pause();
     }
-    for _ in 0..20 { blkc_pause(); }
+    for _ in 0..20 {
+        blkc_pause();
+        if crate::ipc::waitlist::poll_bell_has_waiter(conn_tid) {
+            PINC_PARKED_SEEN.store(1, Ordering::SeqCst);
+        }
+    }
     // close(fd) of the parked connector, done from here.
     let pid = PINC_PID.load(Ordering::SeqCst);
     let fd = PINC_FD.load(Ordering::SeqCst) as usize;
