@@ -54889,9 +54889,9 @@ fn test_242_sched_picker_non_idle_precedence() -> bool {
 // meaning beyond identity.  The scheduler used to infer "idle thread" from
 // `tid >= 0x1000`, so the 4096th thread created since boot was never placed on
 // a runqueue and never ran, and a thread whose ID equalled an AP idle thread's
-// (`0x1000 + apic_id`) aliased it.  POSIX `pthread_create(3)` and `fork(2)`
-// require a created thread or process to be schedulable whatever its ID, and
-// sched(7) describes the idle class as a scheduling policy, not an ID range.
+// (`0x1000 + apic_id`) aliased it.  POSIX `pthread_create()` and `fork()`
+// create a thread or process that is schedulable, and nothing in either makes
+// that depend on the ID it is given.
 //
 // `test_idle_role_classification` pins the explicit property on the live
 // idle threads; `test_large_tid_threads_run` advances the ID allocator across
