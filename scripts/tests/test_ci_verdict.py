@@ -916,7 +916,8 @@ class CiRunTests(unittest.TestCase):
                     mock.patch.object(qh, "cmd_stop", lambda a: None), \
                     mock.patch.object(qh, "_load_session", lambda sid: {
                         "pid": 999999, "serial_log": str(log)}), \
-                    mock.patch.object(qh, "_pid_running", lambda pid: False), \
+                    mock.patch.object(qh, "_session_pid_check",
+                                      lambda sess, key="pid": (False, "exited")), \
                     mock.patch.object(qh, "_classify_exit_cause",
                                       lambda *a: "test"), \
                     mock.patch("sys.stdout", out), \
