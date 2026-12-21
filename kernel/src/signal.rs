@@ -1182,7 +1182,21 @@ pub unsafe fn deliver_sigsegv_from_isr(
 ) -> bool {
     // SEGV_MAPERR (1, not-present) / SEGV_ACCERR (2, protection) per
     // POSIX.1-2017 §2.4.2; chosen here from the #PF error-code present bit.
-    let si_code: i32 = if error_code & 1 != 0 { 2 } else { 1 };
+    //
+    // Except for an address in the kernel half: no user mapping can exist
+    // there, so the fault is always reported as SEGV_MAPERR with the error
+    // code's P bit forced on.  Passing the hardware P bit through would tell
+    // ring 3 which kernel pages are present (ACCERR for a mapped kernel page,
+    // MAPERR for a hole such as a heap guard page) — a probe of the kernel
+    // layout that costs one fault per page.  Reporting every kernel-half
+    // fault identically leaks nothing.
+    let (si_code, error_code): (i32, u64) = if cr2 >= crate::syscall::USER_VA_LIMIT {
+        (1, error_code | 1)
+    } else if error_code & 1 != 0 {
+        (2, error_code)
+    } else {
+        (1, error_code)
+    };
     deliver_fault_signal_from_isr(SIGSEGV, si_code, cr2, error_code, frame)
 }
 

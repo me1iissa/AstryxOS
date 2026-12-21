@@ -26,6 +26,9 @@ pub mod pe;
 // Ring-3 probe for the sigaction(2) register-restore contract; test-only.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 pub mod sigreturn_regs_elf;
+// Ring-3 probes for the page-fault user/kernel address split; test-only.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+pub mod pf_probe_elf;
 pub mod proc_metrics;
 #[cfg(feature = "qga")]
 pub mod qga_elf;

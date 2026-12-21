@@ -145,6 +145,18 @@ fn vdso_n_pages() -> usize {
     (VDSO_IMAGE.len() + PAGE_SIZE - 1) / PAGE_SIZE
 }
 
+/// True when `phys` is the global vvar frame or one of the global vDSO
+/// frames — single physical pages every process maps read-only, whose
+/// page-reference count therefore does not say how many address spaces map
+/// them.  Used by the page-fault handler to refuse a write fault on one of
+/// them even when no VMA covers the address.
+pub fn is_vdso_frame(phys: u64) -> bool {
+    let vvar = VVAR_PHYS.load(Ordering::Relaxed);
+    let vdso = VDSO_PHYS.load(Ordering::Relaxed);
+    (vvar != 0 && phys == vvar)
+        || (vdso != 0 && phys >= vdso && phys < vdso + (vdso_n_pages() * PAGE_SIZE) as u64)
+}
+
 /// Initialise the global vvar + vDSO physical pages.
 ///
 /// Allocates one physical page for vvar, populates it with the boot-time

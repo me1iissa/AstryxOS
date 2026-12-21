@@ -2748,6 +2748,29 @@ pub fn run() -> ! {
         if test_250_sigreturn_preserves_rcx_r11() { passed += 1; }
     }
 
+    // ── #PF user/kernel address split (Ring-3 probes) ─────────────────────
+    // A ring-3 fault on a kernel-half address is never resolved: SIGSEGV with
+    // no memory or paging change, and a heap-guard hit from ring 3 is not a
+    // heap-corruption panic.  The non-canonical (#GP) case and a fork CoW write
+    // pin the neighbouring behaviour.  Intel SDM Vol. 3A §4.6, §4.7.
+    #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+    {
+        total += 1;
+        if test_pf_fork_cow_write_control() { passed += 1; }
+        total += 1;
+        if test_pf_user_store_noncanonical_gp() { passed += 1; }
+        total += 1;
+        if test_pf_user_store_kernel_va_sigsegv() { passed += 1; }
+        total += 1;
+        if test_pf_user_load_heap_guard_sigsegv() { passed += 1; }
+        total += 1;
+        if test_pf_user_kernel_va_siginfo_uniform() { passed += 1; }
+        total += 1;
+        if test_pf_vmaless_trampoline_store_refused() { passed += 1; }
+        total += 1;
+        if test_pf_vmaless_orphan_fallback() { passed += 1; }
+    }
+
     // ── Test 251: sigaction rejects out-of-range handler addresses ─────────
     // A registered handler reaches SYSRETQ/IRETQ as the return RIP, and both
     // fault at CPL 0 on a non-canonical target — so an unbounded handler is a
@@ -50255,6 +50278,470 @@ fn test_250_sigreturn_preserves_rcx_r11() -> bool {
         return false;
     }
     test_pass!("RCX/R11 and their ucontext values survive a fault-delivered signal");
+    true
+}
+
+/// Run one embedded Ring-3 probe (`proc::pf_probe_elf`) under the Linux
+/// personality and return its exit code, or `None` if it did not exit within
+/// the bound.  A probe still running at the bound is terminated so a defective
+/// kernel (one that resolves the fault and lets the access re-fault forever)
+/// costs this test a bounded timeout instead of a CPU for the rest of the run.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn run_pf_probe(label: &str, name: &str, elf: &[u8]) -> Option<i32> {
+    run_pf_probe_with(label, name, elf, &mut |_, _| true)
+}
+
+/// [`run_pf_probe`] with a `setup(pid, cr3)` hook that runs after the address
+/// space is built but before the probe's thread can be scheduled (it is
+/// created blocked).  If `setup` returns false the probe is torn down unrun and
+/// `None` is returned.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn run_pf_probe_with(
+    label: &str,
+    name: &str,
+    elf: &[u8],
+    setup: &mut dyn FnMut(u64, u64) -> bool,
+) -> Option<i32> {
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        name, elf, &[name], &["HOME=/", "PATH=/bin:/disk/bin"],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_println!("  {}: create_user_process failed: {:?}", label, e);
+            return None;
+        }
+    };
+    let cr3 = {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        match procs.iter_mut().find(|p| p.pid == user_pid) {
+            Some(p) => {
+                p.linux_abi = true;
+                p.subsystem = crate::win32::SubsystemType::Linux;
+                p.cr3
+            }
+            None => 0,
+        }
+    };
+    if cr3 == 0 || !setup(user_pid, cr3) {
+        test_println!("  {}: setup failed — tearing pid {} down unrun", label, user_pid);
+        crate::proc::exit_group_pid(user_pid, -9);
+        return None;
+    }
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active {
+        crate::sched::enable();
+    }
+    let mut exit_code: Option<i32> = None;
+    for _ in 0..1000 {
+        crate::sched::yield_cpu();
+        {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            match procs.iter().find(|p| p.pid == user_pid) {
+                Some(p) if p.state == crate::proc::ProcessState::Zombie => {
+                    exit_code = Some(p.exit_code);
+                }
+                None => exit_code = Some(i32::MIN),
+                Some(_) => {}
+            }
+        }
+        if exit_code.is_some() { break; }
+        crate::hal::enable_interrupts();
+        for _ in 0..1000 { core::hint::spin_loop(); }
+    }
+    if exit_code.is_none() {
+        test_println!("  {}: pid {} still running after 1000 yields — terminating it",
+            label, user_pid);
+        crate::proc::exit_group_pid(user_pid, -9);
+    }
+    if !was_active {
+        crate::sched::disable();
+    }
+    exit_code
+}
+
+/// A ring-3 store to a kernel direct-map address is refused: SIGSEGV, no
+/// memory written, no paging entry changed.
+///
+/// A user access to a supervisor page raises #PF with the U/S bit set in the
+/// error code (Intel SDM Vol. 3A §4.6, §4.7); it is not stopped earlier by the
+/// CPU.  The handler used to feed such a fault to its copy-on-write arm, which
+/// treated the present, non-writable-to-ring-3 kernel entry as a VMA-less CoW
+/// orphan and rewrote it as present + writable + user — or, for an address on
+/// the 2 MiB direct map, stored that "PTE" into the data frame the large page
+/// maps and then let the store re-fault forever.
+///
+/// The target is inside a 2 MiB-aligned frame this test owns, at page index 0
+/// of its 2 MiB region, so every byte the defective path could have written
+/// (the target itself, or slot 0 of the region it would mis-walk as a page
+/// table) is inside that frame and is checked afterwards.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_pf_user_store_kernel_va_sigsegv() -> bool {
+    test_header!("#PF: ring-3 store to a kernel address is refused (SIGSEGV)");
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    const PATTERN: u64 = 0x5EC0_DE00_0000_0000;
+    const NAME: &str = "pf user store kernel VA";
+
+    // 512 contiguous frames always contain one 2 MiB-aligned frame; keep it,
+    // free the rest.
+    let run = match crate::mm::pmm::alloc_pages(512) {
+        Some(p) => p,
+        None => {
+            test_fail!(NAME, "could not allocate 512 contiguous frames");
+            return false;
+        }
+    };
+    let frame = (run + 0x1F_FFFF) & !0x1F_FFFF;
+    for i in 0..512u64 {
+        let p = run + i * 0x1000;
+        if p != frame {
+            crate::mm::pmm::free_page(p);
+        }
+    }
+    let frame_va = PHYS_OFF + frame;
+    let words = frame_va as *mut u64;
+    for i in 0..512usize {
+        unsafe { core::ptr::write_volatile(words.add(i), PATTERN | i as u64); }
+    }
+    let target = frame_va + 0x40;
+
+    let kcr3 = crate::mm::vmm::get_kernel_cr3();
+    let leaf_before = crate::mm::vmm::read_leaf(kcr3, target);
+    test_println!("  target={:#x} frame={:#x} leaf={:?}", target, frame, leaf_before);
+
+    let image = crate::proc::pf_probe_elf::kernel_va_probe(target, true);
+    let code = run_pf_probe(NAME, "pf_store_kva", &image);
+
+    let leaf_after = crate::mm::vmm::read_leaf(kcr3, target);
+    let mut first_bad: Option<(usize, u64)> = None;
+    for i in 0..512usize {
+        let v = unsafe { core::ptr::read_volatile(words.add(i)) };
+        if v != PATTERN | i as u64 {
+            first_bad = Some((i, v));
+            break;
+        }
+    }
+    let leaf_ok = leaf_before == leaf_after;
+    // Release the frame only if its mapping is intact; a corrupted one is
+    // leaked deliberately rather than handed back to the allocator.
+    if leaf_ok {
+        crate::mm::pmm::free_page(frame);
+    }
+
+    test_println!("  exit_code={:?} leaf_after={:?} first_changed_word={:?}",
+        code, leaf_after, first_bad);
+    let mut ok = true;
+    if code != Some(-11) {
+        test_fail!(NAME, "expected the probe to die of SIGSEGV (-11), got {:?}", code);
+        ok = false;
+    }
+    if let Some((i, v)) = first_bad {
+        test_fail!(NAME, "kernel memory written: word {} of the frame is {:#x}", i, v);
+        ok = false;
+    }
+    if !leaf_ok {
+        test_fail!(NAME, "paging entry changed: {:?} -> {:?}", leaf_before, leaf_after);
+        ok = false;
+    }
+    if ok {
+        test_pass!("ring-3 store to a kernel address: SIGSEGV, memory and paging untouched");
+    }
+    ok
+}
+
+/// A ring-3 load from a kernel heap guard page is a user fault (SIGSEGV), not
+/// kernel heap corruption: it must not reach the heap-guard panic.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_pf_user_load_heap_guard_sigsegv() -> bool {
+    test_header!("#PF: ring-3 load from a heap guard page is SIGSEGV, not a panic");
+    const NAME: &str = "pf user load heap guard";
+    let guard = crate::mm::heap::heap_guard_below_va();
+    if guard == 0 {
+        test_fail!(NAME, "heap guard not installed (heap::init has not run)");
+        return false;
+    }
+    let kcr3 = crate::mm::vmm::get_kernel_cr3();
+    let pte_before = crate::mm::vmm::read_pte(kcr3, guard);
+
+    let image = crate::proc::pf_probe_elf::kernel_va_probe(guard, false);
+    let code = run_pf_probe(NAME, "pf_load_guard", &image);
+
+    let pte_after = crate::mm::vmm::read_pte(kcr3, guard);
+    test_println!("  guard={:#x} exit_code={:?} pte {:#x} -> {:#x}",
+        guard, code, pte_before, pte_after);
+    if code != Some(-11) {
+        test_fail!(NAME, "expected the probe to die of SIGSEGV (-11), got {:?}", code);
+        return false;
+    }
+    if pte_after != pte_before || pte_after & 1 != 0 {
+        test_fail!(NAME, "guard entry changed: {:#x} -> {:#x}", pte_before, pte_after);
+        return false;
+    }
+    test_pass!("ring-3 load from a heap guard page: SIGSEGV, guard intact, kernel alive");
+    true
+}
+
+/// What ring 3 is told about a fault on a kernel-half address does not depend
+/// on whether that kernel page is present.  A SA_SIGINFO handler (sigaction(2))
+/// reports si_code and the REG_ERR error-code bits: every kernel-half fault must
+/// read SEGV_MAPERR with P forced on, so a present direct-map page and a
+/// not-present heap guard page are indistinguishable from user mode.  A
+/// not-present user-half address keeps its hardware report (control).
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_pf_user_kernel_va_siginfo_uniform() -> bool {
+    test_header!("#PF: kernel-half faults report SEGV_MAPERR + P to ring 3");
+    const NAME: &str = "pf kernel-VA siginfo";
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    const PATTERN: u64 = 0x0DDB_A11C_0FFE_E000;
+    // Handler exit = 0x80 | si_code << 4 | (REG_ERR & 7)  (pf_probe_elf).
+    const MAPERR_PWU: i32 = 0x80 | 0x10 | 0x7; // kernel-half store
+    const MAPERR_PU: i32 = 0x80 | 0x10 | 0x5;  // kernel-half load
+    const MAPERR_U: i32 = 0x80 | 0x10 | 0x4;   // user-half not-present load
+
+    let frame = match crate::mm::pmm::alloc_page() {
+        Some(p) => p,
+        None => {
+            test_fail!(NAME, "alloc_page failed");
+            return false;
+        }
+    };
+    let word = (PHYS_OFF + frame + 0x80) as *mut u64;
+    unsafe { core::ptr::write_volatile(word, PATTERN); }
+    let guard = crate::mm::heap::heap_guard_below_va();
+
+    let cases: [(&str, u64, bool, i32); 3] = [
+        ("store to a present direct-map page", PHYS_OFF + frame + 0x80, true, MAPERR_PWU),
+        ("load from the heap guard page", guard, false, MAPERR_PU),
+        ("load from an unmapped user page (control)", 0x1000_0000, false, MAPERR_U),
+    ];
+    let mut ok = guard != 0;
+    if !ok {
+        test_fail!(NAME, "heap guard not installed");
+    }
+    for (what, target, store, want) in cases {
+        if target == 0 { continue; }
+        let image = crate::proc::pf_probe_elf::siginfo_probe(target, store);
+        let code = run_pf_probe(NAME, "pf_siginfo", &image);
+        test_println!("  {}: target={:#x} exit={:?} (want {:#x})", what, target, code, want);
+        if code != Some(want) {
+            test_fail!(NAME, "{}: handler reported {:?}, want {:#x}", what, code, want);
+            ok = false;
+        }
+    }
+    let after = unsafe { core::ptr::read_volatile(word) };
+    if after != PATTERN {
+        test_fail!(NAME, "kernel frame written: {:#x}", after);
+        ok = false;
+    } else {
+        crate::mm::pmm::free_page(frame);
+    }
+    if ok {
+        test_pass!("kernel-half faults: SEGV_MAPERR with P set, whether or not the page is present");
+    }
+    ok
+}
+
+/// The shared signal-return trampoline is one physical frame mapped read-only,
+/// without a VMA, into every process, and its page-reference count counts
+/// forks rather than mappers.  A ring-3 store to it must be refused (SIGSEGV)
+/// by the VMA-less copy-on-write fallback — neither copied away (which would
+/// drop a reference the process never took, walking the count down toward 1)
+/// nor, once the count reads 1, made writable in place, which would let one
+/// process rewrite the signal-return code of every process.
+///
+/// Run with the count as the suite left it and again with it forced to 1, the
+/// value at which the fallback's in-place arm would otherwise accept it.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_pf_vmaless_trampoline_store_refused() -> bool {
+    test_header!("#PF: ring-3 store to the shared signal trampoline is SIGSEGV");
+    const NAME: &str = "pf trampoline store";
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    const OFF: u64 = 0x800;
+    let tramp = crate::signal::trampoline_phys();
+    if tramp == 0 {
+        test_fail!(NAME, "trampoline not initialised");
+        return false;
+    }
+    let word = (PHYS_OFF + tramp + OFF) as *mut u64;
+    let code_word = (PHYS_OFF + tramp) as *const u64;
+    let word_before = unsafe { core::ptr::read_volatile(word) };
+    let code_before = unsafe { core::ptr::read_volatile(code_word) };
+    let rc_natural = crate::mm::refcount::page_ref_count(tramp);
+    let image = crate::proc::pf_probe_elf::kernel_va_probe(
+        crate::signal::TRAMPOLINE_VADDR + OFF, true);
+
+    let mut ok = true;
+    for (phase, forced) in [("natural count", None), ("count forced to 1", Some(1u16))] {
+        if let Some(rc) = forced {
+            crate::mm::refcount::page_ref_set(tramp, rc);
+        }
+        let rc_before = crate::mm::refcount::page_ref_count(tramp);
+        for iter in 0..3 {
+            let code = run_pf_probe(NAME, "pf_store_tramp", &image);
+            let rc = crate::mm::refcount::page_ref_count(tramp);
+            let w = unsafe { core::ptr::read_volatile(word) };
+            test_println!("  {} iter {}: exit={:?} rc {} -> {} word={:#x}",
+                phase, iter, code, rc_before, rc, w);
+            if code != Some(-11) || rc != rc_before || w != word_before {
+                test_fail!(NAME, "{} iter {}: exit {:?} (want -11), rc {} -> {}, word {:#x} -> {:#x}",
+                    phase, iter, code, rc_before, rc, word_before, w);
+                ok = false;
+                break;
+            }
+        }
+        // Undo anything a regression did, so the rest of the suite still has
+        // an intact trampoline and its original count.
+        unsafe { core::ptr::write_volatile(word, word_before); }
+        crate::mm::refcount::page_ref_set(tramp, rc_natural);
+        if !ok { break; }
+    }
+    if unsafe { core::ptr::read_volatile(code_word) } != code_before {
+        test_fail!(NAME, "trampoline code changed");
+        ok = false;
+    }
+    if ok {
+        test_pass!("shared trampoline: SIGSEGV, frame and reference count unchanged");
+    }
+    ok
+}
+
+/// The VMA-less copy-on-write fallback, driven from ring 3.  A frame is mapped
+/// read-only into a fresh process at a user address no VMA covers — the shape
+/// a fork child with an incomplete VMA list would have — and the probe stores
+/// to it.  Only a user leaf whose frame count is exactly 1 is made writable in
+/// place; a count of 2 is copied (the frame is untouched and the process's
+/// reference is dropped); a count of 0 (outside reference accounting) and a
+/// supervisor leaf (U/S = 0, Intel SDM Vol. 3A §4.6) are refused with SIGSEGV.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_pf_vmaless_orphan_fallback() -> bool {
+    test_header!("#PF: VMA-less CoW fallback writes in place only for a sole owner");
+    use crate::mm::vmm::{PAGE_PRESENT, PAGE_USER, PAGE_NO_EXECUTE};
+    const NAME: &str = "pf VMA-less fallback";
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    const VA: u64 = 0x6000_0000;
+    const PATTERN: u64 = 0x0B5E_55ED_0000_0000;
+    const STORED: u64 = 0xA5A5_A5A5_A5A5_A5A5; // what the probe stores
+    let image = crate::proc::pf_probe_elf::kernel_va_probe(VA, true);
+
+    // (case, rc, user leaf, expected exit, expect the frame written in place, rc after)
+    let cases: [(&str, u16, bool, i32, bool, u16); 4] = [
+        ("sole owner (rc 1)", 1, true, 1, true, 1),
+        ("shared (rc 2)", 2, true, 1, false, 1),
+        ("unaccounted (rc 0)", 0, true, -11, false, 0),
+        ("supervisor leaf (rc 1)", 1, false, -11, false, 1),
+    ];
+    let mut ok = true;
+    for (what, rc, user, want_exit, want_written, want_rc) in cases {
+        let frame = match crate::mm::pmm::alloc_page() {
+            Some(p) => p,
+            None => {
+                test_fail!(NAME, "{}: alloc_page failed", what);
+                ok = false;
+                continue;
+            }
+        };
+        let words = (PHYS_OFF + frame) as *mut u64;
+        for i in 0..512usize {
+            unsafe { core::ptr::write_volatile(words.add(i), PATTERN | i as u64); }
+        }
+        let flags = PAGE_PRESENT | PAGE_NO_EXECUTE | if user { PAGE_USER } else { 0 };
+        let code = run_pf_probe_with(NAME, "pf_orphan", &image, &mut |pid, cr3| {
+            let vma_free = {
+                let procs = crate::proc::PROCESS_TABLE.lock();
+                procs.iter().find(|p| p.pid == pid)
+                    .and_then(|p| p.vm_space.as_ref())
+                    .map_or(false, |vs| vs.find_vma(VA).is_none())
+            };
+            if !vma_free || !crate::mm::vmm::map_page_in(cr3, VA, frame, flags) {
+                return false;
+            }
+            crate::mm::refcount::page_ref_set(frame, rc);
+            true
+        });
+        let rc_after = crate::mm::refcount::page_ref_count(frame);
+        let mut changed: Option<(usize, u64)> = None;
+        for i in 0..512usize {
+            let v = unsafe { core::ptr::read_volatile(words.add(i)) };
+            let want = if want_written && i == 0 { STORED } else { PATTERN | i as u64 };
+            if v != want {
+                changed = Some((i, v));
+                break;
+            }
+        }
+        test_println!("  {}: exit={:?} rc {} -> {} mismatch={:?}", what, code, rc, rc_after, changed);
+        if code != Some(want_exit) || changed.is_some() || rc_after != want_rc {
+            test_fail!(NAME, "{}: exit {:?} (want {}), rc after {} (want {}), frame mismatch {:?}",
+                what, code, want_exit, rc_after, want_rc, changed);
+            ok = false;
+        }
+        // The probe's address space is gone; no VMA covered the page, so its
+        // teardown took no reference from this frame.  Release it.
+        crate::mm::refcount::page_ref_set(frame, 0);
+        crate::mm::pmm::free_page(frame);
+    }
+    if ok {
+        test_pass!("VMA-less fallback: in place for rc 1, copy for rc 2, SIGSEGV for rc 0 and supervisor leaves");
+    }
+    ok
+}
+
+/// A ring-3 store to a non-canonical address must end the process and must
+/// never resolve.  Two fault paths are legitimate:
+///
+/// * A processor that enforces canonical addressing at the access raises #GP
+///   (Intel SDM Vol. 3A §3.3.7.1), so the fault never reaches the page-fault
+///   handler and the process ends with the #GP code (-13).
+/// * An emulator that does not make that check delivers #PF with the
+///   non-canonical address in CR2 instead.  The handler must refuse it like
+///   any other address at or above the user limit (SIGSEGV, -11).
+///
+/// Anything else is a failure, in particular the probe's own exit(1), which
+/// it reaches only if the store went through.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_pf_user_store_noncanonical_gp() -> bool {
+    test_header!("ring-3 store to a non-canonical address never resolves");
+    const NAME: &str = "user store non-canonical";
+    let image = crate::proc::pf_probe_elf::kernel_va_probe(0x8000_0000_0000_0000, true);
+    let code = run_pf_probe(NAME, "pf_store_noncanon", &image);
+    test_println!("  exit_code={:?}", code);
+    match code {
+        Some(-13) => test_println!("  terminated by #GP: canonical form enforced at the access"),
+        Some(-11) => test_println!("  terminated by SIGSEGV: #PF with a non-canonical CR2 refused by the handler"),
+        _ => {
+            test_fail!(NAME, "expected termination by #GP (-13) or by a refused #PF (-11), got {:?}", code);
+            return false;
+        }
+    }
+    test_pass!("ring-3 non-canonical store: process terminated, kernel alive");
+    true
+}
+
+/// Control for the page-fault address split: an ordinary fork copy-on-write
+/// write still resolves.  A ring-3 program forks; child and parent each store
+/// to the same (write-protected, shared) stack word and must each see only
+/// their own store.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_pf_fork_cow_write_control() -> bool {
+    test_header!("#PF control: fork copy-on-write writes still resolve");
+    const NAME: &str = "pf fork CoW control";
+    let code = run_pf_probe(NAME, "pf_fork_cow", &crate::proc::pf_probe_elf::FORK_COW_PROBE);
+    let why = match code {
+        Some(0) => "both stores private",
+        Some(2) => "fork failed",
+        Some(3) => "wait4 failed",
+        Some(4) => "child did not report success (its CoW write failed or it was killed)",
+        Some(5) => "parent observed the child's store",
+        Some(6) => "parent's own CoW store did not land",
+        Some(7) => "pipe failed",
+        _ => "probe did not complete",
+    };
+    test_println!("  exit_code={:?} — {}", code, why);
+    if code != Some(0) {
+        test_fail!(NAME, "exit {:?} — {}", code, why);
+        return false;
+    }
+    test_pass!("fork CoW: child and parent stores land privately");
     true
 }
 
