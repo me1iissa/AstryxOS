@@ -1378,6 +1378,8 @@ fn op_virtio_wait_reset(out: &mut String) {
 //   resync_wakes:  cumulative wakes attributed to the resync floor
 //   bell_ratio:    bell_wakes / (bell_wakes + resync_wakes) × 1000
 //                  (integer per-mille so the JSON stays integer-only)
+//   irq_wakes_deferred: interrupt-context wakes skipped on a held lock
+//                  (`waitlist::irq_wakes_deferred`)
 
 fn op_bell_stats(out: &mut String) {
     use core::fmt::Write;
@@ -1401,8 +1403,9 @@ fn op_bell_stats(out: &mut String) {
     }
     let _ = write!(
         out,
-        r#"}},"bell_wakes":{},"resync_wakes":{},"bell_ratio_permille":{}}}"#,
-        bell_wakes, resync_wakes, bell_ratio_permille
+        r#"}},"bell_wakes":{},"resync_wakes":{},"bell_ratio_permille":{},"irq_wakes_deferred":{}}}"#,
+        bell_wakes, resync_wakes, bell_ratio_permille,
+        crate::ipc::waitlist::irq_wakes_deferred()
     );
 }
 // ── optrace: W101 op-trace gap-end freeze trigger ─────────────────────────────
