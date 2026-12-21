@@ -84,7 +84,9 @@ _SKIP_NAME_RE = re.compile(r"\[SKIP\] (.*?)(?: \u2014 |$)")
 _DIAG = {
     "kernel_panic": re.compile(r"!!! KERNEL PANIC !!!"),
     "bugcheck": re.compile(r"\*\*\* AETHER KERNEL BUGCHECK \*\*\*"),
-    "heap_corrupt": re.compile(r"\[HEAP CORRUPT\]"),
+    # A report is "[HEAP CORRUPT] <reason>: block=...".  The heap churn test's
+    # success line ends "... OK (no [HEAP CORRUPT])" and must not count.
+    "heap_corrupt": re.compile(r"\[HEAP CORRUPT\] \S"),
 }
 
 DEFAULT_FLOOR_FILE = Path(__file__).resolve().parent.parent / "ci" / "test-floor.json"

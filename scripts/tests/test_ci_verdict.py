@@ -187,6 +187,18 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(v["exit_code"], 2)
         self.assertTrue(v["diagnostics"]["kernel_panic"])
 
+    def test_heap_corrupt_diagnostic_ignores_the_success_line(self):
+        # The heap churn test prints the marker inside its success message on
+        # every healthy run; only an actual report sets the diagnostic.
+        ok_line = ("  64-vector interleaved alloc/free churn: "
+                   "OK (no [HEAP CORRUPT])\n")
+        v = decide(partial(300) + ok_line, klass=cv.CLASS_IDLE)
+        self.assertFalse(v["diagnostics"]["heap_corrupt"])
+        report = ("[HEAP CORRUPT] rear canary overwritten: block=0xffff800000a01000 "
+                  "data=0xffff800000a01010\n")
+        v = decide(partial(300) + ok_line + report, klass=cv.CLASS_IDLE)
+        self.assertTrue(v["diagnostics"]["heap_corrupt"])
+
     def test_rust_panic_if_qemu_exits(self):
         v = decide(partial(300) + PANIC, rc=3, klass=cv.CLASS_EXITED)
         self.assertEqual(v["exit_code"], 6)
