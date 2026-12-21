@@ -14466,6 +14466,24 @@ def _load_session_or_log(sid: str) -> dict:
     return _load_session(sid)   # reports "Unknown session"
 
 
+def _ffpng_poll(serial_log, filt, res: dict, force: bool = False):
+    """One read/decide step of `read-ff-png`: feed the bytes appended to the
+    log since `filt.offset` into `filt` and, when that added a stream line
+    (or `force`), reconstruct.  Returns the (filter, result) to carry on."""
+    added = 0
+    try:
+        with open(serial_log, "rb") as fh:
+            if fh.seek(0, 2) < filt.offset:   # log replaced/truncated
+                filt = _FfPngLineFilter()
+            fh.seek(filt.offset)
+            added = filt.feed_file(fh)
+    except OSError:
+        pass
+    if added or force:
+        res = _ffpng_reconstruct_lines(filt.lines, filt.removed)
+    return filt, res
+
+
 def cmd_read_ff_png(args):
     """
     Collect base64-encoded /tmp/out.png chunks from the [FF-OUT-PNG-B64:…]
@@ -14491,35 +14509,24 @@ def cmd_read_ff_png(args):
     # One streaming pass over the log: each poll reads only the bytes
     # appended since the last one, and reconstructs only when that added a
     # stream line (memory stays proportional to the screenshot stream).
-    filt = _FfPngLineFilter()
-    first = True
-    while True:
-        added = 0
-        try:
-            with open(serial_log, "rb") as fh:
-                if fh.seek(0, 2) < filt.offset:   # log replaced/truncated
-                    filt = _FfPngLineFilter()
-                fh.seek(filt.offset)
-                added = filt.feed_file(fh)
-        except OSError:
-            pass
-        if added or first:
-            res = _ffpng_reconstruct_lines(filt.lines, filt.removed)
-            first = False
-        if res["state"] in ("complete", "error"):
-            break
+    filt, res = _ffpng_poll(serial_log, _FfPngLineFilter(), res, force=True)
+    while res["state"] not in ("complete", "error"):
         if res["state"] != "no_header" and collect_deadline is None:
             collect_deadline = time.monotonic() + 30.0
         now = time.monotonic()
-        dead = bool(pid) and not _session_pid_check(sess)[0]
-        if dead or not pid:
-            # QEMU gone (or a static log): one last read already happened.
+        if not pid:
+            break                     # a static log: nothing more will come
+        if not _session_pid_check(sess)[0]:
+            # QEMU has exited -- possibly right after writing the last chunk
+            # lines, i.e. after the read above.  Read once more, then decide.
+            filt, res = _ffpng_poll(serial_log, filt, res)
             break
         if collect_deadline is None and now >= header_deadline:
             break
         if collect_deadline is not None and now >= collect_deadline:
             break
         time.sleep(0.2)
+        filt, res = _ffpng_poll(serial_log, filt, res)
 
     diag = {k: res.get(k) for k in (
         "repaired_chunks", "repaired_indices", "foreign_lines_removed",

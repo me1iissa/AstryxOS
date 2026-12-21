@@ -1193,6 +1193,50 @@ def run_ff_readers_check():
           bool(obj and obj.get("ok")) and dst.exists()
           and dst.read_bytes() == png, str(obj)[:200])
 
+    # Live session whose QEMU writes the last chunk lines and exits between
+    # the reader's read and its liveness check.  The reader must read once
+    # more after seeing QEMU gone, not report missing_chunks.  Driven
+    # in-process: the liveness check itself appends the rest of the log and
+    # reports QEMU exited, which is exactly that interleaving.
+    import argparse as _ap
+    import contextlib
+    import importlib.util
+    import io
+    cut = full.index(f"[FF-OUT-PNG-B64:{total - 2}/{total}] ")
+    _session("ffpng-exit-race", full[:cut], pid=os.getpid())
+    old_env = os.environ.get("ASTRYX_HARNESS_DIR")
+    os.environ["ASTRYX_HARNESS_DIR"] = str(hdir)
+    try:
+        spec = importlib.util.spec_from_file_location("_h_race", str(HARNESS))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if old_env is None:
+            os.environ.pop("ASTRYX_HARNESS_DIR", None)
+        else:
+            os.environ["ASTRYX_HARNESS_DIR"] = old_env
+
+    def _exits_after_last_write(sess, key="pid"):
+        with (hdir / "ffpng-exit-race.serial.log").open("ab") as fh:
+            fh.write(full[cut:].encode())
+        return False, "exited"
+    mod._session_pid_check = _exits_after_last_write
+    dst = hdir / "ffpng-exit-race.png"
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            mod.cmd_read_ff_png(_ap.Namespace(sid="ffpng-exit-race",
+                                              dst=str(dst), timeout_ms=5000))
+    except SystemExit:
+        pass
+    try:
+        obj = json.loads(buf.getvalue().strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError):
+        obj = None
+    check("read-ff-png: last chunks written just before QEMU exit: complete",
+          bool(obj and obj.get("ok")) and dst.exists()
+          and dst.read_bytes() == png, str(obj)[:200])
+
     # Session JSON gone (pruned after QEMU exit) but serial log kept.
     (hdir / "ffpng-clean-stream.json").unlink()
     obj, rc = _run("read-ff-png", "ffpng-clean-stream",
