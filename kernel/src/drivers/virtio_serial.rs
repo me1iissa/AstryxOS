@@ -402,9 +402,9 @@ struct LoopbackHandles {
 #[cfg(feature = "qga")]
 static LOOPBACK: Mutex<Option<LoopbackHandles>> = Mutex::new(None);
 
-// VIRTIO_SERIAL_IRQ_VECTOR is defined further down inside the IRQ wiring
-// block, alongside `arm_irq()` and `handle_irq()`.  Vectors 32-45 are
-// taken by timer, keyboard, e1000, mouse, virtio-blk; we use 46.
+// VIRTIO_SERIAL_IRQ_VECTOR is re-exported further down inside the IRQ wiring
+// block, alongside `arm_irq()` and `handle_irq()`; its value (0x2A) is
+// defined in `arch/x86_64/irq.rs`, and the IDT gate table owns the inventory.
 
 // ── PCI Discovery ───────────────────────────────────────────────────────────
 
