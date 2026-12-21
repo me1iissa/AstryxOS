@@ -1259,17 +1259,24 @@ def run_ff_readers_check():
         def __getattr__(self, name):
             return getattr(time, name)
 
+    class _Hang(Exception):
+        pass
+
     def _live(cmd, sid, lines, first, period, stop_after=None, filler=None,
-              **extra):
+              limit_s=900.0, **extra):
         """Start with lines[:first]; emit one more line every `period`
         virtual seconds (none after `stop_after` lines, except `filler`, an
-        unrelated kernel line, if given).  Returns the JSON."""
+        unrelated kernel line, if given).  Returns the JSON, or
+        {"hang": True} if the reader is still going after `limit_s` virtual
+        seconds."""
         log = hdir / f"{sid}.serial.log"
         _session(sid, "".join(lines[:first]), pid=os.getpid())
         state = {"n": first, "next": 1000.0 + period}
         limit = len(lines) if stop_after is None else stop_after
 
         def emit(t):
+            if t - 1000.0 > limit_s:
+                raise _Hang()
             with log.open("ab") as fh:
                 while t >= state["next"]:
                     if state["n"] < limit:
@@ -1289,6 +1296,8 @@ def run_ff_readers_check():
                     **extra))
         except SystemExit:
             pass
+        except _Hang:
+            return {"hang": True}
         finally:
             mod.time = real_time
         try:
@@ -1343,7 +1352,27 @@ def run_ff_readers_check():
     obj = _live("cmd_read_ff_png", "ffpng-restream", two, hdr + 2, 0.2)
     check("read-ff-png live: a second stream after a cut-off one completes",
           bool(obj and obj.get("ok"))
-          and (hdir / "ffpng-restream.png").read_bytes() == png, str(obj)[:240])
+          and (hdir / "ffpng-restream.png").read_bytes() == png
+          and obj.get("stream_restarts") == 1, str(obj)[:240])
+    # While the guest's file exists but is not a complete PNG, the kernel
+    # prints a header-only probe (header + END, complete=false) every ~2 s
+    # for as long as the guest runs.  Probes must not restart the stall
+    # window: the reader gives up one stall window after the first probe.
+    probe = ["[FF-OUT-PNG:path=/tmp/out.png size=4096 sig_ok=true "
+             "complete=false]\r\n", "[FF-OUT-PNG-END]\r\n",
+             "[FFTEST] /tmp/out.png present (4096 bytes)\r\n"]
+    obj = _live("cmd_read_ff_png", "ffpng-probes", probe * 1000, 2, 2 / 3)
+    check("read-ff-png live: endless header-only probes give up as stalled",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("error") == "no_ffpng_chunks"
+          and (obj.get("collect_s") or 99) <= 31, str(obj)[:240])
+    # A probe or two before the real stream (the file was still being
+    # written) is not an abandoned stream.
+    obj = _live("cmd_read_ff_png", "ffpng-probe-then-stream",
+                probe * 3 + ff_lines[hdr:], 2, 0.2)
+    check("read-ff-png live: probes before the stream are not restarts",
+          bool(obj and obj.get("ok")) and obj.get("stream_restarts") == 0,
+          str(obj)[:240])
     for cmd in ("read-ff-png", "read-png"):
         r = subprocess.run([PYTHON, str(HARNESS), cmd, "x", "y",
                             "--stall-ms", "0"], capture_output=True,

@@ -14612,22 +14612,30 @@ def cmd_read_ff_png(args):
     gave_up: Optional[str] = None
     res: dict = {"state": "no_header"}
     stream_hdr = None
+    stream_has_chunks = False
     stream_restarts = 0
 
     def _track():
         # Progress is per stream: when the reconstruction moves to a newer
-        # header (the guest re-armed the emit, e.g. after a Firefox relaunch,
-        # and a second stream follows a cut-off first one), start counting
-        # afresh -- its chunk count restarts from 0, and the rate cap runs
-        # from its own header.
-        nonlocal prog, stream_hdr, stream_restarts
+        # header that carries chunk lines (the guest re-armed the emit, e.g.
+        # after a Firefox relaunch, and a second stream follows a cut-off
+        # first one), start counting afresh -- its chunk count restarts from
+        # 0, and the rate cap runs from its own header.  A header with no
+        # chunk lines is the guest's "file present but not complete" probe,
+        # repeated every few seconds: it never restarts the tracker, so a
+        # guest that only probes gives up after one stall window.
+        nonlocal prog, stream_hdr, stream_has_chunks, stream_restarts
         if res["state"] == "no_header":
             return
         hdr = res.get("stream_header_index")
-        if prog is None or hdr != stream_hdr:
-            if prog is not None:
+        has_chunks = res.get("total") is not None
+        if prog is None or (hdr != stream_hdr and has_chunks):
+            if prog is not None and stream_has_chunks:
                 stream_restarts += 1
             prog, stream_hdr = _StreamProgress(stall_s), hdr
+            stream_has_chunks = has_chunks
+        elif has_chunks:
+            stream_has_chunks = True
         prog.update(res.get("received") or 0, res.get("total"))
 
     # One streaming pass over the log: each poll reads only the bytes
@@ -14734,6 +14742,9 @@ def cmd_read_ff_png(args):
         "width":        res.get("width"),
         "height":       res.get("height"),
         "png_chunks":   res.get("png_chunks"),
+        # Additive: streams abandoned for a newer one before this one
+        # completed (header-only probes do not count).
+        "stream_restarts": stream_restarts,
         **diag,
     })
 
