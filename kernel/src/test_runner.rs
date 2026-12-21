@@ -18848,6 +18848,7 @@ fn test_unix_backlog_overflow_no_leak() -> bool {
 
 // Shared state for the blocking-connect helper process.
 static BLKC_SRV_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+static BLKC_CONN_TID: AtomicU64 = AtomicU64::new(u64::MAX);
 static BLKC_STARTED: AtomicU32 = AtomicU32::new(0);
 static BLKC_ACCEPTED: AtomicU32 = AtomicU32::new(0);
 static BLKC_PARKED_SEEN: AtomicU32 = AtomicU32::new(0);
@@ -18873,10 +18874,12 @@ fn blkc_helper_entry() {
     let ticks = || crate::arch::x86_64::irq::get_ticks();
     let t0 = ticks();
     while BLKC_STARTED.load(Ordering::SeqCst) == 0 && ticks() < t0 + 500 { blkc_pause(); }
-    // Give the connect time to park (it parks on the global poll bell).
+    // Give the connect time to park (it parks on the global poll bell);
+    // only the connecting thread itself on the bell counts.
+    let conn_tid = BLKC_CONN_TID.load(Ordering::SeqCst);
     let t1 = ticks();
     while ticks() < t1 + 300 && BLKC_DONE.load(Ordering::SeqCst) == 0 {
-        if crate::ipc::waitlist::poll_bell_waiter_count() >= 1 {
+        if crate::ipc::waitlist::poll_bell_has_waiter(conn_tid) {
             BLKC_PARKED_SEEN.store(1, Ordering::SeqCst);
             break;
         }
@@ -18932,6 +18935,7 @@ fn test_unix_blocking_connect_waits_for_room() -> bool {
         f.store(0, Ordering::SeqCst);
     }
     BLKC_SRV_ID.store(srv_id, Ordering::SeqCst);
+    BLKC_CONN_TID.store(crate::proc::current_tid(), Ordering::SeqCst);
 
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
@@ -18979,6 +18983,7 @@ fn test_unix_blocking_connect_waits_for_room() -> bool {
 
 // Shared state for the pinned-connect helper process.
 static PINC_PID: AtomicU64 = AtomicU64::new(0);
+static PINC_CONN_TID: AtomicU64 = AtomicU64::new(u64::MAX);
 static PINC_FD: AtomicU64 = AtomicU64::new(0);
 static PINC_SRV_ID: AtomicU64 = AtomicU64::new(u64::MAX);
 static PINC_NEW_ID: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -19003,9 +19008,11 @@ fn pinc_helper_entry() {
     let ticks = || crate::arch::x86_64::irq::get_ticks();
     let t0 = ticks();
     while PINC_STARTED.load(Ordering::SeqCst) == 0 && ticks() < t0 + 500 { blkc_pause(); }
+    // Only the connecting thread itself parked on the bell counts.
+    let conn_tid = PINC_CONN_TID.load(Ordering::SeqCst);
     let t1 = ticks();
     while ticks() < t1 + 300 && PINC_DONE.load(Ordering::SeqCst) == 0 {
-        if crate::ipc::waitlist::poll_bell_waiter_count() >= 1 {
+        if crate::ipc::waitlist::poll_bell_has_waiter(conn_tid) {
             PINC_PARKED_SEEN.store(1, Ordering::SeqCst);
             break;
         }
@@ -19075,6 +19082,7 @@ fn test_unix_blocking_connect_pins_socket() -> bool {
     PINC_PID.store(pid, Ordering::SeqCst);
     PINC_FD.store(b as u64, Ordering::SeqCst);
     PINC_SRV_ID.store(srv_id, Ordering::SeqCst);
+    PINC_CONN_TID.store(crate::proc::current_tid(), Ordering::SeqCst);
 
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
