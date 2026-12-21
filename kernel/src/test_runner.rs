@@ -51832,8 +51832,8 @@ fn run_mm_range_cases(
 /// has shown the check is present.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
-    test_header!("mm syscalls refuse ranges outside the user half");
-    const NAME: &str = "mm syscall user range";
+    const NAME: &str = "mm syscalls: non-user ranges refused with the specified errno";
+    test_header!(NAME);
     const LIMIT: u64 = crate::syscall::USER_VA_LIMIT;
     const MMAP: u64 = 9;
     const MPROTECT: u64 = 10;
@@ -51976,7 +51976,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
     }
     owned.release();
     if ok {
-        test_pass!("mm syscalls: non-user ranges refused with the specified errno; paging and refcounts untouched");
+        test_pass!(NAME);
     }
     ok
 }
@@ -51988,8 +51988,8 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
 /// same routines still work on a user address of a fresh address space.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_mm_walkers_refuse_kernel_half() -> bool {
-    test_header!("unmap walker and entry rewrite refuse kernel-half addresses");
-    const NAME: &str = "mm walkers kernel half";
+    const NAME: &str = "unmap walker and entry rewrite: kernel half refused";
+    test_header!(NAME);
     let owned = match OwnedKernelVaFrames::new(NAME) {
         Some(o) => o,
         None => return false,
@@ -52046,7 +52046,7 @@ fn test_mm_walkers_refuse_kernel_half() -> bool {
 
     owned.release();
     if ok {
-        test_pass!("unmap walker and entry rewrite: kernel half refused, user control works");
+        test_pass!(NAME);
     }
     ok
 }
