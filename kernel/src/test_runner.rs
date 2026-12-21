@@ -51120,10 +51120,10 @@ fn test_227_sigreturn_frame_base_ptr_validation() -> bool {
 /// mapping allocates are left in place (two frames).
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_uaccess_mechanism() -> bool {
-    test_header!("uaccess: exception table, fault decision, partial-copy counts");
+    const NAME: &str = "uaccess: exception table, fault decision, partial-copy counts";
+    test_header!(NAME);
     use crate::arch::x86_64::uaccess::{self as ua, KernelFaultAction as A};
     use crate::mm::uaccess::{self as u, UserAccessError as E};
-    const NAME: &str = "uaccess mechanism";
     let mut ok = true;
     macro_rules! check {
         ($cond:expr, $($arg:tt)*) => {
@@ -51305,7 +51305,7 @@ fn test_uaccess_mechanism() -> bool {
     crate::mm::pmm::free_page(frame);
     test_println!("  redirects +{} range-rejects +{} stats={:?}", red, rej, ua::stats());
     if ok {
-        test_pass!("uaccess: table, truth table and exact partial counts");
+        test_pass!(NAME);
     }
     ok
 }
@@ -51318,9 +51318,9 @@ fn test_uaccess_mechanism() -> bool {
 /// instruction), and a copy-on-write stack page after fork.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_uaccess_clock_getres_hostile_ring3() -> bool {
-    test_header!("clock_getres: hostile res pointers return EFAULT (ring 3)");
+    const NAME: &str = "clock_getres: hostile res pointers return EFAULT (ring 3)";
+    test_header!(NAME);
     use crate::arch::x86_64::uaccess as ua;
-    const NAME: &str = "clock_getres hostile res";
     const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
     const PATTERN: u64 = 0x5E17_14E1_0000_ABCD;
     let frame = match crate::mm::pmm::alloc_page() {
@@ -51386,7 +51386,7 @@ fn test_uaccess_clock_getres_hostile_ring3() -> bool {
         ok = false;
     }
     if ok {
-        test_pass!("clock_getres: EFAULT for every hostile res, kernel memory untouched");
+        test_pass!(NAME);
     }
     ok
 }
@@ -51395,8 +51395,8 @@ fn test_uaccess_clock_getres_hostile_ring3() -> bool {
 /// dispatch bypass; the converted arm must keep serving them.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_uaccess_clock_getres_kernel_dispatch() -> bool {
-    test_header!("clock_getres: in-kernel dispatch with a kernel buffer");
-    const NAME: &str = "clock_getres kernel dispatch";
+    const NAME: &str = "clock_getres: in-kernel dispatch with a kernel buffer";
+    test_header!(NAME);
     let mut ts = [-1i64; 2];
     let r = crate::syscall::dispatch_linux_kernel(229, 1, ts.as_mut_ptr() as u64, 0, 0, 0, 0);
     let r_null = crate::syscall::dispatch_linux_kernel(229, 1, 0, 0, 0, 0, 0);
@@ -51405,7 +51405,7 @@ fn test_uaccess_clock_getres_kernel_dispatch() -> bool {
         test_fail!(NAME, "ret {} ts {:?} (want 0, [0, 1]); NULL ret {} (want 0)", r, ts, r_null);
         return false;
     }
-    test_pass!("clock_getres into a kernel buffer under the dispatch bypass");
+    test_pass!(NAME);
     true
 }
 
