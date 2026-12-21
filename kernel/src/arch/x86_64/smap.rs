@@ -152,10 +152,13 @@ pub(crate) fn ac_is_set() -> bool {
     unsafe { rflags() & RFLAGS_AC != 0 }
 }
 
-/// Set EFLAGS.AC through POPFQ, which works with or without CR4.SMAP (STAC
-/// raises #UD without it; Intel SDM Vol. 2A).  Used only to re-open a bracket
-/// the caller already held, after a fault-recoverable user-access routine
-/// (`arch::x86_64::uaccess`) has cleared AC on its way out.
+/// Set EFLAGS.AC through POPFQ, which works on every CPU, whereas STAC raises
+/// #UD on one that does not enumerate SMAP (CPUID.(EAX=07H,ECX=0):EBX[bit 20]
+/// = 0), as well as with a LOCK prefix or at CPL > 0 (Intel SDM Vol. 2A,
+/// STAC).  POPFQ at CPL 0 may change AC (Intel SDM Vol. 2B, POPF).  Used
+/// only to re-open a bracket the caller already held, after a
+/// fault-recoverable user-access routine (`arch::x86_64::uaccess`) has
+/// cleared AC on its way out.
 ///
 /// # Safety
 ///

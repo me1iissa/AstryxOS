@@ -34,8 +34,11 @@
 //! # SMAP
 //!
 //! STAC/CLAC are issued only inside these routines, gated on
-//! [`super::smap::SMAP_ENABLED`] exactly as the interrupt stubs gate CLAC
-//! (STAC/CLAC raise #UD when CR4.SMAP is clear; Intel SDM Vol. 2A).  Every
+//! [`super::smap::SMAP_ENABLED`] exactly as the interrupt stubs gate CLAC.
+//! STAC/CLAC raise #UD with a LOCK prefix, at CPL > 0, or on a CPU that does
+//! not enumerate SMAP (CPUID.(EAX=07H,ECX=0):EBX[bit 20] = 0; Intel SDM
+//! Vol. 2A); the flag is set only once CR4.SMAP is on, which implies the
+//! CPUID bit, so the gated instructions never fault.  Every
 //! exit path issues the gated CLAC; a redirect also clears EFLAGS.AC in the
 //! saved RFLAGS.  The one non-terminal pad (the bytewise resume after a
 //! faulting `rep` string instruction) re-issues the gated STAC because the
