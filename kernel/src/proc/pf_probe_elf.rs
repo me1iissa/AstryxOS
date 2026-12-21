@@ -25,8 +25,8 @@
 //!
 //! # `FORK_COW_PROBE` — fork copy-on-write control
 //!
-//! The child reports its verdict through a pipe (this kernel's wait4(2) does
-//! not yet fill in `wstatus`, so the exit status cannot carry it).
+//! The child reports its verdict through a pipe, so the probe does not depend
+//! on how the kernel encodes a child's exit status.
 //!
 //!     .intel_syntax noprefix
 //! _start:
