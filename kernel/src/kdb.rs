@@ -413,6 +413,7 @@ pub fn dispatch(req: &str, out: &mut String) {
         "fault-cache-keys" => op_fault_cache_keys(out),
         "w215-cache-residency" => op_w215_cache_residency(out),
         "tlb-stats"        => op_tlb_stats(out),
+        "uaccess-stats"    => op_uaccess_stats(out),
         "cpu-state"        => op_cpu_state(out),
         "heap-stats"       => op_heap_stats(out),
         "oom-candidates"   => op_oom_candidates(out),
@@ -2179,6 +2180,17 @@ fn op_tlb_stats(out: &mut String) {
     let _ = write!(out, r#""force_flush_serviced":{},"#,  s.force_flush_serviced);
     let _ = write!(out, r#""pmm_alloc_recent_free":{}"#,     pmm_recent);
     out.push('}');
+}
+
+// ── uaccess-stats ─────────────────────────────────────────────────────────────
+//
+// Fault-recoverable user access (arch::x86_64::uaccess): lets a workload run
+// tell "the path never fired" from "it fired and recovered".
+fn op_uaccess_stats(out: &mut String) {
+    use core::fmt::Write;
+    let (redirects, resolved, retries, range_rejects) = crate::arch::x86_64::uaccess::stats();
+    let _ = write!(out, r#"{{"redirects":{},"resolved":{},"retries":{},"range_rejects":{}}}"#,
+        redirects, resolved, retries, range_rejects);
 }
 
 // ── heap-stats ────────────────────────────────────────────────────────────────

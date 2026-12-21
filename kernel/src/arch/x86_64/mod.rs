@@ -15,6 +15,7 @@ pub mod gdt;
 pub mod idt;
 pub mod irq;
 pub mod smap;
+pub mod uaccess;
 // CoW-private userspace execution breakpoints (debug-only).  Gated behind
 // `kdb` since the only consumer is the KDB `ubreak` op surface.
 #[cfg(feature = "kdb")]
@@ -24,6 +25,7 @@ pub mod ubreak;
 pub fn init() {
     gdt::init();
     idt::init();
+    uaccess::self_check();
     irq::init();
     enable_sse();
     enable_cpu_security_features();

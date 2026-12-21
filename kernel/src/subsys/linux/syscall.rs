@@ -5120,14 +5120,17 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
             0
         }
-        // 229: clock_getres(clk_id, res) — returns 1 ns resolution for all clocks
+        // 229: clock_getres(clk_id, res) — returns 1 ns resolution for all clocks.
+        // POSIX.1-2017 clock_getres(): a NULL `res` is not written.  An
+        // unwritable `res` (kernel half, unmapped, read-only, straddling a
+        // mapping or the user limit) fails with EFAULT instead of a kernel
+        // fault; the store goes through the fault-recoverable user-access API.
         229 => {
             if arg2 != 0 {
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    let ts = arg2 as *mut u64;
-                    *ts       = 0; // tv_sec = 0
-                    *ts.add(1) = 1; // tv_nsec = 1 (nanosecond resolution)
+                let mut res = [0u8; 16];
+                res[8..].copy_from_slice(&1i64.to_ne_bytes()); // tv_sec 0, tv_nsec 1
+                if let Err(e) = crate::mm::uaccess::copy_out_user(arg2, &res) {
+                    return e.errno();
                 }
             }
             0

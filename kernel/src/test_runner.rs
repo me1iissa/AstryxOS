@@ -3100,6 +3100,20 @@ pub fn run() -> ! {
         if test_227_sigreturn_frame_base_ptr_validation() { passed += 1; }
     }
 
+    // ── Fault-recoverable user access (mm::uaccess) ────────────────────────
+    // Mechanism (table, decision, partial counts) and the first converted
+    // call, clock_getres(2): EFAULT for hostile pointers from ring 3, and the
+    // in-kernel dispatch bypass still served.
+    #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+    {
+        total += 1;
+        if test_uaccess_mechanism() { passed += 1; }
+        total += 1;
+        if test_uaccess_clock_getres_kernel_dispatch() { passed += 1; }
+        total += 1;
+        if test_uaccess_clock_getres_hostile_ring3() { passed += 1; }
+    }
+
     // ── Test 249: SignalFrame preserves the caller-saved argument registers ─
     // Regression guard for the x86-64 signal-return ABI fix: a returning
     // handler must restore rdi/rsi/rdx/r8/r9/r10 (psABI §3.2.3), so the
@@ -51092,6 +51106,306 @@ fn test_227_sigreturn_frame_base_ptr_validation() -> bool {
         return false;
     }
     test_pass!("validate_user_ptr rejects kernel-VA frame_base for SignalFrame size");
+    true
+}
+
+/// Fault-recoverable user access: exception-table integrity, the #PF decision
+/// truth table, and exact partial-transfer counts at a mapping boundary.
+///
+/// The boundary is built on the current (kernel) page tables at a low-half
+/// address whose two pages a page walk proves not present: the first page is
+/// then mapped supervisor-RW to a fresh frame, the second is left absent.  No
+/// hard-coded "unmapped" address is touched — the low 4 GiB identity map makes
+/// most of them mapped for this thread.  The intermediate paging structures the
+/// mapping allocates are left in place (two frames).
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_uaccess_mechanism() -> bool {
+    const NAME: &str = "uaccess: exception table, fault decision, partial-copy counts";
+    test_header!(NAME);
+    use crate::arch::x86_64::uaccess::{self as ua, KernelFaultAction as A};
+    use crate::mm::uaccess::{self as u, UserAccessError as E};
+    let mut ok = true;
+    macro_rules! check {
+        ($cond:expr, $($arg:tt)*) => {
+            if !$cond { test_fail!(NAME, $($arg)*); ok = false; }
+        };
+    }
+
+    // 1. Table integrity (the boot self-check already ran; re-verify lookups).
+    let pads: [(&str, u64); 3] = [
+        ("copy", ua::astryx_uaccess_copy as *const () as u64),
+        ("zero", ua::astryx_uaccess_zero as *const () as u64),
+        ("put64", ua::astryx_uaccess_put_u64 as *const () as u64),
+    ];
+    for (what, entry) in pads {
+        // A routine's first instruction is the gated STAC compare, never a
+        // faultable access, so it must have no entry.
+        check!(ua::fixup_for(entry).is_none(), "{} entry point has a table entry", what);
+    }
+    check!(ua::fixup_for(0).is_none() && ua::fixup_for(u64::MAX).is_none(), "out-of-range RIP matched");
+
+    // 2. Decision truth table (Intel SDM Vol. 3A §4.7 error-code bits).
+    const P: u64 = 1; const W: u64 = 2; const U: u64 = 4; const R: u64 = 8; const I: u64 = 16;
+    let lim = crate::syscall::USER_VA_LIMIT;
+    let rows: [(bool, u64, u64, A); 10] = [
+        (false, W, 0x1000, A::Unchanged),               // not a table RIP
+        (false, P | W, lim, A::Unchanged),
+        (true, U | W, 0x1000, A::Unchanged),            // user-mode fault
+        (true, W, 0x1000, A::ResolveOrRedirect),        // not-present user page
+        (true, P | W, lim - 0x1000, A::ResolveOrRedirect), // write-protect, user half
+        (true, P, 0x7000, A::ResolveOrRedirect),
+        (true, P | R, 0x1000, A::Fatal),                // reserved bit
+        (true, I, 0x1000, A::Fatal),                    // instruction fetch
+        (true, W, lim, A::Fatal),                       // non-canonical hole
+        (true, P | W, 0xFFFF_8000_0000_1000, A::Fatal), // kernel operand
+    ];
+    for (i, &(t, ec, cr2, want)) in rows.iter().enumerate() {
+        let got = ua::classify_kernel_fault(t, ec, cr2);
+        check!(got == want, "truth row {}: ({}, {:#x}, {:#x}) -> {:?}, want {:?}", i, t, ec, cr2, got, want);
+    }
+
+    // 2b. Retry rule (pure; scripted attempts return "bytes not transferred"
+    //     of the remainder).  The retry budget is local to one call: a
+    //     transient refusal is retried, two refusals at the same byte are
+    //     final, progress earns a fresh retry, and nothing carries over from
+    //     an earlier call.
+    let scripts: [(&[usize], usize, &[usize]); 5] = [
+        (&[0], 0, &[0]),               // clean transfer
+        (&[8, 0], 0, &[0, 8]),         // transient refusal at byte 8, retried
+        (&[8, 8], 8, &[0, 8]),         // permanent refusal: exactly one retry
+        (&[8, 4, 4], 4, &[0, 8, 12]),  // progress, then a permanent refusal
+        (&[8, 0], 0, &[0, 8]),         // same as row 1 again: no stale state
+    ];
+    for (i, &(script, want, offs)) in scripts.iter().enumerate() {
+        let mut seen = [usize::MAX; 4];
+        let mut k = 0;
+        let left = u::transfer_with_retry(16, |off| {
+            if k < seen.len() { seen[k] = off; }
+            k += 1;
+            *script.get(k - 1).unwrap_or(&0) // an extra attempt ends the loop; offsets expose it
+        });
+        let k = k.min(seen.len());
+        check!(left == want && &seen[..k] == offs, "retry row {}: left {} offsets {:?}", i, left, &seen[..k]);
+    }
+    // Kernel-operand rule: wholly in the kernel half.
+    check!(u::kernel_operand_ok(0xFFFF_8000_0000_0000, 8) && u::kernel_operand_ok(u64::MAX - 7, 8)
+        && !u::kernel_operand_ok(u64::MAX - 7, 9) && !u::kernel_operand_ok(0x0010_0000, 8)
+        && !u::kernel_operand_ok(lim, 8), "kernel-operand rule");
+
+    // 3. Range rejections never touch memory.
+    let rej0 = ua::RANGE_REJECTS.load(core::sync::atomic::Ordering::Relaxed);
+    check!(u::copy_out_user(0xFFFF_8000_0010_0000, &[0u8; 8]) == Err(E::BadRange), "kernel VA accepted");
+    check!(u::copy_out_user(lim - 8, &[0u8; 16]) == Err(E::BadRange), "range across the user limit accepted");
+    check!(u::put_user_u64(0, 1) == Err(E::BadRange), "NULL accepted");
+    check!(u::get_user_u64(0x8000_0000_0000_0000) == Err(E::BadRange), "non-canonical accepted");
+    let rej = ua::RANGE_REJECTS.load(core::sync::atomic::Ordering::Relaxed) - rej0;
+    check!(rej == 4, "range-reject counter moved by {}, want 4", rej);
+
+    // 4. Partial transfers at a present/not-present boundary.
+    const VA: u64 = 0x0000_0040_0000_0000; // PML4[0], 256 GiB: beyond the identity map
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    let cr3: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)); }
+    let cr0: u64;
+    unsafe { core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags)); }
+    test_println!("  cr3={:#x} CR0.WP={} SMAP={}", cr3, (cr0 >> 16) & 1,
+        crate::arch::x86_64::smap::SMAP_ENABLED.load(core::sync::atomic::Ordering::Relaxed));
+    let cr3 = cr3 & crate::mm::vmm::ADDR_MASK;
+    if cr3 != crate::mm::vmm::get_kernel_cr3() & crate::mm::vmm::ADDR_MASK {
+        test_fail!(NAME, "not on the kernel page tables (cr3 {:#x})", cr3);
+        return false;
+    }
+    if crate::mm::vmm::read_leaf(cr3, VA).is_some() || crate::mm::vmm::read_leaf(cr3, VA + 0x1000).is_some() {
+        test_fail!(NAME, "boundary pages {:#x}/{:#x} are not both absent", VA, VA + 0x1000);
+        return false;
+    }
+    let frame = match crate::mm::pmm::alloc_page() {
+        Some(f) => f,
+        None => { test_fail!(NAME, "alloc_page failed"); return false; }
+    };
+    let fb = (PHYS_OFF + frame) as *mut u8;
+    unsafe { core::ptr::write_bytes(fb, 0xEE, 4096); }
+    use crate::mm::vmm::{PAGE_PRESENT, PAGE_WRITABLE, PAGE_NO_EXECUTE};
+    if !crate::mm::vmm::map_page_in(cr3, VA, frame, PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE) {
+        test_fail!(NAME, "map_page_in failed");
+        crate::mm::pmm::free_page(frame);
+        return false;
+    }
+    crate::mm::vmm::invlpg(VA);
+    let red0 = ua::REDIRECTS.load(core::sync::atomic::Ordering::Relaxed);
+    let end = VA + 0x1000;
+    let src: [u8; 300] = core::array::from_fn(|i| i as u8);
+    let byte = |off: usize| unsafe { core::ptr::read_volatile(fb.add(off)) };
+
+    check!(u::copy_out_user(end - 8, &src[..16]) == Err(E::Fault { not_copied: 8 }), "copy_out 16 @ -8");
+    check!((0..8).all(|i| byte(4088 + i) == i as u8), "copy_out head bytes not stored");
+    check!(u::copy_out_user(end - 1, &src[..5]) == Err(E::Fault { not_copied: 4 }), "copy_out 5 @ -1");
+    check!(u::copy_out_user(end - 200, &src) == Err(E::Fault { not_copied: 100 }), "copy_out 300 @ -200");
+    check!((0..200).all(|i| byte(3896 + i) == i as u8), "copy_out 300: stored head wrong");
+    let mut buf = [0x55u8; 16];
+    check!(u::copy_in_user(&mut buf, end - 8) == Err(E::Fault { not_copied: 8 }), "copy_in 16 @ -8");
+    check!(buf[..8] == src[192..200] && buf[8..].iter().all(|&b| b == 0x55), "copy_in bytes {:?}", buf);
+    check!(u::zero_user(end - 24, 64) == Err(E::Fault { not_copied: 40 }), "zero 64 @ -24");
+    check!((0..24).all(|i| byte(4072 + i) == 0), "zero: head not zeroed");
+    check!(u::put_user_u64(end, 7) == Err(E::Fault { not_copied: 8 }), "put_u64 on absent page");
+    check!(u::get_user_u64(end) == Err(E::Fault { not_copied: 8 }), "get_u64 on absent page");
+    check!(u::put_user_u32(end - 4, 0xC0FFEE) == Ok(()), "put_u32 in page");
+    check!(u::get_user_u32(end - 4) == Ok(0xC0FFEE), "get_u32 round trip");
+    check!(u::put_user_u64(end - 16, 0x1122_3344_5566_7788) == Ok(())
+        && u::get_user_u64(end - 16) == Ok(0x1122_3344_5566_7788), "u64 round trip");
+    unsafe { core::ptr::copy_nonoverlapping(b"ab\0".as_ptr(), fb.add(4090), 3); }
+    let mut s = [0u8; 8];
+    check!(u::strncpy_in_user(&mut s, end - 6) == Ok(2) && &s[..3] == b"ab\0", "strncpy short string");
+    unsafe { core::ptr::write_bytes(fb.add(4092), b'x', 4); }
+    check!(u::strncpy_in_user(&mut s, end - 4) == Err(E::Fault { not_copied: 0 }), "strncpy into absent page");
+    check!(u::strncpy_in_user(&mut s[..3], end - 4) == Ok(3), "strncpy bounded by max");
+    let red = ua::REDIRECTS.load(core::sync::atomic::Ordering::Relaxed) - red0;
+    // copy_out ×3 (rep, then the bytewise resume), copy_in, zero, get/put, strncpy.
+    check!(red >= 8, "redirect counter moved by only {}", red);
+    // A permanent refusal costs exactly one retry, every time (no history).
+    for _ in 0..2 {
+        let (r0, _, t0, _) = ua::stats();
+        let res = u::put_user_u64(end, 7);
+        let (r1, _, t1, _) = ua::stats();
+        check!(res.is_err() && r1 - r0 == 2 && t1 - t0 == 1,
+            "permanent refusal: redirects +{} retries +{}, want +2/+1", r1 - r0, t1 - t0);
+    }
+
+    // 4b. Nesting inside an open SMAP bracket: AC must survive a successful
+    //     call and a redirected one.  Set through POPFQ so the redirect case
+    //     is exercised without SMAP too (the handler clears the saved AC).
+    let (ac_ok, ac_fault, ac_copy) = unsafe {
+        crate::arch::x86_64::smap::reopen_ac();
+        let a = u::put_user_u32(end - 4, 1) == Ok(()) && crate::arch::x86_64::smap::ac_is_set();
+        let b = u::put_user_u64(end, 1).is_err() && crate::arch::x86_64::smap::ac_is_set();
+        let c = u::copy_out_user(end - 8, &src[..16]).is_err() && crate::arch::x86_64::smap::ac_is_set();
+        core::arch::asm!("pushfq", "and dword ptr [rsp], {m}", "popfq", m = const !(1u32 << 18) as i32);
+        (a, b, c)
+    };
+    check!(ac_ok && ac_fault && ac_copy && !crate::arch::x86_64::smap::ac_is_set(),
+        "AC not preserved under an open bracket: ok {} fault {} copy {}", ac_ok, ac_fault, ac_copy);
+
+    // 4c. A string that reaches the limit without a NUL is refused, not
+    //     reported as a full-length copy.  Same code as strncpy_in_user with
+    //     the limit placed at this boundary (the page above it is absent).
+    unsafe { core::ptr::write_bytes(fb.add(4092), b'x', 4); }
+    let mut s8 = [0u8; 8];
+    let j0 = ua::RANGE_REJECTS.load(core::sync::atomic::Ordering::Relaxed);
+    check!(u::strncpy_in_user_below(&mut s8, end - 4, end) == Err(E::Fault { not_copied: 0 }),
+        "strncpy ran into the limit without a NUL and was accepted");
+    check!(ua::RANGE_REJECTS.load(core::sync::atomic::Ordering::Relaxed) - j0 == 1,
+        "limit-clamped strncpy not counted as a range reject");
+    check!(u::strncpy_in_user_below(&mut s8[..4], end - 4, end) == Ok(4), "strncpy bounded by dst at the limit");
+    unsafe { core::ptr::copy_nonoverlapping(b"ab\0".as_ptr(), fb.add(4092), 3); }
+    check!(u::strncpy_in_user_below(&mut s8, end - 4, end) == Ok(2) && &s8[..3] == b"ab\0",
+        "strncpy short string at the limit");
+
+    crate::mm::vmm::unmap_page_in(cr3, VA);
+    crate::mm::vmm::invlpg(VA);
+    crate::mm::pmm::free_page(frame);
+    test_println!("  redirects +{} range-rejects +{} stats={:?}", red, rej, ua::stats());
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
+}
+
+/// clock_getres(2) through the user-access API, driven from ring 3 with
+/// hostile `res` pointers (proc::uaccess_probe_elf).  Each hostile pointer
+/// must return EFAULT with the process and the kernel alive; a kernel word the
+/// case-1 pointer aims at must be unchanged.  Controls: a valid pointer, NULL,
+/// a never-touched anonymous page (demand-zero resolved at a user-access
+/// instruction), and a copy-on-write stack page after fork.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_uaccess_clock_getres_hostile_ring3() -> bool {
+    const NAME: &str = "clock_getres: hostile res pointers return EFAULT (ring 3)";
+    test_header!(NAME);
+    use crate::arch::x86_64::uaccess as ua;
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    const PATTERN: u64 = 0x5E17_14E1_0000_ABCD;
+    let frame = match crate::mm::pmm::alloc_page() {
+        Some(f) => f,
+        None => { test_fail!(NAME, "alloc_page failed"); return false; }
+    };
+    let word = (PHYS_OFF + frame + 0x80) as *mut u64;
+    unsafe {
+        core::ptr::write_volatile(word, PATTERN);
+        core::ptr::write_volatile(word.add(1), PATTERN);
+    }
+    // Pin each probe to the boot CPU: the application processors do not set
+    // CR0.WP yet, and without it a supervisor store to a read-only user page
+    // does not fault (Intel SDM Vol. 3A §4.6), so cases 4 and 7 would depend on
+    // placement.  The fork child in case 7 is not pinned; it only reads memory
+    // shared copy-on-write.
+    let mut pin = |pid: u64, _cr3: u64| {
+        let mut threads = crate::proc::THREAD_TABLE.lock();
+        let mut n = 0;
+        for t in threads.iter_mut().filter(|t| t.pid == pid) {
+            t.cpu_affinity = Some(0);
+            n += 1;
+        }
+        n > 0
+    };
+    let (r0, s0, _, j0) = ua::stats();
+    let mut resolved_by_case = [0u64; 8];
+    let cases = [
+        "controls only", "kernel-half address", "non-canonical address",
+        "unmapped user page", "read-only user page", "range straddling a hole",
+        "range straddling the user limit", "copy-on-write page after fork",
+    ];
+    let mut ok = true;
+    for (case, what) in cases.iter().enumerate() {
+        let image = crate::proc::uaccess_probe_elf::clock_getres_probe(case as u32, word as u64);
+        let before = ua::stats().1;
+        let code = run_pf_probe_with(NAME, "uaccess_probe", &image, &mut pin);
+        resolved_by_case[case] = ua::stats().1 - before;
+        test_println!("  case {} ({}): exit={:?} resolved +{}", case, what, code, resolved_by_case[case]);
+        if code != Some(0) {
+            test_fail!(NAME, "case {} ({}): probe exit {:?}, want 0 (see uaccess_probe_elf)", case, what, code);
+            ok = false;
+        }
+    }
+    let after = unsafe { [core::ptr::read_volatile(word), core::ptr::read_volatile(word.add(1))] };
+    if after != [PATTERN, PATTERN] {
+        test_fail!(NAME, "kernel sentinel written: {:#x?}", after);
+        ok = false;
+    } else {
+        crate::mm::pmm::free_page(frame);
+    }
+    let (r1, s1, _, j1) = ua::stats();
+    test_println!("  redirects +{} resolved +{} range-rejects +{}", r1 - r0, s1 - s0, j1 - j0);
+    // Cases 3-5 fault and redirect; 1, 2 and 6 are refused by the range check
+    // before any access.  Every case resolves the demand-zero control; case 7
+    // must resolve at least one more (the parent's copy-on-write store at a
+    // user-access instruction) than the controls-only case 0.
+    if r1 - r0 < 3 || j1 - j0 < 3 || resolved_by_case[0] < 1
+        || resolved_by_case[7] < resolved_by_case[0] + 1
+    {
+        test_fail!(NAME, "counters did not move as expected: redirects +{} rejects +{} resolved per case {:?}",
+            r1 - r0, j1 - j0, resolved_by_case);
+        ok = false;
+    }
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
+}
+
+/// In-kernel callers of clock_getres pass a kernel buffer under the test-only
+/// dispatch bypass; the converted arm must keep serving them.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_uaccess_clock_getres_kernel_dispatch() -> bool {
+    const NAME: &str = "clock_getres: in-kernel dispatch with a kernel buffer";
+    test_header!(NAME);
+    let mut ts = [-1i64; 2];
+    let r = crate::syscall::dispatch_linux_kernel(229, 1, ts.as_mut_ptr() as u64, 0, 0, 0, 0);
+    let r_null = crate::syscall::dispatch_linux_kernel(229, 1, 0, 0, 0, 0, 0);
+    test_println!("  ret={} ts={:?} null_ret={}", r, ts, r_null);
+    if r != 0 || ts != [0, 1] || r_null != 0 {
+        test_fail!(NAME, "ret {} ts {:?} (want 0, [0, 1]); NULL ret {} (want 0)", r, ts, r_null);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 
