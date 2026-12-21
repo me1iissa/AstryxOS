@@ -49669,7 +49669,10 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
         p.state = crate::proc::ProcessState::Zombie;
     }
     let reaped = crate::proc::waitpid(0, pid as i64).map(|(p, _)| p);
-    let procs_after = crate::proc::PROCESS_TABLE.lock().len();
+    let (procs_after, has_pid) = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        (procs.len(), procs.iter().any(|p| p.pid == pid))
+    };
     if !was_active { crate::sched::disable(); }
     test_println!("  pid={} tid={} marked={} resurrected={} state={:?} reaped={:?} procs {}->{}",
         pid, tid, MARKED.load(Ordering::SeqCst), RESURRECTED.load(Ordering::SeqCst), state,
@@ -49687,9 +49690,12 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
         test_fail!(NAME, "killed thread state {:?} (expected Dead or reaped)", state);
         return false;
     }
-    if reaped != Some(pid) || procs_after != procs_before {
-        test_fail!(NAME, "worker process record not reaped: waitpid={:?}, process table {} -> {}",
-            reaped, procs_before, procs_after);
+    // The table must not have grown: the record this test added is gone.
+    // (Not `==`: with two CPUs an earlier test's leftover process can be
+    // reaped concurrently and shrink it.)
+    if reaped != Some(pid) || has_pid || procs_after > procs_before {
+        test_fail!(NAME, "worker process record not reaped: waitpid={:?}, still listed={}, \
+            process table {} -> {}", reaped, has_pid, procs_before, procs_after);
         return false;
     }
     test_pass!(NAME);
@@ -49753,7 +49759,10 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
         p.state = crate::proc::ProcessState::Zombie;
     }
     let reaped = crate::proc::waitpid(0, pid as i64).map(|(p, _)| p);
-    let procs_after = crate::proc::PROCESS_TABLE.lock().len();
+    let (procs_after, has_pid) = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        (procs.len(), procs.iter().any(|p| p.pid == pid))
+    };
     test_println!("  pid={} tid={} live={:?} dead={:?} ran={} reaped={:?} procs {}->{}",
         pid, tid, live, dead, RAN.load(Ordering::SeqCst), reaped, procs_before, procs_after);
 
@@ -49777,9 +49786,12 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
         test_fail!(NAME, "fixture thread ran");
         return false;
     }
-    if reaped != Some(pid) || procs_after != procs_before {
-        test_fail!(NAME, "fixture process record not reaped: waitpid={:?}, process table {} -> {}",
-            reaped, procs_before, procs_after);
+    // The table must not have grown: the record this test added is gone.
+    // (Not `==`: with two CPUs an earlier test's leftover process can be
+    // reaped concurrently and shrink it.)
+    if reaped != Some(pid) || has_pid || procs_after > procs_before {
+        test_fail!(NAME, "fixture process record not reaped: waitpid={:?}, still listed={}, \
+            process table {} -> {}", reaped, has_pid, procs_before, procs_after);
         return false;
     }
     test_pass!(NAME);
