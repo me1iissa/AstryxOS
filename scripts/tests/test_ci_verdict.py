@@ -37,13 +37,15 @@ DASH = "\u2014"
 def fixture_floor(n=FLOOR):
     """Point the default floor file at a temporary one that holds ``n``.
 
-    The command-line tests run the real entry points with their default
+    The command-line tests run the real entry points (the watcher, the
+    harness's ci-run and the offline ci_verdict command) with their default
     floor, which is the committed ci/test-floor.json.  That value is raised
     as the kernel gains tests, while the fixtures here stay at 486 tests.
-    Without this, raising it would make every passing fixture fail for being
-    below the floor, and every fixture that is meant to fail would fail for
-    that reason instead of the one its test is about.  The default-file
-    wiring is still exercised; only the path it reads is replaced."""
+    Without this, raising it makes every complete fixture that should pass
+    fail for being below the floor, and gives every complete fixture that
+    should exit 1 a second reason that can hide whether its own one fired.
+    (Hang and bugcheck fixtures are decided before the floor is looked at.)
+    The default-file wiring is still exercised; only the path is replaced."""
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "test-floor.json"
         p.write_text(json.dumps({"min_total": n}))
@@ -742,14 +744,22 @@ class SkipAndOutcomeTests(unittest.TestCase):
 
     def test_offline_cli_applies_the_expected_skip_file(self):
         with tempfile.TemporaryDirectory() as d:
-            log = Path(d) / "s.log"
-            log.write_text(suite_v2(skips=["not on any list"]))
             ex = Path(d) / "skips.json"
             ex.write_text(json.dumps({"entries": [{"name": "busybox basic"}]}))
-            with mock.patch("sys.stdout", io.StringIO()):
-                rc = cv.main([str(log), "--allow-fail", ALLOW,
-                              "--expected-skip", str(ex)])
-            self.assertEqual(rc, 1)
+
+            def run(skip_name):
+                log = Path(d) / "s.log"
+                log.write_text(suite_v2(skips=[skip_name]))
+                with fixture_floor(), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    return cv.main([str(log), "--allow-fail", ALLOW,
+                                    "--expected-skip", str(ex)])
+
+            # A skip on the list passes, so the 1 below can only come from
+            # the skip that is not on it (not from the floor, nor from
+            # anything else about the fixture).
+            self.assertEqual(run("busybox basic"), 0)
+            self.assertEqual(run("not on any list"), 1)
 
 
 # ── watch-test.py end to end, with a fake QEMU process ──────────────────────
