@@ -50686,21 +50686,34 @@ fn test_pf_vmaless_orphan_fallback() -> bool {
     ok
 }
 
-/// A ring-3 store to a non-canonical address raises #GP, not #PF (Intel SDM
-/// Vol. 3A §3.3.7.1), so it never reaches the page-fault handler.  Pins the
-/// existing outcome: the process is terminated for the #GP (exit -13).
+/// A ring-3 store to a non-canonical address must end the process and must
+/// never resolve.  Two fault paths are legitimate:
+///
+/// * A processor that enforces canonical addressing at the access raises #GP
+///   (Intel SDM Vol. 3A §3.3.7.1), so the fault never reaches the page-fault
+///   handler and the process ends with the #GP code (-13).
+/// * An emulator that does not make that check delivers #PF with the
+///   non-canonical address in CR2 instead.  The handler must refuse it like
+///   any other address at or above the user limit (SIGSEGV, -11).
+///
+/// Anything else is a failure, in particular the probe's own exit(1), which
+/// it reaches only if the store went through.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_pf_user_store_noncanonical_gp() -> bool {
-    test_header!("ring-3 store to a non-canonical address is #GP (unchanged)");
+    test_header!("ring-3 store to a non-canonical address never resolves");
     const NAME: &str = "user store non-canonical";
     let image = crate::proc::pf_probe_elf::kernel_va_probe(0x8000_0000_0000_0000, true);
     let code = run_pf_probe(NAME, "pf_store_noncanon", &image);
     test_println!("  exit_code={:?}", code);
-    if code != Some(-13) {
-        test_fail!(NAME, "expected termination by #GP (-13), got {:?}", code);
-        return false;
+    match code {
+        Some(-13) => test_println!("  terminated by #GP: canonical form enforced at the access"),
+        Some(-11) => test_println!("  terminated by SIGSEGV: #PF with a non-canonical CR2 refused by the handler"),
+        _ => {
+            test_fail!(NAME, "expected termination by #GP (-13) or by a refused #PF (-11), got {:?}", code);
+            return false;
+        }
     }
-    test_pass!("ring-3 non-canonical store: #GP termination, kernel alive");
+    test_pass!("ring-3 non-canonical store: process terminated, kernel alive");
     true
 }
 
