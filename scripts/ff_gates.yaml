@@ -17,6 +17,16 @@
 #                              `[FF/write]` IPC line, so it is NOT line-
 #                              anchored.  This is the one non-obvious gate.
 #   desc:         human-readable description (carried into the JSON output)
+#   implied_by:   optional id of a DEEPER gate; when that gate was seen and
+#                 this one was not, ff-progress reports this gate reached
+#                 with "inferred": true (used for markers that are sampled
+#                 and can be missed on a successful run)
+#
+# Feature profiles: a full-trace boot (firefox-test / *-trace) mirrors every
+# write as `[FF/write] pid=N ...`; the fast firefox-test-core boot has that
+# mirror OFF and prints one kernel `[GATE] <label>` line per milestone
+# instead (content-procs, screenshot-actors, drawSnapshot, png-write,
+# ff-exit-clean).  Each gate below matches both forms.
 #
 # The ladder is ORDER-SIGNIFICANT: gate N is "deeper" than gate N-1.  Future
 # agents extend the ladder by appending entries (additive — no code change;
@@ -49,32 +59,39 @@ gates:
     desc: "firefox-bin exec'd"
 
   - id: content-proc
-    marker_regex: '\[FF/write\]\s+pid=2\b'
+    marker_regex: '\[FF/write\]\s+pid=2\b|\[GATE\]\s+content-procs\b'
     kind: line
     desc: "content process (pid 2) spawned and producing IPC"
 
   - id: screenshot-actors
-    marker_regex: 'ScreenshotParent|getDimensions|sendQuery'
+    marker_regex: 'ScreenshotParent|getDimensions|sendQuery|\[GATE\]\s+screenshot-actors\b'
     kind: ipc-body
+    # The kernel samples the first 512 bytes of each write for this name, so
+    # it can be missed (or arrive after the PNG closes) on a good run.
+    implied_by: png-write
     desc: "HeadlessShell screenshot IPC actors loaded (ScreenshotParent/getDimensions/sendQuery) — the deep screenshot-IPC gate"
 
   - id: draw-snapshot
-    marker_regex: 'drawSnapshot'
+    marker_regex: 'drawSnapshot|\[GATE\]\s+drawSnapshot\b'
     kind: ipc-body
+    implied_by: png-write
     desc: "drawSnapshot invoked — paint of the target page begins"
 
   - id: png-write
     # Authoritative PNG-write signal: the kernel emits `[GATE] png-write
     # path=<p> bytes=<n>` (vfs/mod.rs) on the close-after-write of the
     # cmdline's --screenshot file — a genuine "the PNG was written and
-    # closed" event, NOT a stat/resolve probe.  The legacy substrings
-    # (`[FF-OUT-PNG:` host-extract header, the supervisor's `/tmp/out.png
-    # present` line) are kept as fallbacks for full-trace boots and the
-    # post-exit extract path.  `[SCREENSHOT-B64:` is intentionally DROPPED
-    # here — it is the QEMU VGA framebuffer stream (boot splash), not
-    # Firefox's render, and was a false positive that mis-flagged a stalled
-    # boot as a PNG win.
-    marker_regex: '\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=|/tmp/out\.png present|Screenshot saved'
+    # closed" event, NOT a stat/resolve probe.  The extract header
+    # `[FF-OUT-PNG:path=… size=N sig_ok=true complete=true]` is kept as a
+    # fallback, but ONLY with size>0, a good signature and (when printed)
+    # complete=true: the supervisor prints `size=0 … read_error=NotFound`
+    # after a run that never wrote the file, and that must not count (two
+    # gates above are implied_by this one).  `/tmp/out.png present` is NOT
+    # a signal: it is printed by the mid-write probe before completeness is
+    # known.  `[SCREENSHOT-B64:` is intentionally DROPPED here — it is the
+    # QEMU VGA framebuffer stream (boot splash), not Firefox's render, and
+    # was a false positive that mis-flagged a stalled boot as a PNG win.
+    marker_regex: '\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=\S+ size=[1-9]\d* sig_ok=true(?: complete=true)?\]|Screenshot saved'
     kind: line
     desc: "PNG written-and-closed ([GATE] png-write) — demo SUCCESS"
 

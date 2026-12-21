@@ -25,6 +25,14 @@ from pathlib import Path
 HARNESS = Path(__file__).resolve().parent / "qemu-harness.py"
 PYTHON  = sys.executable
 
+
+def _build_dir() -> Path:
+    """The checkout's build/ directory (created if absent): disk-backed
+    scratch space for fixtures too large for a memory-backed /tmp."""
+    d = HARNESS.parent.parent / "build"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
 PASS = "\033[32mPASS\033[0m"
 FAIL = "\033[31mFAIL\033[0m"
 INFO = "\033[36mINFO\033[0m"
@@ -1015,6 +1023,550 @@ def run_read_ff_png_check():
     print()
 
 
+def run_ff_readers_check():
+    """
+    Tier 1.5 host-only check: the Firefox screenshot reader, the progress
+    ladder, and `status` on a finished session — all against small synthetic
+    serial logs in a private ASTRYX_HARNESS_DIR.  No QEMU launched.
+
+    read-ff-png: other kernel lines ([HB], [PROC-METRICS]) printed from the
+    timer interrupt can land at ANY byte of a chunk line (tag, index, data).
+    Every such chunk must be recovered and counted in `repaired_chunks`; a
+    genuinely missing chunk must still be `missing_chunks`; a corrupted or
+    truncated chunk must be an error and must NOT produce a file.
+
+    ff-progress: the fast firefox-test-core profile reports render gates only
+    as kernel `[GATE] <label>` lines (no `[FF/write]` mirror); the full-trace
+    profile reports them inside `[FF/write]` IPC bodies.  Both must climb the
+    ladder; draw-snapshot is reported reached by implication when the PNG
+    was written, and NOT on a run that never wrote it.
+
+    status: a session whose QEMU is gone (exited, or a reap-pending zombie)
+    must say running=false and give a terminal_cause without `stop`.
+    """
+    print("=== Tier 1.5: FF readers (read-ff-png / ff-progress / status) ===")
+    print()
+    import base64
+    import os
+    import random
+    import struct
+    import tempfile
+    import zlib
+
+    hdir = Path(tempfile.mkdtemp(prefix="smoke-ffreaders-"))
+    env = dict(os.environ, ASTRYX_HARNESS_DIR=str(hdir))
+    DEAD_PID = 2 ** 22 - 3          # never a live pid on Linux (pid_max <= 2^22)
+
+    def _run(*argv):
+        r = subprocess.run([PYTHON, str(HARNESS)] + list(argv),
+                           capture_output=True, text=True, env=env)
+        try:
+            return json.loads(r.stdout.strip() or "null"), r.returncode
+        except json.JSONDecodeError:
+            return None, r.returncode
+
+    def _session(sid, body, pid=DEAD_PID, extra=None):
+        log = hdir / f"{sid}.serial.log"
+        log.write_bytes(body if isinstance(body, bytes) else body.encode())
+        sess = {"sid": sid, "pid": pid, "serial_log": str(log)}
+        if pid != DEAD_PID:
+            # Record the stand-in process's identity the way `start` records
+            # QEMU's (field 22 of /proc/<pid>/stat), so it is not mistaken
+            # for a recycled pid.
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            sess["pid_start_time"] = int(stat[stat.rfind(")") + 1:].split()[19])
+        sess.update(extra or {})
+        (hdir / f"{sid}.json").write_text(json.dumps(sess))
+
+    # A real PNG of ~100 chunk lines: 48x48 RGBA noise (barely compressible).
+    def _png() -> bytes:
+        rnd = random.Random(1234)
+        def ck(t, d):
+            return (struct.pack(">I", len(d)) + t + d +
+                    struct.pack(">I", zlib.crc32(t + d) & 0xffffffff))
+        raw = b"".join(b"\x00" + bytes(rnd.randrange(256) for _ in range(48 * 4))
+                       for _ in range(48))
+        return (b"\x89PNG\r\n\x1a\n" +
+                ck(b"IHDR", struct.pack(">IIBBBBB", 48, 48, 8, 6, 0, 0, 0)) +
+                ck(b"IDAT", zlib.compress(raw, 9)) + ck(b"IEND", b""))
+
+    png = _png()
+    total = (len(png) + 56) // 57
+    datas = [base64.b64encode(png[i * 57:(i + 1) * 57]).decode()
+             for i in range(total)]
+    HB = "[HB] tick=4000 cpu=0 pf=154963 sc=227844\r\n"
+    PM = "[PROC-METRICS] tick=4000 pid=1 name=/x sc=1 (vm=1)\r\n"
+
+    def _stream(mutate=None):
+        lines = [f"[CLEARTID/group] pid=6 tid=1 x=[1]\r\n",
+                 # a junk line cut mid-way by a '[' right before the header
+                 f"0x1 fd=12 path=/a/b-1159365848[PROC-METRICS] tick=1\r\n",
+                 f"[FF-OUT-PNG:path=/tmp/out.png size={len(png)} "
+                 f"sig_ok=true complete=true]\r\n"]
+        for i, d in enumerate(datas):
+            ln = f"[FF-OUT-PNG-B64:{i}/{total}] {d}\r\n"
+            if mutate:
+                ln = mutate(i, ln, d)
+            if ln is not None:
+                lines.append(ln)
+        lines.append("[FF-OUT-PNG-END]\r\n[FFTEST] DONE\r\n")
+        return "".join(lines)
+
+    def _splice(at_line, pos, *foreign):
+        def m(i, ln, d):
+            return (ln[:pos] + "".join(foreign) + ln[pos:]) if i == at_line else ln
+        return m
+
+    tag_len = len(f"[FF-OUT-PNG-B64:{5}/{total}] ")
+    good_cases = [
+        ("clean stream",              None,                                  0),
+        ("foreign inside tag",        _splice(5, 15, HB),                    1),
+        ("foreign after lone '['",    _splice(6, 1, HB),                     1),
+        ("foreign inside index",      _splice(7, 18, PM),                    1),
+        ("foreign inside data",       _splice(8, tag_len + 30, HB),          1),
+        ("two foreign lines in data", _splice(9, tag_len + 10, HB, PM),      1),
+        ("foreign at end of data",    _splice(10, tag_len + 76, HB),         1),
+        ("foreign right after ']'",   _splice(11, tag_len - 1, PM),          1),
+    ]
+    for label, mut, want_rep in good_cases:
+        sid = "ffpng-" + label.replace(" ", "-").replace("'", "")
+        _session(sid, _stream(mut))
+        dst = hdir / f"{sid}.png"
+        obj, rc = _run("read-ff-png", sid, str(dst), "--timeout-ms", "2000")
+        ok = bool(obj and obj.get("ok")) and dst.exists() and dst.read_bytes() == png
+        check(f"read-ff-png {label}: byte-exact", ok, str(obj)[:200])
+        check(f"read-ff-png {label}: repaired_chunks={want_rep}",
+              bool(obj) and obj.get("repaired_chunks") == want_rep,
+              str(obj and obj.get("repaired_chunks")))
+
+    flip = {"A": "B", "B": "A"}
+    bad_cases = [
+        ("genuinely missing chunk", lambda i, ln, d: None if i == 12 else ln,
+         "missing_chunks"),
+        ("corrupted chunk data",
+         lambda i, ln, d: ln.replace(d, d[:40] + flip.get(d[40], "A") + d[41:])
+         if i == 13 else ln, "png_verify_failed"),
+        ("truncated chunk data",
+         lambda i, ln, d: ln.replace(d, d[:40]) if i == 14 else ln,
+         "chunk_length_mismatch"),
+    ]
+    for label, mut, want_err in bad_cases:
+        sid = "ffpng-" + label.replace(" ", "-")
+        _session(sid, _stream(mut))
+        dst = hdir / f"{sid}.png"
+        obj, rc = _run("read-ff-png", sid, str(dst), "--timeout-ms", "2000")
+        check(f"read-ff-png {label}: error {want_err}",
+              bool(obj) and not obj.get("ok") and
+              str(obj.get("error", "")).startswith(want_err) and rc != 0,
+              str(obj)[:200])
+        check(f"read-ff-png {label}: no file written", not dst.exists(), "")
+
+    # Live session: the final chunk line is caught half-written (no '\n'
+    # yet).  The reader must keep waiting, not decode the partial line and
+    # fail; once the guest finishes the line the result must be complete.
+    full = _stream()
+    cut = full.index(f"[FF-OUT-PNG-B64:{total - 1}/{total}] ")
+    cut += len(f"[FF-OUT-PNG-B64:{total - 1}/{total}] ") + 1
+    _session("ffpng-live-partial", full[:cut], pid=os.getpid())
+    dst = hdir / "ffpng-live-partial.png"
+    proc = subprocess.Popen([PYTHON, str(HARNESS), "read-ff-png",
+                             "ffpng-live-partial", str(dst),
+                             "--timeout-ms", "5000"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env)
+    time.sleep(1.5)
+    early = proc.poll()
+    with (hdir / "ffpng-live-partial.serial.log").open("ab") as fh:
+        fh.write(full[cut:].encode())
+    try:
+        out_s, _ = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out_s, _ = proc.communicate()
+    try:
+        obj = json.loads(out_s.strip() or "null")
+    except json.JSONDecodeError:
+        obj = None
+    check("read-ff-png live, last line half-written: keeps waiting",
+          early is None, f"exited early rc={early} {str(obj)[:160]}")
+    check("read-ff-png live, last line half-written: complete once finished",
+          bool(obj and obj.get("ok")) and dst.exists()
+          and dst.read_bytes() == png, str(obj)[:200])
+
+    # Live session whose QEMU writes the last chunk lines and exits between
+    # the reader's read and its liveness check.  The reader must read once
+    # more after seeing QEMU gone, not report missing_chunks.  Driven
+    # in-process: the liveness check itself appends the rest of the log and
+    # reports QEMU exited, which is exactly that interleaving.
+    import argparse as _ap
+    import contextlib
+    import importlib.util
+    import io
+    cut = full.index(f"[FF-OUT-PNG-B64:{total - 2}/{total}] ")
+    _session("ffpng-exit-race", full[:cut], pid=os.getpid())
+    old_env = os.environ.get("ASTRYX_HARNESS_DIR")
+    os.environ["ASTRYX_HARNESS_DIR"] = str(hdir)
+    try:
+        spec = importlib.util.spec_from_file_location("_h_race", str(HARNESS))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if old_env is None:
+            os.environ.pop("ASTRYX_HARNESS_DIR", None)
+        else:
+            os.environ["ASTRYX_HARNESS_DIR"] = old_env
+
+    def _exits_after_last_write(sess, key="pid"):
+        with (hdir / "ffpng-exit-race.serial.log").open("ab") as fh:
+            fh.write(full[cut:].encode())
+        return False, "exited"
+    real_pid_check = mod._session_pid_check
+    mod._session_pid_check = _exits_after_last_write
+    dst = hdir / "ffpng-exit-race.png"
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            mod.cmd_read_ff_png(_ap.Namespace(sid="ffpng-exit-race",
+                                              dst=str(dst), timeout_ms=5000))
+    except SystemExit:
+        pass
+    try:
+        obj = json.loads(buf.getvalue().strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError):
+        obj = None
+    check("read-ff-png: last chunks written just before QEMU exit: complete",
+          bool(obj and obj.get("ok")) and dst.exists()
+          and dst.read_bytes() == png, str(obj)[:200])
+    mod._session_pid_check = real_pid_check
+
+    # Live stream that outlasts any fixed collect window.  The guest emits
+    # chunk lines at the serial line rate, so a full-page screenshot takes
+    # ~36 s; the readers must keep going while lines keep arriving, and give
+    # up only on a stall or on the rate cap.  Driven in-process on a virtual
+    # clock (each reader sleep advances it and lets the fake guest emit), so
+    # no real waiting.  The session pid is this live process.
+    class _VClock:
+        def __init__(self, emit):
+            self.t, self.emit = 1000.0, emit
+
+        def monotonic(self):
+            return self.t
+
+        def sleep(self, secs):
+            self.t += secs
+            self.emit(self.t)
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    class _Hang(Exception):
+        pass
+
+    def _live(cmd, sid, lines, first, period, stop_after=None, filler=None,
+              limit_s=900.0, **extra):
+        """Start with lines[:first]; emit one more line every `period`
+        virtual seconds (none after `stop_after` lines, except `filler`, an
+        unrelated kernel line, if given).  Returns the JSON, or
+        {"hang": True} if the reader is still going after `limit_s` virtual
+        seconds."""
+        log = hdir / f"{sid}.serial.log"
+        _session(sid, "".join(lines[:first]), pid=os.getpid())
+        state = {"n": first, "next": 1000.0 + period}
+        limit = len(lines) if stop_after is None else stop_after
+
+        def emit(t):
+            if t - 1000.0 > limit_s:
+                raise _Hang()
+            with log.open("ab") as fh:
+                while t >= state["next"]:
+                    if state["n"] < limit:
+                        fh.write(lines[state["n"]].encode())
+                        state["n"] += 1
+                    elif filler:
+                        fh.write(filler.encode())
+                    else:
+                        break
+                    state["next"] += period
+        real_time, mod.time = mod.time, _VClock(emit)
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                getattr(mod, cmd)(_ap.Namespace(
+                    sid=sid, dst=str(hdir / f"{sid}.png"), timeout_ms=5000,
+                    **extra))
+        except SystemExit:
+            pass
+        except _Hang:
+            return {"hang": True}
+        finally:
+            mod.time = real_time
+        try:
+            return json.loads(buf.getvalue().strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError):
+            return None
+
+    ff_lines = full.splitlines(keepends=True)
+    hdr = next(i for i, ln in enumerate(ff_lines)
+               if ln.startswith("[FF-OUT-PNG:"))
+    # 5 lines/s: the 164-line stream takes ~33 s, past the old fixed 30 s
+    # window but inside the rate cap (164 / 10 + 30 = 46 s).
+    obj = _live("cmd_read_ff_png", "ffpng-slow", ff_lines, hdr + 2, 0.2)
+    check("read-ff-png live: a stream still arriving after 30 s completes",
+          bool(obj and obj.get("ok"))
+          and (hdir / "ffpng-slow.png").read_bytes() == png, str(obj)[:200])
+    # Stops after 40 lines (8 s), so the stall (30 s later) comes before the
+    # rate cap (46 s).
+    obj = _live("cmd_read_ff_png", "ffpng-stall", ff_lines, hdr + 2, 0.2,
+                   stop_after=hdr + 41)
+    check("read-ff-png live: a stalled stream gives up with gave_up=stalled",
+          bool(obj) and obj.get("error") == "missing_chunks"
+          and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 40 and obj.get("total") == total
+          and (obj.get("since_last_chunk_s") or 0) >= 30,
+          str({k: (obj or {}).get(k) for k in ("gave_up", "received",
+              "total", "since_last_chunk_s", "collect_s")}))
+    obj = _live("cmd_read_ff_png", "ffpng-trickle", ff_lines, hdr + 2,
+                   25.0)
+    check("read-ff-png live: a trickle under the minimum rate hits rate_cap",
+          bool(obj) and obj.get("gave_up") == "rate_cap"
+          and obj.get("rate_cap_s") == round(total / 10 + 30, 1),
+          str(obj)[:240])
+    obj = _live("cmd_read_ff_png", "ffpng-stall-short", ff_lines, hdr + 2,
+                   0.2, stop_after=hdr + 51, stall_ms=2000)
+    check("read-ff-png live: --stall-ms sets the stall window",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 50
+          and obj.get("stall_window_s") == 2.0, str(obj)[:240])
+    # Unrelated kernel output keeps arriving after the chunks stop: it must
+    # not count as progress.
+    obj = _live("cmd_read_ff_png", "ffpng-stall-noise", ff_lines, hdr + 2,
+                0.2, stop_after=hdr + 41, filler=HB)
+    check("read-ff-png live: other kernel lines do not reset the stall",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 40, str(obj)[:240])
+    # The guest re-arms the emit after a Firefox relaunch: a cut-off first
+    # stream (100 chunks, 20 s) is followed by a complete second one (~33 s).
+    # Progress and the rate cap must restart with the second header, or the
+    # second stream runs into the first stream's cap (164 / 10 + 30 = 46 s).
+    two = ff_lines[:hdr + 101] + ff_lines[hdr:]
+    obj = _live("cmd_read_ff_png", "ffpng-restream", two, hdr + 2, 0.2)
+    check("read-ff-png live: a second stream after a cut-off one completes",
+          bool(obj and obj.get("ok"))
+          and (hdir / "ffpng-restream.png").read_bytes() == png
+          and obj.get("stream_restarts") == 1, str(obj)[:240])
+    # While the guest's file exists but is not a complete PNG, the kernel
+    # prints a header-only probe (header + END, complete=false) every ~2 s
+    # for as long as the guest runs.  Probes must not restart the stall
+    # window: the reader gives up one stall window after the first probe.
+    probe = ["[FF-OUT-PNG:path=/tmp/out.png size=4096 sig_ok=true "
+             "complete=false]\r\n", "[FF-OUT-PNG-END]\r\n",
+             "[FFTEST] /tmp/out.png present (4096 bytes)\r\n"]
+    obj = _live("cmd_read_ff_png", "ffpng-probes", probe * 1000, 2, 2 / 3)
+    check("read-ff-png live: endless header-only probes give up as stalled",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("error") == "no_ffpng_chunks"
+          and (obj.get("collect_s") or 99) <= 31, str(obj)[:240])
+    # A probe or two before the real stream (the file was still being
+    # written) is not an abandoned stream.
+    obj = _live("cmd_read_ff_png", "ffpng-probe-then-stream",
+                probe * 3 + ff_lines[hdr:], 2, 0.2)
+    check("read-ff-png live: probes before the stream are not restarts",
+          bool(obj and obj.get("ok")) and obj.get("stream_restarts") == 0,
+          str(obj)[:240])
+    # Chunk-carrying streams that keep restarting (5 chunks, then quiet for
+    # 15 s, then a new header) never stall and never reach a rate cap; the
+    # collect ceiling, which no restart resets, must end the read.
+    quiet = [HB] * 14
+    burst = [ff_lines[hdr]] + ff_lines[hdr + 1:hdr + 6] + quiet
+    obj = _live("cmd_read_ff_png", "ffpng-restarts", burst * 100, 0, 1.0,
+                max_collect_ms=120000)
+    check("read-ff-png live: endless restarts end at --max-collect-ms",
+          bool(obj) and obj.get("gave_up") == "collect_cap"
+          and 120 <= (obj.get("collect_total_s") or 0) <= 121
+          and (obj.get("stream_restarts") or 0) >= 4, str(obj)[:240])
+    for cmd in ("read-ff-png", "read-png"):
+        r = subprocess.run([PYTHON, str(HARNESS), cmd, "x", "y",
+                            "--stall-ms", "0"], capture_output=True,
+                           text=True, env=env)
+        check(f"{cmd} --stall-ms 0 is rejected", r.returncode == 2
+              and "must be > 0" in r.stderr, r.stderr[-120:])
+    # read-png (Test 198's [SCREENSHOT-B64] stream) had the same fixed 30 s.
+    sb_lines = [f"[SCREENSHOT-B64:{i}/{total}] {d}\r\n"
+                for i, d in enumerate(datas)] + ["[SCREENSHOT-B64-END]\r\n"]
+    obj = _live("cmd_read_png", "readpng-slow", sb_lines, 1, 0.2)
+    check("read-png live: a stream still arriving after 30 s completes",
+          bool(obj and obj.get("ok"))
+          and (hdir / "readpng-slow.png").read_bytes() == png, str(obj)[:200])
+    obj = _live("cmd_read_png", "readpng-stall", sb_lines, 1, 0.2,
+                   stop_after=60)
+    check("read-png live: a stalled stream gives up with gave_up=stalled",
+          bool(obj) and obj.get("gave_up") == "stalled"
+          and obj.get("received") == 60, str(obj)[:240])
+    # A trickle that neither stalls (100 s window) nor reaches its rate cap
+    # (164 / 10 + 100 s) before the absolute ceiling.
+    obj = _live("cmd_read_png", "readpng-ceiling", sb_lines, 1, 25.0,
+                stall_ms=100000, max_collect_ms=60000)
+    check("read-png live: --max-collect-ms ends a slow trickle (collect_cap)",
+          bool(obj) and obj.get("gave_up") == "collect_cap"
+          and obj.get("max_collect_s") == 60.0, str(obj)[:240])
+
+    # Session JSON gone (pruned after QEMU exit) but serial log kept.
+    (hdir / "ffpng-clean-stream.json").unlink()
+    obj, rc = _run("read-ff-png", "ffpng-clean-stream",
+                   str(hdir / "nojson.png"), "--timeout-ms", "2000")
+    check("read-ff-png works from the serial log alone",
+          bool(obj and obj.get("ok")), str(obj)[:200])
+
+    # Memory: the reader is one streaming pass that keeps only the stream's
+    # lines, so its peak is bounded by the screenshot, not the log.  ~32 MB
+    # of trace noise (including '[F…' lines that look like ours) around a
+    # spliced stream; built under the worktree's build/ (never /tmp, which
+    # is memory-backed on the shared host) and deleted afterwards.
+    import importlib.util
+    import shutil as _sh
+    import tracemalloc
+    big_dir = Path(tempfile.mkdtemp(prefix="smoke-ffpng-mem-",
+                                    dir=str(_build_dir())))
+    try:
+        noise = "".join(
+            f"[SC] pid=1 tid={i % 7} nr={i % 300} rip=0x7f00{i:08x} a1=0x0\n"
+            f"[FFTEST] tick {i}\n[FUTEX_WAIT] uaddr=0x{i:x}\n"
+            for i in range(2000)).encode()
+        reps = (16 << 20) // len(noise) + 1
+        big = big_dir / "big.serial.log"
+        with big.open("wb") as fh:
+            for _ in range(reps):
+                fh.write(noise)
+            fh.write(_stream(_splice(9, tag_len + 10, HB, PM)).encode())
+            for _ in range(reps):
+                fh.write(noise)
+        big_mb = big.stat().st_size / (1 << 20)
+        spec = importlib.util.spec_from_file_location("_h_ffmem", str(HARNESS))
+        hmod = importlib.util.module_from_spec(spec)
+        _argv = sys.argv
+        sys.argv = ["qemu-harness.py", "list"]
+        try:
+            spec.loader.exec_module(hmod)
+        finally:
+            sys.argv = _argv
+        tracemalloc.start()
+        t0 = time.monotonic()
+        res = hmod._ffpng_reconstruct_file(str(big))
+        secs = time.monotonic() - t0
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        check(f"read-ff-png {big_mb:.0f} MB log: byte-exact, 1 repaired",
+              res.get("png") == png and res.get("repaired_chunks") == 1,
+              str({k: v for k, v in res.items() if k != "png"})[:200])
+        check(f"read-ff-png {big_mb:.0f} MB log: peak memory < 24 MiB "
+              f"(was {peak / (1 << 20):.1f} MiB, {secs:.2f} s)",
+              peak < (24 << 20), "")
+    finally:
+        _sh.rmtree(big_dir, ignore_errors=True)
+
+    # ── ff-progress per feature profile ─────────────────────────────────────
+    pre = ("[FFTEST] Cached /disk/usr/lib/firefox-esr/libxul.so (31856 pages)\n"
+           "[FFTEST] X11 server ready\n[GUI] Compositor initialized (0x0)\n"
+           "[FFTEST] Launching /disk/usr/lib/firefox-esr/firefox-bin ...\n")
+    core_ok = (pre + "[GATE] libxul\n[GATE] content-procs\n"
+               "[GATE] png-write path=/tmp/out.png bytes=227716\n"
+               "[GATE] screenshot-actors\n[GATE] ff-exit-clean code=0\n"
+               "[FFTEST] DONE\n")
+    core_stall = pre + "[GATE] libxul\n[GATE] content-procs\n[HB] tick=9 sc=5\n"
+    # The real failing shapes: Firefox exited without writing the file and
+    # the supervisor's post-loop extract prints a size=0 NotFound header; or
+    # the mid-write probe saw a partial file that never completed.  Neither
+    # is a written PNG, so nothing may be inferred from them.
+    core_noshot = (core_stall + "[GATE] ff-exit-clean code=0\n"
+                   "[FFTEST] DONE\n[FF-OUT-PNG:path=/tmp/out.png size=0 "
+                   "sig_ok=false complete=false read_error=NotFound]\n")
+    core_partial = (core_stall +
+                    "[FFTEST] /tmp/out.png present (4096 bytes) \u2014 streaming\n"
+                    "[FF-OUT-PNG:path=/tmp/out.png size=4096 sig_ok=true "
+                    "complete=false]\n")
+    trace_ok = (pre + "[FF/write] pid=2 fd=5 len=9 body=\"hello\"\n"
+                "[FF/write] pid=1 fd=9 len=40 body=\"..getDimensions..\"\n"
+                "[FF/write] pid=2 fd=9 len=40 body=\"..drawSnapshot..\"\n"
+                "[FFTEST] /tmp/out.png present (10 bytes)\n"
+                "[FF-OUT-PNG:path=/tmp/out.png size=10 sig_ok=true "
+                "complete=true]\n"
+                "[GATE] ff-exit-clean code=0\n")
+    want_all = ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+                "content-proc", "screenshot-actors", "draw-snapshot",
+                "png-write", "ff-exit-clean"]
+    for label, body, reached, inferred in (
+        ("firefox-test-core success", core_ok, want_all, {"draw-snapshot"}),
+        ("firefox-test (trace) success", trace_ok, want_all, set()),
+        ("firefox-test-core stalled", core_stall,
+         ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+          "content-proc"], set()),
+        ("firefox-test-core no-screenshot exit", core_noshot,
+         ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+          "content-proc", "ff-exit-clean"], set()),
+        ("firefox-test-core partial-write probe", core_partial,
+         ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+          "content-proc"], set()),
+    ):
+        sid = "ffprog-" + label.split()[0] + "-" + label.split()[-1]
+        _session(sid, body)
+        obj, rc = _run("ff-progress", sid)
+        got = [g["id"] for g in (obj or {}).get("gates", []) if g["reached"]]
+        inf = {g["id"] for g in (obj or {}).get("gates", []) if g.get("inferred")}
+        check(f"ff-progress {label}: reached gates", got == reached, str(got))
+        check(f"ff-progress {label}: inferred gates", inf == inferred, str(inf))
+
+    # ── status on a session whose QEMU is gone ───────────────────────────────
+    _session("status-exited", core_ok)
+    obj, rc = _run("status", "status-exited")
+    check("status (QEMU exited): running=false",
+          bool(obj) and obj.get("running") is False, str(obj)[:160])
+    check("status (QEMU exited): terminal_cause set",
+          bool(obj) and str(obj.get("terminal_cause", "")).startswith(
+              "firefox_exited_clean"), str(obj and obj.get("terminal_cause")))
+    zpid = os.fork()
+    if zpid == 0:
+        os._exit(0)
+    try:
+        time.sleep(0.3)             # child is now <defunct>, not reaped
+        _session("status-zombie", core_ok, pid=zpid)
+        obj, rc = _run("status", "status-zombie")
+        check("status (QEMU zombie): running=false",
+              bool(obj) and obj.get("running") is False, str(obj)[:160])
+        check("status (QEMU zombie): process_state=zombie",
+              bool(obj) and obj.get("process_state") == "zombie", "")
+        check("status (QEMU zombie): terminal_cause set",
+              bool(obj) and bool(obj.get("terminal_cause")), "")
+    finally:
+        try:
+            os.waitpid(zpid, 0)
+        except ChildProcessError:
+            pass
+
+    # ── soak --min-total; ci-run prints unexpected skips + warnings ─────────
+    r = subprocess.run([PYTHON, str(HARNESS), "soak", "--help"],
+                       capture_output=True, text=True, env=env)
+    check("soak advertises --min-total", "--min-total" in r.stdout, "")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_h_ffr", str(HARNESS))
+    mod = importlib.util.module_from_spec(spec)
+    _argv = sys.argv
+    sys.argv = ["qemu-harness.py", "list"]
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.argv = _argv
+    notes = getattr(mod, "_ci_verdict_notes", lambda v: [])(
+        {"unexpected_skips": ["vdso probe"], "warnings": ["w1"]})
+    check("ci-run notes name unexpected skips",
+          any("vdso probe" in n for n in notes), str(notes))
+    check("ci-run notes carry warnings", any("w1" in n for n in notes),
+          str(notes))
+
+    import shutil
+    shutil.rmtree(hdir, ignore_errors=True)
+    print()
+
+
 def run_pid_running_zombie_check():
     """
     Tier 1.5 host-only check: `_pid_running` treats a <defunct> zombie as dead.
@@ -1951,6 +2503,300 @@ def run_pcap_argv_check():
     print()
 
 
+def run_list_prune_stop_check():
+    """
+    Tier 1.5 host-only check: `list` is read-only, `prune` removes only
+    exited sessions past --ttl (with every per-session file and directory),
+    and `stop` on an exited session cleans up and says already_gone.
+
+    Regression guard: `list` used to delete the JSON of every session whose
+    QEMU had exited, for every caller on the machine, so a session another
+    agent had just finished became "Unknown session" to ff-progress,
+    read-ff-png, status and stop, and its ESP directory leaked.  Fake
+    sessions in a private ASTRYX_HARNESS_DIR; no QEMU launched.
+    """
+    print("=== Tier 1.5: list read-only / prune / stop already-gone ===")
+    print()
+    import os
+    import shutil
+    import tempfile
+
+    hdir = Path(tempfile.mkdtemp(prefix="smoke-listprune-"))
+    env = dict(os.environ, ASTRYX_HARNESS_DIR=str(hdir))
+    DEAD_PID = 2 ** 22 - 3
+
+    def _run(*argv):
+        r = subprocess.run([PYTHON, str(HARNESS)] + list(argv),
+                           capture_output=True, text=True, env=env)
+        try:
+            return json.loads(r.stdout.strip() or "null"), r.returncode
+        except json.JSONDecodeError:
+            return None, r.returncode
+
+    def _start_time(pid):
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rfind(")") + 1:].split()[19])   # field 22
+
+    def _fake(sid, pid):
+        esp = hdir / f"{sid}.esp"
+        (esp / "EFI").mkdir(parents=True)
+        (esp / "EFI" / "kernel.bin").write_bytes(b"k" * 64)
+        files = [hdir / f"{sid}.serial.log", hdir / f"{sid}.events.jsonl",
+                 hdir / f"{sid}.pcap", hdir / f"{sid}.kdb.json",
+                 hdir / f"{sid}.qemu.stderr"]
+        for f in files:
+            f.write_text("{}\n")
+        (hdir / f"{sid}.json").write_text(json.dumps({
+            "sid": sid, "pid": pid,
+            # The "live" session is this process: record its identity the
+            # way `start` records QEMU's, or it reads as a recycled pid.
+            "pid_start_time": _start_time(pid) if pid != DEAD_PID else None,
+            "serial_log": str(hdir / f"{sid}.serial.log"),
+            "session_esp_dir": str(esp)}))
+        return [hdir / f"{sid}.json", esp] + files
+
+    live, dead, dead2 = "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"
+    try:
+        live_files = _fake(live, os.getpid())
+        dead_files = _fake(dead, DEAD_PID)
+        _fake(dead2, DEAD_PID)
+
+        obj, rc = _run("list")
+        rows = {r.get("sid"): r for r in (obj or []) if isinstance(r, dict)}
+        check("list leaves both session JSON files",
+              (hdir / f"{live}.json").exists() and (hdir / f"{dead}.json").exists(),
+              "")
+        check("list reports the exited session (qemu_exited=true)",
+              rows.get(dead, {}).get("qemu_exited") is True
+              and rows.get(dead, {}).get("running") is False, str(rows.get(dead)))
+        check("list reports the live session running",
+              rows.get(live, {}).get("running") is True
+              and rows.get(live, {}).get("qemu_exited") is False, "")
+        check("list skips auxiliary <sid>.kdb.json files",
+              set(rows) == {live, dead, dead2}, str(sorted(rows)))
+        obj, rc = _run("list", "--running-only")
+        check("list --running-only lists only the live session",
+              [r.get("sid") for r in (obj or [])] == [live], str(obj)[:160])
+
+        # stop on an exited session: cleans up, exit 0, already_gone.
+        obj, rc = _run("stop", dead2)
+        check("stop (QEMU already gone): ok, already_gone=true, exit 0",
+              rc == 0 and bool(obj) and obj.get("ok") is True
+              and obj.get("already_gone") is True, str(obj)[:160])
+        check("stop (QEMU already gone): JSON + ESP directory removed",
+              not (hdir / f"{dead2}.json").exists()
+              and not (hdir / f"{dead2}.esp").exists(), "")
+        check("stop (QEMU already gone): serial log kept for post-mortem",
+              (hdir / f"{dead2}.serial.log").exists(), "")
+        # stop on a session whose JSON is already gone still removes the ESP.
+        (hdir / "dddddddddddd.esp").mkdir()
+        obj, rc = _run("stop", "dddddddddddd")
+        check("stop (no session JSON): ESP removed, already_gone, exit 0",
+              rc == 0 and bool(obj) and obj.get("already_gone") is True
+              and not (hdir / "dddddddddddd.esp").exists(), str(obj)[:160])
+
+        obj, rc = _run("prune", "--ttl", "1")
+        check("prune --ttl 1 keeps a just-exited session",
+              rc == 0 and (hdir / f"{dead}.json").exists(), str(obj)[:160])
+        obj, rc = _run("prune", "--ttl", "0")
+        check("prune --ttl 0 keeps a session written to < 120 s ago",
+              rc == 0 and (hdir / f"{dead}.json").exists()
+              and dead in (obj or {}).get("kept_recent", []), str(obj)[:200])
+
+        # A `start` still in progress: <sid>.esp (+ serial log) and QEMU, but
+        # no <sid>.json yet.  Fresh: kept whatever the TTL.  The same group
+        # untouched for 10 minutes is an orphan and goes.
+        old = time.time() - 600
+        for sid in ("eeeeeeeeeeee", "ffffffffffff"):
+            (hdir / f"{sid}.esp" / "EFI").mkdir(parents=True)
+            (hdir / f"{sid}.serial.log").write_text("boot\n")
+        for f in [hdir / "ffffffffffff.esp" / "EFI", hdir / "ffffffffffff.esp",
+                  hdir / "ffffffffffff.serial.log"] + dead_files:
+            os.utime(f, (old, old))
+        obj, rc = _run("prune", "--ttl", "0")
+        check("prune --ttl 0 keeps a starting session (no JSON yet, fresh)",
+              (hdir / "eeeeeeeeeeee.esp").exists()
+              and "eeeeeeeeeeee" in (obj or {}).get("kept_recent", []),
+              str(obj)[:200])
+        check("prune --ttl 0 removes the same group once it is 10 min old",
+              not (hdir / "ffffffffffff.esp").exists()
+              and "ffffffffffff" in (obj or {}).get("pruned", []),
+              str(obj)[:200])
+        check("prune --ttl 0 removes the exited session",
+              bool(obj) and dead in (obj.get("pruned") or [])
+              and live not in (obj.get("pruned") or []), str(obj)[:200])
+        check("prune removes every file + the ESP dir of the exited session",
+              not any(f.exists() for f in dead_files),
+              str([f.name for f in dead_files if f.exists()]))
+        check("prune keeps every file of the live session (incl. kdb.json)",
+              all(f.exists() for f in live_files),
+              str([f.name for f in live_files if not f.exists()]))
+
+        # `start` refreshes a still-starting session before each long step
+        # (data-image regeneration, QEMU launch), so the grace counts from
+        # its last sign of life rather than from when the ESP was frozen.
+        import importlib.util
+        (hdir / "999999999999.esp" / "EFI").mkdir(parents=True)
+        for f in (hdir / "999999999999.esp" / "EFI", hdir / "999999999999.esp"):
+            os.utime(f, (old, old))
+        env_before = os.environ.get("ASTRYX_HARNESS_DIR")
+        os.environ["ASTRYX_HARNESS_DIR"] = str(hdir)
+        try:
+            spec = importlib.util.spec_from_file_location("_h_touch",
+                                                          str(HARNESS))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            if env_before is None:
+                os.environ.pop("ASTRYX_HARNESS_DIR", None)
+            else:
+                os.environ["ASTRYX_HARNESS_DIR"] = env_before
+        mod._touch_starting_session("999999999999")
+        obj, rc = _run("prune", "--ttl", "0")
+        check("prune --ttl 0 keeps a starting session `start` just refreshed",
+              (hdir / "999999999999.esp").exists()
+              and "999999999999" in (obj or {}).get("kept_recent", []),
+              str(obj)[:200])
+    finally:
+        shutil.rmtree(hdir, ignore_errors=True)
+    print()
+
+
+def run_pid_identity_check():
+    """
+    Tier 1.5 host-only check: a pid read back from a session file is trusted
+    (reported running, or signalled by `stop`) only while the live process
+    has the start time recorded at `start` -- or, for a session written
+    before that field existed, only while it looks like QEMU.
+
+    Regression guard: exited sessions are kept for days, so after the pid
+    counter wraps a kept session's pid can name an unrelated process; `stop`
+    used to SIGTERM/SIGKILL it.  The "unrelated process" here is a `sleep`
+    this check starts and kills itself.  No QEMU launched.
+    """
+    print("=== Tier 1.5: session pid identity (start time) guard ===")
+    print()
+    import os
+    import shutil
+    import tempfile
+
+    hdir = Path(tempfile.mkdtemp(prefix="smoke-pidid-"))
+    env = dict(os.environ, ASTRYX_HARNESS_DIR=str(hdir))
+    victim = subprocess.Popen(["sleep", "60"])
+    # A process whose command name looks like QEMU's: a script named
+    # qemu-system-x86_64 with a direct interpreter line, so the process name
+    # is the script's (kept under the checkout's build/, removed below).
+    qbin_dir = _build_dir() / "smoke-pidid-bin"
+    qbin_dir.mkdir(exist_ok=True)
+    qbin = qbin_dir / "qemu-system-x86_64"
+    qbin.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    qbin.chmod(0o755)
+    qvictim = subprocess.Popen([str(qbin)])
+    for _ in range(50):     # wait for the exec, so comm is the script's name
+        try:
+            if Path(f"/proc/{qvictim.pid}/comm").read_text().startswith("qemu"):
+                break
+        except OSError:
+            pass
+        time.sleep(0.02)
+
+    def _run(*argv):
+        r = subprocess.run([PYTHON, str(HARNESS)] + list(argv),
+                           capture_output=True, text=True, env=env)
+        try:
+            return json.loads(r.stdout.strip() or "null"), r.returncode
+        except json.JSONDecodeError:
+            return None, r.returncode
+
+    def _fake(sid, pid=None, **extra):
+        (hdir / f"{sid}.esp").mkdir()
+        (hdir / f"{sid}.serial.log").write_text("boot\n")
+        (hdir / f"{sid}.json").write_text(json.dumps(dict({
+            "sid": sid, "pid": pid or victim.pid,
+            "serial_log": str(hdir / f"{sid}.serial.log"),
+            "session_esp_dir": str(hdir / f"{sid}.esp")}, **extra)))
+
+    try:
+        stat = Path(f"/proc/{victim.pid}/stat").read_text()
+        start = int(stat[stat.rfind(")") + 1:].split()[19])   # field 22
+        _fake("aaaaaaaaaaaa", pid_start_time=start + 1,
+              oracle_stub_pid=victim.pid)
+        _fake("bbbbbbbbbbbb")                       # legacy: no start time
+        _fake("cccccccccccc", pid_start_time=start)
+        # New-format session whose start-time read failed: identity unknown,
+        # so no fallback to the command-name check -- even for a process
+        # named like QEMU, which the old-session fallback would accept.
+        _fake("dddddddddddd", qvictim.pid, pid_start_time=None)
+        _fake("eeeeeeeeeeee", qvictim.pid)          # legacy, QEMU-named
+
+        obj, _ = _run("list")
+        rows = {r.get("sid"): r for r in (obj or []) if isinstance(r, dict)}
+        a, b, c = (rows.get(s, {}) for s in
+                   ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"))
+        check("wrong start time: not running, reason pid_reused",
+              a.get("running") is False
+              and a.get("not_running_reason") == "pid_reused", str(a)[:160])
+        check("no start time + not qemu-system: not running (legacy_comm)",
+              b.get("running") is False
+              and str(b.get("not_running_reason")).startswith(
+                  "legacy_comm_mismatch:"), str(b)[:160])
+        d = rows.get("dddddddddddd", {})
+        check("start time present but null: not running (start_time_unknown)",
+              d.get("running") is False
+              and d.get("not_running_reason") == "start_time_unknown",
+              str(d)[:160])
+        e = rows.get("eeeeeeeeeeee", {})
+        check("no start time + qemu-system command name: running (legacy)",
+              e.get("running") is True, str(e)[:160])
+        check("matching start time: running",
+              c.get("running") is True
+              and c.get("not_running_reason") is None, str(c)[:160])
+        obj, _ = _run("status", "aaaaaaaaaaaa")
+        check("status (pid reused): running=false, not_running_reason",
+              bool(obj) and obj.get("running") is False
+              and obj.get("not_running_reason") == "pid_reused", str(obj)[:160])
+
+        stops = {}
+        for sid in ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "dddddddddddd"):
+            obj, rc = stops[sid] = _run("stop", sid)
+            time.sleep(0.2)
+            check(f"stop {sid[:4]}: unrelated process left alive",
+                  victim.poll() is None and qvictim.poll() is None,
+                  f"rc={victim.returncode}/{qvictim.returncode}")
+            check(f"stop {sid[:4]}: already_gone, JSON + ESP removed",
+                  rc == 0 and bool(obj) and obj.get("already_gone") is True
+                  and not (hdir / f"{sid}.json").exists()
+                  and not (hdir / f"{sid}.esp").exists(), str(obj)[:200])
+        obj = stops["aaaaaaaaaaaa"][0] or {}
+        check("stop: legacy oracle_stub_pid naming a non-python process is "
+              "reported, not signalled",
+              str(obj.get("oracle_stub_not_signalled")).startswith(
+                  "legacy_comm_mismatch:"), str(obj)[:200])
+        obj, rc = _run("stop", "cccccccccccc")
+        try:
+            victim.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        check("stop (matching start time) does signal its own process",
+              victim.poll() is not None and bool(obj)
+              and obj.get("already_gone") is False, str(obj)[:160])
+        obj, rc = _run("stop", "eeeeeeeeeeee")
+        try:
+            qvictim.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        check("stop (legacy session, QEMU-named process) signals it",
+              qvictim.poll() is not None, str(obj)[:160])
+    finally:
+        for proc in (victim, qvictim):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        shutil.rmtree(hdir, ignore_errors=True)
+        shutil.rmtree(qbin_dir, ignore_errors=True)
+    print()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="AstryxOS qemu-harness smoke test")
@@ -1984,6 +2830,9 @@ def main():
     run_allowlist_check()
     run_snapgate_argv_check()
     run_read_ff_png_check()
+    run_ff_readers_check()
+    run_list_prune_stop_check()
+    run_pid_identity_check()
     run_read_png_disabled_check()
     run_pid_running_zombie_check()
     run_kdb_read_png_check()
