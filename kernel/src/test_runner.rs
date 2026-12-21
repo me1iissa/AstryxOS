@@ -17077,6 +17077,7 @@ fn test_mprotect_cow_userspace() -> bool {
 fn test_mprotect_page_table_effects() -> bool {
     use crate::mm::vmm::{read_pte, PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER,
                          PAGE_NO_EXECUTE, ADDR_MASK};
+    use core::sync::atomic::Ordering;
     const NAME: &str = "mprotect page-table effects";
     test_header!(NAME);
     const PROT_READ: u64 = 1;
@@ -17193,6 +17194,35 @@ fn test_mprotect_page_table_effects() -> bool {
             ok = false;
         }
         crate::mm::pmm::free_page(frame);
+    }
+
+    // (d) Flush rule: a call that reduces rights over a present entry issues
+    // the range shootdown even when it changes nothing (a concurrent call may
+    // have made the change and not flushed yet); a call that only grants and
+    // changes nothing issues none.  `a` is read-only here: (b) left it so,
+    // and if (b) was skipped the first call below makes it so.
+    if anon_ok {
+        let shoots = || crate::subsys::linux::syscall::MPROTECT_RANGE_SHOOTDOWNS.load(Ordering::Relaxed);
+        let _ = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_READ, 0, 0, 0);
+        let s0 = shoots();
+        let r_same = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_READ, 0, 0, 0);
+        let s1 = shoots();
+        let _ = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_RW | 4, 0, 0, 0);
+        let s2 = shoots();
+        let r_grant_again = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_RW | 4, 0, 0, 0);
+        let s3 = shoots();
+        test_println!("  flush rule: unchanged R->R r={} shootdowns +{}, unchanged RWX->RWX r={} shootdowns +{}",
+            r_same, s1 - s0, r_grant_again, s3 - s2);
+        if r_same != 0 || s1 != s0 + 1 {
+            test_fail!(NAME, "repeat mprotect(PROT_READ) over a present page: r={}, shootdowns +{} \
+                (want 0 and +1)", r_same, s1 - s0);
+            ok = false;
+        }
+        if r_grant_again != 0 || s3 != s2 {
+            test_fail!(NAME, "repeat mprotect(RWX) that changed nothing: r={}, shootdowns +{} \
+                (want 0 and +0)", r_grant_again, s3 - s2);
+            ok = false;
+        }
     }
 
     let _ = crate::syscall::dispatch_linux_kernel(11, a, 0x1000, 0, 0, 0, 0);

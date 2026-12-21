@@ -8372,9 +8372,9 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         .filter(|v| v.base < end && v.end() > base)
         .map(|v| (v.base.max(base), v.end().min(end), crate::mm::vma::write_fault_action(v.flags)))
         .collect();
-    let mut changed = false;
+    let mut found = crate::mm::vmm::Reprotected::default();
     for (lo, hi, action) in segments {
-        changed |= crate::mm::vmm::reprotect_user_range(cr3, lo, hi, |old| {
+        let r = crate::mm::vmm::reprotect_user_range(cr3, lo, hi, |old| {
             use crate::mm::vma::PresentWrite;
             let mut rights = old & PAGE_USER;
             if prot & PROT_EXEC == 0 {
@@ -8392,6 +8392,8 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             }
             rights
         });
+        found.changed |= r.changed;
+        found.present |= r.present;
     }
 
     drop(procs);
@@ -8405,12 +8407,33 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
 
     // One coalesced shootdown for the whole range (Intel SDM Vol. 3A
     // §4.10.4.2): a 1000-page mprotect issues one IPI, not 1000.
-    if changed {
+    //
+    // A call that requests less than full access flushes whenever the range
+    // holds a present entry, even if it changed none.  A processor may keep
+    // using a translation it cached before access rights were reduced until
+    // that translation is invalidated (§4.10.4.2), on every processor that
+    // may have cached it (§4.10.5), so the reduction holds on return only once
+    // the range has been flushed everywhere this address space runs.  Two
+    // concurrent calls are serialised only by PROCESS_TABLE, and the first
+    // flushes after releasing it, so the second can find every entry already
+    // reduced: if it skipped the flush it could return while a peer still
+    // stores through a stale writable entry.  Only a change that adds rights
+    // may go unflushed (§4.10.4.3: the stale entry at worst raises a spurious
+    // fault), so a call that adds rights and changed nothing has nothing to
+    // retire.
+    let reduces = prot & (PROT_READ | PROT_WRITE | PROT_EXEC)
+        != (PROT_READ | PROT_WRITE | PROT_EXEC);
+    if found.changed || (found.present && reduces) {
+        MPROTECT_RANGE_SHOOTDOWNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         crate::mm::tlb::shootdown_range(cr3, base, end);
     }
 
     result
 }
+
+/// Range shootdowns issued by mprotect(2) (test witness for the flush rule).
+pub(crate) static MPROTECT_RANGE_SHOOTDOWNS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// writev(fd, iov, iovcnt) — Write from multiple buffers.
 pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {

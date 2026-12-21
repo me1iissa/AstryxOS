@@ -1291,7 +1291,8 @@ pub fn flip_writable_if_sole_owner(
 
 /// Rewrite the access-right bits of every present 4 KiB user leaf in
 /// `[lo, hi)`, deciding each new value from the current one in the same
-/// critical section that writes it.  Returns true when any entry changed.
+/// critical section that writes it.  Reports whether any entry changed and
+/// whether any present leaf was visited at all (see [`Reprotected`]).
 ///
 /// `decide` receives a present leaf and returns the replacement; it may change
 /// only the R/W, U/S and XD bits (Intel SDM Vol. 3A §4.5, Table 4-19).  Every
@@ -1317,14 +1318,15 @@ pub fn reprotect_user_range(
     lo: u64,
     hi: u64,
     mut decide: impl FnMut(u64) -> u64,
-) -> bool {
+) -> Reprotected {
     const RIGHTS: u64 = PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE;
     const SPAN_PT: u64 = 1 << 21;
     const SPAN_PD: u64 = 1 << 30;
     const SPAN_PDPT: u64 = 1 << 39;
     let lo = lo & !0xFFF;
+    let mut out = Reprotected { changed: false, present: false };
     if hi <= lo || crate::syscall::user_page_range(lo, hi - lo).is_err() {
-        return false;
+        return out;
     }
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
     let _mm_read = _mm_guard
@@ -1332,7 +1334,6 @@ pub fn reprotect_user_range(
         .map(|s| crate::mm::vma::mm_sem_read_draining(s));
 
     let next = |va: u64, span: u64| (va & !(span - 1)).saturating_add(span).min(hi);
-    let mut changed = false;
     let mut va = lo;
     while va < hi {
         let _lock = VMM_LOCK.lock();
@@ -1362,12 +1363,13 @@ pub fn reprotect_user_range(
                 let leaf = pt.add(((va >> 12) & 0x1FF) as usize);
                 let old = *leaf;
                 if old & PAGE_PRESENT != 0 {
+                    out.present = true;
                     let new = (old & !RIGHTS) | (decide(old) & RIGHTS);
                     if new != old {
                         // Present to present on the same frame: nothing enters
                         // or leaves the resident set, so no `account_leaf_pte`.
                         *leaf = new;
-                        changed = true;
+                        out.changed = true;
                         #[cfg(feature = "firefox-test-core")]
                         crate::mm::w215_diag::pte_change_record(
                             va,
@@ -1383,7 +1385,19 @@ pub fn reprotect_user_range(
             }
         }
     }
-    changed
+    out
+}
+
+/// What [`reprotect_user_range`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reprotected {
+    /// At least one entry was rewritten.
+    pub changed: bool,
+    /// At least one present 4 KiB leaf was visited, changed or not.  A caller
+    /// that reduced access rights must flush the range whenever this is set,
+    /// not only when `changed` is: an entry it found already reduced may have
+    /// been reduced by a concurrent call that has not flushed yet.
+    pub present: bool,
 }
 
 /// Reason a user page-table entry was cleared.
