@@ -15650,10 +15650,10 @@ fn test_musl_hello() -> bool {
 /// the dead thread resumed ring 3 on the kernel page tables, faulted, and was
 /// "killed" again (status rewritten to SIGSEGV) until the scheduler came back.
 fn test_exit_never_returns_to_user() -> bool {
-    test_header!("exit_group never returns to user mode (scheduler disabled mid-exit)");
     use crate::proc::exit_test_hook as hook;
     use core::sync::atomic::Ordering;
-    const NAME: &str = "exit never returns";
+    const NAME: &str = "exit_group never returns to user mode (scheduler disabled mid-exit)";
+    test_header!(NAME);
 
     let elf_data = match crate::vfs::read_file("/disk/bin/hello") {
         Ok(d) => d,
@@ -15764,7 +15764,7 @@ fn test_exit_never_returns_to_user() -> bool {
         test_fail!(NAME, "disarm did not cancel a pending timer re-enable");
         return false;
     }
-    test_pass!("exit_group never returns to user mode (scheduler disabled mid-exit)");
+    test_pass!(NAME);
     true
 }
 
