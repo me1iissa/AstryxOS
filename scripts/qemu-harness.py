@@ -11810,13 +11810,17 @@ def cmd_prune(args):
       - the newest mtime across all its files is older than TTL days.
 
     Orphan files without any matching `.json` are always eligible if older
-    than TTL.  Whatever the TTL, a group written to in the last
-    PRUNE_STARTING_GRACE_S seconds is kept: `start` creates <sid>.esp and
-    launches QEMU before it first saves <sid>.json, so a session that is
-    still starting has no JSON yet (reported in `kept_recent`).  Every file and directory named after the sid is grouped with
-    it (state, logs, captures, sockets, the ESP tree), so nothing of a
-    pruned session is left behind.  `list` never deletes; this is the only
-    housekeeping path.
+    than TTL.
+
+    Whatever the TTL, a group written to in the last PRUNE_STARTING_GRACE_S
+    seconds is kept: `start` creates <sid>.esp and launches QEMU before it
+    first saves <sid>.json, so a session that is still starting has no JSON
+    yet (reported in `kept_recent`).
+
+    Every file and directory named after the sid is grouped with it (state,
+    logs, captures, sockets, the ESP tree), so nothing of a pruned session
+    is left behind.  `list` never deletes; this is the only housekeeping
+    path.
 
     Per-file permission/OS errors are swallowed so one bad file doesn't abort
     the whole sweep.
