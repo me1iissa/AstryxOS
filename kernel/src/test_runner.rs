@@ -26442,44 +26442,77 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
     let tick = || crate::arch::x86_64::irq::with_timer_interrupt_mark_for_test(|| {
         crate::arch::x86_64::irq::timer_tick_ipc_delivery(ticks());
     });
+    let smp = crate::arch::x86_64::apic::cpu_count() > 1;
+    // Drive ticks until the waiter is Ready and return its state.  With one
+    // CPU (interrupts off here) only these ticks can deliver, so the first one
+    // must.  With more, a sibling CPU's real tick or thread-context flush may
+    // be part-way through delivering the same ring (and briefly hold a lock
+    // this tick then finds busy), so allow a few ticks.
+    let woken_by_next_tick = || {
+        let end = ticks() + if smp { 5 } else { 0 };
+        loop {
+            tick();
+            let st = state_in(&THREAD_TABLE.lock());
+            if st == Some(ThreadState::Ready) || ticks() >= end {
+                return st;
+            }
+            let t = ticks();
+            wait_until(t + 1);
+        }
+    };
     // Park the waiter, take the lock, let the timer expire `wait` ticks later
     // while it is held (so every CPU's tick meets the held lock), drive the
     // tick: it must return with the waiter still parked and the ring pending.
     // Then the next tick with the lock free must deliver it.
+    //
+    // Everything about the deferral is read while the lock is still held:
+    // once it is released a sibling CPU's real tick may deliver the ring
+    // before this CPU looks.  Holding POLL_BELL, nothing can clear the
+    // pending mark or take the waiter off the bell (both need the bell
+    // lock), and holding THREAD_TABLE nothing can make it Ready.
     let deferred_then_delivered = |what: &str, hold_bell: bool, wait: u64, before_next_tick: &dyn Fn()|
         -> Result<(), alloc::string::String>
     {
         park();
         let d0 = waitlist::bell_irq_ring_deferrals();
-        let (on_bell, st) = if hold_bell {
+        let (on_bell, st, pending, deferred) = if hold_bell {
             waitlist::with_poll_bell_held_for_test(|bell| {
                 wait_until(ticks() + wait);
                 tick();
-                (Some(bell.contains(tid)), state_in(&THREAD_TABLE.lock()))
+                (Some(bell.contains(tid)), state_in(&THREAD_TABLE.lock()),
+                 waitlist::deferred_ring_pending(), waitlist::bell_irq_ring_deferrals() != d0)
             })
         } else {
             let threads = THREAD_TABLE.lock();
             wait_until(ticks() + wait);
             tick();
             // Try-only: THREAD_TABLE -> POLL_BELL is the reverse lock order.
-            (waitlist::poll_bell_try_contains_for_test(tid), state_in(&threads))
+            (waitlist::poll_bell_try_contains_for_test(tid), state_in(&threads),
+             waitlist::deferred_ring_pending(), waitlist::bell_irq_ring_deferrals() != d0)
         };
-        if on_bell == Some(false) || st != Some(ThreadState::Blocked) {
-            return Err(format!("{}: waiter changed while the lock was held (on bell {:?}, state {:?})",
-                what, on_bell, st));
+        if st != Some(ThreadState::Blocked) {
+            return Err(format!("{}: waiter woken while the lock was held (state {:?})", what, st));
         }
-        if !waitlist::deferred_ring_pending()
-            || waitlist::bell_irq_ring_deferrals() == d0
-        {
-            return Err(format!("{}: tick did not leave the ring pending", what));
+        // Holding only THREAD_TABLE, a sibling CPU's thread-context flush can
+        // legitimately take the bell, clear the mark and drain the waiter
+        // (its wake then waits for THREAD_TABLE); with one CPU nothing can.
+        let sibling_flush = smp && !hold_bell && on_bell == Some(false) && !pending;
+        if !sibling_flush {
+            if on_bell == Some(false) {
+                return Err(format!("{}: waiter left the bell while the lock was held", what));
+            }
+            if !pending || !deferred {
+                return Err(format!("{}: tick did not leave the ring pending (pending {}, deferral counted {})",
+                    what, pending, deferred));
+            }
         }
         before_next_tick();
-        tick();
-        let st = state_in(&THREAD_TABLE.lock());
+        let st = woken_by_next_tick();
         if st != Some(ThreadState::Ready) {
             return Err(format!("{}: waiter not woken by the next tick (state {:?})", what, st));
         }
-        if waitlist::poll_bell_has_waiter(tid) || waitlist::deferred_ring_pending() {
+        // A pending mark could only be a new, unrelated ring with more CPUs.
+        if waitlist::poll_bell_has_waiter(tid) || (!smp && waitlist::deferred_ring_pending()) {
             return Err(format!("{}: ring still pending after the next tick", what));
         }
         Ok(())
@@ -26520,9 +26553,9 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
     // Periodic re-arm after a deferred delivery: the next period rings.
     park();
     wait_until(ticks() + 2);
-    tick();
-    if state_in(&THREAD_TABLE.lock()) != Some(ThreadState::Ready) {
-        return Err(format!("periodic re-arm: next period did not wake the waiter"));
+    let st = woken_by_next_tick();
+    if st != Some(ThreadState::Ready) {
+        return Err(format!("periodic re-arm: next period did not wake the waiter (state {:?})", st));
     }
     match timerfd::read(id) {
         Ok(n) if n >= 1 => {}
@@ -26546,11 +26579,13 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
     //     without parking, after its entry flush.
     timerfd::settime(id, 0, 2 * TICK_NS, 0).ok_or("settime failed")?;
     park();
-    waitlist::with_poll_bell_held_for_test(|_| {
+    // Read the mark while the bell is held (see deferred_then_delivered).
+    let pending = waitlist::with_poll_bell_held_for_test(|_| {
         wait_until(ticks() + 4);
         tick();
+        waitlist::deferred_ring_pending()
     });
-    if !waitlist::deferred_ring_pending() {
+    if !pending {
         return Err(format!("thread-context flush: tick did not leave the ring pending"));
     }
     let f0 = waitlist::bell_thread_flushes();
@@ -26561,8 +26596,8 @@ fn timerfd_tick_defer_body(id: u64, tid: u64) -> Result<(), alloc::string::Strin
     // With one CPU (interrupts off here) nothing else can have delivered it;
     // with more, a sibling's real tick may legitimately have got there first.
     let flushed = waitlist::bell_thread_flushes() == f0 + 1;
-    if st != Some(ThreadState::Ready) || waitlist::deferred_ring_pending()
-        || (crate::arch::x86_64::apic::cpu_count() <= 1 && !flushed)
+    if st != Some(ThreadState::Ready) || (!smp && waitlist::deferred_ring_pending())
+        || (!smp && !flushed)
     {
         return Err(format!("thread-context flush: waiter not woken by the next poller (state {:?}, flushed {})",
             st, flushed));
