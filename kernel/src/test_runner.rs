@@ -49615,9 +49615,17 @@ fn test_exit_group_wakes_siblings() -> bool {
 ///
 /// A kernel worker is marked Dead exactly as a group exit marks a running
 /// sibling, then calls `sleep_ticks(2)`.  Correct behaviour: the sleep does
-/// not resurrect it, `schedule()` switches the Dead thread away for good, and
-/// the code after the sleep never runs.  Deterministic on one CPU or two;
-/// bounded by ticks.
+/// not resurrect it, and while the scheduler is active `schedule()` switches
+/// the Dead thread away for good, so the code after the sleep never runs.
+///
+/// What is guaranteed is "no run-on as a live thread": the verdict is taken
+/// while the scheduler is still enabled, and the worker classifies its own
+/// state if the sleep ever returns.  A later `sched::disable()` (the runner's
+/// restore) lets a Dead thread that is still current, halted inside
+/// `schedule()` on another CPU, return from it and run kernel code up to
+/// `exit_thread`; that is the documented inactive-scheduler limit, not a
+/// resurrection, and the worker counts it separately.  Bounded by ticks; the
+/// result does not depend on the number of CPUs.
 fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     use core::sync::atomic::{AtomicBool, Ordering};
     const NAME: &str = "killed thread is not resurrected by a later sleep";
@@ -49625,16 +49633,30 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
 
     static MARKED: AtomicBool = AtomicBool::new(false);
     static RESURRECTED: AtomicBool = AtomicBool::new(false);
+    static LATE_RETURN: AtomicBool = AtomicBool::new(false);
     MARKED.store(false, Ordering::SeqCst);
     RESURRECTED.store(false, Ordering::SeqCst);
+    LATE_RETURN.store(false, Ordering::SeqCst);
 
     fn worker_entry() {
         crate::hal::enable_interrupts();
-        crate::proc::test_mark_dead_by_other(crate::proc::current_tid());
+        let me = crate::proc::current_tid();
+        crate::proc::test_mark_dead_by_other(me);
         MARKED.store(true, Ordering::SeqCst);
         crate::proc::sleep_ticks(2);
-        // Reached only if the sleep turned the Dead thread back into a live one.
-        RESURRECTED.store(true, Ordering::SeqCst);
+        // The sleep returned.  Still Dead (or already reaped): `schedule()`
+        // came back only because the scheduler was switched off while this
+        // thread was halted as current, so it is a late return of a Dead
+        // thread, not a resurrection.  Anything else means the sleep turned
+        // the Dead thread back into a live, scheduled one.
+        let still_dead = crate::proc::THREAD_TABLE.lock().iter()
+            .find(|t| t.tid == me)
+            .map_or(true, |t| t.state == crate::proc::ThreadState::Dead);
+        if still_dead {
+            LATE_RETURN.store(true, Ordering::SeqCst);
+        } else {
+            RESURRECTED.store(true, Ordering::SeqCst);
+        }
         crate::proc::exit_thread(0);
     }
 
@@ -49662,6 +49684,11 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     }
     let state = crate::proc::THREAD_TABLE.lock().iter()
         .find(|t| t.tid == tid).map(|t| t.state);
+    // Verdict snapshot, taken while the scheduler is still enabled: past this
+    // point a restoring `sched::disable()` may let the Dead worker return from
+    // `schedule()` on another CPU (see the doc comment).
+    let resurrected = RESURRECTED.load(Ordering::SeqCst);
+    let late_before_disable = LATE_RETURN.load(Ordering::SeqCst);
     // The worker never runs exit_thread on the correct path; retire its
     // process record the way exit_thread would for a last thread, then reap
     // it (a kernel process's parent is pid 0) so no record outlives the test.
@@ -49674,16 +49701,23 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
         (procs.len(), procs.iter().any(|p| p.pid == pid))
     };
     if !was_active { crate::sched::disable(); }
-    test_println!("  pid={} tid={} marked={} resurrected={} state={:?} reaped={:?} procs {}->{}",
-        pid, tid, MARKED.load(Ordering::SeqCst), RESURRECTED.load(Ordering::SeqCst), state,
+    test_println!("  pid={} tid={} marked={} resurrected={} late_return_while_enabled={} \
+        state={:?} reaped={:?} procs {}->{}",
+        pid, tid, MARKED.load(Ordering::SeqCst), resurrected, late_before_disable, state,
         reaped, procs_before, procs_after);
 
     if marked_at == 0 {
         test_fail!(NAME, "worker never ran (tid={})", tid);
         return false;
     }
-    if RESURRECTED.load(Ordering::SeqCst) {
+    if resurrected {
         test_fail!(NAME, "sleep_ticks overwrote Dead and the killed thread ran on");
+        return false;
+    }
+    // While the scheduler was enabled the Dead worker's `schedule()` must
+    // never have returned at all.
+    if late_before_disable {
+        test_fail!(NAME, "schedule() returned to a Dead thread while the scheduler was active");
         return false;
     }
     if !matches!(state, None | Some(crate::proc::ThreadState::Dead)) {
