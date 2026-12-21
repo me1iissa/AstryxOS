@@ -1,9 +1,10 @@
 //! Range-checked, fault-recoverable access to user memory.
 //!
-//! Every function here first proves that the WHOLE user operand lies below
-//! [`crate::syscall::USER_VA_LIMIT`] without wrapping — the rule of
+//! Every function here, for a non-empty transfer, first proves that the WHOLE
+//! user operand lies below [`crate::syscall::USER_VA_LIMIT`] without wrapping,
+//! the rule of
 //! [`crate::syscall::validate_user_ptr`], including its test-only in-kernel
-//! dispatch bypass — and only then calls the leaf routines in
+//! dispatch bypass, and only then calls the leaf routines in
 //! [`crate::arch::x86_64::uaccess`].  A fault on the user operand that the
 //! page-fault handler can resolve (demand paging, copy-on-write) is resolved
 //! transparently; one it cannot resolve resumes at the routine's landing pad
@@ -24,9 +25,9 @@
 //!   redirected, so the functions here refuse one with a panic.
 //! * Refused faults: the resolver refuses a fault permanently (no mapping,
 //!   the protection denies the access), transiently (a racing VMA change,
-//!   the post-I/O revalidation, a bounded lock spin) or for exhaustion (no
-//!   frame, a failed file read).  A call cannot tell these apart, so it
-//!   re-issues the remainder once from its own stack frame
+//!   the post-I/O revalidation, a bounded lock spin) or for exhaustion or an
+//!   I/O failure (no frame, a failed file read).  A call cannot tell these
+//!   apart, so it re-issues the remainder once from its own stack frame
 //!   ([`transfer_with_retry`]); a second refusal at the same byte is final.
 //!   The comment beside that helper says what the caller sees for each kind.
 //! * Zero length: a zero-length call returns `Ok` before any range check and
@@ -114,25 +115,29 @@ fn nest_safe<T>(f: impl FnOnce() -> T) -> T {
 // Why the page-fault resolver refuses a fault on the user operand, and what
 // a caller of this module sees for each kind of refusal.  `transfer_with_retry`
 // cannot tell them apart; it re-issues the remainder once and lets a second
-// refusal at the same byte stand.
+// refusal at the same byte stand.  The sites named are the ones present when
+// this was written, as a guide to the kinds; whatever the site, the caller
+// sees one of the outcomes below.
 //
 // * Permanent: the address is at or above the user limit; there is no
 //   current process or address space; an orphan leaf entry is refused; a
 //   VMA-less entry has a share count other than one; no VMA covers the
-//   address; the VMA's protection denies the access.  The retry re-faults
-//   at the same byte, so the call returns `Fault` (EFAULT) after exactly
-//   one retry.  The first kind never reaches the resolver from here: the
+//   address; the VMA's protection denies the access; the file behind the
+//   mapping no longer exists.  The retry re-faults at the same byte, so the
+//   call returns `Fault` (EFAULT) after exactly one retry.  The first of
+//   these never reaches the resolver from here: the
 //   range check refuses such a user operand first (`BadRange`), and a fault
 //   at or above the limit can only be the kernel operand, which is fatal.
 // * Transient: a generation abort or a VMA replaced while the fault was
 //   being resolved; a stale revalidation after the file read; the bounded
-//   spin on the mount table giving up.  The retry normally completes the
-//   transfer (`Ok`); only the same race recurring at the same byte turns
-//   it into `Fault` (EFAULT).
-// * Exhaustion: no physical frame available; the file read failed after
-//   its own retries.  Retried once like the others; if it persists the call
-//   returns `Fault` (EFAULT), not ENOMEM or SIGBUS: the system call fails
-//   and the process is not signalled.
+//   spin on the mount table giving up; a page-table level removed by a
+//   concurrent unmap before the entry could be rewritten.  The retry
+//   normally completes the transfer (`Ok`); only the same race recurring
+//   at the same byte turns it into `Fault` (EFAULT).
+// * Exhaustion or I/O failure: no physical frame available; the file read
+//   failed after its own retries.  Retried once like the others; if it
+//   persists the call returns `Fault` (EFAULT), not ENOMEM or SIGBUS: the
+//   system call fails and the process is not signalled.
 
 /// Drive `op(offset)`, which transfers bytes `offset..total` of a request
 /// and returns how many of them it did NOT transfer, until the request is

@@ -359,8 +359,9 @@ pub fn note_resolved() {
 ///
 /// No state is kept here.  Some refusals are transient (a sibling replaced
 /// the VMA between the lookup and the install, the post-I/O revalidation, a
-/// bounded lock spin) and some come from exhaustion that may pass (no frame,
-/// a failed file read); the API covers both by re-issuing the untransferred
+/// bounded lock spin) and some come from exhaustion or an I/O failure that
+/// may pass (no frame, a failed file read); the API covers both by re-issuing
+/// the untransferred
 /// remainder once from its own stack frame, so the retry budget belongs to
 /// one call of one thread, whatever CPU it runs on and however often the
 /// resolver yields.  A permanent refusal fails the same way a second time
