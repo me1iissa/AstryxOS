@@ -1147,6 +1147,38 @@ def run_ff_readers_check():
               str(obj)[:200])
         check(f"read-ff-png {label}: no file written", not dst.exists(), "")
 
+    # Live session: the final chunk line is caught half-written (no '\n'
+    # yet).  The reader must keep waiting, not decode the partial line and
+    # fail; once the guest finishes the line the result must be complete.
+    full = _stream()
+    cut = full.index(f"[FF-OUT-PNG-B64:{total - 1}/{total}] ")
+    cut += len(f"[FF-OUT-PNG-B64:{total - 1}/{total}] ") + 1
+    _session("ffpng-live-partial", full[:cut], pid=os.getpid())
+    dst = hdir / "ffpng-live-partial.png"
+    proc = subprocess.Popen([PYTHON, str(HARNESS), "read-ff-png",
+                             "ffpng-live-partial", str(dst),
+                             "--timeout-ms", "5000"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env)
+    time.sleep(1.5)
+    early = proc.poll()
+    with (hdir / "ffpng-live-partial.serial.log").open("ab") as fh:
+        fh.write(full[cut:].encode())
+    try:
+        out_s, _ = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out_s, _ = proc.communicate()
+    try:
+        obj = json.loads(out_s.strip() or "null")
+    except json.JSONDecodeError:
+        obj = None
+    check("read-ff-png live, last line half-written: keeps waiting",
+          early is None, f"exited early rc={early} {str(obj)[:160]}")
+    check("read-ff-png live, last line half-written: complete once finished",
+          bool(obj and obj.get("ok")) and dst.exists()
+          and dst.read_bytes() == png, str(obj)[:200])
+
     # Session JSON gone (pruned after QEMU exit) but serial log kept.
     (hdir / "ffpng-clean-stream.json").unlink()
     obj, rc = _run("read-ff-png", "ffpng-clean-stream",
@@ -1163,10 +1195,23 @@ def run_ff_readers_check():
                "[GATE] screenshot-actors\n[GATE] ff-exit-clean code=0\n"
                "[FFTEST] DONE\n")
     core_stall = pre + "[GATE] libxul\n[GATE] content-procs\n[HB] tick=9 sc=5\n"
+    # The real failing shapes: Firefox exited without writing the file and
+    # the supervisor's post-loop extract prints a size=0 NotFound header; or
+    # the mid-write probe saw a partial file that never completed.  Neither
+    # is a written PNG, so nothing may be inferred from them.
+    core_noshot = (core_stall + "[GATE] ff-exit-clean code=0\n"
+                   "[FFTEST] DONE\n[FF-OUT-PNG:path=/tmp/out.png size=0 "
+                   "sig_ok=false complete=false read_error=NotFound]\n")
+    core_partial = (core_stall +
+                    "[FFTEST] /tmp/out.png present (4096 bytes) \u2014 streaming\n"
+                    "[FF-OUT-PNG:path=/tmp/out.png size=4096 sig_ok=true "
+                    "complete=false]\n")
     trace_ok = (pre + "[FF/write] pid=2 fd=5 len=9 body=\"hello\"\n"
                 "[FF/write] pid=1 fd=9 len=40 body=\"..getDimensions..\"\n"
                 "[FF/write] pid=2 fd=9 len=40 body=\"..drawSnapshot..\"\n"
                 "[FFTEST] /tmp/out.png present (10 bytes)\n"
+                "[FF-OUT-PNG:path=/tmp/out.png size=10 sig_ok=true "
+                "complete=true]\n"
                 "[GATE] ff-exit-clean code=0\n")
     want_all = ["lib-load", "x11-ready", "compositor-init", "ff-launch",
                 "content-proc", "screenshot-actors", "draw-snapshot",
@@ -1175,6 +1220,12 @@ def run_ff_readers_check():
         ("firefox-test-core success", core_ok, want_all, {"draw-snapshot"}),
         ("firefox-test (trace) success", trace_ok, want_all, set()),
         ("firefox-test-core stalled", core_stall,
+         ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+          "content-proc"], set()),
+        ("firefox-test-core no-screenshot exit", core_noshot,
+         ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+          "content-proc", "ff-exit-clean"], set()),
+        ("firefox-test-core partial-write probe", core_partial,
          ["lib-load", "x11-ready", "compositor-init", "ff-launch",
           "content-proc"], set()),
     ):

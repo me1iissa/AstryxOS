@@ -81,14 +81,17 @@ gates:
     # Authoritative PNG-write signal: the kernel emits `[GATE] png-write
     # path=<p> bytes=<n>` (vfs/mod.rs) on the close-after-write of the
     # cmdline's --screenshot file — a genuine "the PNG was written and
-    # closed" event, NOT a stat/resolve probe.  The legacy substrings
-    # (`[FF-OUT-PNG:` host-extract header, the supervisor's `/tmp/out.png
-    # present` line) are kept as fallbacks for full-trace boots and the
-    # post-exit extract path.  `[SCREENSHOT-B64:` is intentionally DROPPED
-    # here — it is the QEMU VGA framebuffer stream (boot splash), not
-    # Firefox's render, and was a false positive that mis-flagged a stalled
-    # boot as a PNG win.
-    marker_regex: '\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=|/tmp/out\.png present|Screenshot saved'
+    # closed" event, NOT a stat/resolve probe.  The extract header
+    # `[FF-OUT-PNG:path=… size=N sig_ok=true complete=true]` is kept as a
+    # fallback, but ONLY with size>0, a good signature and (when printed)
+    # complete=true: the supervisor prints `size=0 … read_error=NotFound`
+    # after a run that never wrote the file, and that must not count (two
+    # gates above are implied_by this one).  `/tmp/out.png present` is NOT
+    # a signal: it is printed by the mid-write probe before completeness is
+    # known.  `[SCREENSHOT-B64:` is intentionally DROPPED here — it is the
+    # QEMU VGA framebuffer stream (boot splash), not Firefox's render, and
+    # was a false positive that mis-flagged a stalled boot as a PNG win.
+    marker_regex: '\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=\S+ size=[1-9]\d* sig_ok=true(?: complete=true)?\]|Screenshot saved'
     kind: line
     desc: "PNG written-and-closed ([GATE] png-write) — demo SUCCESS"
 

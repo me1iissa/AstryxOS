@@ -5493,7 +5493,7 @@ def _load_ff_gates() -> list[dict]:
         {"id": "content-proc",      "marker_regex": rb"\[FF/write\]\s+pid=2\b|\[GATE\]\s+content-procs\b", "kind": "line"},
         {"id": "screenshot-actors", "marker_regex": rb"ScreenshotParent|getDimensions|sendQuery|\[GATE\]\s+screenshot-actors\b", "kind": "ipc-body", "implied_by": "png-write"},
         {"id": "draw-snapshot",     "marker_regex": rb"drawSnapshot|\[GATE\]\s+drawSnapshot\b", "kind": "ipc-body", "implied_by": "png-write"},
-        {"id": "png-write",         "marker_regex": rb"\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=|/tmp/out\.png present|Screenshot saved", "kind": "line"},
+        {"id": "png-write",         "marker_regex": rb"\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=\S+ size=[1-9]\d* sig_ok=true(?: complete=true)?\]|Screenshot saved", "kind": "line"},
         {"id": "ff-exit-clean",     "marker_regex": rb"\[GATE\]\s+ff-exit-clean\b", "kind": "line"},
     ]
     raw = None
@@ -6543,7 +6543,7 @@ def _ff_gate_label(sid: str) -> dict:
                 info["max_sc"] = max(scs)
             # Cheap gate hints (matches ff-progress vocabulary, additive).
             for label, pat in (
-                ("png-write",      r"\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=|/tmp/out\.png present|Screenshot saved"),
+                ("png-write",      r"\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=\S+ size=[1-9]\d* sig_ok=true(?: complete=true)?\]|Screenshot saved"),
                 ("draw-snapshot",  r"drawSnapshot|DrawSnapshot"),
                 ("content-proc",   r"content process|contentproc|HeadlessShell"),
                 ("compositor",     r"Compositor"),
@@ -14012,26 +14012,30 @@ def _ffpng_strip_foreign(text: str) -> tuple[str, int]:
             pos = eol + 1
             continue
         # Scan our line; the leading '[' is ours, any later '[' is foreign.
+        # A line (ours, or a foreign one spliced into it) that has no '\n'
+        # yet is still being written by a live guest: drop what was gathered
+        # for it so a half-written chunk is never decoded as a whole one.
+        start, line_removed = len(out), 0
         cur = pos + 1
         out.append("[")
         while True:
             nl = text.find("\n", cur)
-            eol = n if nl < 0 else nl
-            br = text.find("[", cur, eol)
-            if br < 0:
-                out.append(text[cur:eol])
-                out.append("\n")
-                pos = eol + 1
-                break
-            out.append(text[cur:br])
-            removed += 1
-            fe = text.find("\n", br)
-            if fe < 0:
-                out.append("\n")
+            if nl < 0:
+                del out[start:]
+                line_removed = 0
                 pos = n
                 break
+            br = text.find("[", cur, nl)
+            if br < 0:
+                out.append(text[cur:nl])
+                out.append("\n")
+                pos = nl + 1
+                break
+            out.append(text[cur:br])
+            line_removed += 1
             out.append(_FFPNG_REPAIR_MARK)
-            cur = fe + 1
+            cur = text.find("\n", br) + 1
+        removed += line_removed
     return "".join(out), removed
 
 
