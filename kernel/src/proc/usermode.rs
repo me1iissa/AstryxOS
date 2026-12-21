@@ -174,9 +174,7 @@ fn create_user_process_impl(
     );
 
     // Insert VMAs into the VmSpace.
-    for vma in result.vmas {
-        let _ = vm_space.insert_vma(vma);
-    }
+    vm_space.insert_loader_vmas(result.vmas);
 
     let user_cr3 = vm_space.cr3;
     let entry_rip = result.entry_point;

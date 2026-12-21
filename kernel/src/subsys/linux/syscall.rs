@@ -8333,58 +8333,65 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     // predicate `mm::vma::resolve_present_write`): a present user page-table
     // entry is writable only if (a) its mapping is MAP_SHARED and writable —
     // the frame is the shared object's own frame and stores must reach it — or
-    // (b) the frame is owned by this address space alone.  Everything else (a
-    // frame still shared after fork(2), a page-cache frame under a MAP_PRIVATE
-    // file mapping, a system-wide special frame, a frame outside reference
-    // accounting) stays read-only even when the mapping is now writable; the
-    // next store takes the write fault, which gives the writer a private copy.
-    // An exclusively owned anonymous page becomes writable here, so the
-    // RW/RX toggling of a JIT costs no extra fault.
+    // (b) the frame is owned by this address space alone.  A frame still
+    // shared after fork(2), a page-cache frame under a MAP_PRIVATE file
+    // mapping, or a system-wide special frame stays read-only even when the
+    // mapping is now writable; the next store takes the write fault, which
+    // copies (or, for a special frame, refuses).  An exclusively owned
+    // anonymous page becomes writable here, so the RW/RX toggling of a JIT
+    // costs no extra fault.
+    //
+    // Known exception: a frame outside page-reference accounting (count 0)
+    // under a writable VMA — device memory such as a /dev/fb0 mapping, or a
+    // shared-memory segment's frames — is left read-only here, but the write
+    // fault upgrades it in place, as the device demand-fault path already
+    // installs it writable from the start.  Exclusivity is not tracked for
+    // these frames at all, so neither path can prove (b) for them.
+    //
+    // Scope: the page tables hold ring-3 stores to this rule.  A kernel-mode
+    // store into a user page is held to it only on a CPU running with
+    // CR0.WP = 1 (Intel SDM Vol. 3A §4.6); without WP a supervisor store
+    // ignores R/W and lands in the shared frame without the copying fault.
     //
     // Atomicity: PROCESS_TABLE is still held, and `clone_for_fork` runs under
     // it (proc::fork_process), so no fork can share a frame between the
-    // decision and the write; `reprotect_user_leaf` makes the decision and the
-    // write under this address space's `mm_sem` (read) + `VMM_LOCK`, which
-    // also excludes a concurrent copy-on-write break.  The VMA update above
-    // and this retag are one PROCESS_TABLE critical section, so a sibling's
+    // decision and the write; `reprotect_user_range` makes each decision and
+    // its write under this address space's `mm_sem` (read) + `VMM_LOCK`, so no
+    // copy-on-write break can replace the entry in between.  A break that had
+    // already decided to copy before this call re-validates under `mm_sem`
+    // (write) before it installs: it gives up if the entry has become
+    // writable or the address space's generation (bumped above, before this
+    // retag) has moved, and the store faults again against the new
+    // protection (`vmm::cow_break_if_unchanged`).  The VMA update above and
+    // this retag are one PROCESS_TABLE critical section, so a sibling's
     // munmap/mmap cannot slip a different mapping between them.  Only pages
-    // inside a VMA are visited.  The TLB shootdown waits until the lock is
-    // released (lock-vs-IPI rule; see the write-fault handler).
+    // inside a VMA are visited; absent page-table levels are skipped whole.
+    // The TLB shootdown waits until the lock is released (lock-vs-IPI rule;
+    // see the write-fault handler).
     let segments: alloc::vec::Vec<(u64, u64, crate::mm::vma::WriteFaultAction)> = space.areas.iter()
         .filter(|v| v.base < end && v.end() > base)
         .map(|v| (v.base.max(base), v.end().min(end), crate::mm::vma::write_fault_action(v.flags)))
         .collect();
     let mut changed = false;
     for (lo, hi, action) in segments {
-        let mut page = lo;
-        while page < hi {
-            // Unlocked hint only: an absent entry is skipped; a present one is
-            // re-read and decided under the locks.
-            if read_pte(cr3, page) & PAGE_PRESENT != 0 {
-                let r = crate::mm::vmm::reprotect_user_leaf(cr3, page, |old| {
-                    use crate::mm::vma::PresentWrite;
-                    let mut rights = old & PAGE_USER;
-                    if prot & PROT_EXEC == 0 {
-                        rights |= PAGE_NO_EXECUTE;
+        changed |= crate::mm::vmm::reprotect_user_range(cr3, lo, hi, |old| {
+            use crate::mm::vma::PresentWrite;
+            let mut rights = old & PAGE_USER;
+            if prot & PROT_EXEC == 0 {
+                rights |= PAGE_NO_EXECUTE;
+            }
+            if prot & PROT_WRITE != 0 {
+                let phys = old & crate::mm::vmm::ADDR_MASK;
+                match crate::mm::vma::resolve_present_write(action, phys, false) {
+                    PresentWrite::WriteThrough | PresentWrite::Exclusive => {
+                        rights |= PAGE_WRITABLE;
                     }
-                    if prot & PROT_WRITE != 0 {
-                        let phys = old & crate::mm::vmm::ADDR_MASK;
-                        match crate::mm::vma::resolve_present_write(action, phys, false) {
-                            PresentWrite::WriteThrough | PresentWrite::Exclusive => {
-                                rights |= PAGE_WRITABLE;
-                            }
-                            PresentWrite::Copy | PresentWrite::Unaccounted
-                            | PresentWrite::Refuse => {}
-                        }
-                    }
-                    rights
-                });
-                if let Some((old, new)) = r {
-                    changed |= old != new;
+                    PresentWrite::Copy | PresentWrite::Unaccounted
+                    | PresentWrite::Refuse => {}
                 }
             }
-            page += 0x1000;
-        }
+            rights
+        });
     }
 
     drop(procs);

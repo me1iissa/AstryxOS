@@ -1523,6 +1523,26 @@ impl VmSpace {
         Ok(())
     }
 
+    /// Insert the VMAs an ELF load produced.  One the list rejects (it overlaps
+    /// an earlier one) is dropped, which is harmless when the earlier VMAs
+    /// already cover its pages (the TLS block inside the stack-growth area),
+    /// but otherwise leaves loader-mapped pages that no mapping describes:
+    /// mprotect(2) then reports them unmapped (ENOMEM), which a dynamic loader
+    /// treats as fatal.  That case is logged so it cannot pass silently.
+    pub fn insert_loader_vmas(&mut self, vmas: alloc::vec::Vec<VmArea>) {
+        for vma in vmas {
+            let (base, end, name) = (vma.base, vma.end(), vma.name);
+            if let Err(e) = self.insert_vma(vma) {
+                let covered = self.mapped_prefix_end(base, end);
+                if covered < end {
+                    crate::serial_println!(
+                        "[ELF] VMA {} {:#x}-{:#x} rejected ({:?}): {:#x}.. has no mapping",
+                        name, base, end, e, covered);
+                }
+            }
+        }
+    }
+
     /// Remove all VMAs that overlap with the range [base, base+length).
     /// Partially overlapping VMAs are split or shrunk.
     ///
@@ -2045,9 +2065,16 @@ pub enum PresentWrite {
 /// object's own frame and stores must reach it (POSIX mmap(2)), or (b) the
 /// frame is owned by this address space alone.  Every other frame — one still
 /// shared after fork(2), a page-cache frame mapped by a MAP_PRIVATE file
-/// mapping, a system-wide special frame — stays read-only in the page table
-/// even when the VMA is writable, and the write fault gives the writer a
-/// private copy.
+/// mapping — stays read-only in the page table even when the VMA is writable,
+/// and the write fault gives the writer a private copy; a store to a
+/// system-wide special frame is refused.
+///
+/// One class falls outside (b): a frame with a count of 0 under a writable VMA
+/// (device memory, a shared-memory segment) is not reference-accounted, so its
+/// exclusivity cannot be proven.  It resolves to [`PresentWrite::Unaccounted`]:
+/// the write fault keeps the long-standing rule and upgrades it in place
+/// (matching the device demand-fault path, which installs it writable), while
+/// mprotect(2) leaves it read-only until that fault.
 ///
 /// `vma_less` is true when no VMA covers the address (a fork orphan): the
 /// mapping then defaults to copy-on-write and only a count of exactly 1 may be

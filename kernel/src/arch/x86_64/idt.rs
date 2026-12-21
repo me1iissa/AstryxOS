@@ -2050,6 +2050,12 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 // their own locking, so none of this needs the process table.
                 // Lock order is preserved: PROCESS_TABLE is released strictly
                 // before `mm_sem` is taken, never nested the other way.
+                //
+                // The generation counter outlives the lock (it is shared by
+                // `Arc`): the break re-checks it under `mm_sem` so a VMA change
+                // made after this point — mprotect(2) removing PROT_WRITE —
+                // cannot be overtaken by an install with the old `page_flags`.
+                let generation = vm_space.generation.clone();
                 drop(procs);
                 // The held mark describes this thread (it follows it across a
                 // block or migration) and nothing below re-takes the table, so
@@ -2085,6 +2091,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 // shootdown.
                 match crate::mm::vmm::cow_break_if_unchanged(
                     cr3, page_addr, new_phys, page_flags, old_phys,
+                    Some((&generation, gen_at_start)),
                 ) {
                     crate::mm::vmm::CowBreak::Installed { .. } => {
                         // We won: the mapping that referenced old_phys is gone,
@@ -2115,13 +2122,15 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     }
                     crate::mm::vmm::CowBreak::Lost => {
                         // A sibling CPU already CoW-copied this page and
-                        // published its own private frame.  Our copy is
-                        // redundant: drop it and leave old_phys's reference
-                        // untouched (the sibling's install accounted for
-                        // removing the old mapping).  Nothing was written and no
-                        // flush was issued, so the sibling's present + writable
-                        // PTE stands and the faulting store re-executes cleanly
-                        // on return.  Undo the refcount we set above (1 -> 0) so
+                        // published its own private frame, the entry was made
+                        // writable in place, or the mapping changed (generation
+                        // moved).  Our copy is redundant or stale: drop it and
+                        // leave old_phys's reference untouched (the sibling's
+                        // install accounted for removing the old mapping, or
+                        // the entry still maps old_phys).  Nothing was written
+                        // and no flush was issued; the faulting store
+                        // re-executes on return and faults again if the current
+                        // entry or mapping still does not allow it.  Undo the refcount we set above (1 -> 0) so
                         // free_page's pte_share_count==0 invariant is satisfied;
                         // new_phys was never installed in any page table.
                         let _ = crate::mm::refcount::page_ref_dec(new_phys);

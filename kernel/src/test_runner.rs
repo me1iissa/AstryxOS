@@ -1803,6 +1803,14 @@ pub fn run() -> ! {
         if test_cow_break_flushes_before_install() { passed += 1; }
     }
 
+    // Test 98g2c: a CoW break gives up when its decision went stale (entry
+    // made writable in place, or the mapping changed) while it copied.
+    #[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+    {
+        total += 1;
+        if test_cow_break_refuses_stale_decision() { passed += 1; }
+    }
+
     // Test 98g3: demand-paging gen-revalidate file-VMA identity predicate
     // (SMP gen-abort false-abort fix).
     total += 1;
@@ -17059,7 +17067,8 @@ fn test_mprotect_cow_userspace() -> bool {
 // ── Test 49d: mprotect page-table effects (in-kernel) ─────────────────────
 //
 // What ring 3 cannot see: (a) an exclusively owned anonymous page made
-// R -> RW is writable at once, on the same frame (no copy, no extra fault);
+// R -> RW is writable at once, on the same frame (no copy, no extra fault),
+// with accessed/dirty and every other non-access-right bit kept;
 // (b) a present entry that no mapping describes is left exactly as it was,
 // and a range with such a page reports ENOMEM after changing only the pages
 // before it; (c) a zero length succeeds for mprotect, msync, mlock and munlock
@@ -17115,7 +17124,8 @@ fn test_mprotect_page_table_effects() -> bool {
         let _g = crate::arch::x86_64::smap::UserGuard::new();
         core::ptr::write_volatile(a as *mut u64, 0x0DDB_A11);
     }
-    let phys0 = read_pte(cr3, a) & ADDR_MASK;
+    let pte0 = read_pte(cr3, a);
+    let phys0 = pte0 & ADDR_MASK;
     let rc0 = crate::mm::refcount::page_ref_count(phys0);
     let r1 = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_READ, 0, 0, 0);
     let pte_r = read_pte(cr3, a);
@@ -17123,12 +17133,23 @@ fn test_mprotect_page_table_effects() -> bool {
     let pte_rw = read_pte(cr3, a);
     test_println!("  exclusive anon: phys={:#x} rc={} R:{} pte={:#x} RW:{} pte={:#x}",
         phys0, rc0, r1, pte_r, r2, pte_rw);
+    // Only R/W, U/S and XD may change: the frame, accessed/dirty (set by the
+    // store above, so the check is not vacuous), PWT/PCD/PAT and the ignored
+    // bits are carried over.
+    const ACC_DIRTY: u64 = 0x60;
+    const KEEP: u64 = !(PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE);
     let anon_ok = rc0 == 1 && r1 == 0 && r2 == 0
         && pte_r & PAGE_WRITABLE == 0 && pte_r & ADDR_MASK == phys0
         && pte_rw & PAGE_WRITABLE != 0 && pte_rw & ADDR_MASK == phys0;
     if !anon_ok {
         test_fail!(NAME, "exclusive anon page: rc {} R->{} pte {:#x}, RW->{} pte {:#x} \
             (want rc 1, read-only then writable on frame {:#x})", rc0, r1, pte_r, r2, pte_rw, phys0);
+        ok = false;
+    }
+    if pte0 & ACC_DIRTY != ACC_DIRTY || pte_r & KEEP != pte0 & KEEP || pte_rw & KEEP != pte0 & KEEP {
+        test_fail!(NAME, "exclusive anon page: bits outside R/W, U/S, XD changed: \
+            before {:#x}, R {:#x}, RW {:#x} (want accessed+dirty set before and kept)",
+            pte0, pte_r, pte_rw);
         ok = false;
     }
 
@@ -38362,7 +38383,7 @@ fn test_cow_break_flushes_before_install() -> bool {
 
     // (1) The break wins: the leaf still maps frame_shared, so the private copy
     //     is published writable.
-    let outcome = cow_break_if_unchanged(cr3, page, frame_priv, rw_flags, frame_shared);
+    let outcome = cow_break_if_unchanged(cr3, page, frame_priv, rw_flags, frame_shared, None);
     let pte1 = read_pte(cr3, va);
     if !matches!(outcome, CowBreak::Installed { .. })
         || (pte1 & ADDR_MASK) != (frame_priv & ADDR_MASK)
@@ -38415,7 +38436,7 @@ fn test_cow_break_flushes_before_install() -> bool {
     //     nothing, and leave the winner's mapping intact.  It must not flush
     //     either: it never broke a mapping, so the witness stays at the sentinel.
     COW_BREAK_PTE_AT_FLUSH.store(u64::MAX, Ordering::Relaxed);
-    let lost = cow_break_if_unchanged(cr3, page, frame_loser, rw_flags, frame_shared);
+    let lost = cow_break_if_unchanged(cr3, page, frame_loser, rw_flags, frame_shared, None);
     let pte2 = read_pte(cr3, va);
     if !matches!(lost, CowBreak::Lost) || (pte2 & ADDR_MASK) != (frame_priv & ADDR_MASK) {
         crate::mm::refcount::page_ref_set(frame_shared, 0);
@@ -38444,6 +38465,104 @@ fn test_cow_break_flushes_before_install() -> bool {
 
     test_pass!("cow_break_if_unchanged break-before-make");
     true
+}
+
+/// `cow_break_if_unchanged` must give up when the decision to copy has gone
+/// stale while the copy was being made, even though the entry still maps the
+/// frame that was copied:
+///
+/// (a) the entry is already writable — the frame became this address space's
+///     alone and was upgraded in place (a sibling's in-place write fault, or
+///     mprotect(2)), so stores may have landed after the copy was taken and
+///     installing the copy would discard them;
+/// (b) the address space's generation moved — the VMA the caller's flags came
+///     from changed (mprotect(2) dropping PROT_WRITE), so installing a
+///     writable copy would leave a writable entry under a read-only mapping.
+///
+/// (c) is the positive control: same state as (b) with an unchanged generation
+/// installs the copy.
+#[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+fn test_cow_break_refuses_stale_decision() -> bool {
+    const NAME: &str = "cow_break_if_unchanged: refuses a writable entry or a moved generation";
+    test_header!(NAME);
+
+    use crate::mm::vmm::{read_pte, write_pte, map_page_in, cow_break_if_unchanged, CowBreak,
+                         COW_BREAK_PTE_AT_FLUSH, PAGE_PRESENT, PAGE_WRITABLE,
+                         PAGE_USER, ADDR_MASK};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let vm = match crate::mm::vma::VmSpace::new_user() {
+        Some(vs) => vs,
+        None => { test_fail!(NAME, "VmSpace::new_user() OOM"); return false; }
+    };
+    let cr3 = vm.cr3;
+    let page: u64 = 0x7fff_fffd_b000;
+    let (frame_old, frame_copy) = match (crate::mm::pmm::alloc_page(), crate::mm::pmm::alloc_page()) {
+        (Some(a), Some(b)) if a != b => (a, b),
+        (a, b) => {
+            if let Some(f) = a { crate::mm::pmm::free_page(f); }
+            if let Some(f) = b { crate::mm::pmm::free_page(f); }
+            crate::proc::free_vm_space(vm);
+            test_fail!(NAME, "could not allocate two distinct frames");
+            return false;
+        }
+    };
+    let ro_flags = PAGE_PRESENT | PAGE_USER;
+    let rw_flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    let mut ok = true;
+
+    // (a) Writable entry on the expected frame.
+    map_page_in(cr3, page, frame_old, rw_flags);
+    crate::mm::refcount::page_ref_set(frame_old, 1);
+    let before = read_pte(cr3, page);
+    COW_BREAK_PTE_AT_FLUSH.store(u64::MAX, Ordering::Relaxed);
+    let r = cow_break_if_unchanged(cr3, page, frame_copy, rw_flags, frame_old, None);
+    let after = read_pte(cr3, page);
+    test_println!("  (a) writable entry: {:?}, pte {:#x} -> {:#x}", r, before, after);
+    if r != CowBreak::Lost || after != before
+        || COW_BREAK_PTE_AT_FLUSH.load(Ordering::Relaxed) != u64::MAX
+    {
+        test_fail!(NAME, "(a) break over a writable entry: {:?}, pte {:#x} -> {:#x} \
+            (want Lost, unchanged, no flush)", r, before, after);
+        ok = false;
+    }
+
+    // (b) Read-only, shared, expected frame — but the generation moved.
+    write_pte(cr3, page, (frame_old & ADDR_MASK) | ro_flags);
+    crate::mm::refcount::page_ref_set(frame_old, 2);
+    let gen = AtomicU64::new(7);
+    let before = read_pte(cr3, page);
+    let r = cow_break_if_unchanged(cr3, page, frame_copy, rw_flags, frame_old, Some((&gen, 6)));
+    let after = read_pte(cr3, page);
+    test_println!("  (b) generation moved: {:?}, pte {:#x} -> {:#x}", r, before, after);
+    if r != CowBreak::Lost || after != before {
+        test_fail!(NAME, "(b) break after a generation change: {:?}, pte {:#x} -> {:#x} \
+            (want Lost, unchanged)", r, before, after);
+        ok = false;
+    }
+
+    // (c) Same state, generation unchanged: the copy is installed.
+    let r = cow_break_if_unchanged(cr3, page, frame_copy, rw_flags, frame_old, Some((&gen, 7)));
+    let after = read_pte(cr3, page);
+    test_println!("  (c) generation unchanged: {:?}, pte {:#x}", r, after);
+    if !matches!(r, CowBreak::Installed { .. }) || after & ADDR_MASK != frame_copy & ADDR_MASK {
+        test_fail!(NAME, "(c) control: {:?}, pte {:#x} (want Installed on {:#x})", r, after, frame_copy);
+        ok = false;
+    }
+
+    // frame_old is unmapped after (c), or still mapped by this throw-away
+    // space if (c) failed; either way the space is freed with it in place.
+    crate::mm::refcount::page_ref_set(frame_old, 0);
+    if after & ADDR_MASK == frame_copy & ADDR_MASK {
+        crate::mm::pmm::free_page(frame_old);
+    } else {
+        crate::mm::pmm::free_page(frame_copy);
+    }
+    crate::proc::free_vm_space(vm);
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
 }
 
 /// Regression test for the demand-paging generation-revalidation predicate
