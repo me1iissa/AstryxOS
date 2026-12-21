@@ -1633,6 +1633,7 @@ pub fn read_leaf(pml4_phys: u64, virt_addr: u64) -> Option<(u64, LeafSize)> {
 #[must_use = "false means the entry was NOT written; skip any refcount or TLB work for it"]
 pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     let site = core::panic::Location::caller();
+    if !write_pte_va_allowed(virt_addr, site) { return false; }
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
     let _mm_read = _mm_guard.as_ref().map(|s| s.read());
     write_pte_impl(pml4_phys, virt_addr, pte, site)
@@ -1649,6 +1650,7 @@ pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
 #[must_use = "false means the entry was NOT written; skip any refcount or TLB work for it"]
 pub fn write_pte_fault_path(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     let site = core::panic::Location::caller();
+    if !write_pte_va_allowed(virt_addr, site) { return false; }
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
     let _mm_read = _mm_guard
         .as_ref()
@@ -1656,12 +1658,10 @@ pub fn write_pte_fault_path(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     write_pte_impl(pml4_phys, virt_addr, pte, site)
 }
 
-/// Shared body of [`write_pte`] / [`write_pte_fault_path`] — everything after
-/// the `mm_sem` acquisition, which the two wrappers perform differently.
-fn write_pte_impl(
-    pml4_phys: u64,
+/// Address gate shared by [`write_pte`] / [`write_pte_fault_path`], run before
+/// either takes `mm_sem`: a refused address touches no lock and no table.
+fn write_pte_va_allowed(
     virt_addr: u64,
-    pte: u64,
     site: &'static core::panic::Location<'static>,
 ) -> bool {
     if crate::syscall::user_page_range(virt_addr, 1).is_err() {
@@ -1671,6 +1671,18 @@ fn write_pte_impl(
         );
         return false;
     }
+    true
+}
+
+/// Shared body of [`write_pte`] / [`write_pte_fault_path`] — everything after
+/// the address gate and the `mm_sem` acquisition, which the two wrappers
+/// perform differently.
+fn write_pte_impl(
+    pml4_phys: u64,
+    virt_addr: u64,
+    pte: u64,
+    site: &'static core::panic::Location<'static>,
+) -> bool {
     let pml4_idx = ((virt_addr >> 39) & 0x1FF) as usize;
     let pdpt_idx = ((virt_addr >> 30) & 0x1FF) as usize;
     let pd_idx = ((virt_addr >> 21) & 0x1FF) as usize;
