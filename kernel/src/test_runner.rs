@@ -39,12 +39,14 @@ macro_rules! test_println {
 }
 
 macro_rules! test_header {
-    ($name:expr) => {
+    ($name:expr) => {{
+        let __test_name = $name;
         test_println!();
         test_println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        test_println!("  TEST: {}", $name);
+        test_println!("  TEST: {}", __test_name);
         test_println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    };
+        $crate::test_runner::note_test_header(&alloc::format!("{}", __test_name));
+    }};
 }
 
 macro_rules! test_pass {
@@ -61,6 +63,19 @@ macro_rules! test_fail {
     }};
 }
 
+/// Whole-test skip: the test could not run here (a fixture, device or CPU
+/// feature is absent), so it is counted as neither passed nor failed.  Use it
+/// only when the test asserts nothing; a test that still checks something
+/// and merely skips one sub-case stays a pass (print the sub-case skip with
+/// `test_println!`).  Prints `[SKIP] name — reason` plus a `"skip"`
+/// [TEST-JSON] record.
+macro_rules! test_skip {
+    ($name:expr, $($arg:tt)*) => {{
+        test_println!("[SKIP] {} — {}", $name, format_args!($($arg)*));
+        $crate::test_runner::report_test_skip($name);
+    }};
+}
+
 // ── Per-test JSONL reporter ─────────────────────────────────────────────────
 // Emits one `[TEST-JSON] {...}` line per test on the serial port. The
 // `qemu-harness.py results <sid>` subcommand scans for this prefix and
@@ -68,26 +83,44 @@ macro_rules! test_fail {
 // consecutive reports so the harness can attribute run time per test
 // without the kernel having to track per-test start times.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static LAST_REPORT_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Emit a machine-readable JSONL line for one test result.
 ///
-/// Format: `[TEST-JSON] {"name":"<name>","result":"pass|fail","elapsed_ticks":N}`
+/// Format: `[TEST-JSON] {"name":"<name>","result":"pass|fail|skip","elapsed_ticks":N}`
 ///
 /// `elapsed_ticks` is the tick count since the previous `report_test_result`
 /// call (or since boot for the first test). The first call initialises the
 /// baseline and reports 0 elapsed — subsequent calls report deltas.
+///
+/// The record is also charged to the test in progress (see [`Ledger`]): one
+/// fail record makes the whole test count as failed, whatever it returns.
 pub fn report_test_result(name: &str, pass: bool) {
-    let now = crate::sched::total_ticks();
-    let prev = LAST_REPORT_TICKS.swap(now, Ordering::Relaxed);
-    let elapsed = if prev == 0 { 0 } else { now.saturating_sub(prev) };
-    let result = if pass { "pass" } else { "fail" };
+    let kind = if pass { Record::Pass } else { Record::Fail };
+    emit_test_json(name, kind.as_str());
+    LEDGER.record(name, kind);
+}
+
+/// The `test_skip!` reporter: a `"skip"` [TEST-JSON] record, charged to the
+/// test in progress as a skip.
+pub fn report_test_skip(name: &str) {
+    emit_test_json(name, Record::Skip.as_str());
+    LEDGER.record(name, Record::Skip);
+}
+
+/// `test_header!` hook: names the test in progress (the first header seen
+/// while a test runs wins, so a test that calls a helper test keeps its own
+/// name).
+pub fn note_test_header(name: &str) {
+    LEDGER.header(name);
+}
+
+fn emit_json_str(s: &str) {
     // Names never contain quotes in the current suite; the sanitisation below
     // is defensive in case that changes.
-    crate::serial_print!("[TEST-JSON] {{\"name\":\"");
-    for ch in name.chars() {
+    for ch in s.chars() {
         match ch {
             '"'  => crate::serial_print!("\\\""),
             '\\' => crate::serial_print!("\\\\"),
@@ -95,7 +128,207 @@ pub fn report_test_result(name: &str, pass: bool) {
             _    => crate::serial_print!("{}", ch),
         }
     }
+}
+
+fn emit_test_json(name: &str, result: &str) {
+    let now = crate::sched::total_ticks();
+    let prev = LAST_REPORT_TICKS.swap(now, Ordering::Relaxed);
+    let elapsed = if prev == 0 { 0 } else { now.saturating_sub(prev) };
+    crate::serial_print!("[TEST-JSON] {{\"name\":\"");
+    emit_json_str(name);
     crate::serial_println!("\",\"result\":\"{}\",\"elapsed_ticks\":{}}}", result, elapsed);
+}
+
+// ── Suite accounting ────────────────────────────────────────────────────────
+//
+// `run()` registers each test as `total += 1; if test_x() { passed += 1; }`.
+// `total` and `passed` are tally handles whose `+= 1` is the hook: `total += 1`
+// closes the previous test and opens the next one, `passed += 1` records that
+// the open test returned true.  The records the test emits while it runs
+// (`test_pass!` / `test_fail!` / `test_skip!`) are charged to it here, and the
+// test's outcome is decided when it is closed:
+//
+//   * any fail record, or a `false` return       → failed
+//   * otherwise any skip record                  → skipped
+//   * otherwise                                  → passed
+//
+// A test that returned false without a fail record is named by the runner
+// (`[FAIL] <name> — test returned failure without naming it`) before the next
+// test starts, so every failed test has at least one `[FAIL]` line and one
+// fail [TEST-JSON] record.  Every non-pass outcome is also stated once per
+// test as a `[TEST-OUTCOME] {...}` line, so `failed` equals the number of
+// fail outcome lines and `skipped` the number of skip outcome lines, by
+// construction; `passed + failed + skipped == total` always holds.
+
+/// One record kind a test can emit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Record { Pass, Fail, Skip }
+
+impl Record {
+    fn as_str(self) -> &'static str {
+        match self { Record::Pass => "pass", Record::Fail => "fail", Record::Skip => "skip" }
+    }
+}
+
+/// How one test ended, decided when it is closed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome { Pass, Fail, Skip }
+
+/// Suite totals.  `passed + failed + skipped == total`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Counts { pub total: u32, pub passed: u32, pub failed: u32, pub skipped: u32 }
+
+/// Per-suite accounting.  `emit = false` gives a silent private instance for
+/// the accounting self-test: it decides outcomes identically but prints
+/// nothing, so its synthetic failures never reach the serial log.
+pub struct Ledger {
+    emit: bool,
+    total: AtomicU32,
+    passed: AtomicU32,
+    failed: AtomicU32,
+    skipped: AtomicU32,
+    open: AtomicBool,
+    returned_true: AtomicBool,
+    fail_records: AtomicU32,
+    skip_records: AtomicU32,
+    /// Failures the ledger had to name itself (silent `false` returns).
+    synthesized: AtomicU32,
+    /// (name, came from test_header!) of the open test.
+    name: spin::Mutex<Option<(alloc::string::String, bool)>>,
+}
+
+impl Ledger {
+    pub const fn new(emit: bool) -> Self {
+        Ledger {
+            emit,
+            total: AtomicU32::new(0), passed: AtomicU32::new(0),
+            failed: AtomicU32::new(0), skipped: AtomicU32::new(0),
+            open: AtomicBool::new(false), returned_true: AtomicBool::new(false),
+            fail_records: AtomicU32::new(0), skip_records: AtomicU32::new(0),
+            synthesized: AtomicU32::new(0),
+            name: spin::Mutex::new(None),
+        }
+    }
+
+    /// Close the open test (if any) and open the next one.
+    pub fn begin(&self) {
+        self.finish();
+        self.total.fetch_add(1, Ordering::AcqRel);
+        self.returned_true.store(false, Ordering::Release);
+        self.fail_records.store(0, Ordering::Release);
+        self.skip_records.store(0, Ordering::Release);
+        *self.name.lock() = None;
+        self.open.store(true, Ordering::Release);
+    }
+
+    /// The open test returned true.
+    pub fn returned_true(&self) {
+        if self.open.load(Ordering::Acquire) {
+            self.returned_true.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn header(&self, name: &str) {
+        if !self.open.load(Ordering::Acquire) { return; }
+        let mut slot = self.name.lock();
+        if !matches!(*slot, Some((_, true))) {
+            *slot = Some((alloc::string::String::from(name), true));
+        }
+    }
+
+    pub fn record(&self, name: &str, kind: Record) {
+        if !self.open.load(Ordering::Acquire) { return; }
+        match kind {
+            Record::Fail => { self.fail_records.fetch_add(1, Ordering::AcqRel); }
+            Record::Skip => { self.skip_records.fetch_add(1, Ordering::AcqRel); }
+            Record::Pass => {}
+        }
+        let mut slot = self.name.lock();
+        if slot.is_none() {
+            *slot = Some((alloc::string::String::from(name), false));
+        }
+    }
+
+    /// Decide and count the open test's outcome; `None` if no test is open.
+    pub fn finish(&self) -> Option<Outcome> {
+        if !self.open.swap(false, Ordering::AcqRel) { return None; }
+        let fails = self.fail_records.load(Ordering::Acquire);
+        let skips = self.skip_records.load(Ordering::Acquire);
+        let ret = self.returned_true.load(Ordering::Acquire);
+        let index = self.total.load(Ordering::Acquire);
+        let name = match self.name.lock().take() {
+            // `[FAIL] name — reason` is split at the first " — ", so a header
+            // that contains one would be cut short; use a plain dash.
+            Some((n, _)) => n.replace(" \u{2014} ", " - "),
+            None => alloc::format!("test #{}", index),
+        };
+        let outcome = if fails > 0 || !ret {
+            Outcome::Fail
+        } else if skips > 0 {
+            Outcome::Skip
+        } else {
+            Outcome::Pass
+        };
+        if outcome == Outcome::Fail && fails == 0 {
+            self.synthesized.fetch_add(1, Ordering::AcqRel);
+            if self.emit {
+                test_println!("[FAIL] {} — test returned failure without naming it", name);
+                emit_test_json(&name, "fail");
+            }
+        }
+        let counter = match outcome {
+            Outcome::Pass => &self.passed,
+            Outcome::Fail => &self.failed,
+            Outcome::Skip => &self.skipped,
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
+        if self.emit && outcome != Outcome::Pass {
+            crate::serial_print!("[TEST-OUTCOME] {{\"index\":{},\"name\":\"", index);
+            emit_json_str(&name);
+            crate::serial_println!(
+                "\",\"result\":\"{}\",\"fail_records\":{},\"skip_records\":{},\"returned\":{}}}",
+                match outcome { Outcome::Fail => "fail", Outcome::Skip => "skip", Outcome::Pass => "pass" },
+                fails, skips, ret);
+        }
+        Some(outcome)
+    }
+
+    /// Close the last test and return the totals.
+    pub fn close(&self) -> Counts {
+        self.finish();
+        self.counts()
+    }
+
+    pub fn counts(&self) -> Counts {
+        Counts {
+            total: self.total.load(Ordering::Acquire),
+            passed: self.passed.load(Ordering::Acquire),
+            failed: self.failed.load(Ordering::Acquire),
+            skipped: self.skipped.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn synthesized(&self) -> u32 { self.synthesized.load(Ordering::Acquire) }
+}
+
+/// The suite's ledger, fed by the tally handles in `run()` and the reporters.
+static LEDGER: Ledger = Ledger::new(true);
+
+/// `total` in `run()`: `total += 1` starts a test.
+struct TotalTally;
+/// `passed` in `run()`: `passed += 1` marks the open test as returning true.
+struct PassedTally;
+
+impl core::ops::AddAssign<u32> for TotalTally {
+    fn add_assign(&mut self, n: u32) {
+        for _ in 0..n { LEDGER.begin(); }
+    }
+}
+
+impl core::ops::AddAssign<u32> for PassedTally {
+    fn add_assign(&mut self, n: u32) {
+        if n > 0 { LEDGER.returned_true(); }
+    }
 }
 
 // ── Test runner entry point ─────────────────────────────────────────────────
@@ -167,8 +400,8 @@ pub fn run() -> ! {
         }
     }
 
-    let mut total = 0u32;
-    let mut passed = 0u32;
+    let mut total = TotalTally;
+    let mut passed = PassedTally;
 
     // ── Test R0: record/replay self-tests (cmdline parser + PRNG) ────────
     // Pure-Rust unit tests for the INFRA-3 cmdline parser and the
@@ -203,6 +436,10 @@ pub fn run() -> ! {
             test_println!("  Test R0b: boot-config URL-parser self-tests FAILED ({} asserts ran)", n);
         }
     }
+
+    // ── Test R0b2: suite accounting (failed/skipped/passed per test) ──────
+    total += 1;
+    if test_suite_accounting_ledger() { passed += 1; }
 
     // ── Test R0c: SMP online-count reflects every onlined AP ─────────────────
     // Registered early (pure kernel state, no userspace/data.img dependency)
@@ -3647,32 +3884,20 @@ pub fn run() -> ! {
 
     // ── Summary ─────────────────────────────────────────────────────────
 
+    // Post-suite page-cache invariant audit, run last so any rc=0 orphan
+    // introduced under load by any test above is caught.  It is a counted
+    // test: a violation is a named [FAIL], makes the suite end with the
+    // failure marker and exit status, and keeps failed == T - P - S.
+    total += 1;
+    if test_page_cache_invariant_audit() { passed += 1; }
+
+    let counts = LEDGER.close();
     test_println!();
     test_println!("╔══════════════════════════════════════════════════════╗");
-    test_println!("║     Test Results: {}/{} passed{}", passed, total,
-        if passed == total { "                        ║" }
-        else { "                        ║" });
+    test_println!("║     Test Results: {}/{} passed, {} skipped              ║",
+        counts.passed, counts.total, counts.skipped);
     test_println!("╚══════════════════════════════════════════════════════╝");
     test_println!();
-
-    // ── Post-suite invariant audit ───────────────────────────────────────
-    // Called after every test has exercised the page cache so any rc=0
-    // orphans introduced under load are caught before QEMU exits.
-    #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
-    {
-        let (total_entries, orphan_count) = crate::mm::cache::audit_invariant();
-        if orphan_count > 0 {
-            crate::serial_println!(
-                "[TEST SUITE/AUDIT] ✗ INVARIANT VIOLATION orphan_count={} total_entries={}",
-                orphan_count, total_entries,
-            );
-        } else {
-            crate::serial_println!(
-                "[TEST SUITE/AUDIT] PASS orphan_count=0 total_entries={}",
-                total_entries,
-            );
-        }
-    }
 
     // LLVM source-based coverage flush (test-coverage audit session 5).
     // Dumps __llvm_prf_cnts / __llvm_prf_data / __llvm_prf_names plus the
@@ -3685,19 +3910,120 @@ pub fn run() -> ! {
         crate::coverage::dump_profile();
     }
 
-    if passed == total {
+    if counts.failed == 0 {
         test_println!("[TEST SUITE] ✓ ALL TESTS PASSED");
         #[cfg(feature = "kdb")]
         kdb_runtime_loop(EXIT_SUCCESS);
         #[cfg(not(feature = "kdb"))]
         qemu_exit(EXIT_SUCCESS);
     } else {
-        test_println!("[TEST SUITE] ✗ {} TESTS FAILED", total - passed);
+        test_println!("[TEST SUITE] ✗ {} TESTS FAILED", counts.failed);
         #[cfg(feature = "kdb")]
         kdb_runtime_loop(EXIT_FAILURE);
         #[cfg(not(feature = "kdb"))]
         qemu_exit(EXIT_FAILURE);
     }
+}
+
+/// Post-suite page-cache invariant audit as a counted test.  Keeps the
+/// `[TEST SUITE/AUDIT]` line the CI verdict parses.
+fn test_page_cache_invariant_audit() -> bool {
+    test_header!("page-cache invariant audit");
+    let (total_entries, orphan_count) = crate::mm::cache::audit_invariant();
+    if orphan_count > 0 {
+        crate::serial_println!(
+            "[TEST SUITE/AUDIT] ✗ INVARIANT VIOLATION orphan_count={} total_entries={}",
+            orphan_count, total_entries,
+        );
+        test_fail!("page-cache invariant audit",
+            "{} orphan entries (refcount 0) of {}", orphan_count, total_entries);
+        return false;
+    }
+    crate::serial_println!(
+        "[TEST SUITE/AUDIT] PASS orphan_count=0 total_entries={}",
+        total_entries,
+    );
+    test_pass!("page-cache invariant audit");
+    true
+}
+
+/// Suite accounting self-test: drives a private, silent [`Ledger`] through
+/// every way a test can end and checks the outcome and the totals.  The real
+/// suite has no deliberately failing test, so this is what proves that a
+/// silent `false` return is counted and named, that a fail record outranks a
+/// `true` return, and that skips are counted apart from passes.
+fn test_suite_accounting_ledger() -> bool {
+    test_header!("suite accounting ledger");
+    let l = Ledger::new(false);
+    let mut ok = true;
+    let mut check = |what: &str, got: Option<Outcome>, want: Outcome| {
+        if got == Some(want) {
+            test_println!("  {}: {:?} ✓", what, want);
+        } else {
+            test_println!("  {}: got {:?}, want {:?} ✗", what, got, want);
+            ok = false;
+        }
+    };
+
+    if l.finish().is_some() {
+        test_fail!("suite accounting ledger", "finish() with no open test returned an outcome");
+        return false;
+    }
+
+    // 1. Returned false and named nothing: failed, and named by the ledger.
+    l.begin(); l.header("silent");
+    check("returned false, no record", l.finish(), Outcome::Fail);
+    let synth_after_silent = l.synthesized();
+
+    // 2. Printed [FAIL] but returned true: failed (the record wins).
+    l.begin(); l.header("fail-then-true");
+    l.record("sub-check", Record::Fail); l.returned_true();
+    check("fail record, returned true", l.finish(), Outcome::Fail);
+
+    // 3. Skipped (and returned true): skipped, not passed.
+    l.begin(); l.record("fixture absent", Record::Skip); l.returned_true();
+    check("skip record, returned true", l.finish(), Outcome::Skip);
+
+    // 4. Skipped then failed: failed.
+    l.begin(); l.record("a", Record::Skip); l.record("b", Record::Fail); l.returned_true();
+    check("skip then fail record", l.finish(), Outcome::Fail);
+
+    // 5. Skip record but returned false: failed, named by the ledger.
+    l.begin(); l.record("c", Record::Skip);
+    check("skip record, returned false", l.finish(), Outcome::Fail);
+
+    // 6. Ordinary pass, and a test that returns true without any record.
+    l.begin(); l.record("d", Record::Pass); l.returned_true();
+    check("pass record, returned true", l.finish(), Outcome::Pass);
+    l.begin(); l.returned_true();
+    check("no record, returned true", l.finish(), Outcome::Pass);
+
+    // 7. A test left open is closed by the next begin() and by close().
+    l.begin(); l.record("e", Record::Fail); l.returned_true();
+    l.begin(); l.returned_true();
+    let c = l.close();
+
+    let want = Counts { total: 9, passed: 3, failed: 5, skipped: 1 };
+    if c != want {
+        test_println!("  counts {:?}, want {:?} ✗", c, want);
+        ok = false;
+    }
+    if c.passed + c.failed + c.skipped != c.total {
+        test_println!("  passed + failed + skipped != total ✗");
+        ok = false;
+    }
+    // Only the two false returns without a fail record are named by the ledger.
+    if synth_after_silent != 1 || l.synthesized() != 2 {
+        test_println!("  ledger-named failures {} then {}, want 1 then 2 ✗",
+            synth_after_silent, l.synthesized());
+        ok = false;
+    }
+    if !ok {
+        test_fail!("suite accounting ledger", "an outcome or total is wrong (see above)");
+        return false;
+    }
+    test_pass!("suite accounting ledger");
+    true
 }
 
 /// Runtime pump loop for `kdb`-enabled test-mode sessions.
@@ -4045,8 +4371,7 @@ fn test_ping(dst_ip: [u8; 4], label: &str, soft: bool) -> bool {
         true
     } else if soft {
         // External ping may not work via SLIRP without CAP_NET_ADMIN — soft pass.
-        test_println!("  0/{} replies (SLIRP external ICMP limitation — soft pass)", attempts);
-        test_pass!(&alloc::format!("Ping {} (SLIRP limitation, soft pass)", label));
+        test_skip!(&alloc::format!("Ping {}", label), "0/{} replies (SLIRP external ICMP limitation)", attempts);
         true
     } else {
         test_fail!(&alloc::format!("Ping {}", label), "0/{} replies — all timed out", attempts);
@@ -4075,14 +4400,12 @@ fn test_dns_resolution() -> bool {
             if ip != [0, 0, 0, 0] {
                 test_pass!("DNS resolution");
             } else {
-                test_println!("  Resolved to 0.0.0.0 (SLIRP limitation — soft pass)");
-                test_pass!("DNS resolution (soft pass)");
+                test_skip!("DNS resolution", "resolved to 0.0.0.0 (SLIRP limitation)");
             }
             true
         }
         None => {
-            test_println!("  Could not resolve '{}' (SLIRP limitation — soft pass)", hostname);
-            test_pass!("DNS resolution (soft pass)");
+            test_skip!("DNS resolution", "could not resolve '{}' (SLIRP limitation)", hostname);
             true
         }
     }
@@ -4106,14 +4429,12 @@ fn test_dns_resolution_ipv6() -> bool {
             if ip6 != [0u8; 16] {
                 test_pass!("IPv6 DNS resolution (AAAA)");
             } else {
-                test_println!("  Resolved to :: (SLIRP limitation — soft pass)");
-                test_pass!("IPv6 DNS resolution (AAAA, soft pass)");
+                test_skip!("IPv6 DNS resolution (AAAA)", "resolved to :: (SLIRP limitation)");
             }
             true
         }
         None => {
-            test_println!("  Could not resolve '{}' AAAA (SLIRP limitation — soft pass)", hostname);
-            test_pass!("IPv6 DNS resolution (AAAA, soft pass)");
+            test_skip!("IPv6 DNS resolution (AAAA)", "could not resolve '{}' AAAA (SLIRP limitation)", hostname);
             true
         }
     }
@@ -4199,8 +4520,7 @@ fn test_ping6() -> bool {
         // QEMU's SLIRP backend does not support ICMPv6 echo replies,
         // so 0 replies is expected.  Treat as soft-pass since IPv6 DNS
         // already validated the stack.
-        test_println!("  0/{} replies (QEMU SLIRP lacks ICMPv6 echo — soft pass)", attempts);
-        test_pass!("IPv6 Ping (ICMPv6 — SLIRP limitation, soft pass)");
+        test_skip!("IPv6 Ping (ICMPv6)", "0/{} replies (QEMU SLIRP lacks ICMPv6 echo)", attempts);
         true
     }
 }
@@ -15172,8 +15492,7 @@ fn test_page_aliasing_reproducer() -> bool {
             // since the test landed.  Treat as a soft skip rather than a hard
             // failure -- a missing fixture is an infrastructure issue, not a
             // kernel regression.
-            test_println!("  /disk/bin/alias_test not present ({:?}) — SKIP", e);
-            test_pass!("page-aliasing reproducer (skipped: binary missing)");
+            test_skip!("alias_test", "/disk/bin/alias_test not present ({:?})", e);
             return true;
         }
     };
@@ -15307,8 +15626,7 @@ fn test_page_aliasing_reproducer() -> bool {
             // Infrastructure failure on the userspace side: treat as soft pass
             // so a kernel without /tmp doesn't fail the suite.  Print loudly
             // so the operator notices.
-            test_println!("  alias_test exited 2 — fixture setup failed (likely /tmp unavailable)");
-            test_pass!("page-aliasing reproducer (skipped: fixture setup failure)");
+            test_skip!("alias_test", "exited 2: fixture setup failed (likely /tmp unavailable)");
             true
         }
         other => {
@@ -15355,8 +15673,7 @@ fn test_vdso_userspace_probe() -> bool {
             // infrastructure issue, not a kernel regression.  The Phase-2
             // kernel-side parity tests (199/200) still exercise the
             // underlying TSC math so we are not flying blind.
-            test_println!("  /disk/bin/vdso_probe not present ({:?}) — SKIP", e);
-            test_pass!("vDSO userspace probe (skipped: binary missing)");
+            test_skip!("vdso_probe", "/disk/bin/vdso_probe not present ({:?})", e);
             return true;
         }
     };
@@ -15455,14 +15772,29 @@ fn test_vdso_userspace_probe() -> bool {
             false
         }
         2 => {
-            test_println!("  vdso_probe exited 2 — fixture failure (auxv/symbol resolution)");
-            test_pass!("vDSO userspace probe (skipped: fixture failure)");
+            test_skip!("vdso_probe", "exited 2: fixture failure (auxv/symbol resolution)");
             true
         }
         other => {
             test_fail!("vdso_probe", "Unexpected exit code {}", other);
             false
         }
+    }
+}
+
+/// The on-disk path of `elf`'s `PT_INTERP` dynamic linker when the ELF names
+/// one and that file does not exist (the loader resolves it under `/disk`).
+/// The dynamic-ELF tests cannot run without it, so they skip rather than fail.
+fn absent_interpreter(elf: &[u8]) -> Option<alloc::string::String> {
+    let interp = crate::proc::elf::pt_interp_path(elf)?;
+    let path = if interp.starts_with('/') {
+        alloc::format!("/disk{}", interp)
+    } else {
+        alloc::format!("/disk/{}", interp)
+    };
+    match crate::vfs::stat(&path) {
+        Err(crate::vfs::VfsError::NotFound) => Some(path),
+        _ => None,
     }
 }
 
@@ -15502,6 +15834,11 @@ fn test_dynamic_elf() -> bool {
     }
 
     // 4. Create user-mode process (loader detects PT_INTERP and loads ld-musl).
+    if let Some(interp) = absent_interpreter(&elf_data) {
+        test_skip!("dynamic_elf", "dynamic linker {} not present on the data disk", interp);
+        return true;
+    }
+
     let user_pid = match crate::proc::usermode::create_user_process("dynamic_hello", &elf_data) {
         Ok(pid) => {
             test_println!("  Created user process PID {} ✓", pid);
@@ -16004,6 +16341,11 @@ fn test_pie_dynamic_elf() -> bool {
     }
 
     // 2. Create user-mode process (PIE loader: computes bias; then PT_INTERP loads ld-musl).
+    if let Some(interp) = absent_interpreter(&elf_data) {
+        test_skip!("pie_elf", "dynamic linker {} not present on the data disk", interp);
+        return true;
+    }
+
     let user_pid = match crate::proc::usermode::create_user_process("dynamic_hello_pie", &elf_data) {
         Ok(pid) => {
             test_println!("  Created user process PID {} ✓", pid);
@@ -21282,6 +21624,12 @@ void _start(void) {\n\
             test_println!("  Read /disk/bin/tcc: {} bytes", data.len());
             data
         }
+        // Built by scripts/build-tcc.sh from a source tree that is not part
+        // of the repository: absent means the test cannot run.
+        Err(crate::vfs::VfsError::NotFound) => {
+            test_skip!("TCC compile", "/disk/bin/tcc not present (run scripts/build-tcc.sh then recreate data.img)");
+            return true;
+        }
         Err(e) => {
             test_fail!("TCC compile", "Cannot read /disk/bin/tcc: {:?} — run scripts/build-tcc.sh then recreate data.img", e);
             return false;
@@ -21545,6 +21893,12 @@ fn test_busybox_basic() -> bool {
         Ok(data) => {
             test_println!("  Read /disk/bin/busybox: {} bytes", data.len());
             data
+        }
+        // The fixture is staged from an Alpine rootfs that a bare data disk
+        // does not carry: absent means the test cannot run, not a failure.
+        Err(crate::vfs::VfsError::NotFound) => {
+            test_skip!("busybox basic", "/disk/bin/busybox not present (regenerate data.img via scripts/create-data-disk.sh --force)");
+            return true;
         }
         Err(e) => {
             test_fail!("busybox basic", "Cannot read /disk/bin/busybox: {:?} — regenerate data.img via scripts/create-data-disk.sh --force", e);
@@ -25478,10 +25832,12 @@ fn test_shm_fork_disjoint_refcount() -> bool {
         Some(c) => c,
         None => {
             drop(vs);
-            test_println!("  clone_for_fork(kernel_cr3) → None (OOM) — SKIP");
             sysv_shm::shmdt(va);
             sysv_shm::shmctl(shmid, sysv_shm::IPC_RMID, 0);
-            return true; // OOM is orthogonal to the invariant under test
+            // OOM is orthogonal to the invariant under test, but nothing
+            // was checked.
+            test_skip!("shm_fork_disjoint_refcount", "clone_for_fork(kernel_cr3) returned None (out of memory)");
+            return true;
         }
     };
 
@@ -29650,7 +30006,7 @@ fn test_procfs_self_cwd_readlink() -> bool {
         // because no INO_SELF_CWD inode exists — readlink dispatches in
         // syscall.rs before any VFS lookup happens, so open isn't expected
         // to succeed; we only assert that the special-case path was taken).
-        test_pass!("readlink(/proc/self/cwd) — pid-mismatch path skipped");
+        test_skip!("readlink(/proc/self/cwd)", "current pid differs from the pid whose cwd was set");
         return true;
     }
 
@@ -31371,8 +31727,7 @@ fn test_dev_dsp_open_with_ac97_absent() -> bool {
     // "absent" branch does not apply — pass trivially and let test 111
     // exercise the present case.
     if crate::drivers::ac97::is_available() {
-        test_println!("  AC97 present in this run — absent-path test N/A, passing trivially");
-        test_pass!("/dev/dsp open gracefully fails (AC97 absent check skipped — device present)");
+        test_skip!("/dev/dsp open with AC97 absent", "AC97 is present in this run");
         return true;
     }
 
@@ -31398,8 +31753,7 @@ fn test_dev_dsp_open_with_ac97_present() -> bool {
     test_header!("/dev/dsp open + write — AC97 present path");
 
     if !crate::drivers::ac97::is_available() {
-        test_println!("  AC97 not present — skipping write test");
-        test_pass!("/dev/dsp write test skipped (AC97 absent)");
+        test_skip!("/dev/dsp write with AC97 present", "AC97 is not present in this run");
         return true;
     }
 
@@ -31717,9 +32071,8 @@ fn test_glibc_hello_runs() -> bool {
         Err(e) => {
             // Binary missing — skip rather than fail so the suite can still
             // report progress while the data disk is being rebuilt.
-            test_println!("  SKIP: /disk/bin/glibc_hello not found ({:?})", e);
             test_println!("        Run scripts/create-data-disk.sh --force to rebuild.");
-            test_pass!("glibc hello (skipped — binary absent)");
+            test_skip!("glibc hello", "/disk/bin/glibc_hello not found ({:?})", e);
             return true;
         }
     };
@@ -33372,9 +33725,8 @@ fn test_x11_hello_runs() -> bool {
             data
         }
         Err(e) => {
-            test_println!("  SKIP: /disk/bin/x11_hello not found ({:?})", e);
             test_println!("        Run scripts/create-data-disk.sh --force to rebuild.");
-            test_pass!("X11 hello oracle (skipped — binary absent)");
+            test_skip!("X11 hello oracle", "/disk/bin/x11_hello not found ({:?})", e);
             return true;
         }
     };
@@ -33609,10 +33961,9 @@ fn test_firefox_launch_progress() -> bool {
         }
     };
     if chosen_path.is_empty() {
-        test_println!("  SKIP: no Firefox binary present at any known location");
         test_println!("        Tried: {:?}", FF_CANDIDATES);
         test_println!("        Run scripts/install-firefox-musl.sh (or scripts/create-data-disk.sh) to stage.");
-        test_pass!("Firefox ESR oracle (skipped — binary absent)");
+        test_skip!("firefox_oracle", "no Firefox binary present at any known location");
         return true;
     }
 
@@ -33875,10 +34226,9 @@ fn test_cpp_hello_runs() -> bool {
         Err(e) => {
             // Binary missing — skip rather than fail so the suite can still
             // report progress while the data disk is being rebuilt.
-            test_println!("  SKIP: /disk/bin/cpp_hello not found ({:?})", e);
             test_println!("        Run g++ -O2 -o build/cpp_hello userspace/cpp_hello.cpp");
             test_println!("        then scripts/create-data-disk.sh --force to rebuild.");
-            test_pass!("C++ hello (skipped — binary absent)");
+            test_skip!("C++ hello", "/disk/bin/cpp_hello not found ({:?})", e);
             return true;
         }
     };
@@ -35175,9 +35525,8 @@ fn test_firefox_stub_libraries_link() -> bool {
             d
         }
         Err(e) => {
-            test_println!("  SKIP: {} not found ({:?})", stub_path, e);
             test_println!("        Run install-firefox-stubs.sh + create-data-disk.sh first.");
-            test_pass!("Firefox stub libs (skipped — stub absent)");
+            test_skip!("Firefox stub libs", "{} not found ({:?})", stub_path, e);
             return true;
         }
     };
@@ -37045,9 +37394,7 @@ fn test_xsave_avx_ymm_roundtrip() -> bool {
     {
         // No AVX on this CPU (e.g. a TCG run): the FXSAVE path is correct and
         // there is no YMM upper-half to preserve.  Pass vacuously.
-        crate::serial_println!(
-            "[TEST] XSAVE/AVX not enabled on this CPU — FXSAVE fallback, YMM check skipped");
-        test_pass!("XSAVE/AVX");
+        test_skip!("XSAVE/AVX", "XSAVE/AVX not enabled on this CPU (FXSAVE fallback), no YMM state to check");
         return true;
     }
 
@@ -43352,8 +43699,7 @@ fn test_virtio_serial_qga1() -> bool {
     test_header!("virtio-serial / /dev/vport0p0 (Phase QGA-1)");
 
     if !crate::drivers::virtio_serial::is_available() {
-        test_println!("  SKIP: no virtio-serial-pci device on bus (harness without --features qga?)");
-        test_pass!("virtio-serial / /dev/vport0p0 (skipped — no device)");
+        test_skip!("virtio-serial / /dev/vport0p0", "no virtio-serial-pci device on the bus");
         return true;
     }
     test_println!("  driver is_available() = true ✓");
@@ -43416,8 +43762,7 @@ fn test_qga_daemon_ping_qga2() -> bool {
     test_header!("QGA daemon end-to-end ping (Phase QGA-2)");
 
     if !crate::drivers::virtio_serial::is_available() {
-        test_println!("  SKIP: no virtio-serial-pci device on bus (harness without --features qga?)");
-        test_pass!("QGA daemon end-to-end ping (skipped — no device)");
+        test_skip!("QGA daemon end-to-end ping", "no virtio-serial-pci device on the bus");
         return true;
     }
 
@@ -43550,8 +43895,7 @@ fn test_virtio_blk_features_and_flush() -> bool {
     test_header!("virtio-blk feature negotiation + FLUSH smoke (Test 0e)");
 
     if !crate::drivers::virtio_blk::is_available() {
-        test_println!("  SKIP: no virtio-blk PCI device on bus");
-        test_pass!("virtio-blk features + flush (skipped — no device)");
+        test_skip!("virtio-blk features + flush", "no virtio-blk PCI device on the bus");
         return true;
     }
 
@@ -43654,8 +43998,7 @@ fn test_virtio_blk_wait_completion_modes() -> bool {
     test_header!("virtio-blk wait-completion modes + run-queue depth (Test 0e2)");
 
     if !crate::drivers::virtio_blk::is_available() {
-        test_println!("  SKIP: no virtio-blk PCI device on bus");
-        test_pass!("virtio-blk wait modes (skipped — no device)");
+        test_skip!("virtio-blk wait modes", "no virtio-blk PCI device on the bus");
         return true;
     }
 
@@ -43837,15 +44180,13 @@ fn test_ahci_per_port_mutex() -> bool {
     test_header!("AHCI per-port mutex topology (Test 0f)");
 
     if !crate::drivers::ahci::is_available() {
-        test_println!("  SKIP: no AHCI controller present");
-        test_pass!("AHCI per-port mutex (skipped — no controller)");
+        test_skip!("AHCI per-port mutex", "no AHCI controller present");
         return true;
     }
 
     let topo = crate::drivers::ahci::port_lock_topology();
     if topo.is_empty() {
-        test_println!("  SKIP: AHCI present but no active ports");
-        test_pass!("AHCI per-port mutex (skipped — no ports)");
+        test_skip!("AHCI per-port mutex", "AHCI present but no active ports");
         return true;
     }
     test_println!("  active ports: {}", topo.len());
@@ -48521,8 +48862,7 @@ fn test_mm_sem_registry_w216() -> bool {
     let vs = match vma::VmSpace::new_user() {
         Some(v) => v,
         None => {
-            test_println!("  VmSpace::new_user failed (PMM exhausted) — SKIP");
-            test_pass!("mm_sem_registry_w216 (skipped)");
+            test_skip!("mm_sem_registry_w216", "VmSpace::new_user failed (PMM exhausted)");
             return true;
         }
     };
@@ -53020,8 +53360,7 @@ fn test_688_quiesce_immune_to_frozen_tick() -> bool {
     if tsc_per_tick == 0 {
         // Pre-calibration: no TSC epoch, `get_ticks()` legitimately falls back
         // to the raw count.  Not the regime this test targets; treat as N/A.
-        test_println!("  (skipped: TSC not yet calibrated — immunity is post-calibration)");
-        test_pass!("quiesce frozen-tick immunity: N/A pre-calibration");
+        test_skip!("quiesce frozen-tick immunity", "TSC not yet calibrated (immunity is post-calibration)");
         return true;
     }
 
@@ -53031,8 +53370,7 @@ fn test_688_quiesce_immune_to_frozen_tick() -> bool {
     let tsc_floor = rdtsc().wrapping_sub(tsc_at_boot) / tsc_per_tick;
     if tsc_floor < 32 {
         // Too early in boot to build an "old" push_tick below the escape valve.
-        test_println!("  (skipped: only {} ticks of uptime — need ≥32)", tsc_floor);
-        test_pass!("quiesce frozen-tick immunity: N/A this early in boot");
+        test_skip!("quiesce frozen-tick immunity", "only {} ticks of uptime, need at least 32", tsc_floor);
         return true;
     }
 
@@ -63510,8 +63848,7 @@ fn test_relative_futex_timeout_no_undershoot() -> bool {
         // state; the coarse fallback (round-up + 1) trivially never
         // under-shoots, so there is nothing to falsify. Skip rather than
         // assert against an unavailable clock.
-        test_println!("  TSC not calibrated (tsc_per_tick==0) — precise path unavailable, skipping ✓");
-        test_pass!("relative futex timeout — no early wake (skipped: TSC uncalibrated)");
+        test_skip!("relative futex timeout no early wake", "TSC not calibrated (tsc_per_tick==0), precise path unavailable");
         return true;
     }
 

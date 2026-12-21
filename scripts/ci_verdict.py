@@ -9,20 +9,26 @@ by ``scripts/qemu-harness.py ci-run`` so both apply the same rule.
 The rule: a run passes only on POSITIVE end-of-suite evidence.  All of these
 must hold:
 
-  1. the summary box line ``Test Results: P/T passed`` is present
-     (an optional ``, S skipped`` suffix is tolerated);
+  1. the summary box line ``Test Results: P/T passed`` is present, with an
+     optional ``, S skipped`` suffix; the kernel counted F = T - P - S
+     failures (S = 0 without the suffix);
   2. the final ``[TEST SUITE] ✓ ALL TESTS PASSED`` or
      ``[TEST SUITE] ✗ N TESTS FAILED`` marker is present, comes after the
-     summary, and agrees with it (✓ ⇔ P == T; ✗ N ⇔ T - P == N);
+     summary, and agrees with it (✓ ⇔ F == 0; ✗ N ⇔ F == N);
   3. the ``[TEST SUITE/AUDIT]`` page-cache invariant line is present and is
      not a violation;
   4. T is at least the committed floor (``ci/test-floor.json``);
   5. every ``[FAIL]`` name is allow-listed (the allow regex must match the
      WHOLE name, so ``vdso_map`` does not cover ``vdso_mapping_broken``;
-     see ``allow_matches``), and the number of
-     failures the kernel counted (T - P) equals the number of distinct
-     failing test names the log shows — a test that returns false without
-     printing ``[FAIL]`` cannot be allow-listed, so it can never be hidden;
+     see ``allow_matches``), and the failures add up.  A kernel that prints
+     the ``, S skipped`` suffix also prints one ``[TEST-OUTCOME]`` line per
+     failed or skipped test: F must equal the fail outcome lines, S the skip
+     outcome lines, and a run with F > 0 must name at least one ``[FAIL]``.
+     An older kernel (no suffix) must name exactly F distinct failing tests.
+     Either way a test that fails without being named can never be hidden;
+  5b. when an expected-skip list is given (``ci/expected-skip.json``), every
+     ``[SKIP]`` name matches an entry (whole name, as for the allow list);
+     a listed skip that did not occur is only a warning;
   6. the QEMU exit status is one the kernel produces for that outcome
      (isa-debug-exit value 0 → status 1 for ✓, value 1 → status 3 for ✗),
      or QEMU was killed by the watcher only AFTER the end marker was seen
@@ -90,6 +96,11 @@ _DIAG = {
 }
 
 DEFAULT_FLOOR_FILE = Path(__file__).resolve().parent.parent / "ci" / "test-floor.json"
+DEFAULT_EXPECTED_SKIP_FILE = (Path(__file__).resolve().parent.parent / "ci"
+                              / "expected-skip.json")
+
+# One line per failed or skipped test, printed by the kernel's suite ledger.
+_OUTCOME_RE = re.compile(r"\[TEST-OUTCOME\] (\{.*\})")
 
 
 def load_min_total(path: Union[str, Path, None] = None) -> int:
@@ -113,6 +124,44 @@ def load_min_total(path: Union[str, Path, None] = None) -> int:
         raise ValueError(f"{p}: min_total must be a non-negative integer, "
                          f"got {v!r}")
     return v
+
+
+def load_expected_skips(path: Union[str, Path, None] = None) -> list:
+    """Read the ``entries`` of the expected-skip list (default
+    ``ci/expected-skip.json``; same layout as ``ci/allow-fail.json``).
+
+    Raises ``ValueError`` if the file is missing or unreadable, an entry has
+    no ``name``, or a ``"regex": true`` entry does not compile: a broken
+    list must never quietly stop gating skips."""
+    p = Path(path) if path else DEFAULT_EXPECTED_SKIP_FILE
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{p}: cannot read the expected-skip list ({e})") \
+            from None
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"{p}: no 'entries' list")
+    for e in entries:
+        if not isinstance(e, dict) or not isinstance(e.get("name"), str) \
+                or not e["name"]:
+            raise ValueError(f"{p}: every entry needs a non-empty 'name'")
+        if e.get("regex"):
+            try:
+                re.compile(e["name"])
+            except re.error as err:
+                raise ValueError(f"{p}: bad regex {e['name']!r}: {err}") \
+                    from None
+    return entries
+
+
+def skip_entry_matches(entry: dict, name: str) -> bool:
+    """True if the expected-skip ``entry`` covers the skipped test ``name``.
+    A plain entry must equal the whole name; a ``"regex": true`` entry must
+    match the whole name (``re.fullmatch``)."""
+    if entry.get("regex"):
+        return re.fullmatch(entry["name"], name) is not None
+    return entry["name"] == name
 
 
 def read_log_text(path: Union[str, Path]) -> str:
@@ -166,12 +215,15 @@ def decide(serial_text: str,
            allow_regex: Union[str, Pattern, None] = None,
            min_total: int = 0,
            elapsed_s: Optional[float] = None,
-           require_audit: bool = True) -> dict:
+           require_audit: bool = True,
+           expected_skips: Optional[list] = None) -> dict:
     """Return the structured verdict for one run.  See the module docstring.
 
     ``qemu_rc`` is QEMU's exit status, or None when it was not observed
-    (killed by the watcher, or an unrelated process).  Raises ``re.error``
-    for an invalid allow regex and ``ValueError`` for an unknown class."""
+    (killed by the watcher, or an unrelated process).  ``expected_skips``
+    is the entry list from ``load_expected_skips()``; None reports skips
+    without gating them.  Raises ``re.error`` for an invalid allow regex
+    and ``ValueError`` for an unknown class."""
     if watcher_class not in WATCHER_CLASSES:
         raise ValueError(f"unknown watcher_class {watcher_class!r}")
     allow_re = _compile(allow_regex)
@@ -182,7 +234,24 @@ def decide(serial_text: str,
     res = results[-1] if results else None
     passed = int(res.group(1)) if res else None
     total = int(res.group(2)) if res else None
-    k_failed = (total - passed) if res else None
+    # A kernel that prints ', S skipped' also prints per-test outcome lines.
+    per_test = res is not None and res.group(3) is not None
+    k_skipped = int(res.group(3)) if per_test else 0
+    k_failed = (total - passed - k_skipped) if res else None
+
+    outcome_fail: list[str] = []
+    outcome_skip: list[str] = []
+    for m in _OUTCOME_RE.finditer(text):
+        try:
+            o = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        if o.get("result") == "fail":
+            outcome_fail.append(str(o.get("name", "")))
+        elif o.get("result") == "skip":
+            outcome_skip.append(str(o.get("name", "")))
 
     ends = list(_END_RE.finditer(text))
     end = ends[-1] if ends else None
@@ -218,7 +287,18 @@ def decide(serial_text: str,
     for name, _seg in _scan_marked(text, "[SKIP]", _SKIP_NAME_RE):
         if name not in skip_names:
             skip_names.append(name)
-    skipped = int(res.group(3)) if res and res.group(3) else len(skip_names)
+    skipped = k_skipped if per_test else len(skip_names)
+
+    unexpected_skips: list[str] = []
+    expected_skip_missing: list[str] = []
+    if expected_skips is not None:
+        unexpected_skips = [n for n in skip_names
+                            if not any(skip_entry_matches(e, n)
+                                       for e in expected_skips)]
+        expected_skip_missing = [e["name"] for e in expected_skips
+                                 if not any(skip_entry_matches(e, n)
+                                            for n in skip_names)]
+    warnings: list[str] = []
 
     diagnostics = {k: bool(r.search(text)) for k, r in _DIAG.items()}
 
@@ -228,7 +308,11 @@ def decide(serial_text: str,
         incomplete.append("no 'Test Results: P/T passed' line")
     if end is None:
         incomplete.append("no final '[TEST SUITE] \u2713/\u2717' marker")
-    if res is not None and end is not None:
+    if res is not None and k_failed < 0:
+        incomplete.append(
+            f"results line {passed}/{total} passed, {k_skipped} skipped "
+            "counts more than the total")
+    if res is not None and end is not None and k_failed >= 0:
         if end.start() < res.start():
             incomplete.append("end marker precedes the results line")
         elif end_failed != k_failed:
@@ -253,10 +337,19 @@ def decide(serial_text: str,
             "failed_names": fail_order,
             "allow_listed": allow_listed,
             "unexpected": unexpected,
-            "unnamed_failures": (max(0, k_failed - len(fail_order))
-                                 if k_failed is not None else None),
+            "unnamed_failures": (
+                max(0, k_failed - (len(outcome_fail) if per_test
+                                   else len(fail_order)))
+                if k_failed is not None else None),
             "skipped": skipped,
             "skipped_names": skip_names,
+            "per_test_outcomes": per_test,
+            "outcome_failed": len(outcome_fail),
+            "outcome_skipped": len(outcome_skip),
+            "skip_gate": expected_skips is not None,
+            "unexpected_skips": unexpected_skips,
+            "expected_skip_missing": expected_skip_missing,
+            "warnings": list(warnings),
             "audit": audit,
             "audit_orphan_count": orphans,
             "audit_total_entries": entries,
@@ -311,9 +404,30 @@ def decide(serial_text: str,
         reasons.append(f"only {total} tests ran; floor is {min_total}")
     if audit == "violation":
         reasons.append(f"page-cache audit violation (orphan_count={orphans})")
-    if k_failed != len(fail_order):
+    if per_test:
+        if k_failed != len(outcome_fail):
+            reasons.append(f"failure count mismatch: kernel counted "
+                           f"{k_failed} failed, log has {len(outcome_fail)} "
+                           "per-test fail outcome lines")
+        elif k_failed > 0 and not fail_order:
+            reasons.append(f"failure count mismatch: kernel counted "
+                           f"{k_failed} failed, log names no [FAIL] test")
+        if k_skipped != len(outcome_skip):
+            reasons.append(f"skip count mismatch: kernel counted {k_skipped} "
+                           f"skipped, log has {len(outcome_skip)} per-test "
+                           "skip outcome lines")
+    elif k_failed != len(fail_order):
         reasons.append(f"failure count mismatch: kernel counted {k_failed} "
                        f"failed, log names {len(fail_order)} failing tests")
+    if unexpected_skips:
+        shown = ", ".join(unexpected_skips[:5]) + (
+            ", ..." if len(unexpected_skips) > 5 else "")
+        reasons.append(f"{len(unexpected_skips)} skip(s) not expected "
+                       f"(ci/expected-skip.json): {shown}")
+    if expected_skip_missing:
+        warnings.append("expected skip(s) did not occur (the fixture may now "
+                        "be present; consider removing the entry): "
+                        + ", ".join(expected_skip_missing))
     if unexpected:
         shown = ", ".join(unexpected[:5]) + (", ..." if len(unexpected) > 5
                                              else "")
@@ -415,13 +529,16 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-fail", default="")
     ap.add_argument("--min-total", type=int, default=None,
                     help="default: ci/test-floor.json")
+    ap.add_argument("--expected-skip", default=None, metavar="PATH",
+                    help="expected-skip list (default: ci/expected-skip.json)")
     a = ap.parse_args(argv)
     try:
         mt = load_min_total() if a.min_total is None else a.min_total
+        skips = load_expected_skips(a.expected_skip)
     except ValueError as e:
         ap.error(str(e))
     v = decide(read_log_text(a.serial_log), a.qemu_rc, a.watcher_class,
-               a.allow_fail, mt)
+               a.allow_fail, mt, expected_skips=skips)
     print(json.dumps(v, indent=2, ensure_ascii=False))
     return v["exit_code"]
 

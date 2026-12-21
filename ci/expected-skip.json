@@ -1,0 +1,71 @@
+{
+  "_comment": [
+    "Expected-skip list for the kernel-smoke CI job.",
+    "",
+    "A test that cannot run on the CI machine (a fixture binary, device or CPU",
+    "feature is absent) prints '[SKIP] <name> — <reason>' and is counted as",
+    "skipped: neither passed nor failed. scripts/ci_verdict.py fails a run",
+    "that skips a test whose name is not listed here, and reports a listed",
+    "skip that did not occur as a warning (the fixture may now be present).",
+    "",
+    "Each entry is a kernel test name (the text between '[SKIP] ' and ' — '),",
+    "a short reason, and an optional tracking issue. An entry must match the",
+    "WHOLE name; set 'regex': true to give a pattern that must match the whole",
+    "name instead.",
+    "",
+    "When you ADD an entry, say why the test cannot run in CI. When the",
+    "fixture becomes available, REMOVE the entry so the test is required to",
+    "run again; the change stays visible in 'git log -- ci/'.",
+    "",
+    "Generated from a CI-faithful run: test-mode build, one vCPU, emulated",
+    "(no KVM), on the bare ext2 data disk scripts/create-data-disk.sh builds",
+    "(static musl test programs only)."
+  ],
+  "entries": [
+    {
+      "name": "dynamic_elf",
+      "reason": "fixture absent: the musl dynamic linker /lib/ld-musl-x86_64.so.1 is staged by install-firefox-musl.sh, not present on the bare CI disk",
+      "tracking": "#41"
+    },
+    {
+      "name": "pie_elf",
+      "reason": "fixture absent: same musl dynamic linker as dynamic_elf",
+      "tracking": "#41"
+    },
+    {
+      "name": "busybox basic",
+      "reason": "fixture absent: /disk/bin/busybox comes from an Alpine rootfs (install-busybox-cli.sh), not present on the bare CI disk",
+      "tracking": "#41"
+    },
+    {
+      "name": "TCC compile",
+      "reason": "fixture absent: /disk/bin/tcc is built by scripts/build-tcc.sh from a TinyCC source tree that is not part of the repository, so the CI build step cannot produce it",
+      "tracking": "#41"
+    },
+    {
+      "name": "X11 hello oracle",
+      "reason": "fixture absent: /disk/bin/x11_hello is a glibc X11 client not built for the bare CI disk",
+      "tracking": null
+    },
+    {
+      "name": "C++ hello",
+      "reason": "fixture absent: /disk/bin/cpp_hello (libstdc++ oracle) is not built for the bare CI disk",
+      "tracking": null
+    },
+    {
+      "name": "AHCI per-port mutex",
+      "reason": "device absent: the CI guest has no AHCI controller (the data disk is virtio-blk)",
+      "tracking": null
+    },
+    {
+      "name": "/dev/dsp write with AC97 present",
+      "reason": "device absent: the CI guest has no AC97 device; the AC97-absent path is tested by '/dev/dsp open returns ENODEV when AC97 absent'",
+      "tracking": null
+    },
+    {
+      "name": "XSAVE/AVX",
+      "reason": "CPU feature absent: the emulated (TCG) CPU does not enable XSAVE/AVX, so there is no YMM state to round-trip; runs under KVM on an AVX host",
+      "tracking": null
+    }
+  ]
+}
