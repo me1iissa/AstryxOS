@@ -142,6 +142,19 @@ fn probe(mode: PreviousMode, ptr: u64, len: usize) -> Result<(), BadPtr> {
     Ok(())
 }
 
+/// Probe a data buffer of `len` bytes that a service hands on to the Linux
+/// read/write path.  A zero-length transfer touches no memory, so any pointer
+/// is accepted for it; otherwise the buffer is probed like any other object.
+/// The Linux path does not range-check the destination of every read (pipes,
+/// sockets, eventfd), so the probe here is what keeps a `User` caller from
+/// naming a kernel buffer.
+fn probe_buf(mode: PreviousMode, ptr: u64, len: u64) -> Result<(), BadPtr> {
+    if len == 0 {
+        return Ok(());
+    }
+    probe(mode, ptr, usize::try_from(len).map_err(|_| BadPtr)?)
+}
+
 /// Read a `T` through a probed caller pointer.  A user-half access runs inside
 /// the SMAP user-access window (Intel SDM Vol. 3A §4.6).
 fn read_arg<T: Copy>(mode: PreviousMode, ptr: u64) -> Result<T, BadPtr> {
@@ -471,6 +484,9 @@ const INT2E_IRET_FRAME: usize = 16;
 /// vector × 8 with the IDT bit (bit 1) set (Intel SDM Vol. 3A §6.13).
 pub const INT2E_GP_ERROR_CODE: u64 = (0x2E << 3) | 2;
 
+/// Length of `INT imm8` (opcode `CD ib`, Intel SDM Vol. 2A "INT n").
+const INT_IMM8_LEN: u64 = 2;
+
 /// `siginfo_t.si_code` for a signal raised by the kernel for a fault with no
 /// faulting address, as a general-protection fault is reported (`sigaction(2)`).
 const SI_KERNEL: i32 = 0x80;
@@ -484,7 +500,9 @@ fn caller_is_nt_personality() -> bool {
     if pid == 0 {
         return false;
     }
-    let procs = crate::proc::PROCESS_TABLE.lock();
+    // The gate is an interrupt gate, so IF=0 here: take the table with the
+    // shootdown-draining acquire, as every IF=0 acquirer must.
+    let procs = crate::proc::lock_process_table_draining();
     procs.iter().find(|p| p.pid == pid)
         .map(|p| p.subsystem == crate::win32::SubsystemType::Win32)
         .unwrap_or(false)
@@ -499,13 +517,24 @@ fn caller_is_nt_personality() -> bool {
 /// personality the gate behaves as one ring 3 may not use: the CPU would raise
 /// `#GP(0x2E*8+2)` (Intel SDM Vol. 3A §6.12.1.1), so the caller gets SIGSEGV
 /// with `si_code = SI_KERNEL` delivered to its handler, or is terminated by
-/// SIGSEGV if it has none — and no service code runs.
+/// SIGSEGV if it has none — and no service code runs.  That #GP is a fault
+/// (Intel SDM Vol. 3A §6.5, §6.12.1.1), so the reported and resumed RIP is the
+/// INT instruction itself, not the one after it.
 ///
 /// # Safety
 /// `gprs` must point at the frame `isr_syscall_int2e` built.
 pub unsafe extern "C" fn dispatch_nt_int2e(gprs: *mut u64) {
     let frame = gprs.add(INT2E_IRET_FRAME) as *mut crate::arch::x86_64::idt::InterruptFrame;
     if !caller_is_nt_personality() {
+        // The CPU pushed the address after `INT 0x2E`; a fault reports the
+        // faulting instruction, so step back over the two-byte `CD ib`
+        // encoding.  A handler that returns re-executes the INT, as it would
+        // on hardware that refused the gate.
+        (*frame).rip = (*frame).rip.wrapping_sub(INT_IMM8_LEN);
+        // Ring-3 caller: re-enable interrupts before printing or exiting, as
+        // the user #GP path does (the SERIAL lock may be held elsewhere, and
+        // exit must be able to reschedule).
+        crate::hal::enable_interrupts();
         crate::serial_println!(
             "[NT] INT 0x2E from non-NT pid {} rip={:#x} refused: SIGSEGV",
             crate::proc::current_pid_lockless(), (*frame).rip,
@@ -544,8 +573,8 @@ pub fn dispatch_nt(mode: PreviousMode, num: u64, a1: u64, a2: u64, a3: u64, a4: 
         NT_CLOSE                     => nt_fn_close(a1, a2, a3, a4, a5),
         NT_CREATE_FILE               => nt_fn_create_file(a1, a2, a3, a4, a5),
         NT_OPEN_FILE                 => nt_fn_open_file(a1, a2, a3, a4, a5),
-        NT_READ_FILE                 => nt_fn_read_file(a1, a2, a3, a4, a5),
-        NT_WRITE_FILE                => nt_fn_write_file(a1, a2, a3, a4, a5),
+        NT_READ_FILE                 => svc_read_file(mode, a1, a2, a3, a4, a5),
+        NT_WRITE_FILE                => svc_write_file(mode, a1, a2, a3, a4, a5),
         NT_QUERY_INFO_FILE           => nt_fn_query_info_file(a1, a2, a3, a4, a5),
         NT_SET_INFO_FILE             => nt_fn_set_info_file(a1, a2, a3, a4, a5),
         NT_TERMINATE_PROCESS         => nt_fn_terminate_process(a1, a2, a3, a4, a5),
@@ -639,16 +668,22 @@ extern "C" fn nt_fn_close(handle: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -
 
 /// NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
 ///            Buffer, Length, ByteOffset, Key)
-extern "C" fn nt_fn_read_file(handle: u64, _a2: u64, _a3: u64, _a4: u64, a5: u64) -> i64 {
+/// `Buffer` is required: one that cannot be written returns
+/// STATUS_ACCESS_VIOLATION.
+fn svc_read_file(mode: PreviousMode, handle: u64, _a2: u64, _a3: u64, _a4: u64, a5: u64) -> i64 {
     // a5 holds `Buffer` in our simplified 5-arg call (see test path).
     // Full NT ReadFile: handle=a1, iosb=5th stack arg, buf=6th, len=7th.
     // For Phase 2, map to: read(handle, a5, 0x1000)
-    let r = crate::syscall::dispatch_linux(0, handle, a5, 0x1000, 0, 0, 0);
+    const LEN: u64 = 0x1000;
+    if probe_buf(mode, a5, LEN).is_err() { return STATUS_ACCESS_VIOLATION; }
+    let r = crate::syscall::dispatch_linux(0, handle, a5, LEN, 0, 0, 0);
     if r < 0 { map_errno(r) } else { STATUS_SUCCESS }
 }
 
 /// NtWriteFile(FileHandle, Event, ..., Buffer, Length, ByteOffset, Key)
-extern "C" fn nt_fn_write_file(handle: u64, _a2: u64, _a3: u64, buf: u64, len: u64) -> i64 {
+/// A `Buffer` that cannot be read returns STATUS_ACCESS_VIOLATION.
+fn svc_write_file(mode: PreviousMode, handle: u64, _a2: u64, _a3: u64, buf: u64, len: u64) -> i64 {
+    if probe_buf(mode, buf, len).is_err() { return STATUS_ACCESS_VIOLATION; }
     let r = crate::syscall::dispatch_linux(1, handle, buf, len, 0, 0, 0);
     if r < 0 { map_errno(r) } else { STATUS_SUCCESS }
 }
@@ -883,8 +918,10 @@ extern "C" fn nt_fn_delete_key(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64)
 // ─── kernel32.dll kernel-mode stubs ─────────────────────────────────────────
 
 /// kernel32!ReadFile(hFile, lpBuffer, nBytesToRead, lpBytesRead, lpOverlapped)
-/// `lpNumberOfBytesRead` is optional; one that cannot be written fails the call.
+/// `lpBuffer` must be writable for `nBytesToRead` bytes; `lpNumberOfBytesRead`
+/// is optional.  A pointer that fails its probe fails the call.
 fn svc_k32_read_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, bytes_read: u64, _overlapped: u64) -> i64 {
+    if probe_buf(mode, buf, count).is_err() { return 0; } // FALSE
     let r = crate::syscall::dispatch_linux(0, handle, buf, count, 0, 0, 0);
     if r < 0 {
         // Indicate failure via BOOL return
@@ -898,8 +935,11 @@ fn svc_k32_read_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, byte
 }
 
 /// kernel32!WriteFile(hFile, lpBuffer, nBytesToWrite, lpBytesWritten, lpOverlapped)
-/// `lpNumberOfBytesWritten` is optional; one that cannot be written fails the call.
+/// `lpBuffer` must be readable for `nBytesToWrite` bytes;
+/// `lpNumberOfBytesWritten` is optional.  A pointer that fails its probe fails
+/// the call.
 fn svc_k32_write_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, bytes_written: u64, _overlapped: u64) -> i64 {
+    if probe_buf(mode, buf, count).is_err() { return 0; } // FALSE
     let r = crate::syscall::dispatch_linux(1, handle, buf, count, 0, 0, 0);
     if r < 0 {
         0  // FALSE
@@ -928,6 +968,7 @@ extern "C" fn nt_fn_get_std_handle(n: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u6
 
 /// kernel32!WriteConsoleA(hConsole, lpBuffer, nChars, lpCharsWritten, lpReserved)
 fn svc_write_console_a(mode: PreviousMode, handle: u64, buf: u64, count: u64, chars_written: u64, _reserved: u64) -> i64 {
+    if probe_buf(mode, buf, count).is_err() { return 0; } // FALSE
     let r = crate::syscall::dispatch_linux(1, handle, buf, count, 0, 0, 0);
     if r < 0 {
         0 // FALSE
@@ -1160,6 +1201,8 @@ macro_rules! kernel_mode_entries {
     )*};
 }
 kernel_mode_entries! {
+    nt_fn_read_file              => svc_read_file,
+    nt_fn_write_file             => svc_write_file,
     nt_fn_alloc_virtual_memory   => svc_alloc_virtual_memory,
     nt_fn_free_virtual_memory    => svc_free_virtual_memory,
     nt_fn_protect_virtual_memory => svc_protect_virtual_memory,
