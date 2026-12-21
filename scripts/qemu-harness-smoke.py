@@ -843,31 +843,48 @@ def run_allowlist_check():
           not r.stdout.endswith("\n"), repr(r.stdout[-10:]))
 
     # ── check against a synthetic serial log ──────────────────────────────────
-    # Use 'dynamic_elf' as the allowed failure — it is a stable env-gap entry
-    # that will remain in ci/allow-fail.json until the musl dynamic linker is
-    # always present in CI.  'Musl hello' was removed from the allowlist when
-    # staging was fixed in PR #467; keep this fixture in sync with the live
-    # allowlist rather than reverting that staging improvement.
+    # The allowlist used here is a fixture file, not the live ci/allow-fail.json:
+    # this block tests the `check` mechanics (whole-name matching, the JSON
+    # shape, the drift exit status), and must keep passing when entries are
+    # added to or removed from the live list.
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as fh:
+        json.dump({"_comment": "smoke fixture", "entries": [
+            {"name": "smoke_allowed_failure", "reason": "fixture", "tracking": "#0"},
+            {"name": "smoke_unused_entry", "reason": "fixture", "tracking": "#0"},
+        ]}, fh)
+        fixture_list = fh.name
     with tempfile.NamedTemporaryFile(mode="w", suffix=".log", delete=False) as fh:
         fh.write("[OK] something\n")
         fh.write("[PASS] another\n")
-        fh.write("[FAIL] dynamic_elf: interpreter not found\n")
+        fh.write("[FAIL] smoke_allowed_failure: fixture is absent\n")
         fh.write("[FAIL] WriteConsoleA: stub not registered\n")
         synthetic = fh.name
     try:
-        obj, raw, rc = _h("allowlist", "check", "--serial-log", synthetic)
+        obj, raw, rc = _h("allowlist", "--file", fixture_list,
+                          "check", "--serial-log", synthetic)
         check("allowlist check returns JSON", obj is not None, raw[:120])
         if obj is not None:
-            check("allowlist check found 1 allowed",
-                  len(obj.get("allowed_failures", [])) == 1,
+            allowed = [e.get("name") for e in obj.get("allowed_failures", [])]
+            unallowed = [e.get("name") for e in obj.get("unallowed_failures", [])]
+            check("allowlist check found 1 allowed (smoke_allowed_failure)",
+                  len(allowed) == 1 and "smoke_allowed_failure" in str(allowed[0]),
                   f"allowed={obj.get('allowed_failures')}")
             check("allowlist check found 1 unallowed (WriteConsoleA)",
-                  len(obj.get("unallowed_failures", [])) == 1,
+                  len(unallowed) == 1 and "WriteConsoleA" in str(unallowed[0]),
                   f"unallowed={obj.get('unallowed_failures')}")
+            check("allowlist check attributes the match to its entry",
+                  [e.get("by") for e in obj.get("allowed_failures", [])]
+                  == ["smoke_allowed_failure"],
+                  f"allowed={obj.get('allowed_failures')}")
+            check("allowlist check reports the unused entry",
+                  [e.get("name") for e in obj.get("unused_entries", [])]
+                  == ["smoke_unused_entry"],
+                  f"unused={obj.get('unused_entries')}")
             check("allowlist check rc=1 (drift)",
                   rc == 1, f"rc={rc}")
     finally:
         Path(synthetic).unlink(missing_ok=True)
+        Path(fixture_list).unlink(missing_ok=True)
 
     # ── add/remove round-trip (against a temp copy so we don't touch ci/) ────
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as fh:
