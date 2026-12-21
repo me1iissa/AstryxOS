@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,8 +21,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from test_ci_verdict import suite
+
 SCRIPTS = Path(__file__).resolve().parent.parent
 IDENTITY_SH = SCRIPTS.parent / "kernel" / "build-identity.sh"
+INPUTS = re.search(r'^INPUTS="([^"]*)"', IDENTITY_SH.read_text(),
+                   re.M).group(1).split()
 
 
 def _git(cwd, *args):
@@ -48,6 +53,12 @@ def _identity(root, **env):
 def _source_tree(root):
     (root / "kernel" / "src").mkdir(parents=True)
     (root / "docs").mkdir()
+    for p in INPUTS:
+        if p.endswith((".toml", ".lock")):
+            (root / p).write_text("")
+        else:
+            (root / p).mkdir(parents=True, exist_ok=True)
+            (root / p / "f").write_text("")
     (root / "kernel" / "src" / "main.rs").write_text("// main\n")
     (root / "Cargo.toml").write_text("[workspace]\n")
     (root / "docs" / "a.md").write_text("a\n")
@@ -122,6 +133,25 @@ class IdentityScriptTests(unittest.TestCase):
         (self.repo / "docs" / "a.md").write_text("b\n")
         self.main.with_name("main.rs.bak").write_text("ignored\n")
         self.assertEqual(_identity(self.repo), clean)
+
+    def test_every_input_is_in_the_repository_and_watched(self):
+        # Cargo re-runs build.rs on every build while a watched path is
+        # missing, and never for a path it was not told about.
+        for p in INPUTS:
+            self.assertTrue(_git(SCRIPTS.parent, "ls-files", "--", p), p)
+        shutil.rmtree(self.repo / ".cargo")
+        i = _identity(self.repo)
+        self.assertEqual(i["dirty"], "1")
+        for p in INPUTS:
+            self.assertIn(str(self.repo / p), i["watch"])
+
+    def test_file_mode_does_not_count(self):
+        # Cargo does not see a chmod, and it does not change the kernel.
+        clean = _identity(self.repo)
+        self.main.chmod(0o755)
+        self.assertEqual(_identity(self.repo), clean)
+        _git(self.repo, "commit", "-qam", "chmod")
+        self.assertEqual(_identity(self.repo)["tree"], clean["tree"])
 
     def test_does_not_change_the_repository(self):
         self.main.write_text("// changed\n")
@@ -302,6 +332,65 @@ class HarnessBuildIdentityTests(unittest.TestCase):
         self.assertEqual(c(" f3-codeDR-watch"),
                          ["default", "f3-codedr-watch", "kdb"])
 
+    def test_feature_separators_are_those_of_cargo(self):
+        self._stage(self._line("default,heap-canary,kdb,test-mode,trace"))
+        for f in ("test-mode kdb", "test-mode, kdb", " kdb,,test-mode "):
+            self.assertTrue(self._start(f)[0], f)
+
+    def _build(self, embedded):
+        """Run _build() with a stub toolchain; build N embeds embedded[N].
+        Returns (result, number of kernel builds, stderr)."""
+        qh, root = self.qh, self.root
+        self.wt.KERNEL_TARGET = "t.json"
+        self.wt.KERNEL_ELF = root / "build" / "kernel.elf"
+        self.wt.BOOT_EFI_SRC = root / "build" / "boot.efi"
+        self.wt.BOOT_EFI_SRC.write_bytes(b"efi")
+        self.wt.BOOT_EFI_DST = root / "build/esp/EFI/BOOT/BOOTX64.EFI"
+        (self.tmp / "sysroot").mkdir(exist_ok=True)
+        (self.tmp / "sysroot" / "llvm-objcopy").touch()
+        real, builds = subprocess.run, []
+
+        def run(cmd, **kw):
+            if cmd[0] == "cargo" and "astryx-kernel" in cmd:
+                self.wt.KERNEL_ELF.write_text(embedded[len(builds)] or "old")
+                builds.append((root / "kernel" / "build.rs").stat().st_mtime)
+            elif "objcopy" in cmd[0]:
+                shutil.copy(cmd[-2], cmd[-1])
+            elif cmd[0] != "cargo":
+                return real(cmd, **kw)
+            return subprocess.CompletedProcess(cmd, 0)
+        build_rs = root / "kernel" / "build.rs"
+        os.utime(build_rs, (1, 1))
+        err = io.StringIO()
+        with mock.patch.object(qh, "_get_watch_test", lambda: self.wt), \
+                mock.patch.object(qh.subprocess, "run", run), \
+                mock.patch.object(qh.subprocess, "check_output",
+                                  lambda *a, **k: str(self.tmp / "sysroot")), \
+                contextlib.redirect_stderr(err):
+            ok = qh._build("test-mode")
+        if len(builds) == 2:
+            self.assertGreater(builds[1], builds[0])   # build.rs was touched
+        return ok, len(builds), err.getvalue()
+
+    def test_build_repairs_or_refuses_a_stale_identity(self):
+        (self.root / "kernel" / "build.rs").write_text("")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "build.rs")
+        stale = self._line()
+        (self.root / "kernel" / "src" / "main.rs").write_text("// edit\n")
+        good = self._line()
+        self.assertEqual(self._build([good])[:2], (True, 1))
+        self.assertEqual(self._build([stale, good])[:2], (True, 2))
+        self.assertEqual(self.qh._staged_build(self.kernel)["line"], good)
+        # A kernel without the line has nothing that could be stale.
+        self.assertEqual(self._build([None])[:2], (True, 1))
+        # A kernel whose identity stays wrong is not staged.
+        self._stage(good)
+        ok, n, err = self._build([stale, stale])
+        self.assertEqual((ok, n), (False, 2))
+        self.assertIn("still", err)
+        self.assertEqual(self.qh._staged_build(self.kernel)["line"], good)
+
     def test_real_feature_names_survive_the_env_var_spelling(self):
         # build.rs maps CARGO_FEATURE_A_B back to "a-b".
         import tomllib
@@ -359,6 +448,88 @@ class HarnessBuildIdentityTests(unittest.TestCase):
         r = json.loads(out.getvalue())
         self.assertEqual((rc, r["ok"], r["refused"]),
                          (1, False, "features-mismatch"))
+
+    def _ci_run(self, booted_line):
+        """ci-run over a complete, passing serial log that starts with
+        `booted_line`.  Returns (rc, result JSON, stderr)."""
+        qh = self.qh
+        self._stage(self._line())
+        log = self.hdir / "c.serial.log"
+        log.write_text(booted_line + "\n" + suite(total=3))
+
+        def start(_args):
+            (self.hdir / "c.json").write_text(json.dumps(
+                {"sid": "c", "pid": 0, "serial_log": str(log),
+                 "staged_build": qh._staged_build(self.kernel)}))
+        out, err = io.StringIO(), io.StringIO()
+        args = types.SimpleNamespace(
+            features="test-mode", timeout_ms=1000, allow_fail="",
+            no_build=True, no_kvm=True, min_total=0, expected_skip=None)
+        with mock.patch.object(qh, "cmd_start", start), \
+                mock.patch.object(qh, "cmd_stop", lambda a: None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = qh.cmd_ci_run(args)
+        (self.hdir / "c.json").unlink()
+        return rc, json.loads(out.getvalue()), err.getvalue()
+
+    def test_ci_run_says_why_the_booted_kernel_was_not_accepted(self):
+        rc, r, _ = self._ci_run(self._line())
+        self.assertEqual((rc, r["ok"], r["build_error"]), (0, True, None), r)
+        for line, error in (
+                (self._line("default,kdb"), "booted_build_mismatch"),
+                ("[BUILD] comm garbled", "booted_build_unreadable")):
+            rc, r, err = self._ci_run(line)
+            self.assertEqual((rc, r["ok"], r["build_error"]),
+                             (1, False, error))
+            self.assertEqual(r["verdict"]["verdict"], "PASS")
+            self.assertIn(error, err.splitlines()[-1])
+
+    def _soak(self, results):
+        """soak over canned ci-run results; returns (rc, JSON, trials run)."""
+        self._stage(self._line())
+        self.wt.KERNEL_BIN = self.kernel
+        todo = list(results)
+
+        def ci_run(_args):
+            r = todo.pop(0)
+            print(json.dumps(r))
+            return 0 if r["ok"] else 1
+        out = io.StringIO()
+        args = types.SimpleNamespace(
+            features="test-mode", trials=len(results), no_build=True,
+            min_total=0)
+        with mock.patch.object(self.qh, "cmd_ci_run", ci_run), \
+                mock.patch.object(self.qh, "_get_watch_test", lambda: self.wt), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = self.qh.cmd_soak(args)
+        return rc, json.loads(out.getvalue()), len(results) - len(todo)
+
+    def test_soak_never_mixes_two_kernels(self):
+        line = self._line()
+        same = {"ok": True, "staged_build": {"line": line}}
+        failed = {"ok": False, "staged_build": {"line": line},
+                  "real_failures": ["t"]}
+        other = {"ok": True, "staged_build": {
+            "line": line.replace("dirty=0", "dirty=1")}}
+
+        rc, r, ran = self._soak([same, same])
+        self.assertEqual((rc, r["ok"], ran, r["error"]), (0, True, 2, None))
+        # The changed kernel's trial is not evidence, even as the last one.
+        rc, r, ran = self._soak([same, other])
+        self.assertEqual((rc, r["ok"], r["trials_ok"], r["error"]),
+                         (1, False, 1, "staged_build_changed"))
+        rc, r, ran = self._soak([failed, other, same])
+        self.assertEqual((rc, ran, r["trials_counted"]), (1, 2, 1))
+        self.assertEqual(r["consistent_fail"], [{"name": "t", "trials": 1}])
+        self.assertEqual(r["flaky_tests"], [])
+        # Also when the kernel was replaced before the first trial.
+        self.assertEqual(self._soak([other, other])[2], 1)
+
+    def test_soak_stops_at_the_first_refusal(self):
+        rc, r, ran = self._soak(
+            [{"ok": False, "refused": "features-mismatch"}] * 3)
+        self.assertEqual((rc, ran, r["error"]), (1, 1, "features-mismatch"))
 
 
 if __name__ == "__main__":

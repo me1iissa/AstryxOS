@@ -11,15 +11,18 @@
 # in the kernel) and by scripts/qemu-harness.py (to compare a staged kernel
 # with the checkout).  Only files that can change the kernel binary count, so
 # editing a script or a document neither marks a build dirty nor forces a
-# rebuild.  Untracked files under those paths do count; ignored ones do not.
+# rebuild.  Untracked files under those paths do count; ignored ones and
+# permission bits do not.
 #
 # Works in a scratch index and object directory: nothing is added to the
 # repository, and an edit the caller's index hides (git-update-index(1),
 # --assume-unchanged) is still seen.
 set -u
 
+# Each entry exists in the repository.  Cargo cannot see a missing path appear,
+# so it treats one as always changed: correct, but never a no-op build.
 INPUTS="kernel shared userspace/qga userspace/libsys userspace/sdk
-        Cargo.toml Cargo.lock rust-toolchain.toml .cargo"
+        Cargo.toml Cargo.lock rust-toolchain.toml .cargo userspace/.cargo"
 
 # A caller such as a git hook exports these for some other repository.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX \
@@ -27,12 +30,10 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX \
 
 cd "${1:?usage: build-identity.sh ROOT}" || exit 1
 root=$(pwd -P)
-present=""
+present="" absent=""
 for p in $INPUTS; do
-    if [ -e "$p" ]; then
-        present="$present $p"
-        echo "watch=$root/$p"
-    fi
+    echo "watch=$root/$p"
+    if [ -e "$p" ]; then present="$present $p"; else absent="$absent $p"; fi
 done
 
 # Not known to be clean, so dirty=1.
@@ -70,11 +71,16 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/objects"
 export GIT_INDEX_FILE="$tmp/index" GIT_OBJECT_DIRECTORY="$tmp/objects" \
        GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+# Permission bits are left out: they do not change the kernel, and cargo, which
+# compares mtimes, does not see them change.
 # shellcheck disable=SC2086  # the lists are split on purpose
 {
-    git read-tree HEAD && git add -A -- $present || unknown
+    git read-tree HEAD || unknown
+    [ -z "$absent" ] || git rm -rq --cached --ignore-unmatch -- $absent
+    git -c core.fileMode=false add -A -- $present || unknown
     git diff-index --cached --quiet HEAD -- $INPUTS
     case $? in 0) dirty=0 ;; 1) dirty=1 ;; *) unknown ;; esac
-    tree=$(git ls-files -s -z -- $INPUTS | git hash-object --stdin) || unknown
+    tree=$(git -c core.quotePath=true ls-files -s -- $INPUTS |
+           sed 's/^100755 /100644 /' | git hash-object --stdin) || unknown
 } 2>/dev/null
 printf 'commit=%s\ndirty=%s\ntree=%.12s\n' "$commit" "$dirty" "$tree"

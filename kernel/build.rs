@@ -110,8 +110,10 @@ fn main() {
 /// source file the kernel is built from plus the git files that move when
 /// HEAD does.  Cargo keeps a separate script run per feature set and profile,
 /// so those need no trigger.  Without git, or if the script cannot run, the
-/// line says `commit=unknown`.  It holds nothing that depends on the machine
-/// or the time of the build.
+/// line says `commit=unknown`.  An edit saved while the build is running can
+/// still be compiled in unnoticed; the harness compares the finished kernel
+/// with the checkout and rebuilds.  The line holds nothing that depends on
+/// the machine or the time of the build.
 fn emit_build_identity(manifest_dir: &PathBuf) {
     let root = manifest_dir.parent().expect("kernel must have a parent dir");
     let out = Command::new("sh")
