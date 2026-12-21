@@ -4130,6 +4130,7 @@ def cmd_start(args):
     # workflow.  Print a warning to stderr so the unusual case is visible.
     oracle_stub_port = int(getattr(args, "oracle_stub_conflux", 0) or 0)
     oracle_stub_pid  = 0
+    oracle_stub_pid_start_time = None
     oracle_stub_log  = ""
     oracle_stub_ready_file = ""
     if oracle_stub_port > 0:
@@ -4172,6 +4173,9 @@ def cmd_start(args):
                 start_new_session=True,
             )
             oracle_stub_pid = stub_proc.pid
+            # Read its identity now, not after the build: the longer the gap,
+            # the more chance it has exited and its pid been reused.
+            oracle_stub_pid_start_time = _proc_start_time(oracle_stub_pid)
             # Wait up to 5 s for the stub to bind + write its ready file.
             # If it never appears we leave the stub running (cmd_stop will
             # still SIGTERM it via the pid) but warn loudly — most likely
@@ -4202,6 +4206,7 @@ def cmd_start(args):
                 file=sys.stderr,
             )
             oracle_stub_pid = 0
+            oracle_stub_pid_start_time = None
             oracle_stub_log = ""
 
     # Build unless --no-build.
@@ -4927,8 +4932,7 @@ def cmd_start(args):
         # If oracle_stub_pid is 0 the stub wasn't launched (default).
         "oracle_stub_port": oracle_stub_port,
         "oracle_stub_pid":  oracle_stub_pid,
-        "oracle_stub_pid_start_time": (_proc_start_time(oracle_stub_pid)
-                                       if oracle_stub_pid else None),
+        "oracle_stub_pid_start_time": oracle_stub_pid_start_time,
         "oracle_stub_log":  oracle_stub_log,
         "smp":         smp,
         "cpu_model":   cpu_model or "default",
