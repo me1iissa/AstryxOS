@@ -37700,10 +37700,17 @@ fn test_fpu_initial_state_image_and_load() -> bool {
                 "pcmpeqb xmm15, xmm15",
                 s = in(reg) scratch,
                 e = in(reg) env.as_mut_ptr(),
+                // Leaves two values on the x87 stack, so every st(i) is
+                // declared clobbered (the x87 stack must otherwise be
+                // unchanged across an asm block).
+                out("xmm0") _, out("xmm15") _,
+                out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+                out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _,
                 options(nostack),
             );
             if avx {
-                core::arch::asm!("vcmpps ymm0, ymm0, ymm0, 0x0F", options(nomem, nostack));
+                core::arch::asm!("vcmpps ymm0, ymm0, ymm0, 0x0F",
+                    out("xmm0") _, options(nomem, nostack));
             }
         }
         (
@@ -37750,6 +37757,7 @@ fn test_fpu_initial_state_image_and_load() -> bool {
                     "vextractf128 xmm1, ymm0, 1",
                     "movdqu [{y}], xmm1",
                     y = in(reg) y0_hi.as_mut_ptr(),
+                    out("xmm1") _,
                     options(nostack),
                 );
             }
@@ -51528,6 +51536,10 @@ fn test_fpu_ring3_new_thread_state() -> bool {
             "pcmpeqb xmm7, xmm7",
             "pcmpeqb xmm15, xmm15",
             s = in(reg) &mut scratch as *mut u32,
+            // Leaves a value on the x87 stack: declare every st(i) clobbered.
+            out("xmm0") _, out("xmm7") _, out("xmm15") _,
+            out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+            out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _,
             options(nostack),
         );
     }
@@ -51566,6 +51578,9 @@ fn test_fpu_ring3_new_thread_state() -> bool {
     } else {
         None
     };
+    // The staged copy is only needed by the exec case; do not leave it in
+    // /tmp for later tests.
+    let _ = crate::vfs::remove(EXEC_PATH);
 
     // The polluter and the fork parent never exit on their own.
     for pid in [polluter, forker].into_iter().flatten() {
