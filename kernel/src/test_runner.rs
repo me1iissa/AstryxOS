@@ -49636,6 +49636,7 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
 
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
+    let procs_before = crate::proc::PROCESS_TABLE.lock().len();
     let pid = crate::proc::create_kernel_process("kill_resurrect", worker_entry as u64);
     let tid = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
@@ -49658,13 +49659,17 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     let state = crate::proc::THREAD_TABLE.lock().iter()
         .find(|t| t.tid == tid).map(|t| t.state);
     // The worker never runs exit_thread on the correct path; retire its
-    // process record the way exit_thread would for a last thread.
+    // process record the way exit_thread would for a last thread, then reap
+    // it (a kernel process's parent is pid 0) so no record outlives the test.
     if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
         p.state = crate::proc::ProcessState::Zombie;
     }
+    let reaped = crate::proc::waitpid(0, pid as i64).map(|(p, _)| p);
+    let procs_after = crate::proc::PROCESS_TABLE.lock().len();
     if !was_active { crate::sched::disable(); }
-    test_println!("  pid={} tid={} marked={} resurrected={} state={:?}", pid, tid,
-        MARKED.load(Ordering::SeqCst), RESURRECTED.load(Ordering::SeqCst), state);
+    test_println!("  pid={} tid={} marked={} resurrected={} state={:?} reaped={:?} procs {}->{}",
+        pid, tid, MARKED.load(Ordering::SeqCst), RESURRECTED.load(Ordering::SeqCst), state,
+        reaped, procs_before, procs_after);
 
     if marked_at == 0 {
         test_fail!(NAME, "worker never ran (tid={})", tid);
@@ -49676,6 +49681,11 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     }
     if !matches!(state, None | Some(crate::proc::ThreadState::Dead)) {
         test_fail!(NAME, "killed thread state {:?} (expected Dead or reaped)", state);
+        return false;
+    }
+    if reaped != Some(pid) || procs_after != procs_before {
+        test_fail!(NAME, "worker process record not reaped: waitpid={:?}, process table {} -> {}",
+            reaped, procs_before, procs_after);
         return false;
     }
     test_pass!(NAME);
