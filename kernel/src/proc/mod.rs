@@ -33,6 +33,9 @@ pub mod pf_probe_elf;
 // test-only.
 #[cfg(feature = "test-mode")]
 pub mod fpu_init_elf;
+// Ring-3 fork/clone/vfork probe for the large-thread-ID test; test-only.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+pub mod large_tid_elf;
 pub mod proc_metrics;
 #[cfg(feature = "qga")]
 pub mod qga_elf;
@@ -160,6 +163,30 @@ pub struct ForkUserRegs {
     ///
     /// See: <https://git.musl-libc.org/cgit/musl/tree/src/thread/x86_64/clone.s>
     pub r9: u64,
+}
+
+/// The per-CPU idle role a thread plays, if any.
+///
+/// Idle-ness is an explicit property of the thread record, set once where the
+/// idle thread is constructed and never inherited: every fork/clone/spawn path
+/// builds its child with [`IdleRole::None`].  No scheduling, stealing, waking,
+/// reaping or reporting decision may infer it from the numeric value of a
+/// thread ID — IDs come from one monotonically increasing counter and carry no
+/// meaning beyond identity (POSIX `pthread_create(3)` / `fork(2)`: a created
+/// thread or process is schedulable whatever its ID).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IdleRole {
+    /// An ordinary thread.
+    None = 0,
+    /// The boot processor's idle thread (TID 0).  It doubles as the BSP poll
+    /// reactor, so the picker schedules it as an ordinary `PRIORITY_IDLE`
+    /// peer; only its permanence (never reaped) follows from this role.
+    Boot = 1,
+    /// An application processor's idle thread: pinned to its CPU, never
+    /// mirrored onto a runqueue, never stolen, chosen only as the fallback
+    /// when nothing else on that CPU is runnable.
+    Ap = 2,
 }
 
 pub struct Thread {
@@ -319,14 +346,35 @@ pub struct Thread {
     /// field records `(base, length)` so the kernel can unmap it at
     /// `execve(2)` / vfork-child exit.  `None` for every non-vfork path.
     pub vfork_isolated_tls: Option<(u64, u64)>,
+    /// Per-CPU idle role (see [`IdleRole`]).  Set only by the two idle-thread
+    /// constructors; every other constructor uses `IdleRole::None`.
+    pub idle_role: IdleRole,
 }
 
 impl Thread {
+    /// True for a per-CPU idle thread (boot or AP).  Idle threads are
+    /// permanent fixtures: never reaped, and allowed to run on their
+    /// bootstrap stack.
+    #[inline(always)]
+    pub fn is_idle(&self) -> bool {
+        self.idle_role != IdleRole::None
+    }
+
+    /// True for a thread in the scheduler's idle CLASS — the AP idle threads.
+    /// The idle class is never mirrored onto a per-CPU runqueue, never stolen,
+    /// excluded from the Ready-peer count and from the starvation backstop,
+    /// and picked only when no other thread on its CPU is runnable.  The boot
+    /// idle thread is deliberately NOT in the class (see [`IdleRole::Boot`]).
+    #[inline(always)]
+    pub fn is_idle_class(&self) -> bool {
+        self.idle_role == IdleRole::Ap
+    }
+
     /// True if this thread may be reaped (removed from THREAD_TABLE and its
-    /// kernel stack freed).  Excludes idle threads (tid=0) and AP idle threads
-    /// (tid < 0x1000 by convention) which are permanent fixtures.
+    /// kernel stack freed).  Excludes the per-CPU idle threads, which are
+    /// permanent fixtures; any other Dead thread is reapable whatever its ID.
     pub fn is_reapable(&self) -> bool {
-        self.state == ThreadState::Dead && self.tid != 0 && self.tid < 0x1000
+        self.state == ThreadState::Dead && !self.is_idle()
     }
 
     /// Construct a minimal, never-scheduled `Thread` for in-kernel unit tests.
@@ -371,6 +419,7 @@ impl Thread {
             robust_list_len: 0,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            idle_role: IdleRole::None,
         }
     }
 }
@@ -635,8 +684,26 @@ pub struct Process {
 
 /// Next PID counter.
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
-/// Next TID counter.
+/// Next TID counter.  The single source of thread IDs: it starts at 1 (TID 0
+/// is the boot idle thread, built before any allocation), only ever increases,
+/// and never wraps or reuses an ID, so every ID it returns is unique.  The AP
+/// idle threads draw from it too ([`alloc_tid`]), which is what keeps their IDs
+/// disjoint from every other thread's without reserving a numeric range.
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a fresh, never-before-used thread ID.
+pub fn alloc_tid() -> Tid {
+    NEXT_TID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Test-only: advance the thread-ID allocator so the next ID it returns is at
+/// least `next`.  Never moves it backwards, so uniqueness is preserved.
+/// Returns the allocator's value after the call.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+pub fn test_advance_tid_allocator(next: Tid) -> Tid {
+    let prev = NEXT_TID.fetch_max(next, Ordering::Relaxed);
+    if prev > next { prev } else { next }
+}
 
 // ── Per-PID signal-pending hint table ──────────────────────────────────────
 //
@@ -1609,6 +1676,7 @@ pub fn init() -> u64 {
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: IdleRole::Boot,
     };
 
     PROCESS_TABLE.lock().push(idle_proc);
@@ -2079,6 +2147,7 @@ fn create_kernel_process_inner(name: &str, entry_point: u64, initial_state: Thre
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: IdleRole::None,
     };
 
     PROCESS_TABLE.lock().push(process);
@@ -2151,6 +2220,7 @@ pub fn create_thread(pid: Pid, name: &str, entry_point: u64) -> Option<Tid> {
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: IdleRole::None,
     };
 
     THREAD_TABLE.lock().push(thread);
@@ -2227,6 +2297,7 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: IdleRole::None,
     };
 
     THREAD_TABLE.lock().push(thread);
@@ -3259,20 +3330,16 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     for (cpid, sig) in &pdeath_deliveries {
         let _ = crate::signal::kill(*cpid, *sig as u8);
     }
-    // Drop reaped orphans' threads + metrics outside the PROCESS_TABLE lock
-    // (lock order: PROCESS_TABLE then THREAD_TABLE — see waitpid()).
+    // Hand reaped orphans' threads to the scheduler's reaper (which releases
+    // their kernel stacks — see the matching note in `waitpid`) and drop their
+    // metrics, outside the PROCESS_TABLE lock (lock order: PROCESS_TABLE then
+    // THREAD_TABLE).
     if !orphan_zombie_pids.is_empty() {
         let mut threads = THREAD_TABLE.lock();
         for (_cpid, tids) in &orphan_zombie_pids {
-            // Drop any still-mirrored removed thread from the per-CPU runqueues
-            // first, so its tid does not strand in a runqueue the maintainer can
-            // never revisit (Perf P2 phase 2a — see `percpu::mirror_forget`).
-            for t in threads.iter() {
-                if tids.contains(&t.tid) {
-                    crate::sched::percpu::mirror_forget(t.mirror_slot, t.tid);
-                }
+            for t in threads.iter_mut().filter(|t| tids.contains(&t.tid)) {
+                t.state = ThreadState::Dead;
             }
-            threads.retain(|t| !tids.contains(&t.tid));
         }
         drop(threads);
         for (cpid, _) in &orphan_zombie_pids {
@@ -4075,6 +4142,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: IdleRole::None,
     };
 
     PROCESS_TABLE.lock().push(child_proc);
@@ -4328,6 +4396,7 @@ pub fn fork_process_share_vm(
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: IdleRole::None,
     };
 
     PROCESS_TABLE.lock().push(child_proc);
@@ -5151,6 +5220,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        idle_role: IdleRole::None,
     };
 
     PROCESS_TABLE.lock().push(child_proc);
@@ -5373,17 +5443,18 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
         (pid, exit, tids)
     }; // PROCESS_TABLE lock dropped
 
-    // Step 2: Reap the child's threads (THREAD_TABLE only).
+    // Step 2: hand the child's threads to the scheduler's reaper rather than
+    // dropping their records here.  `sched::reap_dead_threads_sched` removes a
+    // Dead record once no CPU is on its kernel stack and releases that stack
+    // through the dead-stack cache or the gated free quarantine; removing the
+    // record here instead would bypass both, so the kernel stack would never be
+    // freed.  A zombie's threads are normally already Dead; any that are not
+    // are marked Dead, as `exit_group` does for an exiting group's siblings.
     {
         let mut threads = THREAD_TABLE.lock();
-        // Drop any still-mirrored reaped thread from the per-CPU runqueues
-        // first (Perf P2 phase 2a — see `percpu::mirror_forget`).
-        for t in threads.iter() {
-            if thread_tids.contains(&t.tid) {
-                crate::sched::percpu::mirror_forget(t.mirror_slot, t.tid);
-            }
+        for t in threads.iter_mut().filter(|t| thread_tids.contains(&t.tid)) {
+            t.state = ThreadState::Dead;
         }
-        threads.retain(|t| !thread_tids.contains(&t.tid));
     }
 
     // Free per-process metrics slot so the PID can be reused.
@@ -5615,7 +5686,7 @@ pub fn restore_tls_for_current() {
 
 /// Reap (remove) dead threads from the thread table, freeing their resources.
 ///
-/// Skips thread 0 (idle thread) and any AP idle threads (TID >= 0x1000).
+/// Skips the per-CPU idle threads (see `Thread::is_reapable`).
 /// Returns the number of threads reaped.
 pub fn reap_dead_threads() -> usize {
     let mut reaped = 0;

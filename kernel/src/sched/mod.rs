@@ -1905,6 +1905,15 @@ pub fn pending_kstack_free_len() -> usize {
     PENDING_KSTACK_FREE.lock().len()
 }
 
+/// Test-only: true if the kernel stack based at `base` is held by one of the
+/// reaper's release paths — the dead-stack cache or the gated free quarantine.
+/// Takes the two leaf locks one at a time (never nested).
+#[cfg(feature = "test-mode")]
+pub fn kstack_held_for_release(base: u64) -> bool {
+    DEAD_STACK_CACHE.lock().iter().any(|e| e.base == base)
+        || PENDING_KSTACK_FREE.lock().iter().any(|e| e.base == base)
+}
+
 /// Public interface to pre-populate the dead stack cache (called from main.rs).
 ///
 /// Pre-allocated stacks are always full-sized (`KERNEL_STACK_PAGES_PUB *
@@ -2072,7 +2081,7 @@ fn select_next_core(
         if t.state != ThreadState::Ready {
             continue;
         }
-        if t.tid < 0x1000 {
+        if !t.is_idle_class() {
             ready_peers += 1;
         }
         if !t.ctx_rsp_valid.load(core::sync::atomic::Ordering::Acquire) {
@@ -2089,7 +2098,7 @@ fn select_next_core(
         }
 
         let wait_age = now.saturating_sub(t.ready_since_tick);
-        let is_idle_thread = t.tid >= 0x1000;
+        let is_idle_thread = t.is_idle_class();
 
         let mut score = (t.priority as u16) * 4;
         if t.cpu_affinity == Some(cpu) {
@@ -2387,7 +2396,7 @@ was_emergency_4k={}",
     // cli`: the dying/sleeping vCPU halts so the OTHER vCPU is not
     // starved competing for host CPU time under TCG, and the timer ISR
     // wakes us on the next tick.
-    let (next_tid, next_rsp, next_pid, next_kstack_top, next_first_run) = 'pick: loop {
+    let (next_tid, next_rsp, next_pid, next_kstack_top, next_first_run, next_is_idle) = 'pick: loop {
         // Re-establish IF=0 at the top of every iteration.  The wait
         // paths below execute `sti; hlt; cli` which leaves IF=0 on
         // return — this disable_interrupts() call is defence in depth
@@ -2573,10 +2582,10 @@ was_emergency_4k={}",
         // non-idle pool (`mirror_slot == Some((cpu, _))`) is exactly the legacy
         // eligible non-idle Ready set on this CPU, and the idle pool the legacy
         // two-pass fallback would consider holds only AP-pinned idle threads
-        // (TID >= 0x1000) that are never affinity-eligible on the BSP — so the
-        // legacy idle fallback selects nothing the per-CPU path misses.  `now`,
-        // `wait_age_bonus` and the per-thread force deadline are applied
-        // identically by the shared `select_next`/`select_next_core`.
+        // (`Thread::is_idle_class`) that are never affinity-eligible on the
+        // BSP — so the legacy idle fallback selects nothing the per-CPU path
+        // misses.  `now`, `wait_age_bonus` and the per-thread force deadline
+        // are applied identically by the shared `select_next`/`select_next_core`.
         //
         // `select_next` publishes READY_DEPTH and drives the force backstop
         // exactly as the inline picker did.  The candidate `filter` reads
@@ -2594,7 +2603,7 @@ was_emergency_4k={}",
                     #[cfg(feature = "sched-gate-stats")]
                     if !on_this_cpu
                         && threads[idx].state == ThreadState::Ready
-                        && threads[idx].tid < 0x1000
+                        && !threads[idx].is_idle_class()
                     {
                         gate_stats::SKIP_MIRROR.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2695,7 +2704,8 @@ was_emergency_4k={}",
                     panic!("schedule(): non-higher-half kstack_top");
                 }
                 let first_run = threads[idx].first_run;
-                break 'pick (tid, rsp, pid, kstack_top, first_run);
+                let is_idle = threads[idx].is_idle();
+                break 'pick (tid, rsp, pid, kstack_top, first_run, is_idle);
             }
             None => {
                 // ── Leg 1: idle-path work-steal (Perf P2 phase 3d) ───────────
@@ -2965,14 +2975,13 @@ was_emergency_4k={}",
     // old_rsp, preventing other CPUs from using a stale RSP (SMP race guard).
     // Debug: warn if we're loading a non-higher-half RSP (indicates corruption).
     //
-    // Exception: the BSP idle thread (tid=0) and the AP idle threads
-    // (tid >= 0x1000) intentionally execute on identity-mapped low addresses —
+    // Exception: the per-CPU idle threads (`Thread::is_idle`, captured above as
+    // `next_is_idle`) intentionally execute on identity-mapped low addresses —
     // tid=0 keeps the UEFI bootstrap stack (PML4[0] identity map) and AP idle
     // threads have context.rsp=0 until their first switch.  Both are safe by
     // construction; emitting a WARN every time the BSP idle is scheduled-back
     // is just noise and floods the serial log on TCG runners where tests
     // round-trip through the idle thread frequently.
-    let next_is_idle = next_tid == 0 || next_tid >= 0x1000;
     if !next_is_idle && next_rsp != 0 && next_rsp < 0xFFFF_8000_0000_0000 {
         crate::serial_println!(
             "[SCHED] WARN cpu={} cur_tid={} → next_tid={} next_rsp={:#x} (NOT higher-half!)",
