@@ -521,10 +521,28 @@ fn caller_is_nt_personality() -> bool {
 /// (Intel SDM Vol. 3A §6.5, §6.12.1.1), so the reported and resumed RIP is the
 /// INT instruction itself, not the one after it.
 ///
+/// Only ring 3 is served: an entry from CPL 0 (possible, as the gate is DPL 3)
+/// stops the kernel with `UNEXPECTED_KERNEL_MODE_TRAP` (p1 = 0x2E, p2 = RIP,
+/// p3 = CS, p4 = RSP) before anything else runs.
+///
 /// # Safety
 /// `gprs` must point at the frame `isr_syscall_int2e` built.
 pub unsafe extern "C" fn dispatch_nt_int2e(gprs: *mut u64) {
     let frame = gprs.add(INT2E_IRET_FRAME) as *mut crate::arch::x86_64::idt::InterruptFrame;
+    // The gate is DPL 3, so CPL 0 could execute INT 0x2E too.  No kernel code
+    // does (kernel callers use `dispatch_nt_kernel`), and everything below
+    // assumes a ring-3 frame — a user SIGSEGV, a user RIP, user pointers — so
+    // a kernel-mode entry is a kernel bug: stop with the CS and RIP the CPU
+    // pushed (Intel SDM Vol. 3A §6.12.1: the saved CS carries the caller's CPL).
+    if (*frame).cs & 3 != 3 {
+        crate::ke::bugcheck::ke_bugcheck(
+            crate::ke::bugcheck::BUGCHECK_UNEXPECTED_TRAP,
+            0x2E,
+            (*frame).rip,
+            (*frame).cs,
+            (*frame).rsp,
+        );
+    }
     if !caller_is_nt_personality() {
         // The CPU pushed the address after `INT 0x2E`; a fault reports the
         // faulting instruction, so step back over the two-byte `CD ib`
