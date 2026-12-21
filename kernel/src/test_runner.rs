@@ -1211,6 +1211,14 @@ pub fn run() -> ! {
     total += 1;
     if test_syscall_state_per_thread() { passed += 1; }
 
+    // ── Test 46e/46f: one copy per pathname; bounded dispatch frame ──────
+
+    total += 1;
+    if test_pathname_copied_once() { passed += 1; }
+
+    total += 1;
+    if test_dispatch_body_frame_bounded() { passed += 1; }
+
     total += 1;
     if test_wait_status_encoding() { passed += 1; }
 
@@ -2854,6 +2862,10 @@ pub fn run() -> ! {
     // pointer left behind by an earlier syscall on the same CPU.
     total += 1;
     if test_get_user_rsp_rbp_rejects_stale_frame() { passed += 1; }
+
+    // ── Test 211b: the INT 0x80 gate clears the SYSCALL entry record ──────
+    total += 1;
+    if test_int80_clears_syscall_entry_record() { passed += 1; }
 
     // ── Test 212: FAT32 lock-discipline (W92) ──────────────────────────────
     // Regression guard for the BUGCHECK_SCHEDULER_DEADLOCK (0xDEAD_0004)
@@ -16641,8 +16653,15 @@ fn test_syscall_state_per_thread() -> bool {
             return false;
         }
     };
+    // `--bench` times system-call loops for a before/after cost comparison;
+    // informational, and slow under TCG, so only on request.
+    let args: &[&str] = if cfg!(feature = "syscall-bench") {
+        &["syscall_state_test", "--bench"]
+    } else {
+        &["syscall_state_test"]
+    };
     let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
-        "syscall_state_test", &elf_data, &["syscall_state_test", "--bench"], &[],
+        "syscall_state_test", &elf_data, args, &[],
     ) {
         Ok(pid) => pid,
         Err(e) => {
@@ -16723,6 +16742,99 @@ fn test_syscall_state_per_thread() -> bool {
             "{} failed case(s) (exit_code={}, term_signal={}); see [SYSCALL_STATE] FAIL lines",
             exit_code, exit_code, term_signal);
         return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 46e: a system call copies its pathname in exactly once ─────────────
+//
+// A second read of the caller's string could see bytes another thread has
+// changed since the first, so the decision made on one copy (absolute or
+// relative, empty or not) would be applied to another.  Each call is made
+// three times and the smallest count is used, so a system call by an
+// unrelated thread cannot fail the test.
+
+fn test_pathname_copied_once() -> bool {
+    use crate::syscall::{dispatch_linux_kernel as sc, TEST_STRING_COPIES};
+    use core::sync::atomic::Ordering::Relaxed;
+    const NAME: &str = "pathname copied in once per system call";
+    test_header!(NAME);
+    const CWD: u64 = -100i64 as u64;
+    const O_CREAT_RDWR: u64 = 0o102;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let abs = b"/tmp/copy-once\0".as_ptr() as u64;
+    let rel = b"copy-once-absent\0".as_ptr() as u64;
+    let mut st = [0u64; 18]; // struct stat, 144 bytes
+    let st = st.as_mut_ptr() as u64;
+    let fd = sc(2, abs, O_CREAT_RDWR, 0o644, 0, 0, 0);
+    if fd < 0 { test_fail!(NAME, "cannot create /tmp/copy-once: {}", fd); return false; }
+    sc(3, fd as u64, 0, 0, 0, 0, 0);
+
+    // (label, number, args, expected: 0 = success, else that errno)
+    let cases: [(&str, u64, [u64; 4], i64); 9] = [
+        ("open absolute",        2,   [abs, 0, 0, 0], 0),
+        ("openat absolute",      257, [CWD, abs, 0, 0], 0),
+        ("openat relative",      257, [CWD, rel, 0, 0], -2),
+        ("stat absolute",        4,   [abs, st, 0, 0], 0),
+        ("stat relative",        4,   [rel, st, 0, 0], -2),
+        ("newfstatat absolute",  262, [CWD, abs, st, 0], 0),
+        ("newfstatat EMPTY_PATH",262, [CWD, abs, st, AT_EMPTY_PATH], 0),
+        ("access relative",      21,  [rel, 0, 0, 0], -2),
+        ("unlink relative",      87,  [rel, 0, 0, 0], -2),
+    ];
+    let mut ok = true;
+    for (label, nr, a, want) in cases {
+        let (mut copies, mut ret) = (u64::MAX, 0);
+        for _ in 0..3 {
+            let before = TEST_STRING_COPIES.load(Relaxed);
+            ret = sc(nr, a[0], a[1], a[2], a[3], 0, 0);
+            copies = copies.min(TEST_STRING_COPIES.load(Relaxed) - before);
+            // open/openat succeed with a descriptor, which may be 0 here.
+            if matches!(nr, 2 | 257) && ret >= 0 {
+                sc(3, ret as u64, 0, 0, 0, 0, 0);
+                ret = 0;
+            }
+        }
+        test_println!("  {}: copies={} ret={}", label, copies, ret);
+        if copies != 1 || ret != want { ok = false; }
+    }
+    sc(87, abs, 0, 0, 0, 0, 0);
+    if !ok { test_fail!(NAME, "a call copied its pathname more than once or failed (see above)"); return false; }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 46f: the common system-call frame carries no pathname buffer ───────
+//
+// `dispatch_body` is on the kernel stack of every Linux system call, above
+// the demand-fault, page-cache and block-driver chain, and a kernel stack may
+// be as small as 16 KiB.  An arm that holds a `UserCStr` must run in its own
+// frame (`in_own_frame`); held inline, its ~280 bytes per string are paid by
+// every call.  The frame size is read from the function's own prologue
+// (`sub rsp, imm`, Intel SDM Vol. 2B SUB: 48 81 EC id / 48 83 EC ib).
+
+fn test_dispatch_body_frame_bounded() -> bool {
+    const NAME: &str = "dispatch_body stack frame bounded";
+    const LIMIT: u32 = 768;
+    test_header!(NAME);
+    // SAFETY: kernel text, and dispatch_body is far longer than 64 bytes.
+    let code = unsafe {
+        core::slice::from_raw_parts(crate::subsys::linux::syscall::dispatch_body_addr(), 64)
+    };
+    let frame = code.windows(7).find_map(|w| match w {
+        [0x48, 0x81, 0xEC, a, b, c, d] => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+        [0x48, 0x83, 0xEC, a, ..] => Some(*a as u32),
+        _ => None,
+    });
+    match frame {
+        Some(n) if n <= LIMIT => { test_println!("  frame = {} bytes (limit {})", n, LIMIT); }
+        Some(n) => {
+            test_fail!(NAME, "frame is {} bytes (limit {}): move the arm's large locals \
+                              into their own frame", n, LIMIT);
+            return false;
+        }
+        None => { test_fail!(NAME, "no stack-frame prologue found"); return false; }
     }
     test_pass!(NAME);
     true
@@ -50852,6 +50964,46 @@ fn test_get_user_rsp_rbp_rejects_stale_frame() -> bool {
     unsafe { crate::syscall::PER_CPU_SYSCALL[cpu].frame_rsp = saved_frame_rsp; }
 
     test_pass!("get_user_rsp_rbp rejects stale per-CPU frame (W86)");
+    true
+}
+
+/// Test 211b — a system call entered through the `INT 0x80` gate builds no
+/// `syscall_entry` frame, so it must not inherit the entry record of the
+/// thread's previous `SYSCALL`: fork/clone would otherwise start a child
+/// from that earlier call's registers.  `syscall::dispatch_int80` (the
+/// gate's dispatcher) clears the record; the test plants a plausible one
+/// (a frame inside this thread's kernel stack), dispatches an unknown
+/// number through the gate's dispatcher, and checks that the record is
+/// gone and that the fork-register read then refuses.
+fn test_int80_clears_syscall_entry_record() -> bool {
+    const NAME: &str = "INT 0x80 clears the SYSCALL entry record";
+    test_header!(NAME);
+    let cpu = crate::arch::x86_64::apic::cpu_index();
+    // SAFETY: this CPU's slot; the test-runner thread is not inside a
+    // SYSCALL-entered call, and the slot is restored below.
+    let saved = unsafe { core::ptr::read(&raw const crate::syscall::PER_CPU_SYSCALL[cpu]) };
+    let local = 0u64;
+    let here = (&raw const local as u64) & !0xfff;
+    unsafe {
+        let pcs = &raw mut crate::syscall::PER_CPU_SYSCALL[cpu];
+        (*pcs).kernel_rsp = here + 0x1000;
+        (*pcs).frame_rsp = here;
+        (*pcs).user_rip = 0x4010_00;
+    }
+    let ret = crate::syscall::dispatch_int80(9999, 0, 0, 0, 0, 0);
+    let (frame_rsp, user_rip) = unsafe {
+        (crate::syscall::PER_CPU_SYSCALL[cpu].frame_rsp,
+         crate::syscall::PER_CPU_SYSCALL[cpu].user_rip)
+    };
+    let regs = crate::syscall::read_fork_user_regs();
+    unsafe { core::ptr::write(&raw mut crate::syscall::PER_CPU_SYSCALL[cpu], saved); }
+    if frame_rsp != 0 || user_rip != 0 || regs.is_some() {
+        test_fail!(NAME,
+            "record kept after INT 0x80 dispatch: frame_rsp={:#x} user_rip={:#x} fork_regs={} (ret={})",
+            frame_rsp, user_rip, regs.is_some(), ret);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 

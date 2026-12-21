@@ -15,6 +15,7 @@
  *     its own names (POSIX.1-2017 rename()).
  *   - execve-argv: execve(2) with nine argument strings delivers every one
  *     of them intact to the new image (POSIX.1-2017 exec).
+ *   - execveat-argv: the same through execveat(2) with an absolute path.
  *   - path-length: a pathname longer than a short inline buffer and one of
  *     PATH_MAX-1 bytes resolve; one of PATH_MAX bytes or more fails with
  *     ENAMETOOLONG instead of being silently truncated (POSIX.1-2017 §4.13
@@ -32,8 +33,9 @@
  * The test kernel parks the calling thread (sleeps it for a few ticks) at
  * the two points named above only for this process and only for paths
  * under PARK_DIR.  One "[SYSCALL_STATE] PASS|FAIL <case>" line per case;
- * exit status is the number of failed cases.  "--bench" first times
- * 3 x 100,000 stat(2) calls on a short path with the TSC (informational).
+ * exit status is the number of failed cases.  "--bench" (not used by the
+ * suite; the kernel passes it only when built with the `syscall-bench`
+ * feature) first times system-call loops with the TSC (informational).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -171,20 +173,24 @@ static int argv_check(int argc, char **argv) {
     return 0;
 }
 
-static void case_execve_argv(void) {
+static void case_execve_argv(const char *name, int use_execveat) {
+    static char *const envp[] = { "X=1", 0 };
     pid_t c = fork();
     if (c == 0) {
-        execve(SELF_PATH, (char *const *)ARGV9, (char *const[]){ "X=1", 0 });
+        if (use_execveat)
+            syscall(SYS_execveat, AT_FDCWD, SELF_PATH, ARGV9, envp, 0);
+        else
+            execve(SELF_PATH, (char *const *)ARGV9, envp);
         _exit(2);
     }
     int status = 0;
     char detail[64];
     if (c < 0 || waitpid(c, &status, 0) != c) {
-        report("execve-argv", 0, "fork/waitpid failed");
+        report(name, 0, "fork/waitpid failed");
         return;
     }
     snprintf(detail, sizeof detail, "status=%#x", status);
-    report("execve-argv", WIFEXITED(status) && WEXITSTATUS(status) == 0, detail);
+    report(name, WIFEXITED(status) && WEXITSTATUS(status) == 0, detail);
 }
 
 /* ── path-length ─────────────────────────────────────────────────────── */
@@ -335,21 +341,39 @@ static inline uint64_t rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
-static void bench(void) {
+#define BENCH_CALLS 100000
+#define BENCH_REPS  6   /* rep 0 is warm-up and is not used */
+
+static char long_path[320];
+
+static void bench_one(const char *name, int kind, const char *p) {
     struct stat st;
+    for (int rep = 0; rep < BENCH_REPS; rep++) {
+        uint64_t c0 = rdtsc();
+        for (int i = 0; i < BENCH_CALLS; i++) {
+            if (kind == 0) stat(p, &st);
+            else if (kind == 1) close(openat(AT_FDCWD, p, O_RDONLY));
+            else syscall(SYS_getppid);
+        }
+        uint64_t c1 = rdtsc();
+        printf("[SYSCALL_STATE] BENCH %s rep=%d calls=%d tsc_per_call=%lu\n",
+               name, rep, BENCH_CALLS, (unsigned long)((c1 - c0) / BENCH_CALLS));
+    }
+}
+
+static void bench(void) {
     const char *p = "/tmp/cstr-bench";
     int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd >= 0) close(fd);
-    for (int rep = 0; rep < 3; rep++) {
-        long t0 = now_ms();
-        uint64_t c0 = rdtsc();
-        for (int i = 0; i < 100000; i++) stat(p, &st);
-        uint64_t c1 = rdtsc();
-        long t1 = now_ms();
-        printf("[SYSCALL_STATE] BENCH stat rep=%d calls=100000 tsc_per_call=%lu ms=%ld\n",
-               rep, (unsigned long)((c1 - c0) / 100000), t1 - t0);
-        fflush(stdout);
-    }
+    /* "/tmp" + "/." * 145 + "/cstr-bench" = 305 bytes: past the inline buffer. */
+    char *q = long_path;
+    memcpy(q, "/tmp", 4); q += 4;
+    for (int i = 0; i < 145; i++) { *q++ = '/'; *q++ = '.'; }
+    strcpy(q, "/cstr-bench");
+    bench_one("getppid", 2, 0);
+    bench_one("stat-short", 0, p);
+    bench_one("openat-close", 1, p);
+    bench_one("stat-305", 0, long_path);
     unlink(p);
 }
 
@@ -359,7 +383,8 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc >= 2 && strcmp(argv[1], "--bench") == 0) bench();
     case_rename_park();
-    case_execve_argv();
+    case_execve_argv("execve-argv", 0);
+    case_execve_argv("execveat-argv", 1);
     case_path_length();
     case_clone3_park();
     case_path_efault();

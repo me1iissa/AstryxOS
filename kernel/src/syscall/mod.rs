@@ -1163,9 +1163,12 @@ pub unsafe fn set_kernel_rsp(rsp: u64) {
 /// [`take_entry_state`] / [`restore_entry_state`], which the scheduler runs
 /// around its single `switch_context` call through
 /// `proc::stash_thread_cpu_state` / `proc::restore_thread_cpu_state`.
-/// INVARIANT: the per-CPU record always describes the thread running on that
-/// CPU (or is zero for one that has not entered a system call since it
-/// started), so a reader later in the same call sees its own thread's entry.
+/// INVARIANT: the per-CPU record always describes the system call the thread
+/// running on that CPU entered through `SYSCALL`, or is zero: for a thread
+/// that has not entered one since it started, and for a call that entered
+/// through the `INT 0x80` gate, which saves no such record and clears it
+/// ([`dispatch_int80`]).  A reader later in the same call therefore sees its
+/// own thread's entry or nothing, never a previous call's.
 #[derive(Clone, Copy)]
 pub struct SyscallEntryState {
     user_rsp: u64,
@@ -1209,6 +1212,17 @@ pub fn restore_entry_state(s: SyscallEntryState) {
         (*pcs).user_rip = s.user_rip;
         (*pcs).frame_rsp = s.frame_rsp;
     }
+}
+
+/// Dispatch a system call that entered through the `INT 0x80` gate
+/// (`arch::x86_64::idt`).  That gate builds no `syscall_entry` frame, so the
+/// entry record left by this thread's previous `SYSCALL` is cleared first:
+/// fork/clone then fail cleanly (`read_fork_user_regs`) instead of starting
+/// a child from that earlier call's registers.  Entered with interrupts
+/// disabled (interrupt gate), so the clear cannot race a context switch.
+pub extern "C" fn dispatch_int80(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    let _ = take_entry_state();
+    dispatch(num, arg1, arg2, arg3, arg4, arg5, 0)
 }
 
 /// Read the saved user RIP for the **current** CPU.
@@ -6699,6 +6713,11 @@ pub static TEST_PARK_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 
 #[cfg(feature = "test-mode")]
 const TEST_PARK_TICKS: u64 = 10;
+
+/// Strings copied in from user memory by Linux system calls so far, for the
+/// test that a call reads its pathname exactly once.
+#[cfg(feature = "test-mode")]
+pub static TEST_STRING_COPIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// See [`TEST_PARK_PID`].  Must be called with no lock held.
 #[cfg(feature = "test-mode")]

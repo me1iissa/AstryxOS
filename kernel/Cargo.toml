@@ -64,6 +64,11 @@ heap-canary = []
 # so on the hot path the spew dominates wall-clock.
 test-mode-trace = []
 test-mode = ["heap-canary", "test-mode-trace"]
+# `syscall-bench` — have the "syscall state per thread" suite test also time
+# system-call loops (getppid, stat, openat+close, a 305-byte stat path) and
+# print `[SYSCALL_STATE] BENCH` lines.  Informational and slow under TCG, so
+# off in the counted suite; use with `test-mode` for a before/after cost.
+syscall-bench = []
 # `screenshot-b64-dump` — opt-in for Test 198 (GDI PNG screenshot) to base64-
 # encode the rendered 1.44 MB boot-splash PNG over COM1 as the chunked
 # `[SCREENSHOT-B64:N/M]` stream (~25k lines) that the harness `read-png`
