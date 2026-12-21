@@ -2024,6 +2024,11 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 // Lock order is preserved: PROCESS_TABLE is released strictly
                 // before `mm_sem` is taken, never nested the other way.
                 drop(procs);
+                // The held mark describes this thread (it follows it across a
+                // block or migration) and nothing below re-takes the table, so
+                // release it with the guard: otherwise the OOM killer declines
+                // for this thread's allocations under `mm_sem`.
+                drop(_pt_mark);
                 // The private copy (new_phys) takes sole ownership; mark it
                 // before publishing so a concurrent faulter that observes the
                 // installed PTE never sees a 0-refcount frame.
@@ -2211,6 +2216,11 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
         if let Some((mount_idx, inode, file_base_offset, vma_base, vma_end, is_shared, elf_load_delta)) = file_info {
             // Release PROCESS_TABLE to avoid deadlock with MOUNTS.
             drop(procs);
+            // ...and the held mark with it: it follows this thread across the
+            // blocking file I/O below, where it would make the OOM killer and
+            // the user-write pre-flight treat the thread as still owning the
+            // table.  Each re-acquisition below binds its own mark.
+            drop(_pt_mark);
 
             // Enable interrupts during the file read so the timer ISR can
             // fire. ATA PIO reads can take 10-100ms; without re-enabling

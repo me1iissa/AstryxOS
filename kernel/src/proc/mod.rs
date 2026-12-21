@@ -786,8 +786,28 @@ fn adjust_held_depth(enter: bool) {
     use core::sync::atomic::Ordering;
     let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
     if let Some(d) = PROCESS_TABLE_HELD_DEPTH.get(cpu) {
-        if enter { d.fetch_add(1, Ordering::Acquire); } else { d.fetch_sub(1, Ordering::Release); }
+        if enter {
+            d.fetch_add(1, Ordering::Acquire);
+        } else if d.fetch_update(Ordering::Release, Ordering::Relaxed, |v| v.checked_sub(1)).is_err() {
+            report_thread_cpu_state_violation("held-mark release below zero", 0);
+        }
     }
+}
+
+/// Count of broken invariants in the per-thread, per-CPU-cached state: a slot
+/// found non-zero where the hand-off guarantees zero, or a release below zero.
+/// Either means some path changed CPU or thread without the hand-off, so the
+/// value would otherwise be lent to (or stuck on for) another thread.  Each is
+/// reported on the serial console and the slot is left fail-safe (zero / the
+/// resumed thread's own value); tests assert the count stays zero.
+pub static THREAD_CPU_STATE_VIOLATIONS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cold]
+pub(crate) fn report_thread_cpu_state_violation(what: &str, stray: u64) {
+    THREAD_CPU_STATE_VIOLATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::serial_println!("[THREAD-CPU-STATE] invariant broken on cpu {}: {} (stray {})",
+        crate::arch::x86_64::apic::cpu_index(), what, stray);
 }
 
 /// RAII marker recording that the running thread owns (or is acquiring)
@@ -853,14 +873,19 @@ pub(crate) fn stash_thread_cpu_state() -> ThreadCpuState {
 }
 
 /// Reinstall what [`stash_thread_cpu_state`] saved, on the CPU the thread has
-/// just resumed on (interrupts still disabled).
+/// just resumed on (interrupts still disabled).  The slots must be zero here, because the thread that ran last on this CPU
+/// stashed its own; anything else is reported and overwritten.
 pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
     let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
     if let Some(d) = PROCESS_TABLE_HELD_DEPTH.get(cpu) {
-        d.store(s.process_table_held, core::sync::atomic::Ordering::Release);
+        let stray = d.swap(s.process_table_held, core::sync::atomic::Ordering::AcqRel);
+        if stray != 0 { report_thread_cpu_state_violation("held mark left on CPU", stray as u64); }
     }
     #[cfg(feature = "test-mode")]
-    crate::syscall::kdispatch_depth_swap(s.kdispatch_depth);
+    {
+        let stray = crate::syscall::kdispatch_depth_swap(s.kdispatch_depth);
+        if stray != 0 { report_thread_cpu_state_violation("dispatch bypass left on CPU", stray); }
+    }
 }
 
 /// Acquire `PROCESS_TABLE` from a `#PF` handler running with interrupts

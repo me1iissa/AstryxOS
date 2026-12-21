@@ -6608,7 +6608,14 @@ impl KernelDispatchGuard {
 impl Drop for KernelDispatchGuard {
     #[inline]
     fn drop(&mut self) {
-        KERNEL_DISPATCH_BYPASS[cpu_index()].fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        use core::sync::atomic::Ordering;
+        // Never wrap: a u64::MAX depth would leave the bypass on for every
+        // later thread on this CPU.  An unbalanced drop is reported instead.
+        if KERNEL_DISPATCH_BYPASS[cpu_index()]
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| v.checked_sub(1)).is_err()
+        {
+            crate::proc::report_thread_cpu_state_violation("dispatch bypass release below zero", 0);
+        }
     }
 }
 

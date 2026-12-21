@@ -73,7 +73,7 @@
       "tracking": null
     },
     {
-      "name": "kernel-dispatch bypass follows its thread across CPUs",
+      "name": "kernel-dispatch bypass and held mark follow their thread across CPUs",
       "reason": "CPU count: the CI guest has one vCPU and the test needs a second CPU to migrate a thread to; runs in --smp 2 boots",
       "tracking": null
     },

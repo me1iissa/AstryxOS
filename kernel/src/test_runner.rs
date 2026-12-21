@@ -1147,6 +1147,10 @@ pub fn run() -> ! {
     total += 1;
     if test_kdispatch_bypass_follows_migrating_thread() { passed += 1; }
     total += 1;
+    if test_process_table_held_mark_not_lent_while_parked() { passed += 1; }
+    total += 1;
+    if test_kdispatch_guard_unbalanced_drop_reported() { passed += 1; }
+    total += 1;
     if test_250_proc_status_fields() { passed += 1; }
 
     // ── Test 44b: page-aliasing reproducer (W8 race) ──────────────────────
@@ -57614,9 +57618,11 @@ fn test_kdispatch_bypass_not_lent_while_parked() -> bool {
     let now = unsafe { core::ptr::read_volatile(&*word) };
     test_println!("  cpu={} probe exit={:?} word={:#x} holder_sees={} after_drop={}",
         cpu, code, now, own, after_drop);
-    if code != Some(0) || now != SENTINEL || !own || after_drop {
+    let violations = crate::proc::THREAD_CPU_STATE_VIOLATIONS.load(Ordering::SeqCst);
+    if code != Some(0) || now != SENTINEL || !own || after_drop || violations != 0 {
         test_fail!(NAME, "probe exit {:?} (0 = EFAULT, 1 = kernel wrote the buffer), word {:#x}; \
-            holder saw its bypass as {} while held, {} after drop", code, now, own, after_drop);
+            holder saw its bypass as {} while held, {} after drop; {} hand-off violations",
+            code, now, own, after_drop, violations);
         return false;
     }
     test_pass!(NAME);
@@ -57629,14 +57635,18 @@ static KD_MIG_OWN: AtomicBool = AtomicBool::new(false);
 static KD_MIG_AFTER: AtomicBool = AtomicBool::new(true);
 static KD_MIG_OLD_CPU_RAN: AtomicBool = AtomicBool::new(false);
 static KD_MIG_OLD_CPU_SAW: AtomicBool = AtomicBool::new(false);
+static KD_MIG_OWN_MARK: AtomicBool = AtomicBool::new(false);
+static KD_MIG_OLD_CPU_SAW_MARK: AtomicBool = AtomicBool::new(false);
 
-/// Takes a guard, parks in dispatched sleeps until it resumes on another CPU,
-/// reports what it sees there, then drops the guard.  Bounded (~6 s).
+/// Takes a guard and a process-table held mark, parks in dispatched sleeps
+/// until it resumes on another CPU, reports what it sees there, then drops
+/// both.  Bounded (~6 s).
 fn kdispatch_migrating_worker() {
     crate::hal::enable_interrupts();
     let nap: [i64; 2] = [0, 10_000_000];
     let cpu = crate::arch::x86_64::apic::cpu_index;
     let guard = crate::syscall::KernelDispatchGuard::new();
+    let mark = crate::proc::mark_process_table_held();
     let from = cpu();
     KD_MIG_STAGE.store(1, Ordering::SeqCst);
     for _ in 0..300 {
@@ -57645,13 +57655,16 @@ fn kdispatch_migrating_worker() {
     }
     KD_MIG_CPUS.store(((from as u64) << 32) | cpu() as u64, Ordering::SeqCst);
     KD_MIG_OWN.store(crate::syscall::user_ptr_check_bypassed(), Ordering::SeqCst);
+    KD_MIG_OWN_MARK.store(crate::proc::process_table_held_here(), Ordering::SeqCst);
     KD_MIG_STAGE.store(2, Ordering::SeqCst);
     for _ in 0..300 {
         if KD_MIG_STAGE.load(Ordering::SeqCst) == 3 { break; }
         crate::syscall::dispatch_linux_kernel(35, nap.as_ptr() as u64, 0, 0, 0, 0, 0);
     }
+    drop(mark);
     drop(guard);
-    KD_MIG_AFTER.store(crate::syscall::user_ptr_check_bypassed(), Ordering::SeqCst);
+    KD_MIG_AFTER.store(crate::syscall::user_ptr_check_bypassed()
+        || crate::proc::process_table_held_here(), Ordering::SeqCst);
     KD_MIG_STAGE.store(4, Ordering::SeqCst);
     crate::proc::exit_thread(0);
 }
@@ -57668,6 +57681,9 @@ fn kdispatch_old_cpu_thread() {
         if crate::syscall::user_ptr_check_bypassed() {
             KD_MIG_OLD_CPU_SAW.store(true, Ordering::SeqCst);
         }
+        if crate::proc::process_table_held_here() {
+            KD_MIG_OLD_CPU_SAW_MARK.store(true, Ordering::SeqCst);
+        }
         KD_MIG_OLD_CPU_RAN.store(true, Ordering::SeqCst);
         crate::sched::yield_cpu();
         crate::hal::enable_interrupts();
@@ -57675,10 +57691,11 @@ fn kdispatch_old_cpu_thread() {
     crate::proc::exit_thread(0);
 }
 
-/// A guard holder parked on CPU A and resumed on CPU B keeps its bypass on B,
-/// and the thread that runs on A meanwhile does not observe it.
+/// A guard holder parked on CPU A and resumed on CPU B keeps its bypass and its
+/// process-table held mark on B, and the thread that runs on A meanwhile
+/// observes neither.
 fn test_kdispatch_bypass_follows_migrating_thread() -> bool {
-    const NAME: &str = "kernel-dispatch bypass follows its thread across CPUs";
+    const NAME: &str = "kernel-dispatch bypass and held mark follow their thread across CPUs";
     test_header!(NAME);
     let ncpus = crate::arch::x86_64::apic::cpu_count() as usize;
     if ncpus < 2 {
@@ -57693,6 +57710,8 @@ fn test_kdispatch_bypass_follows_migrating_thread() -> bool {
     KD_MIG_AFTER.store(true, Ordering::SeqCst);
     KD_MIG_OLD_CPU_RAN.store(false, Ordering::SeqCst);
     KD_MIG_OLD_CPU_SAW.store(false, Ordering::SeqCst);
+    KD_MIG_OWN_MARK.store(false, Ordering::SeqCst);
+    KD_MIG_OLD_CPU_SAW_MARK.store(false, Ordering::SeqCst);
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
     let pin = |pid: crate::proc::Pid, cpu: usize| {
@@ -57733,16 +57752,128 @@ fn test_kdispatch_bypass_follows_migrating_thread() -> bool {
     let after = KD_MIG_AFTER.load(Ordering::SeqCst);
     let other_ran = KD_MIG_OLD_CPU_RAN.load(Ordering::SeqCst);
     let other_saw = KD_MIG_OLD_CPU_SAW.load(Ordering::SeqCst);
-    test_println!("  cpu {} -> {} (wanted {} -> {}) done={} holder_sees={} old_cpu: ran={} \
-        saw={} depth={} after_drop={}", from, to, away, home, done, own, other_ran, other_saw,
-        left_behind, after);
+    let own_mark = KD_MIG_OWN_MARK.load(Ordering::SeqCst);
+    let other_saw_mark = KD_MIG_OLD_CPU_SAW_MARK.load(Ordering::SeqCst);
+    let violations = crate::proc::THREAD_CPU_STATE_VIOLATIONS.load(Ordering::SeqCst);
+    test_println!("  cpu {} -> {} (wanted {} -> {}) done={} holder_sees={} mark={} old_cpu: \
+        ran={} saw={} mark={} depth={} after_drop={} violations={}", from, to, away, home, done,
+        own, own_mark, other_ran, other_saw, other_saw_mark, left_behind, after, violations);
     if !done || from != away || to != home || !other_ran {
         test_fail!(NAME, "the worker did not park on CPU {} and resume on CPU {}", away, home);
         return false;
     }
-    if !own || other_saw || left_behind != 0 || after {
-        test_fail!(NAME, "holder saw its bypass as {} after migrating; the old CPU's thread \
-            saw one: {} (depth {}); {} after drop", own, other_saw, left_behind, after);
+    if !own || !own_mark || other_saw || other_saw_mark || left_behind != 0 || after
+        || violations != 0
+    {
+        test_fail!(NAME, "after migrating the holder saw bypass={} mark={}; the old CPU's thread \
+            saw bypass={} (depth {}) mark={}; {} after drop; {} hand-off violations",
+            own, own_mark, other_saw, left_behind, other_saw_mark, after, violations);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+static PTH_DONE: AtomicBool = AtomicBool::new(false);
+static PTH_RAN: AtomicBool = AtomicBool::new(false);
+static PTH_SAW: AtomicBool = AtomicBool::new(false);
+
+/// Runs on the holder's CPU while the holder is parked, recording whether it
+/// ever observes a process-table held mark.  Bounded (~6 s).
+fn held_mark_observer_thread() {
+    crate::hal::enable_interrupts();
+    let start = crate::arch::x86_64::irq::get_ticks();
+    while !PTH_DONE.load(Ordering::SeqCst)
+        && crate::arch::x86_64::irq::get_ticks().saturating_sub(start) < 600
+    {
+        if crate::proc::process_table_held_here() { PTH_SAW.store(true, Ordering::SeqCst); }
+        PTH_RAN.store(true, Ordering::SeqCst);
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+    }
+    crate::proc::exit_thread(0);
+}
+
+/// The page-fault handler's "PROCESS_TABLE held" mark describes the thread that
+/// took it: while this thread holds one and is parked in dispatched
+/// nanosleep(2), a kernel thread on the same CPU must not see it (it would skip
+/// its user-write pre-flight and the OOM killer would decline for it), and this
+/// thread must still see it when it resumes.
+fn test_process_table_held_mark_not_lent_while_parked() -> bool {
+    const NAME: &str = "process-table held mark is not lent to the next thread on a parked holder's CPU";
+    test_header!(NAME);
+    PTH_DONE.store(false, Ordering::SeqCst);
+    PTH_RAN.store(false, Ordering::SeqCst);
+    PTH_SAW.store(false, Ordering::SeqCst);
+    let cpu = crate::arch::x86_64::apic::cpu_index();
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let pid = crate::proc::create_kernel_process_suspended("pt_mark_obs",
+        held_mark_observer_thread as *const () as u64);
+    for t in crate::proc::THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) {
+        t.cpu_affinity = Some(cpu as u8);
+    }
+    let nap: [i64; 2] = [0, 10_000_000];
+    let (held_before, held_parked) = {
+        let _mark = crate::proc::mark_process_table_held();
+        let before = crate::proc::process_table_held_here();
+        crate::proc::unblock_process(pid);
+        for _ in 0..300 {
+            crate::syscall::dispatch_linux_kernel(35, nap.as_ptr() as u64, 0, 0, 0, 0, 0);
+            if PTH_RAN.load(Ordering::SeqCst) { break; }
+        }
+        (before, crate::proc::process_table_held_here())
+    };
+    let after = crate::proc::process_table_held_here();
+    PTH_DONE.store(true, Ordering::SeqCst);
+    let zombie_parent = || crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid && p.state == crate::proc::ProcessState::Zombie)
+        .map(|p| p.parent_pid);
+    yield_until_ticks(700, || zombie_parent().is_some());
+    if let Some(parent) = zombie_parent() { let _ = crate::proc::waitpid(parent, pid as i64); }
+    if !was_active { crate::sched::disable(); }
+    let (ran, saw) = (PTH_RAN.load(Ordering::SeqCst), PTH_SAW.load(Ordering::SeqCst));
+    let violations = crate::proc::THREAD_CPU_STATE_VIOLATIONS.load(Ordering::SeqCst);
+    test_println!("  cpu={} holder: before={} parked={} after_drop={}; observer ran={} saw={} \
+        violations={}", cpu, held_before, held_parked, after, ran, saw, violations);
+    if !ran {
+        test_fail!(NAME, "the observer never ran on CPU {} while the holder was parked", cpu);
+        return false;
+    }
+    if !held_before || !held_parked || after || saw || violations != 0 {
+        test_fail!(NAME, "holder saw its mark as {} / {} (before / after parking), {} after \
+            drop; the observer saw it: {}; {} hand-off violations",
+            held_before, held_parked, after, saw, violations);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A `KernelDispatchGuard` released when its depth is already zero (some path
+/// lost the increment) must be reported and must leave the bypass OFF, not
+/// wrap the depth to u64::MAX and switch it on for every later thread on the
+/// CPU.
+fn test_kdispatch_guard_unbalanced_drop_reported() -> bool {
+    const NAME: &str = "kernel-dispatch guard: an unbalanced release is reported, never wraps";
+    test_header!(NAME);
+    let violations = &crate::proc::THREAD_CPU_STATE_VIOLATIONS;
+    let before = violations.load(Ordering::SeqCst);
+    let start_depth = crate::syscall::kdispatch_depth_swap(0);
+    let guard = crate::syscall::KernelDispatchGuard::new();
+    // Simulate the lost increment, then release the guard.
+    crate::syscall::kdispatch_depth_swap(0);
+    drop(guard);
+    let bypassed = crate::syscall::user_ptr_check_bypassed();
+    let depth = crate::syscall::kdispatch_depth_swap(start_depth);
+    let reported = violations.load(Ordering::SeqCst).wrapping_sub(before);
+    // This deliberate violation must not count against the other tests.
+    if reported == 1 { violations.fetch_sub(1, Ordering::SeqCst); }
+    test_println!("  start_depth={} bypassed_after={} depth_after={:#x} reported={}",
+        start_depth, bypassed, depth, reported);
+    if bypassed || depth != 0 || reported != 1 {
+        test_fail!(NAME, "after an unbalanced release the bypass is {} (depth {:#x}); \
+            {} violations reported (want 1)", bypassed, depth, reported);
         return false;
     }
     test_pass!(NAME);
