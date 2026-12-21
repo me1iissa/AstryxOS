@@ -1015,6 +1015,229 @@ def run_read_ff_png_check():
     print()
 
 
+def run_ff_readers_check():
+    """
+    Tier 1.5 host-only check: the Firefox screenshot reader, the progress
+    ladder, and `status` on a finished session — all against small synthetic
+    serial logs in a private ASTRYX_HARNESS_DIR.  No QEMU launched.
+
+    read-ff-png: other kernel lines ([HB], [PROC-METRICS]) printed from the
+    timer interrupt can land at ANY byte of a chunk line (tag, index, data).
+    Every such chunk must be recovered and counted in `repaired_chunks`; a
+    genuinely missing chunk must still be `missing_chunks`; a corrupted or
+    truncated chunk must be an error and must NOT produce a file.
+
+    ff-progress: the fast firefox-test-core profile reports render gates only
+    as kernel `[GATE] <label>` lines (no `[FF/write]` mirror); the full-trace
+    profile reports them inside `[FF/write]` IPC bodies.  Both must climb the
+    ladder; draw-snapshot is reported reached by implication when the PNG
+    was written, and NOT on a run that never wrote it.
+
+    status: a session whose QEMU is gone (exited, or a reap-pending zombie)
+    must say running=false and give a terminal_cause without `stop`.
+    """
+    print("=== Tier 1.5: FF readers (read-ff-png / ff-progress / status) ===")
+    print()
+    import base64
+    import os
+    import random
+    import struct
+    import tempfile
+    import zlib
+
+    hdir = Path(tempfile.mkdtemp(prefix="smoke-ffreaders-"))
+    env = dict(os.environ, ASTRYX_HARNESS_DIR=str(hdir))
+    DEAD_PID = 2 ** 22 - 3          # never a live pid on Linux (pid_max <= 2^22)
+
+    def _run(*argv):
+        r = subprocess.run([PYTHON, str(HARNESS)] + list(argv),
+                           capture_output=True, text=True, env=env)
+        try:
+            return json.loads(r.stdout.strip() or "null"), r.returncode
+        except json.JSONDecodeError:
+            return None, r.returncode
+
+    def _session(sid, body, pid=DEAD_PID, extra=None):
+        log = hdir / f"{sid}.serial.log"
+        log.write_bytes(body if isinstance(body, bytes) else body.encode())
+        sess = {"sid": sid, "pid": pid, "serial_log": str(log)}
+        sess.update(extra or {})
+        (hdir / f"{sid}.json").write_text(json.dumps(sess))
+
+    # A real PNG of ~100 chunk lines: 48x48 RGBA noise (barely compressible).
+    def _png() -> bytes:
+        rnd = random.Random(1234)
+        def ck(t, d):
+            return (struct.pack(">I", len(d)) + t + d +
+                    struct.pack(">I", zlib.crc32(t + d) & 0xffffffff))
+        raw = b"".join(b"\x00" + bytes(rnd.randrange(256) for _ in range(48 * 4))
+                       for _ in range(48))
+        return (b"\x89PNG\r\n\x1a\n" +
+                ck(b"IHDR", struct.pack(">IIBBBBB", 48, 48, 8, 6, 0, 0, 0)) +
+                ck(b"IDAT", zlib.compress(raw, 9)) + ck(b"IEND", b""))
+
+    png = _png()
+    total = (len(png) + 56) // 57
+    datas = [base64.b64encode(png[i * 57:(i + 1) * 57]).decode()
+             for i in range(total)]
+    HB = "[HB] tick=4000 cpu=0 pf=154963 sc=227844\r\n"
+    PM = "[PROC-METRICS] tick=4000 pid=1 name=/x sc=1 (vm=1)\r\n"
+
+    def _stream(mutate=None):
+        lines = [f"[CLEARTID/group] pid=6 tid=1 x=[1]\r\n",
+                 # a junk line cut mid-way by a '[' right before the header
+                 f"0x1 fd=12 path=/a/b-1159365848[PROC-METRICS] tick=1\r\n",
+                 f"[FF-OUT-PNG:path=/tmp/out.png size={len(png)} "
+                 f"sig_ok=true complete=true]\r\n"]
+        for i, d in enumerate(datas):
+            ln = f"[FF-OUT-PNG-B64:{i}/{total}] {d}\r\n"
+            if mutate:
+                ln = mutate(i, ln, d)
+            if ln is not None:
+                lines.append(ln)
+        lines.append("[FF-OUT-PNG-END]\r\n[FFTEST] DONE\r\n")
+        return "".join(lines)
+
+    def _splice(at_line, pos, *foreign):
+        def m(i, ln, d):
+            return (ln[:pos] + "".join(foreign) + ln[pos:]) if i == at_line else ln
+        return m
+
+    tag_len = len(f"[FF-OUT-PNG-B64:{5}/{total}] ")
+    good_cases = [
+        ("clean stream",              None,                                  0),
+        ("foreign inside tag",        _splice(5, 15, HB),                    1),
+        ("foreign after lone '['",    _splice(6, 1, HB),                     1),
+        ("foreign inside index",      _splice(7, 18, PM),                    1),
+        ("foreign inside data",       _splice(8, tag_len + 30, HB),          1),
+        ("two foreign lines in data", _splice(9, tag_len + 10, HB, PM),      1),
+        ("foreign at end of data",    _splice(10, tag_len + 76, HB),         1),
+        ("foreign right after ']'",   _splice(11, tag_len - 1, PM),          1),
+    ]
+    for label, mut, want_rep in good_cases:
+        sid = "ffpng-" + label.replace(" ", "-").replace("'", "")
+        _session(sid, _stream(mut))
+        dst = hdir / f"{sid}.png"
+        obj, rc = _run("read-ff-png", sid, str(dst), "--timeout-ms", "2000")
+        ok = bool(obj and obj.get("ok")) and dst.exists() and dst.read_bytes() == png
+        check(f"read-ff-png {label}: byte-exact", ok, str(obj)[:200])
+        check(f"read-ff-png {label}: repaired_chunks={want_rep}",
+              bool(obj) and obj.get("repaired_chunks") == want_rep,
+              str(obj and obj.get("repaired_chunks")))
+
+    flip = {"A": "B", "B": "A"}
+    bad_cases = [
+        ("genuinely missing chunk", lambda i, ln, d: None if i == 12 else ln,
+         "missing_chunks"),
+        ("corrupted chunk data",
+         lambda i, ln, d: ln.replace(d, d[:40] + flip.get(d[40], "A") + d[41:])
+         if i == 13 else ln, "png_verify_failed"),
+        ("truncated chunk data",
+         lambda i, ln, d: ln.replace(d, d[:40]) if i == 14 else ln,
+         "chunk_length_mismatch"),
+    ]
+    for label, mut, want_err in bad_cases:
+        sid = "ffpng-" + label.replace(" ", "-")
+        _session(sid, _stream(mut))
+        dst = hdir / f"{sid}.png"
+        obj, rc = _run("read-ff-png", sid, str(dst), "--timeout-ms", "2000")
+        check(f"read-ff-png {label}: error {want_err}",
+              bool(obj) and not obj.get("ok") and
+              str(obj.get("error", "")).startswith(want_err) and rc != 0,
+              str(obj)[:200])
+        check(f"read-ff-png {label}: no file written", not dst.exists(), "")
+
+    # Session JSON gone (pruned after QEMU exit) but serial log kept.
+    (hdir / "ffpng-clean-stream.json").unlink()
+    obj, rc = _run("read-ff-png", "ffpng-clean-stream",
+                   str(hdir / "nojson.png"), "--timeout-ms", "2000")
+    check("read-ff-png works from the serial log alone",
+          bool(obj and obj.get("ok")), str(obj)[:200])
+
+    # ── ff-progress per feature profile ─────────────────────────────────────
+    pre = ("[FFTEST] Cached /disk/usr/lib/firefox-esr/libxul.so (31856 pages)\n"
+           "[FFTEST] X11 server ready\n[GUI] Compositor initialized (0x0)\n"
+           "[FFTEST] Launching /disk/usr/lib/firefox-esr/firefox-bin ...\n")
+    core_ok = (pre + "[GATE] libxul\n[GATE] content-procs\n"
+               "[GATE] png-write path=/tmp/out.png bytes=227716\n"
+               "[GATE] screenshot-actors\n[GATE] ff-exit-clean code=0\n"
+               "[FFTEST] DONE\n")
+    core_stall = pre + "[GATE] libxul\n[GATE] content-procs\n[HB] tick=9 sc=5\n"
+    trace_ok = (pre + "[FF/write] pid=2 fd=5 len=9 body=\"hello\"\n"
+                "[FF/write] pid=1 fd=9 len=40 body=\"..getDimensions..\"\n"
+                "[FF/write] pid=2 fd=9 len=40 body=\"..drawSnapshot..\"\n"
+                "[FFTEST] /tmp/out.png present (10 bytes)\n"
+                "[GATE] ff-exit-clean code=0\n")
+    want_all = ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+                "content-proc", "screenshot-actors", "draw-snapshot",
+                "png-write", "ff-exit-clean"]
+    for label, body, reached, inferred in (
+        ("firefox-test-core success", core_ok, want_all, {"draw-snapshot"}),
+        ("firefox-test (trace) success", trace_ok, want_all, set()),
+        ("firefox-test-core stalled", core_stall,
+         ["lib-load", "x11-ready", "compositor-init", "ff-launch",
+          "content-proc"], set()),
+    ):
+        sid = "ffprog-" + label.split()[0] + "-" + label.split()[-1]
+        _session(sid, body)
+        obj, rc = _run("ff-progress", sid)
+        got = [g["id"] for g in (obj or {}).get("gates", []) if g["reached"]]
+        inf = {g["id"] for g in (obj or {}).get("gates", []) if g.get("inferred")}
+        check(f"ff-progress {label}: reached gates", got == reached, str(got))
+        check(f"ff-progress {label}: inferred gates", inf == inferred, str(inf))
+
+    # ── status on a session whose QEMU is gone ───────────────────────────────
+    _session("status-exited", core_ok)
+    obj, rc = _run("status", "status-exited")
+    check("status (QEMU exited): running=false",
+          bool(obj) and obj.get("running") is False, str(obj)[:160])
+    check("status (QEMU exited): terminal_cause set",
+          bool(obj) and str(obj.get("terminal_cause", "")).startswith(
+              "firefox_exited_clean"), str(obj and obj.get("terminal_cause")))
+    zpid = os.fork()
+    if zpid == 0:
+        os._exit(0)
+    try:
+        time.sleep(0.3)             # child is now <defunct>, not reaped
+        _session("status-zombie", core_ok, pid=zpid)
+        obj, rc = _run("status", "status-zombie")
+        check("status (QEMU zombie): running=false",
+              bool(obj) and obj.get("running") is False, str(obj)[:160])
+        check("status (QEMU zombie): process_state=zombie",
+              bool(obj) and obj.get("process_state") == "zombie", "")
+        check("status (QEMU zombie): terminal_cause set",
+              bool(obj) and bool(obj.get("terminal_cause")), "")
+    finally:
+        try:
+            os.waitpid(zpid, 0)
+        except ChildProcessError:
+            pass
+
+    # ── soak --min-total; ci-run prints unexpected skips + warnings ─────────
+    r = subprocess.run([PYTHON, str(HARNESS), "soak", "--help"],
+                       capture_output=True, text=True, env=env)
+    check("soak advertises --min-total", "--min-total" in r.stdout, "")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_h_ffr", str(HARNESS))
+    mod = importlib.util.module_from_spec(spec)
+    _argv = sys.argv
+    sys.argv = ["qemu-harness.py", "list"]
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.argv = _argv
+    notes = getattr(mod, "_ci_verdict_notes", lambda v: [])(
+        {"unexpected_skips": ["vdso probe"], "warnings": ["w1"]})
+    check("ci-run notes name unexpected skips",
+          any("vdso probe" in n for n in notes), str(notes))
+    check("ci-run notes carry warnings", any("w1" in n for n in notes),
+          str(notes))
+
+    import shutil
+    shutil.rmtree(hdir, ignore_errors=True)
+    print()
+
+
 def run_pid_running_zombie_check():
     """
     Tier 1.5 host-only check: `_pid_running` treats a <defunct> zombie as dead.
@@ -1984,6 +2207,7 @@ def main():
     run_allowlist_check()
     run_snapgate_argv_check()
     run_read_ff_png_check()
+    run_ff_readers_check()
     run_read_png_disabled_check()
     run_pid_running_zombie_check()
     run_kdb_read_png_check()

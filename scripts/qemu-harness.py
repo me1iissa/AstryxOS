@@ -166,6 +166,11 @@ Tier 1 — session management:
         Decode Firefox's RENDERED /tmp/out.png from the DISTINCT
         [FF-OUT-PNG-B64:…] stream the firefox-test boot emits after FF exits.
         This is the actual loaded page, not the boot-splash framebuffer.
+        Chunk lines that other kernel output was spliced into are repaired
+        (counted in `repaired_chunks`); the result is verified (chunk count,
+        guest size, PNG chunk CRCs, IEND, zlib-clean IDAT) and no file is
+        written unless every check passes. Works from the serial log alone
+        when the session JSON is gone (same for ff-progress).
     python3 scripts/qemu-harness.py kdb-read-png <sid> <dst.png> [--path P]
         Pull a guest VFS file (default /tmp/out.png) LIVE via the kdb
         read-file op (chunked base64). Works the instant the file exists,
@@ -1512,7 +1517,8 @@ def _watcher_thread(sid: str, serial_log: str, qmp_sock: str, pid: int):
     _pf_pending = False
     _pf_pending_lines = 0
 
-    while _pid_alive(pid):
+    # `_pid_running`: a <defunct> QEMU awaiting reap has exited too.
+    while _pid_running(pid):
         try:
             size = log_path.stat().st_size if log_path.exists() else 0
         except OSError:
@@ -3036,6 +3042,18 @@ def cmd_context(args):
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _ci_verdict_notes(verdict: dict) -> list[str]:
+    """stderr lines for the gate's unexpected skips and warnings."""
+    notes = []
+    uskips = verdict.get("unexpected_skips") or []
+    if uskips:
+        notes.append(f"[ci-run] unexpected skip(s) ({len(uskips)}): "
+                     f"{', '.join(uskips)}")
+    for w in verdict.get("warnings") or []:
+        notes.append(f"[ci-run] warning: {w}")
+    return notes
+
+
 def cmd_ci_run(args):
     """
     ci-run: Build, boot, and run the full kernel test suite in one command.
@@ -3054,7 +3072,7 @@ def cmd_ci_run(args):
       python3 scripts/qemu-harness.py ci-run \\
         --features test-mode \\
         --timeout-ms 900000 \\
-        --allow-fail 'Musl hello|dynamic_elf|pie_elf|TCC compile|busybox basic|sigchld|ascension|firefox_oracle|unix socketpair EPOLLIN gating'
+        --allow-fail "$(python3 scripts/qemu-harness.py allowlist regex)"
 
     Output (to stdout, JSON):
       {"ok": true/false, "passed": N, "failed": N, "allowed_failures": [...],
@@ -3214,6 +3232,11 @@ def cmd_ci_run(args):
         allow_re, min_total=min_total,
         elapsed_s=time.monotonic() - t_start,
         expected_skips=expected_skips)
+
+    # The verdict JSON already carries these; say them on stderr too so a
+    # human reading the log sees why a skip or a note mattered.
+    for _note in _ci_verdict_notes(verdict):
+        print(_note, file=sys.stderr)
 
     if not suite_found:
         # QEMU died or timed out before printing the suite banner.
@@ -3634,7 +3657,8 @@ def cmd_soak(args):
           --trials 3 \\
           --features test-mode \\
           --timeout-ms 900000 \\
-          --use-allowlist
+          --use-allowlist \\
+          [--min-total N]       # default: ci/test-floor.json min_total
     """
     import types
     import io
@@ -3643,6 +3667,16 @@ def cmd_soak(args):
     features = args.features or "test-mode"
     timeout_ms = int(getattr(args, "timeout_ms", 900000) or 900000)
     no_kvm = bool(getattr(args, "no_kvm", False))
+    # Test-count floor forwarded to every trial's verdict, so a truncated
+    # suite cannot pass as complete.  Resolved once (and validated) here.
+    min_total = getattr(args, "min_total", None)
+    if min_total is None:
+        try:
+            min_total = ci_verdict.load_min_total()
+        except ValueError as e:
+            _err(f"test-count floor: {e}")
+    elif min_total < 0:
+        _err("--min-total must be >= 0")
 
     # Resolve allow-fail: either explicit --allow-fail, or render from the
     # allowlist file if --use-allowlist was passed.  An explicit --allow-fail
@@ -3682,6 +3716,7 @@ def cmd_soak(args):
             timeout_ms=timeout_ms,
             allow_fail=allow_fail,
             no_kvm=no_kvm,
+            min_total=min_total,
         )
         # Capture ci-run's stdout JSON (the function prints the JSON itself).
         # Redirect stdout to a buffer, then parse it back.
@@ -3773,6 +3808,7 @@ def cmd_soak(args):
         "trials_ok": trials_ok,
         "features": features,
         "allow_fail": allow_fail,
+        "min_total": min_total,
         "per_trial": per_trial,
         "flaky_tests": sorted(flaky, key=lambda x: (-x["fail"], x["name"])),
         "consistent_fail": consistent_fail,
@@ -5454,9 +5490,9 @@ def _load_ff_gates() -> list[dict]:
         {"id": "x11-ready",         "marker_regex": rb"\[FFTEST\]\s+X11 server ready", "kind": "line"},
         {"id": "compositor-init",   "marker_regex": rb"\[GUI\]\s+Compositor initialized", "kind": "line"},
         {"id": "ff-launch",         "marker_regex": rb"\[FFTEST\]\s+Launching\s+\S*firefox", "kind": "line"},
-        {"id": "content-proc",      "marker_regex": rb"\[FF/write\]\s+pid=2\b", "kind": "line"},
-        {"id": "screenshot-actors", "marker_regex": rb"ScreenshotParent|getDimensions|sendQuery", "kind": "ipc-body"},
-        {"id": "draw-snapshot",     "marker_regex": rb"drawSnapshot", "kind": "ipc-body"},
+        {"id": "content-proc",      "marker_regex": rb"\[FF/write\]\s+pid=2\b|\[GATE\]\s+content-procs\b", "kind": "line"},
+        {"id": "screenshot-actors", "marker_regex": rb"ScreenshotParent|getDimensions|sendQuery|\[GATE\]\s+screenshot-actors\b", "kind": "ipc-body", "implied_by": "png-write"},
+        {"id": "draw-snapshot",     "marker_regex": rb"drawSnapshot|\[GATE\]\s+drawSnapshot\b", "kind": "ipc-body", "implied_by": "png-write"},
         {"id": "png-write",         "marker_regex": rb"\[GATE\]\s+png-write\b|\[FF-OUT-PNG:path=|/tmp/out\.png present|Screenshot saved", "kind": "line"},
         {"id": "ff-exit-clean",     "marker_regex": rb"\[GATE\]\s+ff-exit-clean\b", "kind": "line"},
     ]
@@ -5481,10 +5517,74 @@ def _load_ff_gates() -> list[dict]:
                 "regex": re.compile(rx),
                 "kind":  g.get("kind", "line"),
                 "desc":  g.get("desc", ""),
+                "implied_by": g.get("implied_by"),
             })
         except (KeyError, re.error):
             continue
     return out
+
+
+def _ff_progress_scan(serial_log: str, gates: list[dict]) -> dict:
+    """Pure gate-ladder scan of one serial log (no session, no liveness).
+
+    Returns {"gates": [rows], "deepest_gate", "deepest_index", "max_sc",
+    "total_lines", "seen": {id: {...}}}.  A gate with `implied_by: <id>` in
+    the ladder that was not observed directly is reported reached (with
+    "inferred": true) when the named deeper gate was observed: the kernel's
+    render milestones are sampled from the first 512 bytes of each write, so
+    on the fast firefox-test-core profile they can be missed on a run that
+    demonstrably wrote the screenshot."""
+    seen: dict[str, dict] = {}      # id -> {first_line_no, first_sc}
+    line_no = 0
+    max_sc = 0
+    with Path(serial_log).open("rb") as fh:
+        for raw_line in fh:
+            line_no += 1
+            # Track the running syscall counter so each gate gets the sc at
+            # which it was first reached, and we can report deepest sc.
+            m = _FF_SC_RE.search(raw_line)
+            if m:
+                try:
+                    max_sc = max(max_sc, int(m.group(1)))
+                except ValueError:
+                    pass
+            is_ipc = bool(_FF_IPC_WRITE_RE.search(raw_line))
+            for g in gates:
+                if g["id"] in seen:
+                    continue
+                if g["kind"] == "ipc-body" and not is_ipc:
+                    # ipc-body gates only match inside an [FF/write] body,
+                    # but still allow a bare line match as a fallback (some
+                    # markers also appear in plain log lines).
+                    if not g["regex"].search(raw_line):
+                        continue
+                if g["regex"].search(raw_line):
+                    seen[g["id"]] = {"first_line_no": line_no,
+                                     "first_sc": max_sc}
+
+    gate_rows = []
+    deepest_gate = None
+    deepest_index = -1
+    for i, g in enumerate(gates):
+        s = seen.get(g["id"])
+        implied_by = g.get("implied_by")
+        inferred = s is None and bool(implied_by) and implied_by in seen
+        reached = s is not None or inferred
+        gate_rows.append({
+            "id":            g["id"],
+            "reached":       reached,
+            "first_sc":      (s["first_sc"] if s else None),
+            "first_line_no": (s["first_line_no"] if s else None),
+            "desc":          g["desc"],
+            # Additive: True when reached only by implication (no marker seen).
+            "inferred":      inferred,
+        })
+        if reached:
+            deepest_gate = g["id"]
+            deepest_index = i
+    return {"gates": gate_rows, "deepest_gate": deepest_gate,
+            "deepest_index": deepest_index, "max_sc": max_sc,
+            "total_lines": line_no, "seen": seen}
 
 
 def cmd_ff_progress(args):
@@ -5496,73 +5596,21 @@ def cmd_ff_progress(args):
     automating the recurring "how deep did this boot get + is it the
     screenshot wedge?" question.  The ladder is read from
     scripts/ff_gates.yaml (additive; extend it to add gates)."""
-    sess = _load_session(args.sid)
+    sess = _load_session_or_log(args.sid)
     serial_log = sess.get("serial_log", "")
     if not serial_log or not Path(serial_log).exists():
         _out({"error": f"no serial log for session {args.sid}"})
         sys.exit(1)
 
-    gates = _load_ff_gates()
-    # Per-gate first-seen state.
-    seen: dict[str, dict] = {}      # id -> {first_line_no, first_sc}
-    line_no = 0
-    cur_sc = 0
-    max_sc = 0
-
     try:
-        with Path(serial_log).open("rb") as fh:
-            for raw_line in fh:
-                line_no += 1
-                # Track the running syscall counter so each gate gets the sc
-                # at which it was first reached, and we can report deepest sc.
-                m = _FF_SC_RE.search(raw_line)
-                if m:
-                    try:
-                        cur_sc = int(m.group(1))
-                        if cur_sc > max_sc:
-                            max_sc = cur_sc
-                    except ValueError:
-                        pass
-                is_ipc = bool(_FF_IPC_WRITE_RE.search(raw_line))
-                for g in gates:
-                    if g["id"] in seen:
-                        continue
-                    if g["kind"] == "ipc-body" and not is_ipc:
-                        # ipc-body gates only match inside an [FF/write] body,
-                        # but still allow a bare line match as a fallback (some
-                        # markers also appear in plain log lines).
-                        if not g["regex"].search(raw_line):
-                            continue
-                    if g["regex"].search(raw_line):
-                        seen[g["id"]] = {
-                            "first_line_no": line_no,
-                            "first_sc": max_sc,
-                        }
+        scan = _ff_progress_scan(serial_log, _load_ff_gates())
     except OSError as e:
         _out({"error": f"cannot read serial log: {e}"})
         sys.exit(1)
-
-    # Build the ordered gate report; deepest = last gate in ladder order that
-    # was reached.
-    gate_rows = []
-    deepest_gate = None
-    deepest_index = -1
-    for i, g in enumerate(gates):
-        s = seen.get(g["id"])
-        reached = s is not None
-        gate_rows.append({
-            "id":            g["id"],
-            "reached":       reached,
-            "first_sc":      (s["first_sc"] if reached else None),
-            "first_line_no": (s["first_line_no"] if reached else None),
-            "desc":          g["desc"],
-        })
-        if reached:
-            deepest_gate = g["id"]
-            deepest_index = i
+    seen = scan["seen"]
 
     pid = sess.get("pid", 0)
-    alive = _pid_alive(pid) if pid else False
+    alive = _pid_running(pid) if pid else False
     terminal_cause = _classify_exit_cause(serial_log, alive)
     reached_png = "png-write" in seen
     # `[GATE] ff-exit-clean` — the kernel's authoritative clean-exit marker
@@ -5572,14 +5620,14 @@ def cmd_ff_progress(args):
     _out({
         "sid":            args.sid,
         "running":        alive,
-        "deepest_gate":   deepest_gate,
-        "deepest_index":  deepest_index,
-        "max_sc":         max_sc,
+        "deepest_gate":   scan["deepest_gate"],
+        "deepest_index":  scan["deepest_index"],
+        "max_sc":         scan["max_sc"],
         "reached_png":    reached_png,
         "reached_exit_clean": reached_exit_clean,
         "terminal_cause": terminal_cause,
-        "total_lines":    line_no,
-        "gates":          gate_rows,
+        "total_lines":    scan["total_lines"],
+        "gates":          scan["gates"],
     })
 
 
@@ -6187,7 +6235,16 @@ def cmd_status(args):
         return
     sess = _load_session(sid)
     pid  = sess.get("pid", 0)
-    alive = _pid_alive(pid) if pid else False
+    # Zombie-aware: a QEMU that exited but is not yet reaped is not running.
+    alive = _pid_running(pid) if pid else False
+    if not pid:
+        process_state = "no_pid"
+    elif alive:
+        process_state = "running"
+    elif _pid_alive(pid):
+        process_state = "zombie"
+    else:
+        process_state = "exited"
 
     serial_size = 0
     try:
@@ -6252,6 +6309,10 @@ def cmd_status(args):
         # distinguish a wedged-but-dead VM from a healthy one.  Check this
         # before concluding a silent serial means "paused" or "still working".
         "guest_halted_cause": guest_halted_cause,
+        # Additive: "running" | "zombie" | "exited" | "no_pid", plus the
+        # watcher's record of when QEMU went (None until it has).
+        "process_state":   process_state,
+        "qemu_exited_at":  sess.get("qemu_exited_at"),
         # Live early-warning flag: True when the boot is churning pid=1
         # syscalls past the reap threshold with the deepest gate frozen, but
         # the wall-clock window has not yet elapsed (a reap is "coming").
@@ -6778,7 +6839,33 @@ def cmd_run_watcher(args):
         qmp_sock   = sess["qmp_sock"],
         pid        = sess["pid"],
     )
+    _stamp_qemu_exit(sid, sess["serial_log"])
     sys.exit(0)
+
+
+def _stamp_qemu_exit(sid: str, serial_log: str) -> None:
+    """Record, once QEMU has gone, when it went and how the guest ended, so
+    the session JSON tells the truth without waiting for `stop`.
+
+    Additive fields only (`qemu_exited_at`, `qemu_exit_cause`); the stored
+    `terminal_cause` is left alone because `list` keeps sessions that carry
+    one.  Opens the JSON with "r+" so a concurrent `stop` that already
+    unlinked it is never resurrected."""
+    cause = _classify_exit_cause(serial_log, False)
+    try:
+        with _session_path(sid).open("r+") as f:
+            sess = json.load(f)
+            sess["qemu_exited_at"] = time.time()
+            sess["qemu_exit_cause"] = cause
+            f.seek(0)
+            json.dump(sess, f)
+            f.truncate()
+    except (OSError, ValueError):
+        pass
+    try:
+        _emit_event(sid, {"event": "qemu_exited", "exit_cause": cause})
+    except OSError:
+        pass
 
 
 def cmd_ff_variant_verify(args):
@@ -13870,164 +13957,351 @@ _FFPNG_CHUNK_RE = re.compile(
 )
 _FFPNG_END_RE = re.compile(r"\[FF-OUT-PNG-END\]")
 
+# ── Interleave-tolerant reconstruction ────────────────────────────────────────
+#
+# Other kernel lines ([HB], [PROC-METRICS], ...) printed from interrupt context
+# can land at ANY byte position of a chunk line — in the tag, in the index or
+# in the data — because the serial writer re-opens the IRQ window every 16
+# bytes.  A foreign line is always a COMPLETE line (it starts with '[' and ends
+# with '\n'), and the chunk line resumes right after it:
+#
+#   [FF-OUT-PNG-B64[HB] tick=4000 cpu=0 ...
+#   :2204/3996] QIAA...
+#
+# So the stream is repaired by deleting every foreign span ('[' that does not
+# begin one of our own tags, through the next '\n') and re-joining what is
+# left.  Base64 (RFC 4648 §4) never contains '[', so the data itself can never
+# be mistaken for the start of a foreign line.  The rebuilt file is then
+# verified end-to-end (W3C PNG §5: signature, per-chunk CRC-32, IEND last,
+# zlib-clean IDAT stream; RFC 1950) so a bad reconstruction is reported as an
+# error, never returned as a file.
+_FFPNG_OWN_PREFIXES = ("[FF-OUT-PNG-B64:", "[FF-OUT-PNG-END]", "[FF-OUT-PNG:")
+_FFPNG_LINE_RE = re.compile(r"^\[FF-OUT-PNG-B64:(\d+)/(\d+)\] (.*)$")
+_FFPNG_DATA_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
+_FFPNG_HDR_LINE_RE = re.compile(
+    r"^\[FF-OUT-PNG:path=(\S+)\s+size=(\d+)\s+sig_ok=(true|false)")
+_FFPNG_CHUNK_BYTES = 57          # kernel/src/ff_out_png.rs CHUNK_BYTES
+_FFPNG_REPAIR_MARK = "\x00"      # never appears in a serial text line
+
+
+def _ffpng_strip_foreign(text: str) -> tuple[str, int]:
+    """Keep only our own [FF-OUT-PNG…] lines, with spliced-in foreign lines
+    cut out of them.
+
+    Returns (clean_text, foreign_spans_removed).  Every line that does not
+    start with one of our tags (or a prefix of one cut short by a '[') is
+    dropped.  Inside one of our lines, every '[' starts a foreign line that
+    runs through the next '\n'; it is deleted and _FFPNG_REPAIR_MARK is left
+    in its place so the caller can count which chunk lines needed repair."""
+    text = text.replace("\r", "")
+    out: list[str] = []
+    pos, n, removed = 0, len(text), 0
+    while pos < n:
+        nl = text.find("\n", pos)
+        eol = n if nl < 0 else nl
+        own = text.startswith(_FFPNG_OWN_PREFIXES, pos)
+        if not own and text.startswith("[", pos):
+            for pfx in _FFPNG_OWN_PREFIXES:
+                t = 0
+                while pos + t < n and t < len(pfx) and text[pos + t] == pfx[t]:
+                    t += 1
+                if 0 < t < len(pfx) and pos + t < n and text[pos + t] == "[":
+                    own = True
+                    break
+        if not own:
+            pos = eol + 1
+            continue
+        # Scan our line; the leading '[' is ours, any later '[' is foreign.
+        cur = pos + 1
+        out.append("[")
+        while True:
+            nl = text.find("\n", cur)
+            eol = n if nl < 0 else nl
+            br = text.find("[", cur, eol)
+            if br < 0:
+                out.append(text[cur:eol])
+                out.append("\n")
+                pos = eol + 1
+                break
+            out.append(text[cur:br])
+            removed += 1
+            fe = text.find("\n", br)
+            if fe < 0:
+                out.append("\n")
+                pos = n
+                break
+            out.append(_FFPNG_REPAIR_MARK)
+            cur = fe + 1
+    return "".join(out), removed
+
+
+def _ffpng_verify_png(data: bytes) -> dict:
+    """Structural check of a whole PNG file (W3C PNG §5.2-§5.6, RFC 1950).
+
+    Returns {"ok": bool, "error": str|None, "width", "height", "png_chunks"}."""
+    import zlib
+    res = {"ok": False, "error": None, "width": None, "height": None,
+           "png_chunks": 0}
+    if data[:8] != _PNG_SIGNATURE:
+        res["error"] = "png_signature_mismatch"
+        return res
+    pos, idat, seen_iend = 8, [], False
+    while pos < len(data):
+        if pos + 12 > len(data):
+            res["error"] = f"truncated_chunk_at={pos}"
+            return res
+        ln = int.from_bytes(data[pos:pos + 4], "big")
+        typ = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + ln]
+        if len(body) != ln or pos + 12 + ln > len(data):
+            res["error"] = f"truncated_chunk_at={pos}"
+            return res
+        crc = int.from_bytes(data[pos + 8 + ln:pos + 12 + ln], "big")
+        if zlib.crc32(typ + body) & 0xFFFFFFFF != crc:
+            res["error"] = f"crc_mismatch:{typ.decode('latin-1')}@{pos}"
+            return res
+        res["png_chunks"] += 1
+        if typ == b"IHDR" and ln >= 8:
+            res["width"] = int.from_bytes(body[0:4], "big")
+            res["height"] = int.from_bytes(body[4:8], "big")
+        elif typ == b"IDAT":
+            idat.append(body)
+        pos += 12 + ln
+        if typ == b"IEND":
+            seen_iend = True
+            break
+    if not seen_iend:
+        res["error"] = "no_iend"
+        return res
+    if pos != len(data):
+        res["error"] = f"trailing_bytes_after_iend={len(data) - pos}"
+        return res
+    if not idat:
+        res["error"] = "no_idat"
+        return res
+    # Inflate in bounded steps (a full-page screenshot inflates to ~40 MB).
+    d = zlib.decompressobj()
+    try:
+        for part in idat:
+            buf = part
+            while buf:
+                d.decompress(buf, 1 << 20)
+                buf = d.unconsumed_tail
+        d.flush()
+    except zlib.error as exc:
+        res["error"] = f"idat_zlib_error:{exc}"
+        return res
+    if not d.eof or d.unused_data:
+        res["error"] = "idat_zlib_incomplete" if not d.eof else "idat_trailing_data"
+        return res
+    res["ok"] = True
+    return res
+
+
+def _ffpng_reconstruct(raw: bytes) -> dict:
+    """Pure reconstruction of the LAST [FF-OUT-PNG…] stream in a serial log.
+
+    Returns a dict with "state" in {"no_header", "header_only", "complete",
+    "incomplete", "error"} plus diagnostics; on "complete" the decoded and
+    verified bytes are in "png".  Never raises on malformed input."""
+    import base64
+    text, foreign = _ffpng_strip_foreign(raw.decode("latin-1"))
+    lines = text.split("\n")
+    # Locate the last header that is followed by chunk lines (the supervisor
+    # may print a header+END for an incomplete probe before the real stream).
+    hdr_idx = [i for i, ln in enumerate(lines)
+               if _FFPNG_HDR_LINE_RE.match(ln.replace(_FFPNG_REPAIR_MARK, ""))]
+    res: dict = {"state": "no_header", "foreign_lines_removed": foreign}
+    if not hdr_idx:
+        return res
+    chosen = hdr_idx[-1]
+    for i in reversed(hdr_idx):
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if nxt.replace(_FFPNG_REPAIR_MARK, "").startswith("[FF-OUT-PNG-B64:"):
+            chosen = i
+            break
+    m = _FFPNG_HDR_LINE_RE.match(lines[chosen].replace(_FFPNG_REPAIR_MARK, ""))
+    guest_size = int(m.group(2))
+    res.update(guest_size=guest_size, guest_sig_ok=(m.group(3) == "true"),
+               state="header_only")
+    chunks: dict[int, str] = {}
+    repaired: set = set()
+    bad_lines: list = []
+    conflicts: list = []
+    total: Optional[int] = None
+    end_seen = False
+    for ln in lines[chosen + 1:]:
+        was_repaired = _FFPNG_REPAIR_MARK in ln
+        ln = ln.replace(_FFPNG_REPAIR_MARK, "")
+        if ln.startswith("[FF-OUT-PNG-END]") or ln.startswith("[FF-OUT-PNG:"):
+            end_seen = ln.startswith("[FF-OUT-PNG-END]")
+            break
+        if not ln.startswith("[FF-OUT-PNG-B64:"):
+            continue
+        cm = _FFPNG_LINE_RE.match(ln)
+        if not cm or not _FFPNG_DATA_RE.match(cm.group(3)):
+            bad_lines.append(ln[:100])
+            continue
+        idx, tot, b64 = int(cm.group(1)), int(cm.group(2)), cm.group(3)
+        if total is None:
+            total = tot
+        if tot != total or idx >= tot:
+            bad_lines.append(ln[:100])
+            continue
+        if idx in chunks and chunks[idx] != b64:
+            conflicts.append(idx)
+        chunks[idx] = b64
+        if was_repaired:
+            repaired.add(idx)
+    res.update(end_seen=end_seen, total=total, received=len(chunks),
+               repaired_chunks=len(repaired),
+               repaired_indices=sorted(repaired)[:50],
+               malformed_lines=len(bad_lines),
+               malformed_samples=bad_lines[:5])
+    if total is None:
+        return res
+    missing = [i for i in range(total) if i not in chunks]
+    res["missing"] = missing[:20]
+    if missing:
+        res["state"] = "incomplete"
+        return res
+    res["state"] = "error"
+    expect_total = (guest_size + _FFPNG_CHUNK_BYTES - 1) // _FFPNG_CHUNK_BYTES
+    if conflicts:
+        res["error"] = "conflicting_chunks"
+        res["conflicts"] = conflicts[:20]
+        return res
+    if total != expect_total:
+        res["error"] = f"chunk_count_mismatch:expected={expect_total}"
+        return res
+    # Every chunk but the last carries exactly 57 bytes = 76 characters.
+    short = [i for i in range(total - 1) if len(chunks[i]) != 76]
+    if short:
+        res["error"] = "chunk_length_mismatch"
+        res["bad_length_indices"] = short[:20]
+        return res
+    try:
+        png = base64.b64decode("".join(chunks[i] for i in range(total)),
+                               validate=True)
+    except Exception as exc:
+        res["error"] = f"base64_decode_failed: {exc}"
+        return res
+    res["bytes"] = len(png)
+    if len(png) != guest_size:
+        res["error"] = "size_mismatch"
+        return res
+    v = _ffpng_verify_png(png)
+    res.update(width=v["width"], height=v["height"], png_chunks=v["png_chunks"])
+    if not v["ok"]:
+        res["error"] = f"png_verify_failed:{v['error']}"
+        return res
+    res["state"] = "complete"
+    res["png"] = png
+    return res
+
+
+def _load_session_or_log(sid: str) -> dict:
+    """`_load_session`, falling back to a read-only stub when the session JSON
+    is gone (e.g. pruned by `list` after QEMU exited) but the serial log is
+    still on disk, so post-mortem readers work on finished runs."""
+    if _session_path(sid).exists():
+        return _load_session(sid)
+    log = HARNESS_DIR / f"{sid}.serial.log"
+    if log.exists():
+        return {"sid": sid, "pid": 0, "serial_log": str(log),
+                "_session_json_missing": True}
+    return _load_session(sid)   # reports "Unknown session"
+
 
 def cmd_read_ff_png(args):
     """
     Collect base64-encoded /tmp/out.png chunks from the [FF-OUT-PNG-B64:…]
     serial stream and write to <dst>.
 
-    Waits for the [FF-OUT-PNG:…] header line, scans for all M chunks, decodes,
-    verifies the PNG signature, cross-checks the guest-reported size, and writes
-    to args.dst.  Distinct from read-png (which decodes the VGA framebuffer
-    stream).
+    Waits for the [FF-OUT-PNG:…] header line, then for all M chunks; repairs
+    chunk lines that other kernel output was spliced into, verifies the
+    result (chunk count, guest size, PNG signature, chunk CRCs, IEND, zlib-
+    clean IDAT) and writes it to args.dst only when every check passes.
+    Distinct from read-png (which decodes the VGA framebuffer stream).
     """
-    import base64
-
-    sess       = _load_session(args.sid)
+    sess       = _load_session_or_log(args.sid)
     serial_log = sess["serial_log"]
     dst        = args.dst
     timeout_ms = args.timeout_ms
+    pid        = sess.get("pid", 0)
 
-    # ── 1. Wait for the [FF-OUT-PNG:…] header line ────────────────────────────
-    deadline = time.monotonic() + timeout_ms / 1000.0
-    guest_size: Optional[int] = None
-    guest_sig_ok: Optional[bool] = None
-
-    while time.monotonic() < deadline:
+    # Wait up to --timeout-ms for the header, then up to 30 s more for the
+    # rest of the stream (~4,000 lines for a full-page screenshot).
+    header_deadline = time.monotonic() + timeout_ms / 1000.0
+    collect_deadline: Optional[float] = None
+    res: dict = {"state": "no_header"}
+    while True:
         try:
-            with open(serial_log, "r", errors="replace") as fh:
-                for ln in fh:
-                    m = _FFPNG_HEADER_RE.search(ln)
-                    if m:
-                        guest_size   = int(m.group(2))
-                        guest_sig_ok = (m.group(3) == "true")
+            raw = Path(serial_log).read_bytes()
         except OSError:
-            time.sleep(0.1)
-            continue
-
-        if guest_size is not None:
+            raw = b""
+        res = _ffpng_reconstruct(raw)
+        if res["state"] in ("complete", "error"):
             break
-
-        # If QEMU has already exited, do one final scan then give up.
-        pid = sess.get("pid", 0)
-        if pid and not _pid_alive(pid):
-            try:
-                with open(serial_log, "r", errors="replace") as fh:
-                    for ln in fh:
-                        m = _FFPNG_HEADER_RE.search(ln)
-                        if m:
-                            guest_size   = int(m.group(2))
-                            guest_sig_ok = (m.group(3) == "true")
-            except OSError:
-                pass
+        if res["state"] != "no_header" and collect_deadline is None:
+            collect_deadline = time.monotonic() + 30.0
+        now = time.monotonic()
+        dead = bool(pid) and not _pid_running(pid)
+        if dead or not pid:
+            # QEMU gone (or a static log): one last read already happened.
             break
+        if collect_deadline is None and now >= header_deadline:
+            break
+        if collect_deadline is not None and now >= collect_deadline:
+            break
+        time.sleep(0.2)
 
-        time.sleep(0.1)
-
-    if guest_size is None:
+    diag = {k: res.get(k) for k in (
+        "repaired_chunks", "repaired_indices", "foreign_lines_removed",
+        "malformed_lines", "malformed_samples") if k in res}
+    guest_size = res.get("guest_size")
+    if res["state"] == "no_header":
         _err(f"read-ff-png: timed out waiting for [FF-OUT-PNG:…] header "
              f"(waited {timeout_ms} ms). Did firefox-test reach [FFTEST] DONE "
              f"and did Firefox write /tmp/out.png?")
-
     if guest_size == 0:
         _out({
             "ok":         False,
             "error":      "guest_out_png_empty",
             "guest_size": guest_size,
-            "guest_sig_ok": guest_sig_ok,
+            "guest_sig_ok": res.get("guest_sig_ok"),
             "hint":       "Firefox did not write a non-empty /tmp/out.png "
                           "(reached png-write gate but produced 0 bytes).",
         })
         sys.exit(1)
-
-    # ── 2. Collect all chunks ─────────────────────────────────────────────────
-    # M is announced per chunk line (idx/M); we collect until we have a complete
-    # 0..M-1 set or the collect deadline elapses.  The PNG is ~30-80 KB → up to
-    # ~1400 lines; at 115200 baud that is ~10 s.  Give a 30 s collect window.
-    chunks: dict[int, str] = {}
-    total_chunks: Optional[int] = None
-    collect_deadline = time.monotonic() + 30.0
-
-    def _scan_chunks():
-        nonlocal total_chunks
-        try:
-            with open(serial_log, "r", errors="replace") as fh:
-                for ln in fh:
-                    m = _FFPNG_CHUNK_RE.search(ln)
-                    if m:
-                        idx = int(m.group(1))
-                        tot = int(m.group(2))
-                        b64 = m.group(3)
-                        if total_chunks is None:
-                            total_chunks = tot
-                        if tot == total_chunks and idx < tot:
-                            chunks[idx] = b64
-        except OSError:
-            pass
-
-    while time.monotonic() < collect_deadline:
-        _scan_chunks()
-        if total_chunks is not None and len(chunks) >= total_chunks:
-            break
-        pid = sess.get("pid", 0)
-        if pid and not _pid_alive(pid):
-            # QEMU exited; one final scan then stop.
-            _scan_chunks()
-            break
-        time.sleep(0.2)
-
-    if total_chunks is None:
+    if res["state"] == "header_only" or res.get("total") is None:
         _out({
             "ok":         False,
             "error":      "no_ffpng_chunks",
             "guest_size": guest_size,
             "hint":       "Saw the [FF-OUT-PNG:…] header but no "
                           "[FF-OUT-PNG-B64:…] data lines.",
+            **diag,
         })
         sys.exit(1)
-
-    # ── 3. Validate chunk count ───────────────────────────────────────────────
-    missing = [i for i in range(total_chunks) if i not in chunks]
-    if missing:
+    if res["state"] == "incomplete":
         _out({
             "ok":         False,
             "error":      "missing_chunks",
-            "total":      total_chunks,
-            "received":   len(chunks),
-            "missing":    missing[:20],
+            "total":      res["total"],
+            "received":   res["received"],
+            "missing":    res["missing"],
             "guest_size": guest_size,
+            **diag,
         })
         sys.exit(1)
-
-    # ── 4. Decode base64 ──────────────────────────────────────────────────────
-    b64_concat = "".join(chunks[i] for i in range(total_chunks))
-    try:
-        png_bytes = base64.b64decode(b64_concat, validate=True)
-    except Exception as exc:
-        _out({
-            "ok":     False,
-            "error":  f"base64_decode_failed: {exc}",
-            "chunks": total_chunks,
-        })
+    if res["state"] == "error":
+        out = {k: v for k, v in res.items() if k not in ("png", "state")}
+        out.update(ok=False, chunks=res.get("total"))
+        _out(out)
         sys.exit(1)
 
-    # ── 5. Verify PNG signature + size cross-check ────────────────────────────
-    if len(png_bytes) < 8 or png_bytes[:8] != _PNG_SIGNATURE:
-        got = png_bytes[:8].hex() if len(png_bytes) >= 8 else png_bytes.hex()
-        _out({
-            "ok":       False,
-            "error":    "png_signature_mismatch",
-            "got":      got,
-            "expected": _PNG_SIGNATURE.hex(),
-            "chunks":   total_chunks,
-            "bytes":    len(png_bytes),
-            "guest_size": guest_size,
-        })
-        sys.exit(1)
-
-    size_match = (len(png_bytes) == guest_size)
-
-    # ── 6. Write to dst ───────────────────────────────────────────────────────
+    png_bytes = res["png"]
     dst_path = Path(dst)
     try:
         dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -14044,10 +14318,16 @@ def cmd_read_ff_png(args):
         "ok":           True,
         "path":         str(dst_path.resolve()),
         "bytes":        len(png_bytes),
-        "chunks":       total_chunks,
+        "chunks":       res["total"],
         "guest_size":   guest_size,
-        "size_match":   size_match,
-        "guest_sig_ok": guest_sig_ok,
+        "size_match":   len(png_bytes) == guest_size,
+        "guest_sig_ok": res.get("guest_sig_ok"),
+        # Additive: verification + repair accounting.
+        "verified":     True,
+        "width":        res.get("width"),
+        "height":       res.get("height"),
+        "png_chunks":   res.get("png_chunks"),
+        **diag,
     })
 
 
@@ -15914,6 +16194,10 @@ def main():
                          help="Override allowlist path (used with --use-allowlist)")
     p_soak.add_argument("--no-kvm", dest="no_kvm", action="store_true",
                          help="Disable KVM (GitHub runners have no /dev/kvm)")
+    p_soak.add_argument("--min-total", type=int, default=None,
+                        dest="min_total",
+                        help="Minimum test count for a trial to pass (default: "
+                             "ci/test-floor.json min_total; 0 disables)")
 
     # check: run `cargo check` against a feature-flag combination without
     # spinning up QEMU.  Used by hotfix verification sweeps that need to

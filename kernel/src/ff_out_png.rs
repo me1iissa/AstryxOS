@@ -112,6 +112,25 @@ fn b64_encode_group(src: &[u8], out: &mut [u8; MAX_ENC_LEN]) -> usize {
     enc_len
 }
 
+/// Print one whole marker line with maskable interrupts held off on this CPU.
+///
+/// The serial writer re-opens the interrupt window between its 16-byte FIFO
+/// bursts, so a timer-tick line (`[HB]`, `[PROC-METRICS]`) can otherwise be
+/// spliced into the middle of a chunk line and break the host's line-oriented
+/// decoder. With RFLAGS.IF clear on entry the writer keeps it clear for the
+/// whole line (it restores IF to the entry state per burst), and other CPUs
+/// are already serialised line-by-line by the serial lock. A pending timer
+/// interrupt is delivered as soon as IF is restored (Intel SDM Vol. 3A §6.8.1),
+/// so ticks are delayed by one short line, never lost.
+fn emit_line_irqs_masked(args: core::fmt::Arguments) {
+    let if_was_set = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+    serial_println!("{}", args);
+    if if_was_set {
+        crate::hal::enable_interrupts();
+    }
+}
+
 /// Read `/tmp/out.png` back from the VFS and emit it over serial as the
 /// `[FF-OUT-PNG-B64:…]` marker stream for host extraction. Returns `true` iff a
 /// COMPLETE PNG (valid signature + IEND trailer) was streamed.
@@ -184,7 +203,8 @@ pub fn emit_out_png() -> bool {
         let enc_str =
             core::str::from_utf8(&enc[..enc_len]).unwrap_or("(b64-encode-error)");
 
-        serial_println!("[FF-OUT-PNG-B64:{}/{}] {}", chunk_idx, total_chunks, enc_str);
+        emit_line_irqs_masked(format_args!(
+            "[FF-OUT-PNG-B64:{}/{}] {}", chunk_idx, total_chunks, enc_str));
     }
 
     serial_println!("[FF-OUT-PNG-END]");
