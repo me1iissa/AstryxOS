@@ -38950,6 +38950,19 @@ fn test_cpu_ctrl_required_bits_every_cpu() -> bool {
             return false;
         }
     }
+    // The boot CPU is identified by the APIC ID it recorded, which must be
+    // the one the local-APIC setup found, and a CR4.LA57 value is refused.
+    if cc::boot_apic_id() != Some(crate::arch::x86_64::apic::bsp_apic_id() as u32) {
+        test_fail!(NAME, "recorded boot-CPU APIC ID {:?} differs from the local APIC's {}",
+            cc::boot_apic_id(), crate::arch::x86_64::apic::bsp_apic_id());
+        return false;
+    }
+    if req.cr4_clear & cc::CR4_LA57 == 0 || cc::unclearable_cr4_bits(cc::CR4_LA57 | cc::CR4_PAE) != cc::CR4_LA57
+        || cc::unclearable_cr4_bits(bsp.cr4) != 0
+    {
+        test_fail!(NAME, "CR4.LA57 is not refused (required clear {:#x})", req.cr4_clear);
+        return false;
+    }
     test_println!("  {} CPU(s): CR0.WP/NE set, CD/NW clear, required CR4/EFER/XCR0 bits and MSRs match the boot CPU", ncpus);
     test_pass!(NAME);
     true

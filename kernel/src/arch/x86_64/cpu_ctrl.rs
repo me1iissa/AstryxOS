@@ -43,12 +43,16 @@
 //! * CR4.TSD, CR4.PCIDE, CR4.FSGSBASE clear: user-mode RDTSC/RDTSCP (the vDSO
 //!   clock) must not fault; CR3 is written without a PCID; FS/GS bases are
 //!   switched through the MSRs, so user-mode WRFSBASE must stay disabled.
+//! * CR4.LA57 clear: the kernel builds 4-level page tables only.  LA57 cannot
+//!   be changed while IA-32e mode is active (MOV to CR4 raises #GP; Intel SDM
+//!   Vol. 3A §2.5, §4.1.1), so a CPU found with it set is stopped with a
+//!   message instead of having it cleared.
 //! * EFER.SCE, EFER.LME, EFER.LMA, EFER.NXE (Intel SDM Vol. 3A §2.2.1).
 //!
 //! CR4.DE (when CPUID.01H:EDX[2]) is also set, matching the boot CPU's
 //! firmware state; the kernel does not depend on it, so it is not required.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::x86_64::apic::MAX_CPUS;
 
@@ -72,6 +76,7 @@ pub const CR4_PGE: u64 = 1 << 7;
 pub const CR4_OSFXSR: u64 = 1 << 9;
 pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
 pub const CR4_UMIP: u64 = 1 << 11;
+pub const CR4_LA57: u64 = 1 << 12;
 pub const CR4_FSGSBASE: u64 = 1 << 16;
 pub const CR4_PCIDE: u64 = 1 << 17;
 pub const CR4_OSXSAVE: u64 = 1 << 18;
@@ -89,6 +94,10 @@ const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_FMASK: u32 = 0xC000_0084;
 const MSR_TSC_AUX: u32 = 0xC000_0103;
 const MSR_PAT: u32 = 0x277;
+const MSR_APIC_BASE: u32 = 0x1B;
+/// IA32_APIC_BASE[8]: set only on the bootstrap processor (Intel SDM Vol. 3A
+/// §11.4.4; AMD APM Vol. 2 §16.3.1).
+const APIC_BASE_BSP: u64 = 1 << 8;
 
 /// The CR0 value every CPU runs with.  AM stays clear (no CPU has had it).
 pub const CR0_VALUE: u64 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_PG;
@@ -128,7 +137,7 @@ pub fn required() -> Required {
         cr0_set: CR0_VALUE,
         cr0_clear: CR0_EM | CR0_TS | CR0_NW | CR0_CD,
         cr4_set,
-        cr4_clear: CR4_TSD | CR4_PCIDE | CR4_FSGSBASE,
+        cr4_clear: CR4_TSD | CR4_PCIDE | CR4_FSGSBASE | CR4_LA57,
         efer_set: EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE,
         xcr0: if xsave { super::XCR0_X87 | super::XCR0_SSE | super::XCR0_AVX } else { 0 },
     }
@@ -218,6 +227,41 @@ static FAIL_REG: AtomicU64 = AtomicU64::new(0);
 static FAIL_VALUE: AtomicU64 = AtomicU64::new(0);
 static FAIL_BITS: AtomicU64 = AtomicU64::new(0);
 
+/// Initial APIC ID of the bootstrap processor, recorded by that CPU as it
+/// enters [`init_this_cpu`] (`u32::MAX` until then), and the slot it used.
+static BOOT_APIC_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+static BOOT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// This CPU's initial APIC ID, CPUID.01H:EBX[31:24] (Intel SDM Vol. 2A, CPUID).
+fn this_apic_id() -> u32 {
+    core::arch::x86_64::__cpuid(1).ebx >> 24
+}
+
+/// The bootstrap processor's initial APIC ID as recorded at bring-up, or
+/// `None` before the boot CPU has run [`init_this_cpu`].
+pub fn boot_apic_id() -> Option<u32> {
+    let id = BOOT_APIC_ID.load(Ordering::Acquire);
+    (id != u32::MAX).then_some(id)
+}
+
+/// The slot the boot CPU recorded its state in (see [`snapshot`]).
+pub fn boot_slot() -> usize {
+    BOOT_SLOT.load(Ordering::Acquire)
+}
+
+/// `true` on the bootstrap processor: this CPU's APIC ID is the one the boot
+/// CPU recorded.  Decided by identity, not by slot number, so a machine whose
+/// boot CPU does not have APIC ID 0 is not misrouted.
+fn on_boot_cpu() -> bool {
+    boot_apic_id().map_or(true, |id| id == this_apic_id())
+}
+
+/// CR4 bits the kernel cannot run with and cannot clear in IA-32e mode: a
+/// non-zero result stops [`init_this_cpu`] before it writes CR4.
+pub fn unclearable_cr4_bits(cr4: u64) -> u64 {
+    cr4 & CR4_LA57
+}
+
 /// A control-register failure recorded by an application processor, as
 /// (cpu, register index, value, offending bits), or `None`.
 pub fn ap_failure() -> Option<(u64, u64, u64, u64)> {
@@ -231,15 +275,16 @@ pub fn ap_failure() -> Option<(u64, u64, u64, u64)> {
 
 /// Stop the boot for a control-register failure on `cpu`.
 ///
-/// The boot CPU panics, which halts the only CPU running.  An application
+/// The boot CPU (identified by its recorded APIC ID, see [`on_boot_cpu`])
+/// panics, which halts the only CPU running.  An application
 /// processor cannot stop the machine by halting itself: the boot CPU would
 /// time out waiting for it and carry on with one CPU fewer.  So the AP
 /// publishes the failure and halts, and `apic::start_aps`, which checks
 /// [`ap_failure`] after waiting for each AP, bugchecks the machine on the
 /// boot CPU with `BUGCHECK_CPU_CTRL_MISMATCH`.
 fn fatal(cpu: usize, reg: usize, value: u64, bits: u64) -> ! {
-    if cpu == 0 {
-        panic!("cpu 0: {} = {:#x}: offending bits {:#x}", REG_NAMES[reg], value, bits);
+    if on_boot_cpu() {
+        panic!("boot cpu {}: {} = {:#x}: offending bits {:#x}", cpu, REG_NAMES[reg], value, bits);
     }
     if FAIL_CPU.load(Ordering::Acquire) == u64::MAX {
         FAIL_REG.store(reg as u64, Ordering::Relaxed);
@@ -289,7 +334,23 @@ pub fn init_this_cpu(cpu: usize) {
     if let Some(s) = SLOTS.get(cpu) {
         s.entered.store(true, Ordering::Release);
     }
+    let is_boot = unsafe { crate::hal::rdmsr(MSR_APIC_BASE) } & APIC_BASE_BSP != 0;
+    if is_boot {
+        BOOT_SLOT.store(cpu, Ordering::Release);
+        BOOT_APIC_ID.store(this_apic_id(), Ordering::Release);
+    }
     let edx1 = core::arch::x86_64::__cpuid(1).edx;
+    // Refuse, rather than attempt to clear, a CR4 bit that cannot change in
+    // IA-32e mode: the absolute CR4 write below would raise #GP.
+    let cr4_now = read_cr4();
+    let bad = unclearable_cr4_bits(cr4_now);
+    if bad != 0 {
+        crate::serial_println!(
+            "[CPU-CTRL] FATAL cpu {}: CR4={:#x} has LA57 set (5-level paging); the kernel \
+             supports 4-level paging only and LA57 cannot be cleared in IA-32e mode",
+            cpu, cr4_now);
+        fatal(cpu, 1, cr4_now, bad);
+    }
     unsafe {
         // CR0 as an absolute value: nothing firmware or INIT left behind
         // survives.  Clearing CD and NW selects normal cache operation
@@ -330,8 +391,8 @@ pub fn init_this_cpu(cpu: usize) {
         "[CPU-CTRL] cpu {} CR0={:#x} CR4={:#x} EFER={:#x} XCR0={:#x}",
         cpu, got.cr0, got.cr4, got.efer, got.xcr0);
 
-    if cpu != 0 {
-        if let Some(bsp) = snapshot(0) {
+    if !is_boot {
+        if let Some(bsp) = snapshot(boot_slot()) {
             compare_with_boot_cpu(cpu, &got, &bsp, &req);
         }
     }
