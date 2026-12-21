@@ -1492,8 +1492,8 @@ extern "C" fn tlb_shootdown_interrupt() {
 
 // ── Shared level-triggered INTx line (virtio-blk + virtio-serial) ──────────
 //
-// Invariant for the two stubs below.  When both devices are routed on one
-// PCI INTx line (`virtio_intx_shared`, `qga` builds only), the IO-APIC entry
+// Invariant for the two stubs below.  When both devices share one PCI INTx
+// line (`virtio_intx_shared`, `qga` builds only), the IO-APIC entry
 // for that pin targets one vector, and whichever stub it reaches reads and
 // acknowledges BOTH devices' ISR status registers (read-to-clear, virtio 1.0
 // §4.1.4.5) and drains both used rings BEFORE its single LAPIC EOI.  The EOI
@@ -1545,8 +1545,8 @@ extern "C" fn virtio_serial_interrupt() {
     }
 }
 
-/// True when virtio-blk and virtio-serial were routed on the same PCI INTx
-/// line.  INTx lines are shareable (PCI Local Bus Specification 3.0 §2.2.6)
+/// True when virtio-blk has routed its PCI INTx line and virtio-serial's
+/// device asserts the same line (published at its init, before any route).  INTx lines are shareable (PCI Local Bus Specification 3.0 §2.2.6)
 /// and the IO-APIC entry for a line targets one vector, so whichever stub
 /// that vector reaches must acknowledge BOTH devices before its single EOI;
 /// otherwise the other device keeps the level-triggered line asserted and

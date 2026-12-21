@@ -367,10 +367,15 @@ static RX_WAITERS: Mutex<WaitList> = Mutex::new(WaitList::new());
 /// serviceable immediately regardless.
 static IRQ_IO_BASE: AtomicU16 = AtomicU16::new(0);
 
-/// IO-APIC input (PCI interrupt line) routed by `arm_irq`; 0 = not armed.
+/// The device's PCI INTx line, published by `init` as soon as the device is
+/// live; 0 = no device.  Published at init rather than in `arm_irq` because
+/// the device can assert a line it shares with virtio-blk before this
+/// driver's own `arm_irq` runs: virtio-blk routes the pin first, and its
+/// stub must already acknowledge this device too, or the level-triggered
+/// line re-fires without end until this driver is armed.
 static ARMED_IRQ_LINE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// The PCI INTx line this driver routed, or 0 if its interrupt is not armed.
+/// The PCI INTx line this device asserts, or 0 if there is no device.
 pub fn armed_irq_line() -> u8 {
     ARMED_IRQ_LINE.load(Ordering::Acquire)
 }
@@ -679,8 +684,11 @@ pub fn init() -> bool {
         io_base, dev.rxq.queue_size, dev.txq.queue_size, dev.rxq.phys, dev.txq.phys
     );
 
+    let irq_line = dev.pci_irq_line;
     *VIRTIO_SERIAL.lock() = Some(dev);
     IRQ_IO_BASE.store(io_base, Ordering::Release);
+    // After IRQ_IO_BASE: a sharer's stub that sees the line reads the ISR.
+    ARMED_IRQ_LINE.store(irq_line, Ordering::Release);
     VIRTIO_SERIAL_AVAILABLE.store(true, Ordering::Release);
     true
 }
@@ -851,9 +859,7 @@ pub fn arm_irq() {
     // Route the GSI through the IO-APIC.  PCI INTx is level-triggered,
     // active-low — use the level helper.
     let bsp_id = crate::arch::x86_64::apic::bsp_apic_id();
-    // Published before the route: the line may already be asserted, and a
-    // sharer's stub must see it from the first delivery.
-    ARMED_IRQ_LINE.store(irq_line, Ordering::Release);
+    // ARMED_IRQ_LINE was already published by `init`, before any route.
     crate::arch::x86_64::apic::ioapic_route_irq_level(irq_line, VIRTIO_SERIAL_IRQ_VECTOR, bsp_id);
 
     // Drain any stale ISR bit so the first real completion isn't masked
