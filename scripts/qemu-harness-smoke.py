@@ -1373,6 +1373,17 @@ def run_ff_readers_check():
     check("read-ff-png live: probes before the stream are not restarts",
           bool(obj and obj.get("ok")) and obj.get("stream_restarts") == 0,
           str(obj)[:240])
+    # Chunk-carrying streams that keep restarting (5 chunks, then quiet for
+    # 15 s, then a new header) never stall and never reach a rate cap; the
+    # collect ceiling, which no restart resets, must end the read.
+    quiet = [HB] * 14
+    burst = [ff_lines[hdr]] + ff_lines[hdr + 1:hdr + 6] + quiet
+    obj = _live("cmd_read_ff_png", "ffpng-restarts", burst * 100, 0, 1.0,
+                max_collect_ms=120000)
+    check("read-ff-png live: endless restarts end at --max-collect-ms",
+          bool(obj) and obj.get("gave_up") == "collect_cap"
+          and 120 <= (obj.get("collect_total_s") or 0) <= 121
+          and (obj.get("stream_restarts") or 0) >= 4, str(obj)[:240])
     for cmd in ("read-ff-png", "read-png"):
         r = subprocess.run([PYTHON, str(HARNESS), cmd, "x", "y",
                             "--stall-ms", "0"], capture_output=True,
@@ -1391,6 +1402,13 @@ def run_ff_readers_check():
     check("read-png live: a stalled stream gives up with gave_up=stalled",
           bool(obj) and obj.get("gave_up") == "stalled"
           and obj.get("received") == 60, str(obj)[:240])
+    # A trickle that neither stalls (100 s window) nor reaches its rate cap
+    # (164 / 10 + 100 s) before the absolute ceiling.
+    obj = _live("cmd_read_png", "readpng-ceiling", sb_lines, 1, 25.0,
+                stall_ms=100000, max_collect_ms=60000)
+    check("read-png live: --max-collect-ms ends a slow trickle (collect_cap)",
+          bool(obj) and obj.get("gave_up") == "collect_cap"
+          and obj.get("max_collect_s") == 60.0, str(obj)[:240])
 
     # Session JSON gone (pruned after QEMU exit) but serial log kept.
     (hdir / "ffpng-clean-stream.json").unlink()

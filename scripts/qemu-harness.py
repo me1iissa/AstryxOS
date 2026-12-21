@@ -13955,10 +13955,15 @@ _PNG_SIGNATURE = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
 # stream that trickles in just fast enough never to stall.
 STREAM_STALL_MS_DEFAULT = 30000
 STREAM_MIN_LINES_PER_S = 10.0
+# Absolute ceiling on the collect phase (--max-collect-ms).  Unlike the stall
+# window and the rate cap it never restarts -- not for a new stream, not for
+# new chunks -- so a reader's run time is bounded by --timeout-ms (waiting for
+# the stream to start) plus this, whatever the guest prints.
+STREAM_MAX_COLLECT_MS_DEFAULT = 600000
 
 
 def _positive_ms(value: str) -> int:
-    """argparse type for --stall-ms: a whole number of milliseconds > 0."""
+    """argparse type for --stall-ms / --max-collect-ms: whole ms > 0."""
     try:
         ms = int(value)
     except ValueError:
@@ -13966,6 +13971,22 @@ def _positive_ms(value: str) -> int:
     if ms <= 0:
         raise argparse.ArgumentTypeError(f"must be > 0, got {ms}")
     return ms
+
+
+class _CollectCeiling:
+    """The absolute --max-collect-ms bound, started once when collection
+    begins and never reset (see STREAM_MAX_COLLECT_MS_DEFAULT)."""
+
+    def __init__(self, max_s: float):
+        self.max_s = max_s
+        self.started = time.monotonic()
+
+    def exceeded(self) -> bool:
+        return time.monotonic() - self.started >= self.max_s
+
+    def info(self) -> dict:
+        return {"collect_total_s": round(time.monotonic() - self.started, 1),
+                "max_collect_s": self.max_s}
 
 
 class _StreamProgress:
@@ -14075,6 +14096,8 @@ def cmd_read_png(args):
     # Keep collecting while chunks keep arriving (see _StreamProgress).
     prog = _StreamProgress(getattr(args, "stall_ms", STREAM_STALL_MS_DEFAULT)
                            / 1000.0)
+    ceiling = _CollectCeiling(getattr(args, "max_collect_ms",
+                                      STREAM_MAX_COLLECT_MS_DEFAULT) / 1000.0)
     gave_up = None
     while len(chunks) < total_chunks:
         try:
@@ -14098,7 +14121,8 @@ def cmd_read_png(args):
                 # QEMU exited; do one final rescan below.
                 gave_up = "qemu_exited"
                 break
-            gave_up = prog.gave_up()
+            gave_up = prog.gave_up() or (
+                "collect_cap" if ceiling.exceeded() else None)
             if gave_up:
                 break
             time.sleep(0.2)
@@ -14129,8 +14153,9 @@ def cmd_read_png(args):
             "received":    len(chunks),
             "missing":     missing[:20],
             # Additive: which limit ended collection (stalled / rate_cap /
-            # qemu_exited) and how long since the last new chunk.
+            # collect_cap / qemu_exited) and how long since the last new chunk.
             **prog.info(gave_up),
+            **ceiling.info(),
         })
         sys.exit(1)
 
@@ -14608,6 +14633,9 @@ def cmd_read_ff_png(args):
     # full-page screenshot is ~4,000 lines, ~36 s at the serial line rate).
     header_deadline = time.monotonic() + timeout_ms / 1000.0
     stall_s = getattr(args, "stall_ms", STREAM_STALL_MS_DEFAULT) / 1000.0
+    max_collect_s = getattr(args, "max_collect_ms",
+                            STREAM_MAX_COLLECT_MS_DEFAULT) / 1000.0
+    ceiling: Optional[_CollectCeiling] = None
     prog: Optional[_StreamProgress] = None
     gave_up: Optional[str] = None
     res: dict = {"state": "no_header"}
@@ -14623,12 +14651,15 @@ def cmd_read_ff_png(args):
         # 0, and the rate cap runs from its own header.  A header with no
         # chunk lines is the guest's "file present but not complete" probe,
         # repeated every few seconds: it never restarts the tracker, so a
-        # guest that only probes gives up after one stall window.
-        nonlocal prog, stream_hdr, stream_has_chunks, stream_restarts
+        # guest that only probes gives up after one stall window.  The
+        # collect ceiling starts with the first header and never restarts.
+        nonlocal prog, stream_hdr, stream_has_chunks, stream_restarts, ceiling
         if res["state"] == "no_header":
             return
         hdr = res.get("stream_header_index")
         has_chunks = res.get("total") is not None
+        if ceiling is None:
+            ceiling = _CollectCeiling(max_collect_s)
         if prog is None or (hdr != stream_hdr and has_chunks):
             if prog is not None and stream_has_chunks:
                 stream_restarts += 1
@@ -14657,7 +14688,8 @@ def cmd_read_ff_png(args):
         if prog is None and time.monotonic() >= header_deadline:
             break
         if prog is not None:
-            gave_up = prog.gave_up()
+            gave_up = prog.gave_up() or (
+                "collect_cap" if ceiling.exceeded() else None)
             if gave_up:
                 break
         time.sleep(0.2)
@@ -14667,10 +14699,12 @@ def cmd_read_ff_png(args):
         "repaired_chunks", "repaired_indices", "foreign_lines_removed",
         "malformed_lines", "malformed_samples") if k in res}
     # Additive, on the incomplete-stream errors: which limit ended collection
-    # (stalled / rate_cap / qemu_exited / static_log) and how long it had
-    # been since the last new chunk line.
+    # (stalled / rate_cap / collect_cap / qemu_exited / static_log) and how
+    # long it had been since the last new chunk line.
     limits = (prog.info(gave_up) if prog is not None
               else {"gave_up": gave_up})
+    if ceiling is not None:
+        limits.update(ceiling.info())
     limits["stream_restarts"] = stream_restarts
     guest_size = res.get("guest_size")
     if res["state"] == "no_header":
@@ -16422,7 +16456,17 @@ def main():
              "(default 30000).  Collection is also capped at the announced "
              "line count read at 10 lines/s (STREAM_MIN_LINES_PER_S, about "
              "a tenth of the 115200-baud line rate) plus one stall window.  "
-             "The JSON says which limit fired (gave_up)."
+             "The JSON says which limit fired (gave_up).  Neither limit can "
+             "run past --max-collect-ms."
+    )
+    p_read_png.add_argument(
+        "--max-collect-ms", type=_positive_ms,
+        default=STREAM_MAX_COLLECT_MS_DEFAULT, dest="max_collect_ms",
+        help="Absolute ceiling on the collect phase (default 600000).  It "
+             "starts when the stream starts and never restarts, so the "
+             "command returns within --timeout-ms + --max-collect-ms (plus "
+             "one poll) whatever the guest prints; gave_up=collect_cap when "
+             "it fires."
     )
 
     # read-ff-png — extract Firefox's rendered /tmp/out.png (DISTINCT stream)
@@ -16451,7 +16495,17 @@ def main():
              "(default 30000).  Collection is also capped at the announced "
              "line count read at 10 lines/s (STREAM_MIN_LINES_PER_S, about "
              "a tenth of the 115200-baud line rate) plus one stall window.  "
-             "The JSON says which limit fired (gave_up)."
+             "The JSON says which limit fired (gave_up).  Neither limit can "
+             "run past --max-collect-ms."
+    )
+    p_read_ff_png.add_argument(
+        "--max-collect-ms", type=_positive_ms,
+        default=STREAM_MAX_COLLECT_MS_DEFAULT, dest="max_collect_ms",
+        help="Absolute ceiling on the collect phase (default 600000).  It "
+             "starts when the stream starts and never restarts, so the "
+             "command returns within --timeout-ms + --max-collect-ms (plus "
+             "one poll) whatever the guest prints; gave_up=collect_cap when "
+             "it fires."
     )
 
     # kdb-read-png — pull a guest VFS file live via the kdb read-file op
