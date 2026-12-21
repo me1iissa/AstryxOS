@@ -1069,6 +1069,12 @@ def run_ff_readers_check():
         log = hdir / f"{sid}.serial.log"
         log.write_bytes(body if isinstance(body, bytes) else body.encode())
         sess = {"sid": sid, "pid": pid, "serial_log": str(log)}
+        if pid != DEAD_PID:
+            # Record the stand-in process's identity the way `start` records
+            # QEMU's (field 22 of /proc/<pid>/stat), so it is not mistaken
+            # for a recycled pid.
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            sess["pid_start_time"] = int(stat[stat.rfind(")") + 1:].split()[19])
         sess.update(extra or {})
         (hdir / f"{sid}.json").write_text(json.dumps(sess))
 
@@ -2310,6 +2316,10 @@ def run_list_prune_stop_check():
         except json.JSONDecodeError:
             return None, r.returncode
 
+    def _start_time(pid):
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rfind(")") + 1:].split()[19])   # field 22
+
     def _fake(sid, pid):
         esp = hdir / f"{sid}.esp"
         (esp / "EFI").mkdir(parents=True)
@@ -2321,6 +2331,9 @@ def run_list_prune_stop_check():
             f.write_text("{}\n")
         (hdir / f"{sid}.json").write_text(json.dumps({
             "sid": sid, "pid": pid,
+            # The "live" session is this process: record its identity the
+            # way `start` records QEMU's, or it reads as a recycled pid.
+            "pid_start_time": _start_time(pid) if pid != DEAD_PID else None,
             "serial_log": str(hdir / f"{sid}.serial.log"),
             "session_esp_dir": str(esp)}))
         return [hdir / f"{sid}.json", esp] + files
@@ -2383,6 +2396,102 @@ def run_list_prune_stop_check():
     print()
 
 
+def run_pid_identity_check():
+    """
+    Tier 1.5 host-only check: a pid read back from a session file is trusted
+    (reported running, or signalled by `stop`) only while the live process
+    has the start time recorded at `start` -- or, for a session written
+    before that field existed, only while it looks like QEMU.
+
+    Regression guard: exited sessions are kept for days, so after the pid
+    counter wraps a kept session's pid can name an unrelated process; `stop`
+    used to SIGTERM/SIGKILL it.  The "unrelated process" here is a `sleep`
+    this check starts and kills itself.  No QEMU launched.
+    """
+    print("=== Tier 1.5: session pid identity (start time) guard ===")
+    print()
+    import os
+    import shutil
+    import tempfile
+
+    hdir = Path(tempfile.mkdtemp(prefix="smoke-pidid-"))
+    env = dict(os.environ, ASTRYX_HARNESS_DIR=str(hdir))
+    victim = subprocess.Popen(["sleep", "60"])
+
+    def _run(*argv):
+        r = subprocess.run([PYTHON, str(HARNESS)] + list(argv),
+                           capture_output=True, text=True, env=env)
+        try:
+            return json.loads(r.stdout.strip() or "null"), r.returncode
+        except json.JSONDecodeError:
+            return None, r.returncode
+
+    def _fake(sid, **extra):
+        (hdir / f"{sid}.esp").mkdir()
+        (hdir / f"{sid}.serial.log").write_text("boot\n")
+        (hdir / f"{sid}.json").write_text(json.dumps(dict({
+            "sid": sid, "pid": victim.pid,
+            "serial_log": str(hdir / f"{sid}.serial.log"),
+            "session_esp_dir": str(hdir / f"{sid}.esp")}, **extra)))
+
+    try:
+        stat = Path(f"/proc/{victim.pid}/stat").read_text()
+        start = int(stat[stat.rfind(")") + 1:].split()[19])   # field 22
+        _fake("aaaaaaaaaaaa", pid_start_time=start + 1,
+              oracle_stub_pid=victim.pid)
+        _fake("bbbbbbbbbbbb")                       # legacy: no start time
+        _fake("cccccccccccc", pid_start_time=start)
+
+        obj, _ = _run("list")
+        rows = {r.get("sid"): r for r in (obj or []) if isinstance(r, dict)}
+        a, b, c = (rows.get(s, {}) for s in
+                   ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"))
+        check("wrong start time: not running, reason pid_reused",
+              a.get("running") is False
+              and a.get("not_running_reason") == "pid_reused", str(a)[:160])
+        check("no start time + not qemu-system: not running (legacy_comm)",
+              b.get("running") is False
+              and str(b.get("not_running_reason")).startswith(
+                  "legacy_comm_mismatch:"), str(b)[:160])
+        check("matching start time: running",
+              c.get("running") is True
+              and c.get("not_running_reason") is None, str(c)[:160])
+        obj, _ = _run("status", "aaaaaaaaaaaa")
+        check("status (pid reused): running=false, not_running_reason",
+              bool(obj) and obj.get("running") is False
+              and obj.get("not_running_reason") == "pid_reused", str(obj)[:160])
+
+        stops = {}
+        for sid in ("aaaaaaaaaaaa", "bbbbbbbbbbbb"):
+            obj, rc = stops[sid] = _run("stop", sid)
+            time.sleep(0.2)
+            check(f"stop {sid[:4]}: unrelated process left alive",
+                  victim.poll() is None, f"rc={victim.returncode}")
+            check(f"stop {sid[:4]}: already_gone, JSON + ESP removed",
+                  rc == 0 and bool(obj) and obj.get("already_gone") is True
+                  and not (hdir / f"{sid}.json").exists()
+                  and not (hdir / f"{sid}.esp").exists(), str(obj)[:200])
+        obj = stops["aaaaaaaaaaaa"][0] or {}
+        check("stop: legacy oracle_stub_pid naming a non-python process is "
+              "reported, not signalled",
+              str(obj.get("oracle_stub_not_signalled")).startswith(
+                  "legacy_comm_mismatch:"), str(obj)[:200])
+        obj, rc = _run("stop", "cccccccccccc")
+        try:
+            victim.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        check("stop (matching start time) does signal its own process",
+              victim.poll() is not None and bool(obj)
+              and obj.get("already_gone") is False, str(obj)[:160])
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+            victim.wait()
+        shutil.rmtree(hdir, ignore_errors=True)
+    print()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="AstryxOS qemu-harness smoke test")
@@ -2418,6 +2527,7 @@ def main():
     run_read_ff_png_check()
     run_ff_readers_check()
     run_list_prune_stop_check()
+    run_pid_identity_check()
     run_read_png_disabled_check()
     run_pid_running_zombie_check()
     run_kdb_read_png_check()

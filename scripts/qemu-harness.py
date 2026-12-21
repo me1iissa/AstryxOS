@@ -1020,6 +1020,91 @@ def _pid_running(pid: int) -> bool:
     except (OSError, IndexError):
         return True
 
+# Process identity for pids read back from a session file.  Session files
+# outlive their QEMU (kept until `prune`), so once the host's pid counter wraps
+# a recorded pid can name an unrelated process.  `start` records each process's
+# start time -- field 22 (starttime) of /proc/<pid>/stat, see proc(5) -- under
+# "<key>_start_time", and a recorded pid is trusted (reported running, or
+# signalled) only while the live process still has that start time.  Sessions
+# written before that field existed fall back to a /proc/<pid>/comm check.
+_LEGACY_COMM_PREFIX = {"pid": "qemu-system", "oracle_stub_pid": "python"}
+
+def _proc_start_time(pid) -> Optional[int]:
+    pid = _normalize_pid(pid)
+    if pid is None:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "r") as fh:
+            data = fh.read()
+        # Fields after the LAST ')' (comm may hold spaces) start at field 3.
+        return int(data[data.rfind(")") + 1:].split()[22 - 3])
+    except (OSError, ValueError, IndexError):
+        return None
+
+def _session_pid_check(sess: dict, key: str = "pid"):
+    """(running, reason) for the process recorded as sess[key]: running only
+    if it is alive, not a zombie, and provably the process the session
+    started.  `reason` is None when running, else one of no_pid, exited,
+    zombie, pid_reused (start time differs), legacy_comm_mismatch:<comm>."""
+    pid = _normalize_pid((sess or {}).get(key))
+    if pid is None:
+        return False, "no_pid"
+    if not _pid_alive(pid):
+        return False, "exited"
+    recorded = sess.get(f"{key}_start_time")
+    if recorded is not None:
+        live = _proc_start_time(pid)
+        if live is None:
+            return False, "exited"
+        if live != recorded:
+            return False, "pid_reused"
+    else:
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            comm = ""
+        if not comm.startswith(_LEGACY_COMM_PREFIX.get(key, "\0")):
+            return False, f"legacy_comm_mismatch:{comm or '?'}"
+    if not _pid_running(pid):
+        return False, "zombie"
+    return True, None
+
+def _signal_session_pid(sess: dict, key: str = "pid", grace_s: float = 3.0):
+    """SIGTERM the process recorded as sess[key], wait up to `grace_s`, then
+    SIGKILL -- each signal only after `_session_pid_check` re-verifies it is
+    still the session's own process.  The pid is pinned with a pidfd where
+    the host supports one, so it cannot be reused between check and signal.
+    Returns None when signalled, else the reason it was left alone."""
+    ok, why = _session_pid_check(sess, key)
+    if not ok:
+        return why
+    pid = _normalize_pid(sess.get(key))
+    pidfd = None
+    try:
+        pidfd = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        pass
+    try:
+        def _send(sig):
+            if not _session_pid_check(sess, key)[0]:
+                return False
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, sig)
+            else:
+                os.kill(pid, sig)
+            return True
+        if _send(signal.SIGTERM):
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline and _session_pid_check(sess, key)[0]:
+                time.sleep(0.1)
+            _send(signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+    return None
+
 def _emit_event(sid: str, event: dict):
     event["ts"] = time.time()
     with _events_path(sid).open("a") as f:
@@ -1326,6 +1411,7 @@ def _ll_reap_session(sid: str, qmp_sock: str, pid: int,
     sc_at = det.reap_sc_at if det.reap_sc_at is not None else det.last_sc
     # Record on the session JSON first (so the verdict survives even if the
     # kill below races a manual stop).
+    sess = {"pid": pid}
     try:
         sess = _load_session(sid)
         sess["terminal_cause"] = "livelock-autoreap"
@@ -1360,18 +1446,9 @@ def _ll_reap_session(sid: str, qmp_sock: str, pid: int,
         f"[HARNESS] livelock auto-reap: sid={sid} gate={gate_id} "
         f"sc={sc_at} sc_delta={det.sc_delta} "
         f"(no gate progress for {round(frozen, 1)}s)\n")
-    # Take QEMU down — same SIGTERM→(3s)→SIGKILL escalation as cmd_stop.
-    if pid and _pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(30):
-                if not _pid_alive(pid):
-                    break
-                time.sleep(0.1)
-            if _pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+    # Take QEMU down — same SIGTERM→(3s)→SIGKILL escalation as cmd_stop, and
+    # only while the pid is still this session's QEMU.
+    _signal_session_pid(sess)
 
 
 def _load_gate_marks():
@@ -1517,8 +1594,9 @@ def _watcher_thread(sid: str, serial_log: str, qmp_sock: str, pid: int):
     _pf_pending = False
     _pf_pending_lines = 0
 
-    # `_pid_running`: a <defunct> QEMU awaiting reap has exited too.
-    while _pid_running(pid):
+    # A <defunct> QEMU awaiting reap has exited too; a recycled pid is not ours.
+    _own = _sess0 if isinstance(_sess0, dict) and _sess0 else {"pid": pid}
+    while _session_pid_check(_own)[0]:
         try:
             size = log_path.stat().st_size if log_path.exists() else 0
         except OSError:
@@ -3189,8 +3267,8 @@ def cmd_ci_run(args):
         # `_pid_running` (not `_pid_alive`) so a QEMU that exited via
         # isa-debug-exit — e.g. a mid-suite bugcheck — is noticed promptly even
         # while it lingers as a <defunct> zombie awaiting reap, instead of
-        # spinning out the full --timeout-ms.
-        if pid and not _pid_running(pid):
+        # spinning out the full --timeout-ms.  (A recycled pid is not ours.)
+        if pid and not _session_pid_check(sess)[0]:
             qemu_gone = True
             # QEMU exited — do a final drain
             try:
@@ -4808,6 +4886,8 @@ def cmd_start(args):
     session = {
         "sid":        sid,
         "pid":        proc.pid,
+        # Additive: identity of the recorded pids (see _session_pid_check).
+        "pid_start_time": _proc_start_time(proc.pid),
         "serial_log": serial_log,
         "qmp_sock":   qmp_sock,
         "qga_sock":   qga_sock,
@@ -4840,6 +4920,8 @@ def cmd_start(args):
         # If oracle_stub_pid is 0 the stub wasn't launched (default).
         "oracle_stub_port": oracle_stub_port,
         "oracle_stub_pid":  oracle_stub_pid,
+        "oracle_stub_pid_start_time": (_proc_start_time(oracle_stub_pid)
+                                       if oracle_stub_pid else None),
         "oracle_stub_log":  oracle_stub_log,
         "smp":         smp,
         "cpu_model":   cpu_model or "default",
@@ -5096,37 +5178,19 @@ def cmd_stop(args):
         return
 
     sess = _load_session(sid)
-    pid = sess.get("pid", 0)
-    already_gone = not (pid and _pid_running(pid))
-    if pid and _pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            # Give it 3s to exit gracefully
-            for _ in range(30):
-                if not _pid_alive(pid):
-                    break
-                time.sleep(0.1)
-            if _pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+    # Only a pid proven to be this session's own QEMU (and oracle stub) is
+    # ever signalled: a recycled pid is reported, left alone, and the
+    # session's files are still cleaned up.
+    qemu_running, not_running_reason = _session_pid_check(sess)
+    already_gone = not qemu_running
+    _signal_session_pid(sess)
 
     # PIVOT-I2 Phase D (2026-05-23): tear down the host-side stub Conflux
     # responder if cmd_start launched one.  SIGTERM gets the stub's clean
     # SUMMARY line into the stderr log; if it doesn't exit in 2 s we
     # SIGKILL so we don't leak the python process across runs.
-    oracle_stub_pid = sess.get("oracle_stub_pid", 0)
-    if oracle_stub_pid and _pid_alive(oracle_stub_pid):
-        try:
-            os.kill(oracle_stub_pid, signal.SIGTERM)
-            for _ in range(20):
-                if not _pid_alive(oracle_stub_pid):
-                    break
-                time.sleep(0.1)
-            if _pid_alive(oracle_stub_pid):
-                os.kill(oracle_stub_pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+    oracle_skip = (_signal_session_pid(sess, "oracle_stub_pid", grace_s=2.0)
+                   if sess.get("oracle_stub_pid") else None)
 
     # Clean up session file (leave serial log + events for post-mortem),
     # the QMP/QGA sockets and the session-scoped ESP directory (10-20 MB).
@@ -5135,8 +5199,13 @@ def cmd_stop(args):
 
     # Additive: already_gone=True when QEMU had exited (or was an unreaped
     # zombie) before this stop; the cleanup above runs either way.
-    _out({"ok": True, "session_found": True, "already_gone": already_gone,
-          "cleaned": cleaned})
+    # Additive: not_running_reason says why QEMU was not signalled
+    # (exited / zombie / pid_reused / legacy_comm_mismatch:<comm>).
+    out = {"ok": True, "session_found": True, "already_gone": already_gone,
+           "cleaned": cleaned, "not_running_reason": not_running_reason}
+    if oracle_skip and oracle_skip != "exited":
+        out["oracle_stub_not_signalled"] = oracle_skip
+    _out(out)
 
 
 def _session_age_s(sid: str, sess: dict) -> Optional[float]:
@@ -5170,7 +5239,7 @@ def cmd_list(args):
             if not isinstance(sess, dict) or sess.get("sid") != p.stem:
                 continue
             pid = sess.get("pid", 0)
-            alive = _pid_running(pid) if pid else False
+            alive, not_running_reason = _session_pid_check(sess)
             if running_only and not alive:
                 continue
             stored_terminal = sess.get("terminal_cause")
@@ -5194,6 +5263,9 @@ def cmd_list(args):
                 "qemu_exited":        not alive,
                 "idle_s":             (None if alive else
                                        _session_age_s(sess["sid"], sess)),
+                # Additive: why running=false (exited / zombie / pid_reused /
+                # legacy_comm_mismatch:<comm> / no_pid); null when running.
+                "not_running_reason": not_running_reason,
             })
         except (json.JSONDecodeError, KeyError, OSError):
             pass
@@ -5231,7 +5303,7 @@ def cmd_wait(args):
         except OSError:
             pass
 
-        if pid and not _pid_alive(pid):
+        if pid and not _session_pid_check(sess)[0]:
             # QEMU exited — do one final drain
             try:
                 with Path(serial_log).open("r", errors="replace") as fh:
@@ -5647,7 +5719,7 @@ def cmd_ff_progress(args):
     seen = scan["seen"]
 
     pid = sess.get("pid", 0)
-    alive = _pid_running(pid) if pid else False
+    alive = _session_pid_check(sess)[0] if pid else False
     terminal_cause = _classify_exit_cause(serial_log, alive)
     reached_png = "png-write" in seen
     # `[GATE] ff-exit-clean` — the kernel's authoritative clean-exit marker
@@ -6059,7 +6131,7 @@ def _health_one(sid: str, sample_gap_s: float, do_sample2: bool = True) -> dict:
             sess = {}
     serial_log = sess.get("serial_log") or str(HARNESS_DIR / f"{sid}.serial.log")
     pid = int(sess.get("pid") or 0)
-    alive = _pid_alive(pid) if pid else False
+    alive = _session_pid_check(sess)[0] if pid else False
 
     if not Path(serial_log).exists():
         return {
@@ -6272,13 +6344,14 @@ def cmd_status(args):
         return
     sess = _load_session(sid)
     pid  = sess.get("pid", 0)
-    # Zombie-aware: a QEMU that exited but is not yet reaped is not running.
-    alive = _pid_running(pid) if pid else False
+    # Zombie-aware: a QEMU that exited but is not yet reaped is not running;
+    # nor is a recycled pid that now names some other process.
+    alive, not_running_reason = _session_pid_check(sess)
     if not pid:
         process_state = "no_pid"
     elif alive:
         process_state = "running"
-    elif _pid_alive(pid):
+    elif not_running_reason == "zombie":
         process_state = "zombie"
     else:
         process_state = "exited"
@@ -6349,6 +6422,9 @@ def cmd_status(args):
         # Additive: "running" | "zombie" | "exited" | "no_pid", plus the
         # watcher's record of when QEMU went (None until it has).
         "process_state":   process_state,
+        # Additive: why not running (exited / zombie / pid_reused /
+        # legacy_comm_mismatch:<comm> / no_pid); null while running.
+        "not_running_reason": not_running_reason,
         "qemu_exited_at":  sess.get("qemu_exited_at"),
         # Live early-warning flag: True when the boot is churning pid=1
         # syscalls past the reap threshold with the deepest gate frozen, but
@@ -6808,6 +6884,7 @@ def cmd_snap_gate(args):
         session = {
             "sid":            new_sid,
             "pid":            proc.pid,
+            "pid_start_time": _proc_start_time(proc.pid),
             "serial_log":     serial_log,
             "qmp_sock":       qmp_sock,
             "qga_sock":       "",
@@ -11783,7 +11860,7 @@ def cmd_prune(args):
                     sess = json.load(f)
                 sess_pid = int(sess.get("pid", 0) or 0)
                 if sess_pid:
-                    alive = _pid_alive(sess_pid)
+                    alive = _session_pid_check(sess)[0]
             except (json.JSONDecodeError, OSError, ValueError):
                 # Corrupt JSON — treat as dead (orphan).
                 alive = False
@@ -12315,7 +12392,7 @@ def cmd_results(args):
 
     # Determine exit cause from same heuristics as `status`.
     pid = sess.get("pid", 0)
-    alive = _pid_alive(pid) if pid else False
+    alive = _session_pid_check(sess)[0] if pid else False
     exit_cause = _classify_exit_cause(serial_log, alive)
 
     firefox = None
@@ -13873,7 +13950,7 @@ def cmd_read_png(args):
 
         # Check if QEMU has already exited (no point waiting further).
         pid = sess.get("pid", 0)
-        if pid and not _pid_alive(pid):
+        if pid and not _session_pid_check(sess)[0]:
             break
 
         time.sleep(0.1)
@@ -13909,7 +13986,7 @@ def cmd_read_png(args):
         if len(chunks) < total_chunks:
             # Still missing some chunks — wait briefly and rescan.
             pid = sess.get("pid", 0)
-            if pid and not _pid_alive(pid):
+            if pid and not _session_pid_check(sess)[0]:
                 # QEMU exited; do one final rescan below.
                 break
             time.sleep(0.2)
@@ -14418,7 +14495,7 @@ def cmd_read_ff_png(args):
         if res["state"] != "no_header" and collect_deadline is None:
             collect_deadline = time.monotonic() + 30.0
         now = time.monotonic()
-        dead = bool(pid) and not _pid_running(pid)
+        dead = bool(pid) and not _session_pid_check(sess)[0]
         if dead or not pid:
             # QEMU gone (or a static log): one last read already happened.
             break
