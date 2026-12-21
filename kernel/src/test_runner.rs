@@ -49055,14 +49055,15 @@ fn test_699_tlb_shootdown_ack_spin_reentrancy() -> bool {
 // its grace period.  A regression stops with a named [PMM/SELF-DEADLOCK] panic
 // rather than hanging.
 fn test_tlb_quarantine_tick_drain_pmm_lock_held() -> bool {
-    test_header!("TLB quarantine tick drain defers under a held PMM_LOCK");
+    const NAME: &str = "TLB quarantine tick drain defers under a held PMM_LOCK";
+    test_header!(NAME);
     match crate::mm::tlb::test_tick_drain_with_pmm_lock_held() {
         Ok(()) => {
-            test_pass!("TLB quarantine tick drain defers under a held PMM_LOCK");
+            test_pass!(NAME);
             true
         }
         Err(why) => {
-            test_fail!("tlb/quarantine-tick-drain", "{}", why);
+            test_fail!(NAME, "{}", why);
             false
         }
     }
@@ -49075,14 +49076,15 @@ fn test_tlb_quarantine_tick_drain_pmm_lock_held() -> bool {
 // release those before falling back to freeing the new frame with no grace
 // period (the stale-TLB alias the quarantine exists to prevent).
 fn test_tlb_quarantine_overflow_drains_due() -> bool {
-    test_header!("TLB quarantine full ring releases due entries before overflowing");
+    const NAME: &str = "TLB quarantine full ring releases due entries before overflowing";
+    test_header!(NAME);
     match crate::mm::tlb::test_quarantine_overflow_drains_due() {
         Ok(()) => {
-            test_pass!("TLB quarantine full ring releases due entries before overflowing");
+            test_pass!(NAME);
             true
         }
         Err(why) => {
-            test_fail!("tlb/quarantine-overflow-drain", "{}", why);
+            test_fail!(NAME, "{}", why);
             false
         }
     }
