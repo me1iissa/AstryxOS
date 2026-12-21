@@ -1036,6 +1036,30 @@ if [ -f "${HELLO_SRC}" ]; then
     fi
 fi
 
+# ── Compile wait_test (musl static ELF) ──────────────────────────────────────
+# Exercises wait4/waitpid/waitid status reporting (POSIX.1-2017 wait(),
+# waitpid(), waitid(); <sys/wait.h> status macros).  Run by the kernel test
+# runner as /disk/bin/wait_test.  Same compiler selection as hello above.
+WAIT_TEST_SRC="${ROOT_DIR}/userspace/wait_test.c"
+WAIT_TEST_BIN="${BUILD_DIR}/wait_test"
+if [ -f "${WAIT_TEST_SRC}" ]; then
+    if [ ! -f "${WAIT_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${WAIT_TEST_SRC}" -nt "${WAIT_TEST_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -o "${WAIT_TEST_BIN}" "${WAIT_TEST_SRC}"
+            echo "[DATA-DISK] Compiled wait_test (musl static ELF, $(stat -c%s "${WAIT_TEST_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/wait_test will be absent"
+        fi
+    fi
+fi
+
 # NOTE: host busybox-static fallback removed (PR #467 follow-up).
 # The Ubuntu 24.04 busybox-static package may ship a PT_INTERP-bearing binary
 # that the DT_NEEDED readelf check cannot detect; staging it causes a glibc
@@ -1189,7 +1213,7 @@ printf 'AstryxOS documentation placeholder.\n' \
 #                              destination we skip the copy (same inode is fine).
 USERSPACE="${ROOT_DIR}/userspace"
 # glibc_hello is the oracle binary for all glibc compat work
-TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
+TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
 for bin in "${TEST_BINS[@]}"; do
     SRC=""
     if [ -f "${BUILD_DIR}/${bin}" ]; then

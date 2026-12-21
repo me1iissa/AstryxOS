@@ -345,6 +345,7 @@ fn deliver_sigkill_oom(victim: Pid, needed_frames: usize) {
             } else {
                 p.state = crate::proc::ProcessState::Zombie;
                 p.exit_code = -(crate::signal::SIGKILL as i32);
+                p.term_signal = crate::signal::SIGKILL;
             }
         }
         None => {

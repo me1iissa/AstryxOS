@@ -4256,8 +4256,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             crate::proc::exit_thread(arg1 as i64);
             0 // dead — exit_thread diverges
         }
-        // 61: wait4(pid, wstatus, options, rusage)
-        61 => crate::syscall::sys_waitpid(arg1 as i64, arg3 as u32),
+        // 61: wait4(pid, wstatus, options, rusage) — pid and options are C
+        // `int`s, so only the low 32 bits of their registers are meaningful.
+        61 => crate::syscall::sys_wait4(arg1 as i32, arg2, arg3 as u32, arg4),
         // 62: kill(pid, sig)
         62 => crate::signal::kill(arg1, arg2 as u8),
         // 72: fcntl(fd, cmd, arg)
@@ -4469,37 +4470,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // not by tid (arg2) which is only a thread identifier, not a process id.
         234 => crate::signal::kill(arg1, arg3 as u8),
         // 247: waitid(idtype, id, infop, options, rusage)
-        // idtype: P_ALL=0, P_PID=1, P_PGID=2
-        // options: WEXITED=4, WNOHANG=1, WSTOPPED=2, WCONTINUED=8
-        247 => {
-            let idtype  = arg1 as u32;
-            let id      = arg2 as i64;
-            let infop   = arg3 as *mut u8; // siginfo_t*
-            let options = arg4 as u32;
-            const WNOHANG:  u32 = 1;
-            const WEXITED:  u32 = 4;
-            let pid: i64 = match idtype {
-                0 => -1,    // P_ALL  — any child
-                1 => id,    // P_PID  — specific pid
-                2 => -id,   // P_PGID — process group (approximate as -pgid)
-                _ => return -22, // EINVAL
-            };
-            if options & WEXITED == 0 { return -22; } // must request at least WEXITED
-            let ret = crate::syscall::sys_waitpid(pid, if options & WNOHANG != 0 { WNOHANG } else { 0 });
-            if ret > 0 && !infop.is_null() {
-                // Fill minimal siginfo_t: si_signo=SIGCHLD(17), si_errno=0,
-                // si_code=CLD_EXITED(1), si_pid=child_pid, si_status=exit_code
-                // siginfo_t is 128 bytes; we only fill the first 20 bytes.
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::write_bytes(infop, 0, 128);
-                    core::ptr::write_unaligned(infop.add(0)  as *mut i32, 17); // si_signo = SIGCHLD
-                    core::ptr::write_unaligned(infop.add(8)  as *mut i32, 1);  // si_code  = CLD_EXITED
-                    core::ptr::write_unaligned(infop.add(12) as *mut i32, ret as i32); // si_pid
-                }
-            }
-            if ret > 0 { 0 } else { ret } // waitid returns 0 on success (not child pid)
-        }
+        247 => crate::syscall::sys_waitid(arg1 as u32, arg2 as i32, arg3, arg4 as u32, arg5),
         // 257: openat(dirfd, pathname, flags, mode)
         257 => {
             // openat — user-mode entry gate on pathname (CWE-823).

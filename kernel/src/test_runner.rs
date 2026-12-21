@@ -819,6 +819,14 @@ pub fn run() -> ! {
     total += 1;
     if test_clone_thread() { passed += 1; }
 
+    // ── Test 46b/46c: wait4/waitpid/waitid status + ECHILD ───────────────
+
+    total += 1;
+    if test_wait4_status_userspace() { passed += 1; }
+
+    total += 1;
+    if test_wait_status_encoding() { passed += 1; }
+
     // ── Test 47: socket-as-fd (Phase 4 Linux socket unification) ─────────
 
     total += 1;
@@ -5603,6 +5611,7 @@ fn test_cleartid_cow_refcount_balance() -> bool {
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
+            term_signal: 0,
         });
     }
 
@@ -15670,6 +15679,174 @@ fn test_clone_thread() -> bool {
     true
 }
 
+// ── Test 46b: wait4/waitpid/waitid status reporting (userspace) ─────────────
+//
+// Runs /disk/bin/wait_test (userspace/wait_test.c), which forks children and
+// checks the POSIX.1-2017 wait()/waitpid()/waitid() contract case by case,
+// printing one "[WAIT_TEST] PASS|FAIL <case>" line each.  Its exit status is
+// the number of failed cases.  The program's last case is a blocking wait()
+// with no children, so a kernel that cannot report ECHILD promptly shows up
+// here as a timeout rather than a hang of the suite.
+
+fn test_wait4_status_userspace() -> bool {
+    const NAME: &str = "wait4/waitid status";
+    test_header!("wait4/waitpid/waitid exit status + ECHILD (userspace)");
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/wait_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/wait_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "wait_test", &elf_data, &["wait_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    // Capture stdout/stderr through a pipe and echo each line to serial, so
+    // every case's PASS/FAIL line is in the log even if a later case hangs.
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut drain = |line: &mut alloc::vec::Vec<u8>| {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    test_println!("  {}", core::str::from_utf8(line).unwrap_or("<non-utf8>"));
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    };
+
+    // The program sleeps ~2 s in total; allow generous headroom for an
+    // emulated (TCG) guest.  Deadline is in PIT ticks (TICK_HZ per second).
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 120 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome: Option<(crate::proc::ProcessState, i32, u8, crate::proc::Pid)> = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain(&mut line);
+        outcome = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
+        };
+        match outcome {
+            Some((crate::proc::ProcessState::Zombie, ..)) | None => break,
+            _ => {}
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    drain(&mut line);
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+
+    if !was_active { crate::sched::disable(); }
+
+    let (state, exit_code, term_signal, parent) = match outcome {
+        Some(o) => o,
+        None => {
+            test_fail!(NAME, "wait_test was reaped before its status could be read");
+            return false;
+        }
+    };
+    if state != crate::proc::ProcessState::Zombie {
+        test_fail!(NAME,
+            "wait_test did not finish within 120 s (state={:?}) — a blocking wait \
+             never returned; the last [WAIT_TEST] line names the case before it", state);
+        return false;
+    }
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME,
+            "wait_test reported {} failed case(s) (exit_code={}, term_signal={}) — \
+             see [WAIT_TEST] FAIL lines", exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 46c: wait status encoding and child selectors (in-kernel) ──────────
+//
+// Pure checks of the pieces wait4/waitid are built from: the <sys/wait.h>
+// status word (exit code in bits 8..15, terminating signal in bits 0..6),
+// the waitid si_code / si_status split, the wait4 pid-argument → selector
+// mapping, the fault-vector → signal mapping recorded for a process killed by
+// a CPU exception, and ECHILD vs "not yet" from the child scan.
+
+fn test_wait_status_encoding() -> bool {
+    use crate::proc::{ChildExit, WaitScan, WaitSelector};
+    const NAME: &str = "wait status encoding";
+    test_header!("wait status encoding + child selectors (in-kernel)");
+
+    let exited = |code: i32| ChildExit { pid: 7, exit_code: code, term_signal: 0, uid: 0 };
+    let killed = |sig: u8| ChildExit { pid: 7, exit_code: -(sig as i32), term_signal: sig, uid: 0 };
+
+    let mut ok = true;
+    let mut check = |cond: bool, what: &str| {
+        if !cond {
+            test_println!("  ✗ {}", what);
+            ok = false;
+        }
+    };
+    // WIFEXITED(s) == ((s & 0x7f) == 0); WEXITSTATUS(s) == ((s >> 8) & 0xff).
+    check(exited(0).wait_status() == 0, "exit(0) → status 0");
+    check(exited(42).wait_status() == 42 << 8, "exit(42) → 42 << 8");
+    check(exited(-1).wait_status() == 0xff00, "exit(-1) → WEXITSTATUS 255");
+    check(exited(256).wait_status() == 0, "exit(256) → WEXITSTATUS 0 (low 8 bits)");
+    // WIFSIGNALED: low 7 bits are the signal number.
+    check(killed(9).wait_status() == 9, "SIGKILL → status 9");
+    check(killed(15).wait_status() == 15, "SIGTERM → status 15");
+    check(exited(3).siginfo_code_status() == (1, 3), "exit(3) → CLD_EXITED, 3");
+    check(killed(9).siginfo_code_status() == (2, 9), "SIGKILL → CLD_KILLED, 9");
+
+    check(WaitSelector::from_wait4(5) == WaitSelector::Pid(5), "pid 5 → Pid(5)");
+    check(WaitSelector::from_wait4(-1) == WaitSelector::Any, "-1 → Any");
+    check(WaitSelector::from_wait4(0) == WaitSelector::CallerGroup, "0 → caller's group");
+    check(WaitSelector::from_wait4(-9) == WaitSelector::Group(9), "-9 → Group(9)");
+
+    check(crate::signal::signal_for_fault_vector(13) == crate::signal::SIGSEGV,
+          "#GP → SIGSEGV");
+    check(crate::signal::signal_for_fault_vector(6) == 4, "#UD → SIGILL");
+    check(crate::signal::signal_for_fault_vector(0) == 8, "#DE → SIGFPE");
+
+    // A pid that has no children at all must be ECHILD, not "not yet".
+    let childless = 0x7fff_fff0;
+    check(matches!(crate::proc::wait_child(childless, WaitSelector::Any, true),
+                   WaitScan::NoChild),
+          "childless parent → NoChild (ECHILD)");
+
+    if !ok {
+        test_fail!(NAME, "one or more encoding/selector checks failed (see ✗ lines)");
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 // ── Test 47: socket-as-fd (Phase 4 Linux socket unification) ────────────────
 
 fn test_socket_fd() -> bool {
@@ -24012,6 +24189,7 @@ fn test_crash_recovery_supervisor() -> bool {
                 alarm_deadline_ticks: 0,
                 alarm_interval_ticks: 0,
                 pdeath_signal: 0,
+                term_signal: 0,
             });
         }
         // Point the supervisor's tracking at the synthetic zombie.  No live
@@ -34294,6 +34472,7 @@ fn test_syscall_alarm_delivers_sigalrm() -> bool {
             alarm_deadline_ticks: now.saturating_sub(1), // already expired
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
+            term_signal: 0,
         };
         procs.push(proc);
     }
@@ -34369,6 +34548,7 @@ fn test_syscall_setitimer_itimer_real() -> bool {
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
+            term_signal: 0,
         };
         procs.push(proc);
     }
@@ -35835,6 +36015,7 @@ fn test_cleartid_write_demand_faults() -> bool {
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
+            term_signal: 0,
         };
         procs.push(proc);
     }
@@ -36558,6 +36739,7 @@ fn test_preflight_user_write_range() -> bool {
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
+            term_signal: 0,
         });
     }
 
@@ -61232,6 +61414,7 @@ fn test_mprotect_split_inode_pin_balance() -> bool {
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
+            term_signal: 0,
         });
     }
 

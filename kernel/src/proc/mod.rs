@@ -514,6 +514,12 @@ pub struct Process {
     /// signal (the default, and the post-exec reset value per the man page).
     /// Stored as a byte so it fits the signal number range 1..=64.
     pub pdeath_signal: u8,
+    /// Signal that terminated the process, or 0 if it ended through
+    /// exit(2)/exit_group(2).  Recorded alongside `exit_code` so wait4(2) and
+    /// waitid(2) can tell "exited with status N" from "killed by signal N"
+    /// (POSIX.1-2017 <sys/wait.h>: WIFEXITED vs WIFSIGNALED); `exit_code`
+    /// alone cannot, since a program may legitimately exit with any int.
+    pub term_signal: u8,
 }
 
 /// Next PID counter.
@@ -1446,6 +1452,7 @@ pub fn init() -> u64 {
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
+        term_signal: 0,
     };
 
     let idle_thread = Thread {
@@ -1926,6 +1933,7 @@ fn create_kernel_process_inner(name: &str, entry_point: u64, initial_state: Thre
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
+        term_signal: 0,
     };
 
     let thread = Thread {
@@ -2899,6 +2907,21 @@ pub fn exit_group(exit_code: i64) {
     }
 
     exit_group_inner(pid, tid, exit_code, /* yield_self = */ true);
+}
+
+/// exit_group(2) on behalf of a fatal signal the process could not handle
+/// (e.g. a user-mode CPU exception): records `sig` as the terminating signal
+/// so wait4(2)/waitid(2) report WIFSIGNALED, then tears the group down with
+/// the kernel-internal `exit_code` exactly as `exit_group` does.
+pub fn exit_group_signaled(sig: u8, exit_code: i64) {
+    let pid = current_pid_lockless();
+    {
+        let mut procs = PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            p.term_signal = sig;
+        }
+    }
+    exit_group(exit_code);
 }
 
 /// Out-of-band exit_group: terminate every thread in `pid` and mark the
@@ -3898,6 +3921,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
+        term_signal: 0,
     };
 
     let child_thread = Thread {
@@ -4132,6 +4156,7 @@ pub fn fork_process_share_vm(
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
+        term_signal: 0,
     };
 
     let child_thread = Thread {
@@ -4977,6 +5002,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
+        term_signal: 0,
     };
 
     let child_thread = Thread {
@@ -5060,34 +5086,160 @@ pub fn unblock_process(pid: Pid) {
     }
 }
 
-/// Wait for a child process to exit (reap a zombie).
+/// Which children a wait call is interested in (POSIX.1-2017 waitpid(),
+/// "pid" argument; waitid() idtype/id).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitSelector {
+    /// The child whose process ID is this value.
+    Pid(Pid),
+    /// Any child.
+    Any,
+    /// Any child whose process group ID equals the caller's.
+    CallerGroup,
+    /// Any child whose process group ID is this value.
+    Group(u32),
+}
+
+impl WaitSelector {
+    /// Decode a wait4(2)/waitpid(2) `pid` argument: `> 0` that child, `-1` any
+    /// child, `0` any child in the caller's process group, `< -1` any child in
+    /// process group `-pid`.
+    pub fn from_wait4(pid: i32) -> Self {
+        match pid {
+            p if p > 0 => WaitSelector::Pid(p as Pid),
+            -1 => WaitSelector::Any,
+            0 => WaitSelector::CallerGroup,
+            // `-pid` cannot overflow: i32::MIN is rejected by the caller
+            // (ESRCH), and every other negative value negates into range.
+            p => WaitSelector::Group(p.unsigned_abs()),
+        }
+    }
+
+    fn matches(self, child: &Process, caller_pgid: Option<u32>) -> bool {
+        match self {
+            WaitSelector::Pid(pid) => child.pid == pid,
+            WaitSelector::Any => true,
+            WaitSelector::CallerGroup => Some(child.pgid) == caller_pgid,
+            WaitSelector::Group(g) => child.pgid == g,
+        }
+    }
+}
+
+/// How a reaped (or, with WNOWAIT, inspected) child ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildExit {
+    pub pid: Pid,
+    /// Value passed to exit(2)/exit_group(2) (kernel-internal codes for a
+    /// signal death; meaningful only when `term_signal == 0`).
+    pub exit_code: i32,
+    /// Terminating signal, or 0 for a normal exit.
+    pub term_signal: u8,
+    /// Real user ID of the child (waitid(2) `si_uid`).
+    pub uid: u32,
+}
+
+impl ChildExit {
+    /// The status word wait4(2) stores through `wstatus`, in the encoding the
+    /// <sys/wait.h> macros decode: a normal exit carries the low 8 bits of the
+    /// exit status in bits 8..15 (WIFEXITED / WEXITSTATUS); a signal death
+    /// carries the signal number in bits 0..6 (WIFSIGNALED / WTERMSIG).
+    pub fn wait_status(&self) -> i32 {
+        if self.term_signal != 0 {
+            (self.term_signal & 0x7f) as i32
+        } else {
+            (self.exit_code & 0xff) << 8
+        }
+    }
+
+    /// waitid(2) `(si_code, si_status)`: `(CLD_EXITED, exit status)` or
+    /// `(CLD_KILLED, signal number)`.
+    pub fn siginfo_code_status(&self) -> (i32, i32) {
+        const CLD_EXITED: i32 = 1;
+        const CLD_KILLED: i32 = 2;
+        if self.term_signal != 0 {
+            (CLD_KILLED, self.term_signal as i32)
+        } else {
+            (CLD_EXITED, self.exit_code & 0xff)
+        }
+    }
+}
+
+/// Result of one scan of the caller's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitScan {
+    /// A terminated child matched; it has been reaped unless the scan was
+    /// asked not to consume it (WNOWAIT).
+    Reaped(ChildExit),
+    /// At least one child matches but none has terminated yet.
+    NotYet,
+    /// No child matches the selector at all (ECHILD).
+    NoChild,
+}
+
+/// Wait for a child process to exit (reap a zombie) — kernel-internal form.
 ///
 /// `parent_pid`: the calling process.
-/// `wait_pid`: specific PID to wait for, or -1 for any child.
+/// `wait_pid`: specific PID to wait for, or any negative value for any child.
 ///
 /// Returns `Some((child_pid, exit_code))` if a zombie child is found, or `None`.
 pub fn waitpid(parent_pid: Pid, wait_pid: i64) -> Option<(Pid, i32)> {
+    let selector = if wait_pid < 0 { WaitSelector::Any } else { WaitSelector::Pid(wait_pid as Pid) };
+    match wait_child(parent_pid, selector, true) {
+        WaitScan::Reaped(c) => Some((c.pid, c.exit_code)),
+        WaitScan::NotYet | WaitScan::NoChild => None,
+    }
+}
+
+/// Scan `parent_pid`'s children for one matching `selector` that has
+/// terminated.  With `consume` the child is reaped (its process entry and
+/// threads removed); without it (waitid WNOWAIT) it is only reported and stays
+/// waitable.  Distinguishes "no matching child" (ECHILD) from "matching
+/// children, none terminated yet" so callers never have to guess.
+pub fn wait_child(parent_pid: Pid, selector: WaitSelector, consume: bool) -> WaitScan {
     // Step 1: Find and remove zombie child from PROCESS_TABLE.
     // Collect thread TIDs while we have the lock, but do NOT lock THREAD_TABLE
     // simultaneously — that causes ABBA deadlocks on SMP.
-    let (child_pid, exit_code, thread_tids) = {
+    let (child_pid, exit, thread_tids) = {
         let mut procs = PROCESS_TABLE.lock();
 
-        let idx = procs.iter().position(|p| {
-            p.parent_pid == parent_pid
-                && p.state == ProcessState::Zombie
-                && (wait_pid < 0 || p.pid == wait_pid as u64)
-        })?;
+        let caller_pgid = procs.iter().find(|p| p.pid == parent_pid).map(|p| p.pgid);
+        let mut any_match = false;
+        let mut zombie_idx = None;
+        for (i, p) in procs.iter().enumerate() {
+            if p.parent_pid != parent_pid || p.pid == parent_pid
+                || !selector.matches(p, caller_pgid)
+            {
+                continue;
+            }
+            any_match = true;
+            if p.state == ProcessState::Zombie {
+                zombie_idx = Some(i);
+                break;
+            }
+        }
+        let idx = match zombie_idx {
+            Some(i) => i,
+            None if any_match => return WaitScan::NotYet,
+            None => return WaitScan::NoChild,
+        };
 
         let child = &procs[idx];
         let pid = child.pid;
-        let code = child.exit_code;
+        let exit = ChildExit {
+            pid,
+            exit_code: child.exit_code,
+            term_signal: child.term_signal,
+            uid: child.uid,
+        };
+        if !consume {
+            return WaitScan::Reaped(exit);
+        }
         let tids: Vec<Tid> = child.threads.clone();
 
         // Remove the child process entry.
         procs.remove(idx);
 
-        (pid, code, tids)
+        (pid, exit, tids)
     }; // PROCESS_TABLE lock dropped
 
     // Step 2: Reap the child's threads (THREAD_TABLE only).
@@ -5107,12 +5259,32 @@ pub fn waitpid(parent_pid: Pid, wait_pid: i64) -> Option<(Pid, i32)> {
     proc_metrics::unregister(child_pid);
 
     crate::serial_println!(
-        "[PROC] waitpid: reaped PID {} (exit_code={})",
-        child_pid, exit_code
+        "[PROC] waitpid: reaped PID {} (exit_code={} term_signal={})",
+        child_pid, exit.exit_code, exit.term_signal
     );
 
-    Some((child_pid, exit_code))
+    WaitScan::Reaped(exit)
 }
+
+/// Flip every thread of `parent_pid` that is parked in wait4/waitid back to
+/// Ready so it rescans its children.  The exit paths do this inline; this is
+/// for the few places that mark a process Zombie directly.  Takes THREAD_TABLE
+/// only — call with PROCESS_TABLE released.
+pub fn wake_child_waiters(parent_pid: Pid) {
+    let mut threads = THREAD_TABLE.lock();
+    for t in threads.iter_mut() {
+        if t.pid == parent_pid && t.state == ThreadState::Blocked
+            && t.wake_tick == WAIT_CHILD_SENTINEL
+        {
+            t.state = ThreadState::Ready;
+        }
+    }
+}
+
+/// `wake_tick` value marking a thread parked in wait4/waitid for a child state
+/// change.  Never a real deadline: the scheduler's timed-wake scan skips it, so
+/// only a child's exit (or `wake_child_waiters`) makes the thread runnable.
+pub const WAIT_CHILD_SENTINEL: u64 = u64::MAX - 1;
 
 /// Count how many threads in `THREAD_TABLE` still belong to `pid`, and how
 /// many of those are not yet `Dead`.  Returns `(total, live)`.
