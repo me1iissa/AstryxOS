@@ -44,9 +44,14 @@ pub enum UserAccessError {
     /// The user range is not entirely below the user limit, wraps, or is NULL
     /// with a non-zero length.  Nothing was accessed.
     BadRange,
-    /// A fault on the user operand could not be resolved.  `not_copied` is
-    /// the exact number of trailing bytes of the request NOT transferred
-    /// (0 is never reported here).
+    /// The user operand could not be accessed in full.  For the counted
+    /// transfers (copy, zero, get, put) a fault the resolver could not
+    /// satisfy stopped the access, and `not_copied` is the exact number of
+    /// trailing bytes of the request NOT transferred, never 0.  The bounded
+    /// string copy-in ([`strncpy_in_user`]) cannot know the length of a
+    /// string it did not finish reading, so it reports `not_copied: 0`, both
+    /// for a fault and for a string that reaches the user limit without a
+    /// NUL.
     Fault { not_copied: usize },
 }
 
