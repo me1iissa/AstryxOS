@@ -11764,6 +11764,11 @@ def cmd_rip_walk(args):
 _PRUNE_SID_RE = re.compile(r"^([0-9a-f]{12})\.")
 
 
+# `prune` never removes a session group written to more recently than this,
+# whatever its --ttl: it may be a `start` that has not saved its JSON yet.
+PRUNE_STARTING_GRACE_S = 120.0
+
+
 def cmd_prune(args):
     """
     Remove per-session artefacts for dead sessions older than --ttl days.
@@ -11775,7 +11780,10 @@ def cmd_prune(args):
       - the newest mtime across all its files is older than TTL days.
 
     Orphan files without any matching `.json` are always eligible if older
-    than TTL.  Every file and directory named after the sid is grouped with
+    than TTL.  Whatever the TTL, a group written to in the last
+    PRUNE_STARTING_GRACE_S seconds is kept: `start` creates <sid>.esp and
+    launches QEMU before it first saves <sid>.json, so a session that is
+    still starting has no JSON yet (reported in `kept_recent`).  Every file and directory named after the sid is grouped with
     it (state, logs, captures, sockets, the ESP tree), so nothing of a
     pruned session is left behind.  `list` never deletes; this is the only
     housekeeping path.
@@ -11804,7 +11812,7 @@ def cmd_prune(args):
     try:
         entries = list(HARNESS_DIR.iterdir())
     except OSError:
-        _out({"pruned": [], "kept": 0, "freed_bytes": 0})
+        _out({"pruned": [], "kept": 0, "freed_bytes": 0, "kept_recent": []})
         return
 
     # Canonical sessions (a <sid>.json whose "sid" is its own stem), so the
@@ -11847,6 +11855,7 @@ def cmd_prune(args):
 
     pruned = []
     kept = 0
+    kept_recent = []
     freed_bytes = 0
 
     for sid, files in groups.items():
@@ -11883,6 +11892,10 @@ def cmd_prune(args):
         if age < ttl_seconds:
             kept += 1
             continue
+        if age < PRUNE_STARTING_GRACE_S:
+            kept += 1
+            kept_recent.append(sid)
+            continue
 
         # Prune: delete every file/dir in the group. Directories (e.g. the
         # `<sid>.esp` session-scoped ESP tree) get rmtree'd; files get
@@ -11913,6 +11926,9 @@ def cmd_prune(args):
         "pruned":      sorted(pruned),
         "kept":        kept,
         "freed_bytes": freed_bytes,
+        # Additive: groups past --ttl kept only because they were written to
+        # in the last PRUNE_STARTING_GRACE_S seconds (possibly still starting).
+        "kept_recent": sorted(kept_recent),
     })
 
 
@@ -15946,7 +15962,8 @@ def main():
     p_prune.add_argument("--ttl", type=float, default=7.0,
                           help="Age threshold in days since the session last "
                                "wrote anything (default 7; 0 = any exited "
-                               "session)")
+                               "session).  Sessions written to in the last "
+                               "120 s are always kept.")
 
     # results — summarise [TEST-JSON] lines from a session's serial log
     p_results = sub.add_parser("results",

@@ -2382,6 +2382,29 @@ def run_list_prune_stop_check():
         check("prune --ttl 1 keeps a just-exited session",
               rc == 0 and (hdir / f"{dead}.json").exists(), str(obj)[:160])
         obj, rc = _run("prune", "--ttl", "0")
+        check("prune --ttl 0 keeps a session written to < 120 s ago",
+              rc == 0 and (hdir / f"{dead}.json").exists()
+              and dead in (obj or {}).get("kept_recent", []), str(obj)[:200])
+
+        # A `start` still in progress: <sid>.esp (+ serial log) and QEMU, but
+        # no <sid>.json yet.  Fresh: kept whatever the TTL.  The same group
+        # untouched for 10 minutes is an orphan and goes.
+        old = time.time() - 600
+        for sid in ("eeeeeeeeeeee", "ffffffffffff"):
+            (hdir / f"{sid}.esp" / "EFI").mkdir(parents=True)
+            (hdir / f"{sid}.serial.log").write_text("boot\n")
+        for f in [hdir / "ffffffffffff.esp" / "EFI", hdir / "ffffffffffff.esp",
+                  hdir / "ffffffffffff.serial.log"] + dead_files:
+            os.utime(f, (old, old))
+        obj, rc = _run("prune", "--ttl", "0")
+        check("prune --ttl 0 keeps a starting session (no JSON yet, fresh)",
+              (hdir / "eeeeeeeeeeee.esp").exists()
+              and "eeeeeeeeeeee" in (obj or {}).get("kept_recent", []),
+              str(obj)[:200])
+        check("prune --ttl 0 removes the same group once it is 10 min old",
+              not (hdir / "ffffffffffff.esp").exists()
+              and "ffffffffffff" in (obj or {}).get("pruned", []),
+              str(obj)[:200])
         check("prune --ttl 0 removes the exited session",
               bool(obj) and dead in (obj.get("pruned") or [])
               and live not in (obj.get("pruned") or []), str(obj)[:200])
