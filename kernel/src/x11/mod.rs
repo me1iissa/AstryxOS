@@ -327,9 +327,14 @@ pub fn init() {
     // client that inspects it.  Per unix(7) SO_PEERCRED.
     let fd = unix::create(unix::SockKind::Stream,
         unix::PeerCreds { pid: 0, uid: 0, gid: 0 });
+    if fd == u64::MAX {
+        crate::serial_println!("[X11] socket table full");
+        return;
+    }
     let r  = unix::bind(fd, SOCKET_PATH);
     if r < 0 {
         crate::serial_println!("[X11] bind failed: {}", r);
+        unix::close(fd);
         return;
     }
     unix::listen(fd, unix::LISTEN_BACKLOG_MAX as i64);
@@ -771,6 +776,10 @@ pub fn test_read_window_pixel(win_id: u32, x: u32, y: u32) -> Option<[u8; 4]> {
     None
 }
 
+/// Set once the "client table full" refusal has been logged.
+static CLIENT_TABLE_FULL_LOGGED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Accept new clients and service pending reads.  Call from idle/scheduler loop.
 pub fn poll() {
     if !X11_INITIALIZED.load(Ordering::Acquire) { return; }
@@ -781,9 +790,23 @@ pub fn poll() {
         if r < 0 { break; }
         let nfd = r as u64;
         let mut srv = SERVER.lock();
-        for slot in srv.clients.iter_mut() {
-            if slot.is_none() { *slot = Some(Client::new(nfd));
-                crate::serial_println!("[X11] client fd={}", nfd); break; }
+        let admitted = match srv.clients.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => { *slot = Some(Client::new(nfd)); true }
+            None => false,
+        };
+        drop(srv);
+        if admitted {
+            crate::serial_println!("[X11] client fd={}", nfd);
+        } else {
+            // Every client slot is taken.  The accepted endpoint is owned by
+            // nothing else, so close it: the client sees end-of-file instead
+            // of a connection nobody will ever read, and the socket slot goes
+            // back to the table.
+            unix::close(nfd);
+            if !CLIENT_TABLE_FULL_LOGGED.swap(true, Ordering::Relaxed) {
+                crate::serial_println!("[X11] client table full ({} clients): refusing connection",
+                    MAX_CLIENTS);
+            }
         }
     }
 

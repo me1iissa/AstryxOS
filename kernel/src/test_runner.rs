@@ -1278,6 +1278,8 @@ pub fn run() -> ! {
     total += 1;
     if test_unix_blocking_connect_waits_for_room() { passed += 1; }
     total += 1;
+    if test_unix_blocking_connect_pins_socket() { passed += 1; }
+    total += 1;
     if test_unix_client_close_before_accept() { passed += 1; }
     total += 1;
     if test_unix_listener_close_frees_queue() { passed += 1; }
@@ -1355,8 +1357,52 @@ pub fn run() -> ! {
 
     total += 1;
     if test_x11_hello() { passed += 1; }
+    total += 1;
+    if test_x11_client_table_full_no_leak() { passed += 1; }
 
-    // ── Test 65: X11 server — InternAtom("WM_NAME") → 39 ────────────────────
+    // The in-kernel X server holds at most 32 clients.  A connection it accepts
+// with every client slot taken must be closed (the client sees end-of-file),
+// not dropped on the floor: an accepted endpoint stored nowhere is a socket
+// slot that nothing can ever free.
+
+fn test_x11_client_table_full_no_leak() -> bool {
+    use crate::net::unix;
+    const NAME: &str = "X11 server refuses clients beyond its table without leaking sockets";
+    const N: usize = 40; // more than the server's 32 client slots
+    test_header!(NAME);
+    crate::x11::init(); // idempotent for this purpose: a second init leaks nothing
+    crate::x11::poll(); // reap anything earlier tests left behind
+    let base = unix_live();
+    let creds = unix::PeerCreds { pid: 0, uid: 0, gid: 0 };
+    let mut clients = [u64::MAX; N];
+    let mut ok = true;
+    for c in clients.iter_mut() {
+        *c = unix::create(unix::SockKind::Stream, creds);
+        if *c == u64::MAX { test_fail!(NAME, "unix::create failed"); ok = false; break; }
+        let r = unix::connect(*c, b"/tmp/.X11-unix/X0\0", creds);
+        if r != 0 { test_fail!(NAME, "connect returned {}", r); ok = false; break; }
+    }
+    crate::x11::poll(); // accept everything pending
+    let hung_up = clients.iter().filter(|&&c| c != u64::MAX && unix::fully_hung_up(c)).count();
+    test_println!("  {} clients connected, {} refused by the server", N, hung_up);
+    if ok && hung_up < N - 32 {
+        test_fail!(NAME, "only {} of {} connections were refused with a 32-entry client table \
+                          (the rest were accepted and kept by nobody)", hung_up, N);
+        ok = false;
+    }
+    for &c in clients.iter() { if c != u64::MAX { unix::close(c); } }
+    crate::x11::poll(); // reap the server-side endpoints of the closed clients
+    let end = unix_live();
+    if end != base {
+        test_fail!(NAME, "live count {} after closing every client (baseline {}): {} slot(s) leaked",
+            end, base, end as isize - base as isize);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+// ── Test 65: X11 server — InternAtom("WM_NAME") → 39 ────────────────────
 
     total += 1;
     if test_x11_intern_atom() { passed += 1; }
@@ -18810,6 +18856,16 @@ fn test_unix_backlog_overflow_no_leak() -> bool {
         test_fail!(NAME, "the refused connect changed the live count by {}", growth_on_eagain);
         ok = false;
     }
+    // The caller's own state is reported before the listener's: an already
+    // connected socket gets EISCONN even though the queue is full.
+    if ok {
+        let r = sc(42, clients[0] as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+        if r != -106 {
+            test_fail!(NAME, "connect() from a connected socket to a full queue returned {} \
+                              (want -106 EISCONN)", r);
+            ok = false;
+        }
+    }
     // Room again after one accept: the refused socket is still usable.
     if ok {
         let acc = sc(43, srv as u64, 0, 0, 0, 0, 0);
@@ -18950,6 +19006,156 @@ fn test_unix_blocking_connect_waits_for_room() -> bool {
     } else if accepted_first == 0 {
         test_fail!(NAME, "blocking connect returned 0 while the queue was still full \
                           (it did not wait for accept)");
+        ok = false;
+    }
+    if helper_done == 0 {
+        test_fail!(NAME, "helper did not finish");
+        ok = false;
+    } else if unix_live() != base {
+        test_fail!(NAME, "live count {} after cleanup (baseline {})", unix_live(), base);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+// Shared state for the pinned-connect helper process.
+static PINC_PID: AtomicU64 = AtomicU64::new(0);
+static PINC_FD: AtomicU64 = AtomicU64::new(0);
+static PINC_SRV_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+static PINC_NEW_ID: AtomicU64 = AtomicU64::new(u64::MAX);
+static PINC_STARTED: AtomicU32 = AtomicU32::new(0);
+static PINC_PARKED_SEEN: AtomicU32 = AtomicU32::new(0);
+static PINC_DONE: AtomicU32 = AtomicU32::new(0);
+static PINC_TIMED_OUT: AtomicU32 = AtomicU32::new(0);
+static PINC_NEW_CONNECTED: AtomicU32 = AtomicU32::new(0);
+static PINC_HELPER_DONE: AtomicU32 = AtomicU32::new(0);
+
+/// Helper for the pinned-connect test.  While the test's blocking connect is
+/// parked, it closes the connecting descriptor (as close(2) from another
+/// thread would: the descriptor's reference is dropped and the fd entry
+/// removed), creates a new socket — which, with the lowest-free-slot policy,
+/// lands on the old index if that index was freed — and then makes room in
+/// the queue.  It owns the only listener reference and closes it last (also
+/// on a timeout), so the test is bounded.
+fn pinc_helper_entry() {
+    use crate::net::unix;
+    crate::hal::enable_interrupts();
+    let srv = PINC_SRV_ID.load(Ordering::SeqCst);
+    let ticks = || crate::arch::x86_64::irq::get_ticks();
+    let t0 = ticks();
+    while PINC_STARTED.load(Ordering::SeqCst) == 0 && ticks() < t0 + 500 { blkc_pause(); }
+    let t1 = ticks();
+    while ticks() < t1 + 300 && PINC_DONE.load(Ordering::SeqCst) == 0 {
+        if crate::ipc::waitlist::poll_bell_waiter_count() >= 1 {
+            PINC_PARKED_SEEN.store(1, Ordering::SeqCst);
+            break;
+        }
+        blkc_pause();
+    }
+    for _ in 0..20 { blkc_pause(); }
+    // close(fd) of the parked connector, done from here.
+    let pid = PINC_PID.load(Ordering::SeqCst);
+    let fd = PINC_FD.load(Ordering::SeqCst) as usize;
+    let stolen = {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter_mut().find(|p| p.pid == pid)
+            .and_then(|p| p.file_descriptors.get_mut(fd))
+            .and_then(|f| f.take())
+            .map(|f| f.inode)
+    };
+    if let Some(id) = stolen { unix::close(id); }
+    let new_id = unix::create(unix::SockKind::Stream, unix::PeerCreds { pid: 0, uid: 0, gid: 0 });
+    PINC_NEW_ID.store(new_id, Ordering::SeqCst);
+    // Make room; the parked connect retries.
+    let first = unix::accept(srv);
+    let t2 = ticks();
+    while PINC_DONE.load(Ordering::SeqCst) == 0 {
+        if ticks() > t2 + 500 { PINC_TIMED_OUT.store(1, Ordering::SeqCst); break; }
+        blkc_pause();
+    }
+    if new_id != u64::MAX {
+        if unix::state(new_id) == unix::UnixState::Connected {
+            PINC_NEW_CONNECTED.store(1, Ordering::SeqCst);
+        }
+        unix::close(new_id);
+    }
+    if first >= 0 { unix::close(first as u64); }
+    unix::close(srv); // last reference: frees whatever is still queued
+    PINC_HELPER_DONE.store(1, Ordering::SeqCst);
+    crate::proc::exit_thread(0);
+}
+
+fn test_unix_blocking_connect_pins_socket() -> bool {
+    use crate::syscall::dispatch_linux_kernel as sc;
+    const NAME: &str = "AF_UNIX blocking connect keeps its own socket when the fd is closed mid-wait";
+    test_header!(NAME);
+    let base = unix_live();
+    let pid = crate::proc::current_pid_lockless();
+    let addr = unix_path_addr(b"/tmp/nde-pinned-connect.sock");
+    let srv = match unix_listener(&addr, 0) {
+        Ok(f) => f,
+        Err(e) => { test_fail!(NAME, "{}", e); return false; }
+    };
+    let a = sc(41, 1, 1, 0, 0, 0, 0);
+    let ra = sc(42, a as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+    if ra != 0 {
+        test_fail!(NAME, "first connect returned {}", ra);
+        sc(3, a as u64, 0, 0, 0, 0, 0); sc(3, srv as u64, 0, 0, 0, 0, 0);
+        return false;
+    }
+    let srv_id = crate::syscall::get_unix_socket_id(pid, srv as usize);
+    crate::net::unix::inc_ref(srv_id);
+    sc(3, srv as u64, 0, 0, 0, 0, 0);
+    let b = sc(41, 1, 1, 0, 0, 0, 0); // blocking socket
+    let b_id = crate::syscall::get_unix_socket_id(pid, b as usize);
+    for f in [&PINC_STARTED, &PINC_PARKED_SEEN, &PINC_DONE, &PINC_TIMED_OUT,
+              &PINC_NEW_CONNECTED, &PINC_HELPER_DONE] {
+        f.store(0, Ordering::SeqCst);
+    }
+    PINC_NEW_ID.store(u64::MAX, Ordering::SeqCst);
+    PINC_PID.store(pid, Ordering::SeqCst);
+    PINC_FD.store(b as u64, Ordering::SeqCst);
+    PINC_SRV_ID.store(srv_id, Ordering::SeqCst);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let _helper = crate::proc::create_kernel_process(
+        "unix_pinc_helper", pinc_helper_entry as *const () as u64);
+    PINC_STARTED.store(1, Ordering::SeqCst);
+    let rb = sc(42, b as u64, addr.0.as_ptr() as u64, addr.1, 0, 0, 0);
+    PINC_DONE.store(1, Ordering::SeqCst);
+    let t0 = crate::arch::x86_64::irq::get_ticks();
+    while PINC_HELPER_DONE.load(Ordering::SeqCst) == 0
+        && crate::arch::x86_64::irq::get_ticks() < t0 + 1500
+    {
+        blkc_pause();
+    }
+    let helper_done = PINC_HELPER_DONE.load(Ordering::SeqCst);
+    if !was_active { crate::sched::disable(); }
+    sc(3, a as u64, 0, 0, 0, 0, 0);
+    // `b`'s descriptor was closed by the helper; closing it here would be a
+    // second close of the same reference.
+    let new_id = PINC_NEW_ID.load(Ordering::SeqCst);
+    let parked = PINC_PARKED_SEEN.load(Ordering::SeqCst);
+    let stranger_connected = PINC_NEW_CONNECTED.load(Ordering::SeqCst);
+    test_println!("  connect={} parked_seen={} old_id={} new_id={} new_socket_connected={} \
+                   timed_out={} helper_done={}",
+        rb, parked, b_id, new_id, stranger_connected,
+        PINC_TIMED_OUT.load(Ordering::SeqCst), helper_done);
+
+    let mut ok = true;
+    if parked == 0 {
+        test_fail!(NAME, "the connect never parked on the full queue (returned {})", rb);
+        ok = false;
+    }
+    if new_id == b_id {
+        test_fail!(NAME, "the parked connector's slot {} was freed and handed to a new socket \
+                          while the connect was still in progress", b_id);
+        ok = false;
+    }
+    if stranger_connected != 0 {
+        test_fail!(NAME, "the retried connect connected an unrelated socket (slot {})", new_id);
         ok = false;
     }
     if helper_done == 0 {

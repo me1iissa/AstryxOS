@@ -1778,22 +1778,38 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 // parks on the global poll bell, which accept/listen/close
                 // ring; the predicate is re-checked under the bell lock, so
                 // a ring racing the park is not lost.
+                //
+                // The socket is pinned (one extra reference) for the whole
+                // call, as an open file reference would be: if another thread
+                // closes `fd` while we sleep, the slot stays ours instead of
+                // being freed and handed to an unrelated socket that the retry
+                // would then connect.  The pin is taken only if `fd` still
+                // names the same slot afterwards.
+                if !crate::net::unix::try_pin(unix_id) { return -9; }
+                if crate::syscall::get_unix_socket_id(pid, fd) != unix_id {
+                    crate::net::unix::close(unix_id);
+                    return -9; // EBADF — fd was closed or replaced meanwhile
+                }
+                // O_NONBLOCK as of the call (a later fcntl does not change a
+                // wait already in progress).
+                let nonblock = fd_is_nonblocking(pid, fd);
                 let mut waited = false;
-                loop {
+                let r = loop {
                     let r = crate::net::unix::connect(unix_id, path_bytes, creds);
                     if r != -11 {
                         // The listener disappeared while we waited: the
                         // connection was refused, whatever is left at the name.
-                        if waited && r == -2 { return -111; }
-                        return r;
+                        break if waited && r == -2 { -111 } else { r };
                     }
-                    if fd_is_nonblocking(pid, fd) { return -11; }
-                    if signal_pending(pid) { return -4; } // EINTR
+                    if nonblock { break -11; }
+                    if signal_pending(pid) { break -4; } // EINTR
                     waited = true;
                     crate::ipc::waitlist::wait_poll_event(
                         u64::MAX,
                         || crate::net::unix::connect_would_not_block(path_bytes));
-                }
+                };
+                crate::net::unix::close(unix_id); // drop the pin
+                r
             } else {
                 if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
                 let socket_id = crate::syscall::get_socket_id(pid, fd);

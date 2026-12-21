@@ -182,6 +182,11 @@ struct UnixSocket {
     creator_pid: u64,
     creator_uid: u32,
     creator_gid: u32,
+    /// A just-freed slot whose undelivered `SCM_RIGHTS` descriptors are still
+    /// being released by [`close`].  It is `Free` (not counted as in use) but
+    /// cannot be claimed until the drain finishes, so the drain can never
+    /// reach descriptors queued for a new owner of the same index.
+    draining:    bool,
 }
 
 impl UnixSocket {
@@ -210,6 +215,7 @@ impl UnixSocket {
             creator_pid: 0,
             creator_uid: 0,
             creator_gid: 0,
+            draining:    false,
         }
     }
 
@@ -305,7 +311,7 @@ impl UnixSocket { const ZERO: Self = Self::zeroed(); }
 /// in-use count is exact.
 fn claim_slot(t: &mut Table, skip: u64, state: UnixState) -> Option<usize> {
     let i = t.0.iter().enumerate()
-        .position(|(i, s)| i as u64 != skip && s.state == UnixState::Free)?;
+        .position(|(i, s)| i as u64 != skip && claimable(s))?;
     let s = &mut t.0[i];
     s.reset();
     s.state = state;
@@ -313,6 +319,11 @@ fn claim_slot(t: &mut Table, skip: u64, state: UnixState) -> Option<usize> {
     let live = UNIX_IN_USE.fetch_add(1, Ordering::Relaxed) + 1;
     UNIX_HIGH_WATER.fetch_max(live, Ordering::Relaxed);
     Some(i)
+}
+
+/// A slot [`claim_slot`] may hand out.
+fn claimable(s: &UnixSocket) -> bool {
+    s.state == UnixState::Free && !s.draining
 }
 
 /// Return slot `i` to `Free`, releasing its receive ring and pending queue.
@@ -490,6 +501,12 @@ fn queue_full(s: &UnixSocket) -> bool {
 /// syscall layer either reports that (non-blocking socket, per unix(7)) or
 /// parks until [`connect_would_not_block`] and retries.
 ///
+/// Errors are reported in this order: the caller's own socket (EBADF,
+/// EISCONN, EINVAL), the name (ENOENT / ECONNREFUSED), the type
+/// (EPROTOTYPE), a full queue (EAGAIN), a full table (ENFILE).  The two
+/// receive rings are allocated only once every check has passed, so a probe
+/// of a missing name never fails with ENOMEM and a full queue costs nothing.
+///
 /// On success the client becomes `Connected` to a freshly allocated
 /// server-side endpoint that is owned by the listener's pending queue until
 /// accept(2) hands it to a descriptor.
@@ -501,114 +518,132 @@ pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
     let search = unix_name(path);
     if search.is_empty() { return -22; } // EINVAL — empty name is not connectable
     let abstract_ns = is_abstract(search);
-    // Both receive rings of the new connection are allocated BEFORE the table
-    // lock is taken, so nothing below can fail after partial setup.  If the
-    // attempt fails they are dropped (after the lock guard, which is declared
-    // later and therefore dropped first).
-    let (client_buf, server_buf) = match (new_recv_buf(), new_recv_buf()) {
-        (Some(c), Some(s)) => (c, s),
-        _ => return -12, // ENOMEM
-    };
-    let mut t = TABLE.lock();
+    // The rings of the new connection.  Allocated with the table lock
+    // dropped, after a first pass of the checks below; the second pass then
+    // re-validates everything under the lock.  Declared before the guard, so
+    // on any return they are freed after the lock is released.
+    let mut bufs: Option<(Box<[u8]>, Box<[u8]>)> = None;
+    loop {
+        let mut t = TABLE.lock();
 
-    // Distinguish the two failure modes the contract requires (`man 2 connect`,
-    // `man 7 unix`):
-    //   * a *listening* socket bound to this name → connect succeeds;
-    //   * a socket bound (but not listening) to a *pathname* → the socket file
-    //     exists but nobody is accepting → ECONNREFUSED;
-    //   * NO socket bound to this *pathname* at all → the socket file does not
-    //     exist → ENOENT;
-    //   * an *abstract* name with no listener → ECONNREFUSED (there is no
-    //     filesystem object, so a missing abstract name maps to "refused",
-    //     never ENOENT).
-    let server_id = find_listener(&t, search)
-        .map(|i| i as u64)
-        .unwrap_or(u64::MAX);
-    if server_id == u64::MAX {
-        if abstract_ns {
-            return -111; // ECONNREFUSED — abstract name has no listener
+        // Only an unconnected socket may connect (connect(2): EISCONN when
+        // already connected; a listening socket cannot connect → EINVAL).
+        // Re-connecting a connected socket would otherwise overwrite its
+        // `peer_id` and orphan the old peer.
+        match t.0[id as usize].state {
+            UnixState::Unbound | UnixState::Bound => {}
+            UnixState::Connected => return -106, // EISCONN
+            UnixState::Free => return -9,
+            UnixState::Listening => return -22,
         }
-        // Pathname: does a (non-listening) bound socket exist at this path?
-        let exists = t.0.iter().any(|s|
-            (s.state == UnixState::Bound || s.state == UnixState::Connected)
-            && !is_abstract(&s.path[..s.path_len])
-            && &s.path[..s.path_len] == search);
-        return if exists { -111 } else { -2 }; // ECONNREFUSED vs ENOENT
+
+        // Distinguish the failure modes the contract requires (`man 2 connect`,
+        // `man 7 unix`):
+        //   * a *listening* socket bound to this name → connect succeeds;
+        //   * a socket bound (but not listening) to a *pathname* → the socket
+        //     file exists but nobody is accepting → ECONNREFUSED;
+        //   * NO socket bound to this *pathname* at all → the socket file does
+        //     not exist → ENOENT;
+        //   * an *abstract* name with no listener → ECONNREFUSED (there is no
+        //     filesystem object, so a missing abstract name maps to "refused",
+        //     never ENOENT).
+        let server_id = match find_listener(&t, search) {
+            Some(i) => i as u64,
+            None => {
+                if abstract_ns {
+                    return -111; // ECONNREFUSED — abstract name has no listener
+                }
+                // Pathname: does a (non-listening) bound socket exist here?
+                let exists = t.0.iter().any(|s|
+                    (s.state == UnixState::Bound || s.state == UnixState::Connected)
+                    && !is_abstract(&s.path[..s.path_len])
+                    && &s.path[..s.path_len] == search);
+                return if exists { -111 } else { -2 }; // ECONNREFUSED vs ENOENT
+            }
+        };
+
+        // The accepted peer (server-side end of the new connection) inherits
+        // the server's socket type per `man 7 unix` — a SEQPACKET listener
+        // must yield SEQPACKET peers, never STREAM.
+        let server_kind = t.0[server_id as usize].kind;
+        let client_kind = t.0[id as usize].kind;
+        // POSIX: connect on a wrong-type socket fails (EPROTOTYPE).
+        if client_kind != server_kind { return -91; }
+
+        // Full pending queue: reported before anything is allocated
+        // (connect(2): EAGAIN for a non-blocking UNIX domain socket whose
+        // listener's backlog is full; a blocking caller waits and retries).
+        if queue_full(&t.0[server_id as usize]) { return -11; }
+
+        // System-wide table full: no slot for the server-side endpoint.
+        if !t.0.iter().enumerate().any(|(i, s)| i as u64 != id && claimable(s)) {
+            return -23; // ENFILE
+        }
+
+        let (client_buf, server_buf) = match bufs.take() {
+            Some(b) => b,
+            None => {
+                // Every check passed: allocate with the lock dropped, then
+                // run the checks again (the table may have changed).
+                drop(t);
+                match (new_recv_buf(), new_recv_buf()) {
+                    (Some(c), Some(s)) => { bufs = Some((c, s)); continue; }
+                    _ => return -12, // ENOMEM (unix(7))
+                }
+            }
+        };
+
+        // Snapshot the server's creator credentials before the mutable borrow
+        // below.
+        let server_creds = PeerCreds {
+            pid: t.0[server_id as usize].creator_pid,
+            uid: t.0[server_id as usize].creator_uid,
+            gid: t.0[server_id as usize].creator_gid,
+        };
+
+        // Cannot fail: a claimable slot other than `id` was seen above under
+        // this same lock hold.
+        let peer = match claim_slot(&mut t, id, UnixState::Connected) {
+            Some(i) => i,
+            None => return -23, // ENFILE
+        };
+        {
+            let s = &mut t.0[peer];
+            s.kind     = server_kind;
+            s.peer_id  = id;
+            s.recv_buf = Some(server_buf);
+            // Per unix(7) SO_PEERCRED: "Returns the credentials of the peer
+            // process connected to this socket."  The peer of the CLIENT
+            // socket is this accept-side slot, so peer_creds(client_fd) looks
+            // up accept_side.creator_{pid,uid,gid}.  That must be the
+            // SERVER's identity — not the client's.
+            //
+            // Conversely, peer_creds(server_accepted_fd) looks up
+            // client_socket.creator_{pid,uid,gid}, which is set at create(2)
+            // time and already holds the client's identity (correct).
+            s.creator_pid = server_creds.pid;
+            s.creator_uid = server_creds.uid;
+            s.creator_gid = server_creds.gid;
+        }
+        {
+            let c = &mut t.0[id as usize];
+            c.state    = UnixState::Connected;
+            c.peer_id  = peer as u64;
+            c.recv_buf = Some(client_buf);
+        }
+        // Capacity for this push was reserved by listen(), and the queue is
+        // not full (checked above), so this never allocates.
+        t.0[server_id as usize].backlog.push(peer as u64);
+        // Drop the table lock before ringing — a `poll`/`epoll_wait`
+        // caller blocked on the listener fd for `POLLIN` (the
+        // connection-pending readiness signal per `accept(2)`) re-checks
+        // `has_pending()` on its rescan and proceeds to `accept` without
+        // waiting for the resync floor.
+        drop(t);
+        crate::ipc::waitlist::ring_poll_bell_for(
+            crate::ipc::waitlist::PollBellSource::UnixShutdown);
+        return 0;
     }
-
-    // The accepted peer (server-side end of the new connection) inherits the
-    // server's socket type per `man 7 unix` — a SEQPACKET listener must yield
-    // SEQPACKET peers, never STREAM.
-    let server_kind = t.0[server_id as usize].kind;
-    let client_kind = t.0[id as usize].kind;
-    // POSIX: connect on a wrong-type socket fails (Linux returns EPROTOTYPE).
-    if client_kind != server_kind { return -91; } // EPROTOTYPE
-
-    // Full pending queue: report it before allocating anything (connect(2):
-    // EAGAIN for a non-blocking UNIX domain socket whose listener's backlog
-    // is full; a blocking caller waits and retries).
-    if queue_full(&t.0[server_id as usize]) { return -11; }
-
-    // Only an unconnected socket may connect (connect(2): EISCONN when
-    // already connected; a listening socket cannot connect → EINVAL).
-    // Re-connecting a connected socket would otherwise overwrite its
-    // `peer_id` and orphan the old peer.
-    match t.0[id as usize].state {
-        UnixState::Unbound | UnixState::Bound => {}
-        UnixState::Connected => return -106, // EISCONN
-        UnixState::Free => return -9,
-        UnixState::Listening => return -22,
-    }
-
-    // Snapshot the server's creator credentials before the mutable borrow
-    // below — we cannot hold a shared reference into `t.0[server_id]` while
-    // simultaneously iterating `t.0` mutably.
-    let server_creds = PeerCreds {
-        pid: t.0[server_id as usize].creator_pid,
-        uid: t.0[server_id as usize].creator_uid,
-        gid: t.0[server_id as usize].creator_gid,
-    };
-
-    let peer = match claim_slot(&mut t, id, UnixState::Connected) {
-        Some(i) => i,
-        None => return -23, // ENFILE — no slot for the server-side endpoint
-    };
-    {
-        let s = &mut t.0[peer];
-        s.kind     = server_kind;
-        s.peer_id  = id;
-        s.recv_buf = Some(server_buf);
-        // Per unix(7) SO_PEERCRED: "Returns the credentials of the peer
-        // process connected to this socket."  The peer of the CLIENT socket
-        // is this accept-side slot, so peer_creds(client_fd) looks up
-        // accept_side.creator_{pid,uid,gid}.  That must be the SERVER's
-        // identity — not the client's.
-        //
-        // Conversely, peer_creds(server_accepted_fd) looks up
-        // client_socket.creator_{pid,uid,gid}, which is set at create(2)
-        // time and already holds the client's identity (correct).
-        s.creator_pid = server_creds.pid;
-        s.creator_uid = server_creds.uid;
-        s.creator_gid = server_creds.gid;
-    }
-    {
-        let c = &mut t.0[id as usize];
-        c.state    = UnixState::Connected;
-        c.peer_id  = peer as u64;
-        c.recv_buf = Some(client_buf);
-    }
-    // Capacity for this push was reserved by listen(), and the queue is not
-    // full (checked above), so this never allocates.
-    t.0[server_id as usize].backlog.push(peer as u64);
-    // Drop the table lock before ringing — a `poll`/`epoll_wait`
-    // caller blocked on the listener fd for `POLLIN` (the
-    // connection-pending readiness signal per `accept(2)`) re-checks
-    // `has_pending()` on its rescan and proceeds to `accept` without
-    // waiting for the resync floor.
-    drop(t);
-    crate::ipc::waitlist::ring_poll_bell_for(
-        crate::ipc::waitlist::PollBellSource::UnixShutdown);
-    0
 }
 
 /// Wait predicate for a blocking connect(2) that got `-EAGAIN`: true once a
@@ -912,6 +947,19 @@ pub fn inc_ref(id: u64) {
     }
 }
 
+/// Take one reference on a live socket, for a kernel path that must keep the
+/// slot from being freed and recycled while it sleeps (a blocking connect(2)
+/// whose descriptor may be closed by another thread meanwhile).  Returns
+/// false, taking nothing, if the slot is `Free`.  Release with [`close`].
+pub fn try_pin(id: u64) -> bool {
+    if id as usize >= MAX_UNIX_SOCKETS { return false; }
+    let mut t = TABLE.lock();
+    let s = &mut t.0[id as usize];
+    if s.state == UnixState::Free { return false; }
+    s.ref_count = s.ref_count.saturating_add(1);
+    true
+}
+
 /// Tear down an AF_UNIX socket file description.
 ///
 /// Decrements the open-file-description reference count.  The slot is only
@@ -954,16 +1002,18 @@ pub fn close(id: u64) {
     // connection end (reads drain then return 0, writes fail EPIPE, poll
     // reports POLLHUP) — unix(7) has no other owner to hand them to.
     let was_listener = s.state == UnixState::Listening;
-    let queued = core::mem::take(&mut s.backlog);
-    let mut torn: Vec<u64> = Vec::with_capacity(1 + queued.len());
+    let mut queued = core::mem::take(&mut s.backlog);
     let mut ring = teardown_locked(&mut t, id);
-    torn.push(id);
-    for q in queued {
+    // Keep only the entries actually torn down here (retain never allocates,
+    // so close() cannot fail on an exhausted heap).
+    queued.retain(|&q| {
         if (q as usize) < MAX_UNIX_SOCKETS && t.0[q as usize].state != UnixState::Free {
             ring |= teardown_locked(&mut t, q);
-            torn.push(q);
+            true
+        } else {
+            false
         }
-    }
+    });
     drop(t);
     // These sockets are now fully torn down.  Any `SCM_RIGHTS` ancillary fds
     // that were queued for them but never `recvmsg`'d are about to be lost —
@@ -973,13 +1023,22 @@ pub fn close(id: u64) {
     // destroyed receive queue are dropped, mirroring close(2) of a delivered
     // copy).  The TABLE lock is released here, so draining (PENDING_SCM lock)
     // and the per-fd drop (which may re-enter this function for a passed
-    // socket) cannot deadlock against the lock we just held.
-    for dead in torn {
+    // socket) cannot deadlock against the lock we just held.  The torn slots
+    // are marked `draining`, so none of their indices can be claimed by a new
+    // socket (and receive descriptors this drain would discard) until it ends.
+    for &dead in core::iter::once(&id).chain(queued.iter()) {
         let orphaned = crate::syscall::scm_drain_receiver(dead);
         if !orphaned.is_empty() {
             crate::syscall::scm_drop_fds(orphaned);
         }
     }
+    {
+        let mut t = TABLE.lock();
+        for &dead in core::iter::once(&id).chain(queued.iter()) {
+            t.0[dead as usize].draining = false;
+        }
+    }
+    drop(queued);
     // A closing listener also releases connect(2) callers blocked on its full
     // queue (their retry now reports ECONNREFUSED).
     if ring || was_listener {
@@ -994,6 +1053,8 @@ pub fn close(id: u64) {
 fn teardown_locked(t: &mut Table, id: u64) -> bool {
     let peer_id = t.0[id as usize].peer_id;
     release_slot(t, id as usize);
+    // Not claimable until close() has drained its in-flight SCM_RIGHTS.
+    t.0[id as usize].draining = true;
     if (peer_id as usize) >= MAX_UNIX_SOCKETS { return false; }
     let peer = &mut t.0[peer_id as usize];
     // Mutual-pairing gate: only notify the peer if it still points back
