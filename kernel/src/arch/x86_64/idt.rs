@@ -979,7 +979,7 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
             // slot via `syscall::get_user_rsp_rbp()`; without this clear
             // the deref produced a KERNEL_PAGE_FAULT bugcheck (W86).
             crate::syscall::invalidate_syscall_frame();
-            crate::proc::exit_group(-11i64); // SIGSEGV
+            crate::proc::exit_group_signaled(crate::signal::SIGSEGV, -11i64);
             return;
         }
 
@@ -1349,7 +1349,12 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
         // memory.  Without the clear, the dump's raw deref produced a
         // KERNEL_PAGE_FAULT bugcheck under firefox-test (W86).
         crate::syscall::invalidate_syscall_frame();
-        crate::proc::exit_group(-(vector as i64));
+        // exit_code keeps the raw vector (kernel diagnostics key on it); the
+        // wait status reports the signal the fault maps to.
+        crate::proc::exit_group_signaled(
+            crate::signal::signal_for_fault_vector(vector as u64),
+            -(vector as i64),
+        );
         return;
     }
 

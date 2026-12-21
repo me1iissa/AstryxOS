@@ -40,6 +40,22 @@ pub const SIGWINCH: u8 = 28;
 // `pending` and `blocked` are u64 so all 64 valid signal bits already fit.
 pub const MAX_SIGNAL: u8 = 64;
 
+/// Signal whose default action describes a user-mode CPU exception the kernel
+/// cannot hand to a handler, by IDT vector (Intel SDM Vol. 3A §6.15).  Used to
+/// record how a process killed by such a fault terminated, so wait4(2) reports
+/// it as WIFSIGNALED with the signal a POSIX program expects: SIGFPE for
+/// arithmetic faults, SIGILL for an invalid opcode, SIGTRAP for debug traps,
+/// SIGBUS for alignment checks and SIGSEGV for the protection faults.
+pub fn signal_for_fault_vector(vector: u64) -> u8 {
+    match vector {
+        0 | 16 | 19 => SIGFPE,  // #DE, #MF, #XM
+        1 | 3 => SIGTRAP,       // #DB, #BP
+        6 => SIGILL,            // #UD
+        17 => SIGBUS,           // #AC
+        _ => SIGSEGV,           // #GP, #SS, #NP, #BR, #PF and the rest
+    }
+}
+
 /// Virtual address where the signal-return trampoline is mapped for every
 /// user-mode process.  The page contains two entry points:
 ///   offset 0:  AstryxOS sigreturn (syscall 39)
@@ -524,6 +540,7 @@ pub fn kill(target_pid: u64, sig: u8) -> i64 {
         None => return -3, // ESRCH
     };
 
+    let mut zombie_parent = None;
     if let Some(ref mut sig_state) = proc.signal_state {
         sig_state.send_for_pid(sig, target_pid);
     } else {
@@ -532,11 +549,18 @@ pub fn kill(target_pid: u64, sig: u8) -> i64 {
             SigDefault::Terminate | SigDefault::CoreDump => {
                 proc.state = crate::proc::ProcessState::Zombie;
                 proc.exit_code = -(sig as i32);
+                proc.term_signal = sig;
+                zombie_parent = Some(proc.parent_pid);
             }
             _ => {}
         }
     }
     drop(procs);
+    // This arm makes the target a zombie without passing through the exit
+    // paths, which are what normally wake a parent parked in wait4/waitid.
+    if let Some(parent) = zombie_parent {
+        crate::proc::wake_child_waiters(parent);
+    }
     // Wake any blocking syscall (`epoll_pwait*`, `pselect6`, `ppoll`,
     // `signalfd`-driven `read`) that is now interruptible because
     // `pending` was just updated.  Lock order: PROCESS_TABLE released
@@ -587,6 +611,7 @@ pub fn check_signals() -> bool {
     if sig == SIGKILL {
         proc.state = crate::proc::ProcessState::Zombie;
         proc.exit_code = -(sig as i32);
+        proc.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL", pid);
         drop(procs);
         // Per `signal(7)` ("Standard signals"): a lethal signal terminates
@@ -614,6 +639,7 @@ pub fn check_signals() -> bool {
                 SigDefault::Terminate | SigDefault::CoreDump => {
                     proc.state = crate::proc::ProcessState::Zombie;
                     proc.exit_code = -(sig as i32);
+                    proc.term_signal = sig;
                     crate::serial_println!("[SIGNAL] Process {} terminated by signal {}", pid, sig);
                     drop(procs);
                     // See SIGKILL branch above: a default-action terminate
@@ -820,6 +846,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
     if sig == SIGKILL {
         proc_entry.state = crate::proc::ProcessState::Zombie;
         proc_entry.exit_code = -(sig as i32);
+        proc_entry.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL (syscall return)", pid);
         drop(procs);
         // Mirror of the `check_signals()` SIGKILL branch.  Per `signal(7)`
@@ -842,6 +869,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 SigDefault::Terminate | SigDefault::CoreDump => {
                     proc_entry.state = crate::proc::ProcessState::Zombie;
                     proc_entry.exit_code = -(sig as i32);
+                    proc_entry.term_signal = sig;
                     crate::serial_println!(
                         "[SIGNAL] Process {} terminated by signal {} (syscall return)",
                         pid, sig
@@ -969,6 +997,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             if !is_user_writable_range(cr3, new_rsp, total) {
                 proc_entry.state = crate::proc::ProcessState::Zombie;
                 proc_entry.exit_code = -(sig as i32);
+                proc_entry.term_signal = sig;
                 crate::serial_println!(
                     "[SIGNAL] Process {} signal {} delivery aborted: user stack \
                      {:#x}+{} not writable; terminating (POSIX.1-2017 sigaction(2) \

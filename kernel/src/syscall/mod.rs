@@ -3246,130 +3246,267 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
 
 // ===== waitpid() Implementation =============================================
 
-/// Wait for a child process to change state.
+// ===== wait4 / waitpid / waitid =============================================
+//
+// POSIX.1-2017 wait(), waitpid(), waitid(); wait4(2) and waitid(2) for the
+// Linux argument layout.  Only termination is reported.  Stop/continue events
+// (WUNTRACED / WSTOPPED / WCONTINUED) are accepted as flags but never
+// produced: a default-action stop signal marks the process
+// `ProcessState::Waiting`, but nothing suspends its threads (the scheduler
+// does not consult that state), so no child is ever really stopped and there
+// is no truthful stop to report.  Reporting stops (status `0x7f | sig << 8`,
+// `CLD_STOPPED`) needs real stop/continue support first; it is deferred.
+
+/// wait4/waitid `options` bits (<sys/wait.h>, <linux/wait.h>).
+pub(crate) mod wait_flags {
+    pub const WNOHANG: u32 = 0x0000_0001;
+    pub const WUNTRACED: u32 = 0x0000_0002; // == WSTOPPED for waitid
+    pub const WSTOPPED: u32 = 0x0000_0002;
+    pub const WEXITED: u32 = 0x0000_0004;
+    pub const WCONTINUED: u32 = 0x0000_0008;
+    pub const WNOWAIT: u32 = 0x0100_0000;
+    pub const WNOTHREAD: u32 = 0x2000_0000;
+    pub const WALL: u32 = 0x4000_0000;
+    pub const WCLONE: u32 = 0x8000_0000;
+}
+
+/// x86-64 `sizeof(siginfo_t)` and `sizeof(struct rusage)`.
+const SIGINFO_SIZE: usize = 128;
+const RUSAGE_SIZE: usize = 144;
+const ECHILD: i64 = -10;
+const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
+const ESRCH: i64 = -3;
+
+/// Copy `src` to the user address `dst`.  Returns `false` — the caller reports
+/// EFAULT — when `dst..dst+len` is not a user range or cannot be made present
+/// and writable (unmapped, read-only, or no frame available).  The destination
+/// is resolved before the copy so those cases become a return value instead of
+/// a ring-0 page fault; see `preflight_user_write_range` for the residual
+/// window this narrows but cannot close.
+pub(crate) fn copy_to_user(dst: u64, src: &[u8]) -> bool {
+    let len = src.len();
+    if len == 0 {
+        return true;
+    }
+    if user_ptr_check_bypassed() {
+        // In-kernel test dispatch passes kernel-resident buffers.
+        // SAFETY: the bypass is only active under a test-mode
+        // KernelDispatchGuard, whose caller owns `dst..dst+len`.
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, len) };
+        return true;
+    }
+    if !validate_user_ptr(dst, len) {
+        return false;
+    }
+    if !preflight_would_deadlock()
+        && preflight_user_write_range(crate::mm::vmm::get_cr3(), dst, len) < len
+    {
+        return false;
+    }
+    // SAFETY: `dst..dst+len` lies in the user half and every page of it was
+    // just resolved present + writable in the current address space.  The
+    // UserGuard sets EFLAGS.AC so the supervisor store is permitted under SMAP
+    // (Intel SDM Vol. 3A §4.6).
+    unsafe {
+        let _g = crate::arch::x86_64::smap::UserGuard::new();
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, len);
+    }
+    true
+}
+
+/// Mark the calling thread parked in a child wait (`park == true`), or leave
+/// the wait (`park == false`): undo the park if nothing has woken it yet, and
+/// in every case clear the sentinel — the exit-path wake flips the thread to
+/// Ready but leaves `wake_tick` alone, and a stale sentinel would let a later
+/// child exit spuriously wake this thread out of an unrelated block.
+fn set_child_wait_park(tid: crate::proc::Tid, park: bool) {
+    use crate::proc::{ThreadState, WAIT_CHILD_SENTINEL};
+    let mut threads = crate::proc::THREAD_TABLE.lock();
+    if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
+        if park {
+            t.state = ThreadState::Blocked;
+            t.wake_tick = WAIT_CHILD_SENTINEL;
+        } else if t.wake_tick == WAIT_CHILD_SENTINEL {
+            if t.state == ThreadState::Blocked {
+                t.state = ThreadState::Ready;
+            }
+            t.wake_tick = u64::MAX;
+        }
+    }
+}
+
+/// Outcome of a child wait: `Ok(Some(child))` for a terminated child (reaped
+/// unless the mode says not to), `Ok(None)` for WNOHANG with nothing to
+/// report, `Err(errno)` otherwise.
+pub(crate) type ChildWaitResult = Result<Option<crate::proc::ChildExit>, i64>;
+
+/// One prepare-to-wait round of a blocking child wait, for thread `tid` of
+/// process `parent_pid`: commit the park, then scan the children.  Returns
+/// `Some(result)` — with the park undone and the sentinel cleared — when the
+/// scan decides the wait (a terminated child, or ECHILD); returns `None` with
+/// the thread left Blocked on `WAIT_CHILD_SENTINEL`, ready for `schedule()`,
+/// when matching children exist but none is reportable yet.
 ///
-/// `pid`:
-///   - `> 0`: Wait for the specific child process.
-///   - `-1`:  Wait for any child process.
+/// Lost-wake-up freedom: the park is committed under THREAD_TABLE BEFORE the
+/// scan reads PROCESS_TABLE.  The exit path writes Zombie into PROCESS_TABLE
+/// first and only then flips the parent's parked threads to Ready under
+/// THREAD_TABLE.  So either the scan sees the zombie, or the zombie is written
+/// after the scan — in which case the Blocked commit precedes it and the exit
+/// path's flip finds this thread Blocked and wakes it.  The two tables are
+/// never held together (THREAD_TABLE, release, PROCESS_TABLE, release),
+/// matching the exit path's ordering, so no new lock-order edge is introduced.
+pub(crate) fn wait_child_round(
+    parent_pid: crate::proc::Pid,
+    tid: crate::proc::Tid,
+    selector: crate::proc::WaitSelector,
+    mode: crate::proc::WaitMode,
+) -> Option<ChildWaitResult> {
+    set_child_wait_park(tid, true);
+    let result = decide_child_scan(crate::proc::wait_child(parent_pid, selector, mode))?;
+    set_child_wait_park(tid, false);
+    Some(result)
+}
+
+fn decide_child_scan(scan: crate::proc::WaitScan) -> Option<ChildWaitResult> {
+    use crate::proc::WaitScan;
+    match scan {
+        WaitScan::Reaped(c) => Some(Ok(Some(c))),
+        WaitScan::NoChild => Some(Err(ECHILD)),
+        WaitScan::NotYet => None,
+    }
+}
+
+/// Wait until a child matching `selector` has a reportable state change.
 ///
-/// Returns the PID of the process that changed state, or negative errno.
-pub(crate) fn sys_waitpid(pid: i64, options: u32) -> i64 {
+/// * `Ok(Some(child))` — a terminated child (reaped unless `!mode.consume`).
+/// * `Ok(None)` — `nohang` and matching children exist but none is reportable
+///   (wait4 returns 0).
+/// * `Err(ECHILD)` — no child matches at all; decided by a scan, so it is
+///   returned at once when the caller has no matching child, and otherwise
+///   only once the last matching child is gone (never on a retry budget).
+///
+/// A blocking wait parks until a child exits; there is no retry budget, so a
+/// long-running child can never produce a spurious ECHILD.  See
+/// `wait_child_round` for why the park cannot lose a wake-up.
+fn wait_for_child(
+    selector: crate::proc::WaitSelector,
+    mode: crate::proc::WaitMode,
+    nohang: bool,
+) -> ChildWaitResult {
     let parent_pid = crate::proc::current_pid_lockless();
-    let wnohang = (options & 1) != 0; // WNOHANG = 1
-
-    crate::serial_println!("[SYSCALL] waitpid({}, opts=0x{:x}) from PID {}", pid, options, parent_pid);
-
-    // Try to reap immediately.
-    if let Some((child_pid, exit_code)) = crate::proc::waitpid(parent_pid, pid) {
-        crate::serial_println!(
-            "[SYSCALL] waitpid: child PID {} exited with code {}",
-            child_pid, exit_code
-        );
-        return child_pid as i64;
+    if nohang {
+        return decide_child_scan(crate::proc::wait_child(parent_pid, selector, mode))
+            .unwrap_or(Ok(None));
     }
-
-    if wnohang {
-        return 0; // No zombie yet, WNOHANG → return 0.
-    }
-
-    // Block the parent thread until a child exits.
-    // We use wake_tick = u64::MAX-1 as a sentinel for "blocked in waitpid".
-    // exit_thread() / exit_group_inner() wake us when a child process becomes
-    // a zombie.
-    //
-    // ── Prepare-to-wait discipline (lost-wakeup close) ──────────────────────
-    //
-    // The wake side writes `ProcessState::Zombie` into PROCESS_TABLE first
-    // (lock dropped), THEN acquires THREAD_TABLE and flips this parent
-    // Blocked→Ready *only if* it observes `state == Blocked && wake_tick ==
-    // u64::MAX-1`.  The immediate-reap check above reads PROCESS_TABLE and
-    // drops it; if a child becomes a zombie in the window between that drop
-    // and this thread committing `Blocked`, the wake-side flip runs while we
-    // are still Running and is a no-op — the wake is lost.  Because the
-    // sentinel `wake_tick = u64::MAX-1` is scan-ineligible (the scheduler's
-    // due-wake scan requires `wake_tick != u64::MAX && now >= wake_tick`,
-    // never true for MAX-1) and this parker is not registered on any poll
-    // bell, the park would then never self-terminate → permanent hang of
-    // wait4(2).  POSIX wait(2): a child that has ALREADY terminated must be
-    // reapable without blocking.
-    //
-    // We close the window with the standard park-then-recheck handshake (the
-    // same shape as the poll/event waitlist in `ipc::waitlist`): commit
-    // `Blocked` under THREAD_TABLE, drop it, and THEN re-poll PROCESS_TABLE
-    // for a reapable zombie.  If a zombie is now visible we revert
-    // Blocked→Ready and reap without ever calling `schedule()`.
-    //
-    // Lock ordering / no-deadlock: this routine NEVER holds THREAD_TABLE and
-    // PROCESS_TABLE simultaneously — it takes THREAD_TABLE (commit Blocked),
-    // releases it, then takes PROCESS_TABLE (recheck via
-    // `crate::proc::waitpid`).  That matches the existing exit-path invariant
-    // ("Never hold THREAD_TABLE and PROCESS_TABLE simultaneously") and the
-    // wake side's own discipline (PROCESS_TABLE then THREAD_TABLE,
-    // sequentially, never nested), so no new lock-order edge is introduced.
-    //
-    // Why this is race-free against the concurrent child exit:
-    //   • If the child writes Zombie before we commit Blocked, our post-commit
-    //     recheck observes the zombie and reaps (no park).
-    //   • If the child writes Zombie after our recheck observed no zombie,
-    //     then our `Blocked` store happened-before that recheck, which
-    //     happened-before the child's Zombie write, which happens-before the
-    //     child's THREAD_TABLE flip — so the flip sees `Blocked` and wakes us.
-    //   • If the child writes Zombie strictly between our commit and recheck,
-    //     our recheck observes the zombie and reaps; we revert our own state
-    //     so we don't fall through still-Blocked.
-    let max_attempts = 200; // Safety limit: ~200 wakeup cycles (~20 seconds at 100Hz)
     let tid = crate::proc::current_tid();
-    for _ in 0..max_attempts {
-        // (1) Commit Blocked under THREAD_TABLE, then drop the lock.
-        {
-            let mut threads = crate::proc::THREAD_TABLE.lock();
-            if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                t.state = crate::proc::ThreadState::Blocked;
-                t.wake_tick = u64::MAX - 1; // sentinel: blocked in waitpid
-            }
+    loop {
+        if let Some(result) = wait_child_round(parent_pid, tid, selector, mode) {
+            return result;
         }
-
-        // (2) Recheck PROCESS_TABLE for a reapable zombie WITHOUT holding
-        //     THREAD_TABLE.  A child that became a zombie in the
-        //     immediate-reap→commit window is caught here.  On a hit, revert
-        //     our own state to Ready (so a missed wake can't leave us Blocked)
-        //     and reap without parking.
-        if let Some((child_pid, exit_code)) = crate::proc::waitpid(parent_pid, pid) {
-            {
-                let mut threads = crate::proc::THREAD_TABLE.lock();
-                if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                    if t.state == crate::proc::ThreadState::Blocked
-                        && t.wake_tick == u64::MAX - 1
-                    {
-                        t.state = crate::proc::ThreadState::Ready;
-                        t.wake_tick = u64::MAX;
-                    }
-                }
-            }
-            crate::serial_println!(
-                "[SYSCALL] waitpid: child PID {} exited with code {} (reaped without park)",
-                child_pid, exit_code
-            );
-            return child_pid as i64;
-        }
-
-        // (3) No zombie visible while we hold the Blocked commit → park.  A
-        //     wake that arrives after step (2) but before/at schedule() finds
-        //     us already Blocked and flips us Ready, so schedule() (or the
-        //     scheduler tick) returns us promptly.
+        // Woken by a child's exit (or spuriously): rescan from the top.
         crate::sched::schedule();
-
-        // We were woken up — try to reap.
-        if let Some((child_pid, exit_code)) = crate::proc::waitpid(parent_pid, pid) {
-            crate::serial_println!(
-                "[SYSCALL] waitpid: child PID {} exited with code {}",
-                child_pid, exit_code
-            );
-            return child_pid as i64;
-        }
     }
+}
 
-    -10 // ECHILD — no matching child found after many attempts
+/// wait4(pid, wstatus, options, rusage).  Returns the child's PID, 0 for
+/// WNOHANG with nothing to report, or a negative errno.
+pub(crate) fn sys_wait4(pid: i32, wstatus: u64, options: u32, rusage: u64) -> i64 {
+    use wait_flags::*;
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WCLONE | WALL) != 0 {
+        return EINVAL;
+    }
+    if pid == i32::MIN {
+        return ESRCH; // -INT_MIN is not a process group
+    }
+    // Refuse a kernel-half or wrapping pointer before touching any child.
+    if (wstatus != 0 && !validate_user_or_kdispatch_ptr(wstatus, 4))
+        || (rusage != 0 && !validate_user_or_kdispatch_ptr(rusage, RUSAGE_SIZE))
+    {
+        return EFAULT;
+    }
+    let child = match wait_for_child(
+        crate::proc::WaitSelector::from_wait4(pid), crate::proc::WaitMode::REAP,
+        options & WNOHANG != 0,
+    ) {
+        Ok(Some(c)) => c,
+        Ok(None) => return 0,
+        Err(e) => return e,
+    };
+    if wstatus != 0 && !copy_to_user(wstatus, &child.wait_status().to_ne_bytes()) {
+        return EFAULT;
+    }
+    // Per-child resource accounting is not kept, so report zeros — the same
+    // answer getrusage(RUSAGE_CHILDREN) gives.
+    if rusage != 0 && !copy_to_user(rusage, &[0u8; RUSAGE_SIZE]) {
+        return EFAULT;
+    }
+    child.pid as i64
+}
+
+/// waitid(idtype, id, infop, options, rusage).  Returns 0 or a negative errno.
+pub(crate) fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, rusage: u64) -> i64 {
+    use crate::proc::WaitSelector;
+    use wait_flags::*;
+    const P_ALL: u32 = 0;
+    const P_PID: u32 = 1;
+    const P_PGID: u32 = 2;
+    if options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT
+                   | WNOTHREAD | WCLONE | WALL) != 0
+    {
+        return EINVAL;
+    }
+    if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+        return EINVAL;
+    }
+    let selector = match idtype {
+        P_ALL => WaitSelector::Any,
+        P_PID if id > 0 => WaitSelector::Pid(id as crate::proc::Pid),
+        P_PGID if id == 0 => WaitSelector::CallerGroup,
+        P_PGID if id > 0 => WaitSelector::Group(id as u32),
+        _ => return EINVAL,
+    };
+    if (infop != 0 && !validate_user_or_kdispatch_ptr(infop, SIGINFO_SIZE))
+        || (rusage != 0 && !validate_user_or_kdispatch_ptr(rusage, RUSAGE_SIZE))
+    {
+        return EFAULT;
+    }
+    // A WSTOPPED/WCONTINUED-only wait is valid: it waits on live matching
+    // children (ECHILD once none is left) and reports nothing, since no stop
+    // or continue event is ever produced (see the section comment above).
+    let mode = crate::proc::WaitMode {
+        exited: options & WEXITED != 0,
+        consume: options & WNOWAIT == 0,
+    };
+    let child = match wait_for_child(selector, mode, options & WNOHANG != 0) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    // siginfo_t, x86-64 layout: si_signo@0, si_errno@4, si_code@8, then the
+    // SIGCHLD member at 16: si_pid@16, si_uid@20, si_status@24.  With WNOHANG
+    // and nothing to report every field is zero, so si_pid == 0 tells the
+    // caller no child was waitable.
+    let mut info = [0u8; SIGINFO_SIZE];
+    if let Some(c) = child {
+        let (code, status) = c.siginfo_code_status();
+        info[0..4].copy_from_slice(&(crate::signal::SIGCHLD as i32).to_ne_bytes());
+        info[8..12].copy_from_slice(&code.to_ne_bytes());
+        info[16..20].copy_from_slice(&(c.pid as i32).to_ne_bytes());
+        info[20..24].copy_from_slice(&c.uid.to_ne_bytes());
+        info[24..28].copy_from_slice(&status.to_ne_bytes());
+    }
+    if infop != 0 && !copy_to_user(infop, &info) {
+        return EFAULT;
+    }
+    if child.is_some() && rusage != 0 && !copy_to_user(rusage, &[0u8; RUSAGE_SIZE]) {
+        return EFAULT;
+    }
+    0
+}
+
+/// Native (Aether) waitpid(pid, options): wait4 without status or rusage.
+pub(crate) fn sys_waitpid(pid: i64, options: u32) -> i64 {
+    sys_wait4(pid as i32, 0, options & wait_flags::WNOHANG, 0)
 }
 
 // ===== ioctl dispatcher =====================================================
