@@ -1225,11 +1225,12 @@ pub fn start_aps() {
         // Wait for the AP to publish its online flag.
         //
         // The AP marks itself online (`AP_STARTED[ap_id]`) from
-        // `ap_rust_entry()` only after a substantial init sequence: enabling
-        // EFER.NXE/SSE/SMEP/SMAP, reading its LAPIC ID, programming its LAPIC
-        // timer, allocating its idle thread (a heap allocation plus a
-        // `THREAD_TABLE` lock that may be contended), and configuring its
-        // per-CPU syscall MSRs.  Under KVM that work can take far longer than
+        // `ap_rust_entry()` only after a substantial init sequence: reading
+        // its LAPIC ID, establishing and verifying its CR0/CR4/EFER/XCR0
+        // baseline (`cpu_ctrl::init_this_cpu`), programming its LAPIC timer,
+        // allocating its idle thread (a heap allocation plus a `THREAD_TABLE`
+        // lock that may be contended), and configuring its per-CPU syscall
+        // MSRs.  Under KVM that work can take far longer than
         // a handful of milliseconds — and if the host briefly deschedules the
         // vCPU it is longer still.  The previous ~5 ms ceiling routinely
         // expired before a perfectly healthy AP reported, so the BSP declared
@@ -1564,8 +1565,8 @@ pub extern "C" fn ap_rust_entry() -> ! {
     // Enable EFER.NXE (bit 11) before ANY memory access through the kernel
     // higher-half page tables. Without NXE=1, bit 63 in a PTE is a reserved bit
     // and triggers #PF(error=0x9, PRESENT|RSVD) on every access (data or code).
-    // The BSP enables NXE inside syscall::init_ap(), but APs cannot call that
-    // until after lapic_read() below, so we set the bit here directly.
+    // `cpu_ctrl::init_this_cpu` sets (and verifies) NXE on every CPU, but on an
+    // AP it needs the APIC ID read below, so set the bit here directly first.
     unsafe {
         let efer = rdmsr(0xC000_0080);
         wrmsr(0xC000_0080, efer | (1 << 11)); // EFER.NXE
