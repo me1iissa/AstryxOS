@@ -844,9 +844,9 @@ def run_allowlist_check():
 
     # ── check against a synthetic serial log ──────────────────────────────────
     # The allowlist used here is a fixture file, not the live ci/allow-fail.json:
-    # this block tests the `check` mechanics (whole-name matching, the JSON
-    # shape, the drift exit status), and must keep passing when entries are
-    # added to or removed from the live list.
+    # this block tests the `check` mechanics (an entry matches a [FAIL] line
+    # that contains it, the JSON shape, the drift exit status), and must keep
+    # passing when entries are added to or removed from the live list.
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as fh:
         json.dump({"_comment": "smoke fixture", "entries": [
             {"name": "smoke_allowed_failure", "reason": "fixture", "tracking": "#0"},
