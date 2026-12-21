@@ -29,6 +29,9 @@ pub mod sigreturn_regs_elf;
 // Ring-3 probes for the page-fault user/kernel address split; test-only.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 pub mod pf_probe_elf;
+// Ring-3 probe for the in-kernel test dispatch bypass scope; test-only.
+#[cfg(feature = "test-mode")]
+pub mod kdispatch_probe_elf;
 // Ring-3 probe for the FPU/SSE state new threads and images start with;
 // test-only.
 #[cfg(feature = "test-mode")]
@@ -766,28 +769,110 @@ pub static PROCESS_TABLE: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 /// Thread table.
 pub static THREAD_TABLE: Mutex<Vec<Thread>> = Mutex::new(Vec::new());
 
-/// Per-CPU nesting depth of "this CPU is inside a region that owns
+/// Nesting depth of "the running thread is inside a region that owns
 /// `PROCESS_TABLE`" on the page-fault path.  See [`mark_process_table_held`].
+/// Cached per CPU and carried with the thread across context switches
+/// ([`stash_thread_cpu_state`]): the fault handler keeps the mark across
+/// file-backed I/O with interrupts enabled, where it can block or migrate.
 static PROCESS_TABLE_HELD_DEPTH: [core::sync::atomic::AtomicU32;
     crate::arch::x86_64::apic::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; crate::arch::x86_64::apic::MAX_CPUS];
 
-/// RAII marker recording that this CPU owns (or is acquiring) `PROCESS_TABLE`.
-/// Created by [`mark_process_table_held`]; clears the mark on drop.
-pub struct ProcessTableHeldMark {
-    cpu: usize,
-}
-
-impl Drop for ProcessTableHeldMark {
-    fn drop(&mut self) {
-        if self.cpu < crate::arch::x86_64::apic::MAX_CPUS {
-            PROCESS_TABLE_HELD_DEPTH[self.cpu]
-                .fetch_sub(1, core::sync::atomic::Ordering::Release);
+/// Enter (`true`) or leave one level of the running thread's held mark.  Kernel
+/// code is never preempted (the timer ISR reschedules only ring-3 contexts), so
+/// a thread changes CPU only inside `schedule()` and the CPU-index read and the
+/// slot update below cannot straddle a switch.
+fn adjust_held_depth(enter: bool) {
+    use core::sync::atomic::Ordering;
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    if let Some(d) = PROCESS_TABLE_HELD_DEPTH.get(cpu) {
+        if enter {
+            d.fetch_add(1, Ordering::Acquire);
+        } else if d.fetch_update(Ordering::Release, Ordering::Relaxed, |v| v.checked_sub(1)).is_err() {
+            report_thread_cpu_state_violation("held-mark release below zero", 0);
         }
     }
 }
 
-/// Record that this CPU is entering a region that owns `PROCESS_TABLE`.
+/// Count of broken invariants in the per-thread, per-CPU-cached state: a slot
+/// found non-zero where the hand-off guarantees zero, or a release below zero.
+/// Either means some path changed CPU or thread without the hand-off, so the
+/// value would otherwise be lent to (or stuck on for) another thread.  Each is
+/// reported on the serial console and the slot is left fail-safe (zero / the
+/// resumed thread's own value); tests assert the count stays zero.  Reports a
+/// test provokes on purpose are counted in [`THREAD_CPU_STATE_EXPECTED`]
+/// instead.
+pub static THREAD_CPU_STATE_VIOLATIONS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Test-only: per-CPU number of reports a test has announced it is about to
+/// provoke on that CPU ([`expect_thread_cpu_state_violation`]).  Per CPU, and
+/// consumed on the CPU that reports, so an announcement on one CPU can never
+/// absorb a genuine break on another.
+#[cfg(feature = "test-mode")]
+static EXPECTED_VIOLATION_ARM: [core::sync::atomic::AtomicU32;
+    crate::arch::x86_64::apic::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::arch::x86_64::apic::MAX_CPUS];
+
+/// Test-only: count of announced, deliberately provoked reports.
+#[cfg(feature = "test-mode")]
+pub static THREAD_CPU_STATE_EXPECTED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Test-only: announce that the next report on this CPU is provoked on purpose.
+/// It is then printed as `[THREAD-CPU-STATE/EXPECTED-BY-TEST]` and counted in
+/// [`THREAD_CPU_STATE_EXPECTED`], not [`THREAD_CPU_STATE_VIOLATIONS`].  The
+/// caller must provoke it before it next blocks, and must check with
+/// [`unexpect_thread_cpu_state_violation`] that the announcement was consumed.
+#[cfg(feature = "test-mode")]
+pub fn expect_thread_cpu_state_violation() {
+    if let Some(a) = EXPECTED_VIOLATION_ARM.get(crate::arch::x86_64::apic::cpu_index() as usize) {
+        a.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Test-only: withdraw any announcement still pending on this CPU, returning
+/// how many there were (0 when the provoked report consumed it).
+#[cfg(feature = "test-mode")]
+pub fn unexpect_thread_cpu_state_violation() -> u32 {
+    EXPECTED_VIOLATION_ARM.get(crate::arch::x86_64::apic::cpu_index() as usize)
+        .map_or(0, |a| a.swap(0, core::sync::atomic::Ordering::SeqCst))
+}
+
+#[cold]
+pub(crate) fn report_thread_cpu_state_violation(what: &str, stray: u64) {
+    #[cfg(feature = "test-mode")]
+    {
+        use core::sync::atomic::Ordering;
+        let cpu = crate::arch::x86_64::apic::cpu_index();
+        if EXPECTED_VIOLATION_ARM.get(cpu as usize).map_or(false, |a| {
+            a.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
+        }) {
+            THREAD_CPU_STATE_EXPECTED.fetch_add(1, Ordering::SeqCst);
+            crate::serial_println!("[THREAD-CPU-STATE/EXPECTED-BY-TEST] deliberately provoked on \
+                cpu {}: {} (stray {})", cpu, what, stray);
+            return;
+        }
+    }
+    THREAD_CPU_STATE_VIOLATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::serial_println!("[THREAD-CPU-STATE] invariant broken on cpu {}: {} (stray {})",
+        crate::arch::x86_64::apic::cpu_index(), what, stray);
+}
+
+/// RAII marker recording that the running thread owns (or is acquiring)
+/// `PROCESS_TABLE`.  Created by [`mark_process_table_held`]; clears the mark on
+/// drop.  Not `Send`: it is dropped by the thread that made it.
+pub struct ProcessTableHeldMark {
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ProcessTableHeldMark {
+    fn drop(&mut self) {
+        adjust_held_depth(false);
+    }
+}
+
+/// Record that the running thread is entering a region that owns `PROCESS_TABLE`.
 ///
 /// Bind this immediately BEFORE the acquisition, not after: the mark then
 /// outlives the guard by the width of the acquire, which biases every race in
@@ -795,26 +880,65 @@ impl Drop for ProcessTableHeldMark {
 /// attempt, whereas a spurious "not held" costs the deadlock this whole change
 /// exists to prevent.
 ///
-/// Read back by [`process_table_held_here`], whose only consumer is
-/// `mm::oom::invoke_oom_killer` — it cannot read the process table through a
-/// lock this CPU already owns, and must not spin waiting for one it will never
-/// release.
+/// Read back by [`process_table_held_here`], which has two consumers, both of
+/// which would otherwise take `PROCESS_TABLE` and so self-deadlock on a table
+/// the running thread already owns:
+/// - `mm::oom::invoke_oom_killer`, which declines to run (it cannot read the
+///   process table, and must not spin waiting for a lock that will never be
+///   released);
+/// - `syscall::preflight_would_deadlock`, which makes the user-write
+///   pre-flight fail open (skip, as before the pre-flight existed).
 #[must_use]
 pub fn mark_process_table_held() -> ProcessTableHeldMark {
-    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
-    if cpu < crate::arch::x86_64::apic::MAX_CPUS {
-        PROCESS_TABLE_HELD_DEPTH[cpu].fetch_add(1, core::sync::atomic::Ordering::Acquire);
-    }
-    ProcessTableHeldMark { cpu }
+    adjust_held_depth(true);
+    ProcessTableHeldMark { _not_send: core::marker::PhantomData }
 }
 
-/// True if this CPU is inside a [`mark_process_table_held`] region, i.e. it
-/// owns `PROCESS_TABLE` (or is in the act of acquiring it) and therefore must
-/// not block on it again.
+/// True if the running thread is inside a [`mark_process_table_held`] region,
+/// i.e. it owns `PROCESS_TABLE` (or is in the act of acquiring it) and
+/// therefore must not block on it again.
 pub fn process_table_held_here() -> bool {
     let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
-    cpu < crate::arch::x86_64::apic::MAX_CPUS
-        && PROCESS_TABLE_HELD_DEPTH[cpu].load(core::sync::atomic::Ordering::Acquire) != 0
+    PROCESS_TABLE_HELD_DEPTH.get(cpu)
+        .map_or(false, |d| d.load(core::sync::atomic::Ordering::Acquire) != 0)
+}
+
+/// State that describes the running THREAD but is cached in per-CPU slots.
+pub(crate) struct ThreadCpuState {
+    process_table_held: u32,
+    #[cfg(feature = "test-mode")]
+    kdispatch_depth: u64,
+}
+
+/// Detach the running thread's per-CPU-cached state, leaving the slots zero for
+/// whichever thread runs next.  The scheduler calls this with interrupts
+/// disabled just before the switch and keeps the result on the outgoing
+/// thread's stack until [`restore_thread_cpu_state`] reinstalls it on whichever
+/// CPU the thread resumes; a thread that never resumes takes it with it.
+pub(crate) fn stash_thread_cpu_state() -> ThreadCpuState {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    ThreadCpuState {
+        process_table_held: PROCESS_TABLE_HELD_DEPTH.get(cpu)
+            .map_or(0, |d| d.swap(0, core::sync::atomic::Ordering::AcqRel)),
+        #[cfg(feature = "test-mode")]
+        kdispatch_depth: crate::syscall::kdispatch_depth_swap(0),
+    }
+}
+
+/// Reinstall what [`stash_thread_cpu_state`] saved, on the CPU the thread has
+/// just resumed on (interrupts still disabled).  The slots must be zero here, because the thread that ran last on this CPU
+/// stashed its own; anything else is reported and overwritten.
+pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
+    let cpu = crate::arch::x86_64::apic::cpu_index() as usize;
+    if let Some(d) = PROCESS_TABLE_HELD_DEPTH.get(cpu) {
+        let stray = d.swap(s.process_table_held, core::sync::atomic::Ordering::AcqRel);
+        if stray != 0 { report_thread_cpu_state_violation("held mark left on CPU", stray as u64); }
+    }
+    #[cfg(feature = "test-mode")]
+    {
+        let stray = crate::syscall::kdispatch_depth_swap(s.kdispatch_depth);
+        if stray != 0 { report_thread_cpu_state_violation("dispatch bypass left on CPU", stray); }
+    }
 }
 
 /// Acquire `PROCESS_TABLE` from a `#PF` handler running with interrupts

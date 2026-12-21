@@ -259,7 +259,7 @@ pub(crate) fn user_page_range(addr: u64, len: u64) -> Result<(u64, u64), UserRan
 /// User-buffer gate for syscall arms that in-kernel test dispatch legitimately
 /// drives with KERNEL-RESIDENT buffers (e.g. a stack buffer on the test-runner
 /// thread's now-higher-half kstack).  Equivalent to [`validate_user_ptr`]
-/// EXCEPT it also honours the per-CPU kernel-dispatch bypass.
+/// EXCEPT it also honours the calling thread's kernel-dispatch bypass.
 ///
 /// Shape is load-bearing: `user_ptr_check_bypassed() || validate_user_ptr(p,n)`.
 /// The bypass short-circuits ONLY under a [`KernelDispatchGuard`] — set solely
@@ -6538,86 +6538,84 @@ pub use crate::subsys::linux::syscall::{
 // only used from test_runner.rs and are safe to call from kernel context
 // (current_pid() returns the test process PID, which is always valid).
 
-// ── Kernel-dispatch bypass machinery (test-mode / firefox-test only) ─────────
+// ── Kernel-dispatch bypass machinery (test-mode only) ─────────────────────────
 //
-// Gated on `test-mode` and `firefox-test` features.  In production builds
-// these items are omitted entirely; `user_ptr_check_bypassed()` is provided
-// as a constant-false stub so all call sites compile without modification and
-// the compiler eliminates the dead `if !user_ptr_check_bypassed()` branches
-// through constant folding.
-//
-// The preemption hazard this gating prevents: a test thread holding
-// KernelDispatchGuard that is preempted (via schedule()) leaves the per-CPU
-// counter > 0 while the CPU runs a different task.  Any concurrent user-mode
-// syscall arriving on that CPU would then bypass validate_user_ptr.  Limiting
-// the machinery to test builds eliminates this exposure in production images.
+// In-kernel tests (`test_runner`, compiled only under `test-mode`) drive Linux
+// syscall arms with kernel-resident buffers under a [`KernelDispatchGuard`].
+// The bypass is a property of the THREAD holding the guard: its nesting depth
+// is cached in a per-CPU slot (one lock-free load per check), and the scheduler
+// carries it with the thread — before every context switch the outgoing thread
+// keeps its depth on its own stack and leaves the slot zero, and reinstalls it
+// on whichever CPU it resumes (`proc::stash_thread_cpu_state`).  A holder that
+// blocks or migrates therefore never lends the bypass to the next thread on its
+// old CPU — above all never to a ring-3 caller, whose pointers must be
+// validated and accessed under the SMAP guard (Intel SDM Vol. 3A §4.6).  A new
+// thread starts at zero and a thread that never resumes takes its depth with
+// it, so ID or stack reuse cannot inherit it.  Kernel code is never preempted,
+// so reading the CPU index and then the slot cannot straddle a switch.  Without
+// `test-mode` (including `firefox-test-core`, which has no in-kernel dispatch
+// caller) none of this exists and `user_ptr_check_bypassed()` is constant false.
+#[cfg(feature = "test-mode")]
+static KERNEL_DISPATCH_BYPASS: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
-/// Per-CPU bypass counter for the user-mode pointer-range checks at the
-/// Linux dispatch arms.  In-kernel test code that drives `dispatch_linux`
-/// with kernel-VA buffers (e.g. `b"/etc/passwd\0".as_ptr()`) must wrap the
-/// call in [`KernelDispatchGuard`] so the per-arm `validate_user_ptr` /
-/// `user_path_ptr_ok` gates skip the check for the lifetime of the guard.
-///
-/// The bypass is INTENTIONALLY scoped (RAII) so a forgotten guard cannot
-/// permanently disable the security check; if a test panics inside the
-/// guard, Drop still decrements.  Real user-mode SYSCALL traffic never
-/// passes through this counter — the asm `syscall_entry` path leaves the
-/// counter at zero, so the dispatch arms enforce validation as designed.
-///
-/// Only present in `test-mode` and `firefox-test` builds.
-#[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
-pub static KERNEL_DISPATCH_BYPASS: [core::sync::atomic::AtomicU64; MAX_CPUS] = {
-    const Z: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    [Z; MAX_CPUS]
-};
+/// Replace the running thread's cached bypass depth on this CPU, returning the
+/// old one.  Scheduler hand-off only, with interrupts disabled.
+#[cfg(feature = "test-mode")]
+pub(crate) fn kdispatch_depth_swap(depth: u64) -> u64 {
+    KERNEL_DISPATCH_BYPASS[cpu_index()].swap(depth, core::sync::atomic::Ordering::AcqRel)
+}
 
-/// Returns `true` if the current CPU is inside a `KernelDispatchGuard`
-/// scope and the per-arm user-pointer validation should be skipped.
-///
-/// In production builds (neither `test-mode` nor `firefox-test`) this always
-/// returns `false` — the bypass machinery does not exist and validation is
-/// never skipped.  The compiler eliminates the surrounding dead branches.
+/// Test-only: the depth cached for whichever thread is running on `cpu`.
+#[cfg(feature = "test-mode")]
+pub fn kdispatch_depth_on_cpu(cpu: usize) -> u64 {
+    KERNEL_DISPATCH_BYPASS.get(cpu).map_or(0, |d| d.load(core::sync::atomic::Ordering::Acquire))
+}
+
+/// Returns `true` if the calling thread holds a [`KernelDispatchGuard`], so the
+/// per-arm user-pointer validation should be skipped.  Constant `false`
+/// without `test-mode`; the surrounding dead branches are eliminated.
 #[inline]
 pub fn user_ptr_check_bypassed() -> bool {
-    #[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+    #[cfg(feature = "test-mode")]
     {
-        let cpu = cpu_index();
-        KERNEL_DISPATCH_BYPASS[cpu].load(core::sync::atomic::Ordering::Acquire) > 0
+        KERNEL_DISPATCH_BYPASS[cpu_index()].load(core::sync::atomic::Ordering::Relaxed) > 0
     }
-    #[cfg(not(any(feature = "test-mode", feature = "firefox-test-core")))]
+    #[cfg(not(feature = "test-mode"))]
     {
         false
     }
 }
 
-/// RAII guard that enables [`user_ptr_check_bypassed`] for the current CPU
-/// for its lifetime.  Used by in-kernel test wrappers (e.g.
-/// [`dispatch_linux_kernel`]) that legitimately pass kernel pointers to
-/// the Linux dispatcher.
-///
-/// Only present in `test-mode` and `firefox-test` builds.
-#[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+/// RAII guard that enables [`user_ptr_check_bypassed`] for the calling thread
+/// for its lifetime; used by [`dispatch_linux_kernel`].  Not `Send`: the
+/// thread that makes it drops it, on whichever CPU it is running by then.
+#[cfg(feature = "test-mode")]
 pub struct KernelDispatchGuard {
-    cpu: usize,
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
-#[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+#[cfg(feature = "test-mode")]
 impl KernelDispatchGuard {
     #[inline]
     pub fn new() -> Self {
-        let cpu = cpu_index();
-        KERNEL_DISPATCH_BYPASS[cpu]
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        Self { cpu }
+        KERNEL_DISPATCH_BYPASS[cpu_index()].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Self { _not_send: core::marker::PhantomData }
     }
 }
 
-#[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+#[cfg(feature = "test-mode")]
 impl Drop for KernelDispatchGuard {
     #[inline]
     fn drop(&mut self) {
-        KERNEL_DISPATCH_BYPASS[self.cpu]
-            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        use core::sync::atomic::Ordering;
+        // Never wrap: a u64::MAX depth would leave the bypass on for every
+        // later thread on this CPU.  An unbalanced drop is reported instead.
+        if KERNEL_DISPATCH_BYPASS[cpu_index()]
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| v.checked_sub(1)).is_err()
+        {
+            crate::proc::report_thread_cpu_state_violation("dispatch bypass release below zero", 0);
+        }
     }
 }
 
@@ -6629,8 +6627,8 @@ impl Drop for KernelDispatchGuard {
 /// Real user-mode SYSCALL traffic must NOT use this — it would defeat
 /// the CWE-823 validation gates.
 ///
-/// Only present in `test-mode` and `firefox-test` builds.
-#[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+/// Only present in `test-mode` builds.
+#[cfg(feature = "test-mode")]
 pub fn dispatch_linux_kernel(num: u64, arg1: u64, arg2: u64, arg3: u64,
                               arg4: u64, arg5: u64, arg6: u64) -> i64 {
     let _g = KernelDispatchGuard::new();

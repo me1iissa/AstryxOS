@@ -3018,9 +3018,14 @@ was_emergency_4k={}",
         crate::arch::x86_64::debug_reg::d582_disarm_if_tid(next_tid as u64);
     }
 
+    // State that describes the running THREAD but is cached per CPU leaves this
+    // CPU with the thread (kept on this stack) and comes back with it below,
+    // on whichever CPU it resumes.  See `proc::stash_thread_cpu_state`.
+    let thread_cpu_state = proc::stash_thread_cpu_state();
     unsafe {
         proc::thread::switch_context(old_rsp_ptr, next_rsp, ctx_valid_ptr);
     }
+    proc::restore_thread_cpu_state(thread_cpu_state);
 
     // ── Resumed after being rescheduled back onto this thread ───────
     // Interrupts are still disabled (CLI was set by whoever rescheduled us).
