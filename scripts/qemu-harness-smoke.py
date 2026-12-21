@@ -2555,6 +2555,32 @@ def run_list_prune_stop_check():
         check("prune keeps every file of the live session (incl. kdb.json)",
               all(f.exists() for f in live_files),
               str([f.name for f in live_files if not f.exists()]))
+
+        # `start` refreshes a still-starting session before each long step
+        # (data-image regeneration, QEMU launch), so the grace counts from
+        # its last sign of life rather than from when the ESP was frozen.
+        import importlib.util
+        (hdir / "999999999999.esp" / "EFI").mkdir(parents=True)
+        for f in (hdir / "999999999999.esp" / "EFI", hdir / "999999999999.esp"):
+            os.utime(f, (old, old))
+        env_before = os.environ.get("ASTRYX_HARNESS_DIR")
+        os.environ["ASTRYX_HARNESS_DIR"] = str(hdir)
+        try:
+            spec = importlib.util.spec_from_file_location("_h_touch",
+                                                          str(HARNESS))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            if env_before is None:
+                os.environ.pop("ASTRYX_HARNESS_DIR", None)
+            else:
+                os.environ["ASTRYX_HARNESS_DIR"] = env_before
+        mod._touch_starting_session("999999999999")
+        obj, rc = _run("prune", "--ttl", "0")
+        check("prune --ttl 0 keeps a starting session `start` just refreshed",
+              (hdir / "999999999999.esp").exists()
+              and "999999999999" in (obj or {}).get("kept_recent", []),
+              str(obj)[:200])
     finally:
         shutil.rmtree(hdir, ignore_errors=True)
     print()

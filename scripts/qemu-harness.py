@@ -2022,6 +2022,19 @@ def _session_esp_dir(sid: str) -> Path:
     return HARNESS_DIR / f"{sid}.esp"
 
 
+def _touch_starting_session(sid: str):
+    """Refresh the mtime of a session that `start` has not saved yet, so
+    `prune` (which ages a group by its newest file) measures its start-up
+    grace from this moment.  Called before each long step between freezing
+    the ESP and saving the session JSON.  A step longer than the grace is
+    still exposed; the full fix is a "starting" marker naming the starter's
+    pid and start time."""
+    try:
+        os.utime(_session_esp_dir(sid))
+    except OSError:
+        pass
+
+
 def _freeze_session_esp(sid: str, src_esp_dir: Path) -> dict:
     """
     Copy the in-tree ESP into a per-session directory so concurrent rebuilds
@@ -4526,6 +4539,7 @@ def cmd_start(args):
                 "║  Auto-regenerating via scripts/create-data-disk.sh --force … ║",
                 file=sys.stderr,
             )
+            _touch_starting_session(sid)
             _data_img_regen_info = _regen_data_img(
                 Path(wt.ROOT), firefox_variant=_requested_variant,
                 extra_flags=_demo_bin["flags"],
@@ -4666,6 +4680,7 @@ def cmd_start(args):
                 "╚══════════════════════════════════════════════════════════════╝",
                 file=sys.stderr,
             )
+            _touch_starting_session(sid)
             _variant_regen = _regen_data_img(
                 Path(wt.ROOT), firefox_variant=_requested_variant,
                 extra_flags=_demo_bin["flags"],
@@ -4879,6 +4894,7 @@ def cmd_start(args):
         _snap_base_img = _prebuilt_data_img or str(wt_for_di.DATA_IMG)
         snap_topology = _make_snap_topology(sid, _snap_base_img)
 
+    _touch_starting_session(sid)
     proc = _launch_qemu_harness(sid, serial_log, qmp_sock, ovmf_vars,
                                  gdb_port=gdb_port, gdb_wait=gdb_wait,
                                  kdb_host_port=kdb_host_port,
