@@ -626,7 +626,6 @@ pub fn check_signals() -> bool {
         // companion (F1b).
         crate::proc::fire_cleartid_for_group(pid);
         crate::proc::exit_thread(-(sig as i64));
-        return true;
     }
 
     match sig_state.actions[sig as usize] {
@@ -648,7 +647,6 @@ pub fn check_signals() -> bool {
                     // `clone(2)`; CLEARTID for every sibling is required.
                     crate::proc::fire_cleartid_for_group(pid);
                     crate::proc::exit_thread(-(sig as i64));
-                    true
                 }
                 SigDefault::Stop => {
                     proc.state = crate::proc::ProcessState::Waiting;
@@ -857,7 +855,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         // NOTES on task-exit semantics.
         crate::proc::fire_cleartid_for_group(pid);
         crate::proc::exit_thread(-(sig as i64));
-        return 0; // unreachable
     }
 
     let action = sig_state.actions[sig as usize];
@@ -879,7 +876,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                     // the SIGKILL branch above for the full citation.
                     crate::proc::fire_cleartid_for_group(pid);
                     crate::proc::exit_thread(-(sig as i64));
-                    0
                 }
                 SigDefault::Stop => {
                     proc_entry.state = crate::proc::ProcessState::Waiting;
@@ -1007,7 +1003,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 drop(procs);
                 crate::proc::fire_cleartid_for_group(pid);
                 crate::proc::exit_thread(-(sig as i64));
-                return 0; // unreachable
             }
 
             // Write the signal frame to user memory.

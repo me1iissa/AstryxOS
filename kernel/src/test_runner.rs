@@ -1140,6 +1140,10 @@ pub fn run() -> ! {
     total += 1;
     if test_musl_hello() { passed += 1; }
 
+    // ── exit_group never returns to user mode (scheduler disabled mid-exit) ──
+    total += 1;
+    if test_exit_never_returns_to_user() { passed += 1; }
+
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
 
     total += 1;
@@ -15627,6 +15631,118 @@ fn test_musl_hello() -> bool {
 
     test_println!("  Process exited with code 0 ✓");
     test_pass!("Musl libc hello (static ELF from disk)");
+    true
+}
+
+/// An exiting thread must never return to user mode, even when the scheduler
+/// is disabled at the moment it tries to switch away for good.
+///
+/// Runs the static musl hello program and injects a globally disabled
+/// scheduler right after its `exit_group(2)` teardown (the state another CPU
+/// creates by calling `sched::disable()` while the thread is mid-exit); the
+/// timer interrupt re-enables it 3 ticks later.  Contract (POSIX `_exit(2)`):
+/// the process exits exactly once, with status 0, and its thread takes no
+/// user-mode fault afterwards.  Before the fix `schedule()` returned at once,
+/// the dead thread resumed ring 3 on the kernel page tables, faulted, and was
+/// "killed" again (status rewritten to SIGSEGV) until the scheduler came back.
+fn test_exit_never_returns_to_user() -> bool {
+    test_header!("exit_group never returns to user mode (scheduler disabled mid-exit)");
+    use crate::proc::exit_test_hook as hook;
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "exit never returns";
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/hello") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "Cannot read /disk/bin/hello: {:?}", e); return false; }
+    };
+    let was_active = crate::sched::is_active();
+    // Create and arm while the scheduler is off so the child cannot exit
+    // before the injection is armed, on any CPU.
+    crate::sched::disable();
+    let pid = match crate::proc::usermode::create_user_process("exit_noreturn", &elf_data) {
+        Ok(p) => p,
+        Err(e) => {
+            if was_active { crate::sched::enable(); }
+            test_fail!(NAME, "create_user_process failed: {:?}", e);
+            return false;
+        }
+    };
+    let parent = {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter_mut().find(|p| p.pid == pid).map(|p| {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+            p.parent_pid
+        }).unwrap_or(0)
+    };
+    let tid = crate::proc::THREAD_TABLE.lock().iter()
+        .find(|t| t.pid == pid).map(|t| t.tid).unwrap_or(0);
+    hook::arm(pid);
+    crate::sched::enable();
+
+    // Wait until the injection has fired and healed and the thread is Dead,
+    // then observe for 20 more ticks: an escaped thread faults and re-exits
+    // within microseconds, so a quiet window that long is conclusive.  (The
+    // dead thread may legitimately stay current on its CPU while that CPU has
+    // nothing else to run, so "off every CPU" is not required.)  Bounded by
+    // wall-clock ticks (10 s), not yields.
+    let ticks = crate::arch::x86_64::irq::get_ticks;
+    let start = ticks();
+    let mut quiet_since = 0u64;
+    let mut settled = false;
+    while ticks().wrapping_sub(start) < 1000 {
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        if hook::FIRED.load(Ordering::SeqCst) == 0 || crate::sched::test_reenable_pending() {
+            continue;
+        }
+        let dead = crate::proc::THREAD_TABLE.lock().iter()
+            .find(|t| t.tid == tid)
+            .map_or(true, |t| t.state == crate::proc::ThreadState::Dead);
+        if !dead {
+            continue;
+        }
+        if quiet_since == 0 {
+            quiet_since = ticks().max(1);
+        } else if ticks().wrapping_sub(quiet_since) >= 20 {
+            settled = true;
+            break;
+        }
+    }
+    hook::disarm();
+    // The injection re-enables itself; restore the caller's state regardless.
+    if was_active { crate::sched::enable(); } else { crate::sched::disable(); }
+
+    let fired = hook::FIRED.load(Ordering::SeqCst);
+    let exits = hook::EXIT_ENTRIES.load(Ordering::SeqCst);
+    let kills = hook::FAULT_KILLS.load(Ordering::SeqCst);
+    let status = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).map(|p| (p.state, p.exit_code, p.term_signal));
+    test_println!("  pid={} tid={} fired={} exit_entries={} fault_kills={} settled={} status={:?}",
+        pid, tid, fired, exits, kills, settled, status);
+    let _ = crate::proc::waitpid(parent, pid as i64);
+
+    if fired != 1 {
+        test_fail!(NAME, "injection did not fire (fired={}) — exit path not exercised", fired);
+        return false;
+    }
+    if !settled {
+        test_fail!(NAME, "injection did not heal or thread not Dead within 10 s");
+        return false;
+    }
+    if exits != 1 || kills != 0 {
+        test_fail!(NAME, "dead thread returned to user mode: exit_group entries={} fault kills={}",
+            exits, kills);
+        return false;
+    }
+    match status {
+        Some((crate::proc::ProcessState::Zombie, 0, 0)) => {}
+        other => {
+            test_fail!(NAME, "expected Zombie with status 0 / no signal, got {:?}", other);
+            return false;
+        }
+    }
+    test_pass!("exit_group never returns to user mode (scheduler disabled mid-exit)");
     true
 }
 

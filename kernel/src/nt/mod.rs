@@ -565,7 +565,6 @@ pub unsafe extern "C" fn dispatch_nt_int2e(gprs: *mut u64) {
         }
         crate::syscall::invalidate_syscall_frame();
         crate::proc::exit_group_signaled(crate::signal::SIGSEGV, -13);
-        return;
     }
     let status = dispatch_nt(
         PreviousMode::User,
@@ -632,7 +631,7 @@ pub fn dispatch_nt(mode: PreviousMode, num: u64, a1: u64, a2: u64, a3: u64, a4: 
         NT_DELETE_KEY                => nt_fn_delete_key(a1, a2, a3, a4, a5),
         NT_SET_SYSTEM_TIME           => STATUS_NOT_IMPLEMENTED,
         // ── kernel32.dll services (0x100–0x11F) ─────────────────────────────
-        K32_EXIT_PROCESS        => { crate::proc::exit_thread(a1 as i64); 0 }
+        K32_EXIT_PROCESS        => crate::proc::exit_thread(a1 as i64),
         K32_READ_FILE           => svc_k32_read_file(mode, a1, a2, a3, a4, a5),
         K32_WRITE_FILE          => svc_k32_write_file(mode, a1, a2, a3, a4, a5),
         K32_GET_STD_HANDLE      => nt_fn_get_std_handle(a1, a2, a3, a4, a5),
@@ -708,14 +707,12 @@ fn svc_write_file(mode: PreviousMode, handle: u64, _a2: u64, _a3: u64, buf: u64,
 
 /// NtTerminateProcess(ProcessHandle, ExitStatus)
 extern "C" fn nt_fn_terminate_process(_handle: u64, exit_status: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
-    crate::proc::exit_thread(exit_status as i64);
-    STATUS_SUCCESS // unreachable
+    crate::proc::exit_thread(exit_status as i64)
 }
 
 /// NtTerminateThread(ThreadHandle, ExitStatus)
 extern "C" fn nt_fn_terminate_thread(_handle: u64, exit_status: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 {
-    crate::proc::exit_thread(exit_status as i64);
-    STATUS_SUCCESS // unreachable
+    crate::proc::exit_thread(exit_status as i64)
 }
 
 /// NtAllocateVirtualMemory(ProcessHandle, BaseAddress*, ZeroBits,

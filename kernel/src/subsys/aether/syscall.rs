@@ -29,8 +29,7 @@ pub fn dispatch(
     match num {
         SYS_EXIT => {
             crate::serial_println!("[SYSCALL] exit({})", arg1 as i32);
-            crate::proc::exit_thread(arg1 as i64);
-            0 // unreachable
+            crate::proc::exit_thread(arg1 as i64)
         }
         SYS_WRITE => {
             // write(fd, buf, count) -> count or -errno

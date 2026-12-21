@@ -1459,6 +1459,9 @@ pub fn dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64,
     // THREAD_TABLE.lock(), the same CPU spins forever on its own lock.
     // At this call site all syscall locks have been released.
     crate::sched::check_reschedule();
+    // A thread killed by a sibling's group exit while in this syscall must
+    // not return to user mode.
+    crate::proc::park_if_killed();
 
     result
 }
