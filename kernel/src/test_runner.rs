@@ -19299,15 +19299,30 @@ fn test_unix_table_full_enfile() -> bool {
     }
     test_println!("  table filled: {} free slots taken (capacity {})", held.len(), unix::capacity());
     let r_full = sc(41, 1, 1, 0, 0, 0, 0);
+    // socketpair on a full table while ring allocation also fails (as under
+    // heap pressure): the full table must be what is reported.
     let mut sv = [0i32; 2];
+    unix::set_fail_ring_alloc(true);
     let rp_full = sc(53, 1, 1, 0, sv.as_mut_ptr() as u64, 0, 0);
-    // One close makes room for socket() again.
-    let last = held.pop();
-    if let Some(id) = last { unix::close(id); }
+    unix::set_fail_ring_alloc(false);
+    if rp_full == 0 { sc(3, sv[0] as u64, 0, 0, 0, 0, 0); sc(3, sv[1] as u64, 0, 0, 0, 0, 0); }
+    // One free slot: enough for socket(), not for a pair.
+    if let Some(id) = held.pop() { unix::close(id); }
+    let live_one = unix_live();
+    let rp_one = sc(53, 1, 1, 0, sv.as_mut_ptr() as u64, 0, 0);
+    if rp_one == 0 { sc(3, sv[0] as u64, 0, 0, 0, 0, 0); sc(3, sv[1] as u64, 0, 0, 0, 0, 0); }
+    let live_one_after = unix_live();
     let r_after = sc(41, 1, 1, 0, 0, 0, 0);
     if r_after >= 0 { sc(3, r_after as u64, 0, 0, 0, 0, 0); }
     if r_full >= 0 { sc(3, r_full as u64, 0, 0, 0, 0, 0); }
-    if rp_full == 0 { sc(3, sv[0] as u64, 0, 0, 0, 0, 0); sc(3, sv[1] as u64, 0, 0, 0, 0, 0); }
+    // Two free slots but no memory for the rings: ENOMEM, nothing claimed.
+    if let Some(id) = held.pop() { unix::close(id); }
+    let live_two = unix_live();
+    unix::set_fail_ring_alloc(true);
+    let rp_nomem = sc(53, 1, 1, 0, sv.as_mut_ptr() as u64, 0, 0);
+    unix::set_fail_ring_alloc(false);
+    if rp_nomem == 0 { sc(3, sv[0] as u64, 0, 0, 0, 0, 0); sc(3, sv[1] as u64, 0, 0, 0, 0, 0); }
+    let live_two_after = unix_live();
     for id in held { unix::close(id); }
     let mut ok = true;
     if r_full != -23 {
@@ -19315,11 +19330,24 @@ fn test_unix_table_full_enfile() -> bool {
         ok = false;
     }
     if rp_full != -23 {
-        test_fail!(NAME, "socketpair() on a full table returned {} (want -23 ENFILE)", rp_full);
+        test_fail!(NAME, "socketpair() on a full table with ring allocation failing returned {} \
+                          (want -23 ENFILE)", rp_full);
+        ok = false;
+    }
+    if rp_one != -23 || live_one_after != live_one {
+        test_fail!(NAME, "socketpair() with one free slot returned {} and changed the live count \
+                          by {} (want -23 ENFILE, no change)",
+            rp_one, live_one_after as isize - live_one as isize);
         ok = false;
     }
     if r_after < 0 {
         test_fail!(NAME, "socket() after one close returned {} (want a descriptor)", r_after);
+        ok = false;
+    }
+    if rp_nomem != -12 || live_two_after != live_two {
+        test_fail!(NAME, "socketpair() with free slots but no ring memory returned {} and changed \
+                          the live count by {} (want -12 ENOMEM, no change)",
+            rp_nomem, live_two_after as isize - live_two as isize);
         ok = false;
     }
     if unix_live() != base {

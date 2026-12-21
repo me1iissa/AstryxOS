@@ -334,9 +334,21 @@ fn release_slot(t: &mut Table, i: usize) {
     UNIX_IN_USE.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// Test hook: while set, [`new_recv_buf`] fails as if the heap were
+/// exhausted.  Lets the test suite check that a full table is reported as
+/// `ENFILE`, not `ENOMEM`, without exhausting the real heap.  Never set
+/// outside the test suite.
+static FAIL_RING_ALLOC: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Make every receive-ring allocation fail (`true`) or behave normally
+/// (`false`).  Test-suite use only; see [`FAIL_RING_ALLOC`].
+pub fn set_fail_ring_alloc(fail: bool) { FAIL_RING_ALLOC.store(fail, Ordering::Relaxed); }
+
 /// Allocate one zeroed receive ring on the heap (never on the stack: 32 KiB
 /// would not fit a kernel stack).  `None` if the heap cannot satisfy it.
 fn new_recv_buf() -> Option<Box<[u8]>> {
+    if FAIL_RING_ALLOC.load(Ordering::Relaxed) { return None; }
     let mut v: Vec<u8> = Vec::new();
     if v.try_reserve_exact(RECV_BUF_CAP).is_err() { return None; }
     v.resize(RECV_BUF_CAP, 0);
@@ -685,7 +697,18 @@ pub fn socketpair(kind: SockKind, creds: PeerCreds) -> (u64, u64) {
 /// socketpair(2): two connected endpoints, or `Err(-ENFILE)` when the table
 /// has fewer than two free slots, or `Err(-ENOMEM)` when the receive rings
 /// cannot be allocated.  Nothing stays allocated on failure.
+///
+/// As in [`connect`], the table is checked under the lock before anything is
+/// allocated, so a full table is reported as `ENFILE` (the system-wide limit,
+/// socketpair(2)) even when the heap is also short; the claims below repeat
+/// the check, because the table may fill while the rings are allocated.
 pub fn socketpair_checked(kind: SockKind, creds: PeerCreds) -> Result<(u64, u64), i64> {
+    {
+        let t = TABLE.lock();
+        if t.0.iter().filter(|s| claimable(s)).take(2).count() < 2 {
+            return Err(-23); // ENFILE
+        }
+    }
     let (buf_a, buf_b) = match (new_recv_buf(), new_recv_buf()) {
         (Some(a), Some(b)) => (a, b),
         _ => return Err(-12), // ENOMEM
