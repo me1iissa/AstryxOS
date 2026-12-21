@@ -12,6 +12,7 @@ kernel/src/ke/bugcheck.rs (the bugcheck banner) and the panic handler in
 kernel/src/main.rs.
 """
 import importlib.util
+import contextlib
 import io
 import json
 import os
@@ -30,6 +31,24 @@ import ci_verdict as cv  # noqa: E402
 ALLOW = r"\[FAIL\] (dynamic_elf|pie_elf|busybox\ basic|TCC\ compile|test_522_tcp_rx_poll_bell)"
 FLOOR = 480
 DASH = "\u2014"
+
+
+@contextlib.contextmanager
+def fixture_floor(n=FLOOR):
+    """Point the default floor file at a temporary one that holds ``n``.
+
+    The command-line tests run the real entry points with their default
+    floor, which is the committed ci/test-floor.json.  That value is raised
+    as the kernel gains tests, while the fixtures here stay at 486 tests.
+    Without this, raising it would make every passing fixture fail for being
+    below the floor, and every fixture that is meant to fail would fail for
+    that reason instead of the one its test is about.  The default-file
+    wiring is still exercised; only the path it reads is replaced."""
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "test-floor.json"
+        p.write_text(json.dumps({"min_total": n}))
+        with mock.patch.object(cv, "DEFAULT_FLOOR_FILE", p):
+            yield
 
 
 # ── Fixture builders (kernel line formats) ──────────────────────────────────
@@ -390,6 +409,9 @@ class DecideTests(unittest.TestCase):
 
     def test_floor_file(self):
         self.assertGreater(cv.load_min_total(), 0)
+        with fixture_floor(7):
+            self.assertEqual(cv.load_min_total(), 7)
+        self.assertGreater(cv.load_min_total(), 7)
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "floor.json"
             p.write_text('{"min_total": 12}')
@@ -782,7 +804,8 @@ class WatchTestCliTests(unittest.TestCase):
             argv = ["watch-test.py", "--no-build", "--quiet", "--hard-timeout",
                     "20", "--idle-timeout", "2", "--log", log,
                     "--allow-fail", ALLOW, "--verdict-json", vj, *extra]
-            with mock.patch.object(wt, "launch_qemu", return_value=fake), \
+            with fixture_floor(), \
+                    mock.patch.object(wt, "launch_qemu", return_value=fake), \
                     mock.patch.object(sys, "argv", argv), \
                     mock.patch("sys.stdout", new_callable=io.StringIO), \
                     mock.patch("signal.signal"):
@@ -912,7 +935,8 @@ class CiRunTests(unittest.TestCase):
                 no_build=True, no_kvm=True, min_total=min_total,
                 expected_skip=expected_skip)
             out = io.StringIO()
-            with mock.patch.object(qh, "cmd_start", fake_start), \
+            with fixture_floor(), \
+                    mock.patch.object(qh, "cmd_start", fake_start), \
                     mock.patch.object(qh, "cmd_stop", lambda a: None), \
                     mock.patch.object(qh, "_load_session", lambda sid: {
                         "pid": 999999, "serial_log": str(log)}), \
