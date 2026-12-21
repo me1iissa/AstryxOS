@@ -1360,49 +1360,7 @@ pub fn run() -> ! {
     total += 1;
     if test_x11_client_table_full_no_leak() { passed += 1; }
 
-    // The in-kernel X server holds at most 32 clients.  A connection it accepts
-// with every client slot taken must be closed (the client sees end-of-file),
-// not dropped on the floor: an accepted endpoint stored nowhere is a socket
-// slot that nothing can ever free.
-
-fn test_x11_client_table_full_no_leak() -> bool {
-    use crate::net::unix;
-    const NAME: &str = "X11 server refuses clients beyond its table without leaking sockets";
-    const N: usize = 40; // more than the server's 32 client slots
-    test_header!(NAME);
-    crate::x11::init(); // idempotent for this purpose: a second init leaks nothing
-    crate::x11::poll(); // reap anything earlier tests left behind
-    let base = unix_live();
-    let creds = unix::PeerCreds { pid: 0, uid: 0, gid: 0 };
-    let mut clients = [u64::MAX; N];
-    let mut ok = true;
-    for c in clients.iter_mut() {
-        *c = unix::create(unix::SockKind::Stream, creds);
-        if *c == u64::MAX { test_fail!(NAME, "unix::create failed"); ok = false; break; }
-        let r = unix::connect(*c, b"/tmp/.X11-unix/X0\0", creds);
-        if r != 0 { test_fail!(NAME, "connect returned {}", r); ok = false; break; }
-    }
-    crate::x11::poll(); // accept everything pending
-    let hung_up = clients.iter().filter(|&&c| c != u64::MAX && unix::fully_hung_up(c)).count();
-    test_println!("  {} clients connected, {} refused by the server", N, hung_up);
-    if ok && hung_up < N - 32 {
-        test_fail!(NAME, "only {} of {} connections were refused with a 32-entry client table \
-                          (the rest were accepted and kept by nobody)", hung_up, N);
-        ok = false;
-    }
-    for &c in clients.iter() { if c != u64::MAX { unix::close(c); } }
-    crate::x11::poll(); // reap the server-side endpoints of the closed clients
-    let end = unix_live();
-    if end != base {
-        test_fail!(NAME, "live count {} after closing every client (baseline {}): {} slot(s) leaked",
-            end, base, end as isize - base as isize);
-        ok = false;
-    }
-    if ok { test_pass!(NAME); }
-    ok
-}
-
-// ── Test 65: X11 server — InternAtom("WM_NAME") → 39 ────────────────────
+    // ── Test 65: X11 server — InternAtom("WM_NAME") → 39 ────────────────────
 
     total += 1;
     if test_x11_intern_atom() { passed += 1; }
@@ -23150,6 +23108,48 @@ fn test_x11_hello() -> bool {
     crate::net::unix::close(client);
     test_pass!("X11 server connection setup");
     true
+}
+
+// The in-kernel X server holds at most 32 clients.  A connection it accepts
+// with every client slot taken must be closed (the client sees end-of-file),
+// not dropped on the floor: an accepted endpoint stored nowhere is a socket
+// slot that nothing can ever free.
+
+fn test_x11_client_table_full_no_leak() -> bool {
+    use crate::net::unix;
+    const NAME: &str = "X11 server refuses clients beyond its table without leaking sockets";
+    const N: usize = 40; // more than the server's 32 client slots
+    test_header!(NAME);
+    crate::x11::init(); // idempotent for this purpose: a second init leaks nothing
+    crate::x11::poll(); // reap anything earlier tests left behind
+    let base = unix_live();
+    let creds = unix::PeerCreds { pid: 0, uid: 0, gid: 0 };
+    let mut clients = [u64::MAX; N];
+    let mut ok = true;
+    for c in clients.iter_mut() {
+        *c = unix::create(unix::SockKind::Stream, creds);
+        if *c == u64::MAX { test_fail!(NAME, "unix::create failed"); ok = false; break; }
+        let r = unix::connect(*c, b"/tmp/.X11-unix/X0\0", creds);
+        if r != 0 { test_fail!(NAME, "connect returned {}", r); ok = false; break; }
+    }
+    crate::x11::poll(); // accept everything pending
+    let hung_up = clients.iter().filter(|&&c| c != u64::MAX && unix::fully_hung_up(c)).count();
+    test_println!("  {} clients connected, {} refused by the server", N, hung_up);
+    if ok && hung_up < N - 32 {
+        test_fail!(NAME, "only {} of {} connections were refused with a 32-entry client table \
+                          (the rest were accepted and kept by nobody)", hung_up, N);
+        ok = false;
+    }
+    for &c in clients.iter() { if c != u64::MAX { unix::close(c); } }
+    crate::x11::poll(); // reap the server-side endpoints of the closed clients
+    let end = unix_live();
+    if end != base {
+        test_fail!(NAME, "live count {} after closing every client (baseline {}): {} slot(s) leaked",
+            end, base, end as isize - base as isize);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
 }
 
 // ── Test 65: X11 server — InternAtom("WM_NAME") → 39 ────────────────────────
