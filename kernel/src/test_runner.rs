@@ -2854,6 +2854,10 @@ pub fn run() -> ! {
     total += 1;
     if test_tlb_quarantine_tick_drain_pmm_lock_held() { passed += 1; }
 
+    // ── TLB quarantine: a full ring of due entries drains before overflowing ──
+    total += 1;
+    if test_tlb_quarantine_overflow_drains_due() { passed += 1; }
+
     // ── Test 706: #PF-fast-path draining lock acquires (mm_sem + PROCESS_TABLE) ──
     // Reader-side reentrancy fix for the mm_sem / PROCESS_TABLE lock-vs-shootdown
     // deadlock class (follow-up to PR #703): a contended #PF-fast-path acquire
@@ -49059,6 +49063,26 @@ fn test_tlb_quarantine_tick_drain_pmm_lock_held() -> bool {
         }
         Err(why) => {
             test_fail!("tlb/quarantine-tick-drain", "{}", why);
+            false
+        }
+    }
+}
+
+// ── TLB quarantine overflow vs. due entries ─────────────────────────────────
+//
+// The tick drain defers when a lock is busy, so the quarantine ring can fill
+// with frames whose grace period has already passed.  `quarantine_free` must
+// release those before falling back to freeing the new frame with no grace
+// period (the stale-TLB alias the quarantine exists to prevent).
+fn test_tlb_quarantine_overflow_drains_due() -> bool {
+    test_header!("TLB quarantine full ring releases due entries before overflowing");
+    match crate::mm::tlb::test_quarantine_overflow_drains_due() {
+        Ok(()) => {
+            test_pass!("TLB quarantine full ring releases due entries before overflowing");
+            true
+        }
+        Err(why) => {
+            test_fail!("tlb/quarantine-overflow-drain", "{}", why);
             false
         }
     }
