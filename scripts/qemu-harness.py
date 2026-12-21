@@ -1045,14 +1045,21 @@ def _session_pid_check(sess: dict, key: str = "pid"):
     """(running, reason) for the process recorded as sess[key]: running only
     if it is alive, not a zombie, and provably the process the session
     started.  `reason` is None when running, else one of no_pid, exited,
-    zombie, pid_reused (start time differs), legacy_comm_mismatch:<comm>."""
+    zombie, pid_reused (start time differs), start_time_unknown (the field
+    is present but null: recorded by a harness that could not read it, so
+    identity cannot be proven), legacy_comm_mismatch:<comm>.  The command
+    name fallback applies only when the field is absent altogether, i.e. a
+    session JSON written before start times were recorded."""
     pid = _normalize_pid((sess or {}).get(key))
     if pid is None:
         return False, "no_pid"
     if not _pid_alive(pid):
         return False, "exited"
-    recorded = sess.get(f"{key}_start_time")
-    if recorded is not None:
+    st_key = f"{key}_start_time"
+    recorded = sess.get(st_key)
+    if st_key in sess and recorded is None:
+        return False, "start_time_unknown"
+    if st_key in sess:
         live = _proc_start_time(pid)
         if live is None:
             return False, "exited"
@@ -5200,7 +5207,8 @@ def cmd_stop(args):
     # Additive: already_gone=True when QEMU had exited (or was an unreaped
     # zombie) before this stop; the cleanup above runs either way.
     # Additive: not_running_reason says why QEMU was not signalled
-    # (exited / zombie / pid_reused / legacy_comm_mismatch:<comm>).
+    # (exited / zombie / pid_reused / start_time_unknown /
+    # legacy_comm_mismatch:<comm>).
     out = {"ok": True, "session_found": True, "already_gone": already_gone,
            "cleaned": cleaned, "not_running_reason": not_running_reason}
     if oracle_skip and oracle_skip != "exited":
@@ -5264,7 +5272,8 @@ def cmd_list(args):
                 "idle_s":             (None if alive else
                                        _session_age_s(sess["sid"], sess)),
                 # Additive: why running=false (exited / zombie / pid_reused /
-                # legacy_comm_mismatch:<comm> / no_pid); null when running.
+                # start_time_unknown / legacy_comm_mismatch:<comm> /
+                # no_pid); null when running.
                 "not_running_reason": not_running_reason,
             })
         except (json.JSONDecodeError, KeyError, OSError):
@@ -6423,7 +6432,8 @@ def cmd_status(args):
         # watcher's record of when QEMU went (None until it has).
         "process_state":   process_state,
         # Additive: why not running (exited / zombie / pid_reused /
-        # legacy_comm_mismatch:<comm> / no_pid); null while running.
+        # start_time_unknown / legacy_comm_mismatch:<comm> / no_pid);
+        # null while running.
         "not_running_reason": not_running_reason,
         "qemu_exited_at":  sess.get("qemu_exited_at"),
         # Live early-warning flag: True when the boot is churning pid=1

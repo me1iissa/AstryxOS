@@ -2581,6 +2581,22 @@ def run_pid_identity_check():
     hdir = Path(tempfile.mkdtemp(prefix="smoke-pidid-"))
     env = dict(os.environ, ASTRYX_HARNESS_DIR=str(hdir))
     victim = subprocess.Popen(["sleep", "60"])
+    # A process whose command name looks like QEMU's: a script named
+    # qemu-system-x86_64 with a direct interpreter line, so the process name
+    # is the script's (kept under the checkout's build/, removed below).
+    qbin_dir = _build_dir() / "smoke-pidid-bin"
+    qbin_dir.mkdir(exist_ok=True)
+    qbin = qbin_dir / "qemu-system-x86_64"
+    qbin.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    qbin.chmod(0o755)
+    qvictim = subprocess.Popen([str(qbin)])
+    for _ in range(50):     # wait for the exec, so comm is the script's name
+        try:
+            if Path(f"/proc/{qvictim.pid}/comm").read_text().startswith("qemu"):
+                break
+        except OSError:
+            pass
+        time.sleep(0.02)
 
     def _run(*argv):
         r = subprocess.run([PYTHON, str(HARNESS)] + list(argv),
@@ -2590,11 +2606,11 @@ def run_pid_identity_check():
         except json.JSONDecodeError:
             return None, r.returncode
 
-    def _fake(sid, **extra):
+    def _fake(sid, pid=None, **extra):
         (hdir / f"{sid}.esp").mkdir()
         (hdir / f"{sid}.serial.log").write_text("boot\n")
         (hdir / f"{sid}.json").write_text(json.dumps(dict({
-            "sid": sid, "pid": victim.pid,
+            "sid": sid, "pid": pid or victim.pid,
             "serial_log": str(hdir / f"{sid}.serial.log"),
             "session_esp_dir": str(hdir / f"{sid}.esp")}, **extra)))
 
@@ -2605,6 +2621,11 @@ def run_pid_identity_check():
               oracle_stub_pid=victim.pid)
         _fake("bbbbbbbbbbbb")                       # legacy: no start time
         _fake("cccccccccccc", pid_start_time=start)
+        # New-format session whose start-time read failed: identity unknown,
+        # so no fallback to the command-name check -- even for a process
+        # named like QEMU, which the old-session fallback would accept.
+        _fake("dddddddddddd", qvictim.pid, pid_start_time=None)
+        _fake("eeeeeeeeeeee", qvictim.pid)          # legacy, QEMU-named
 
         obj, _ = _run("list")
         rows = {r.get("sid"): r for r in (obj or []) if isinstance(r, dict)}
@@ -2617,6 +2638,14 @@ def run_pid_identity_check():
               b.get("running") is False
               and str(b.get("not_running_reason")).startswith(
                   "legacy_comm_mismatch:"), str(b)[:160])
+        d = rows.get("dddddddddddd", {})
+        check("start time present but null: not running (start_time_unknown)",
+              d.get("running") is False
+              and d.get("not_running_reason") == "start_time_unknown",
+              str(d)[:160])
+        e = rows.get("eeeeeeeeeeee", {})
+        check("no start time + qemu-system command name: running (legacy)",
+              e.get("running") is True, str(e)[:160])
         check("matching start time: running",
               c.get("running") is True
               and c.get("not_running_reason") is None, str(c)[:160])
@@ -2626,11 +2655,12 @@ def run_pid_identity_check():
               and obj.get("not_running_reason") == "pid_reused", str(obj)[:160])
 
         stops = {}
-        for sid in ("aaaaaaaaaaaa", "bbbbbbbbbbbb"):
+        for sid in ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "dddddddddddd"):
             obj, rc = stops[sid] = _run("stop", sid)
             time.sleep(0.2)
             check(f"stop {sid[:4]}: unrelated process left alive",
-                  victim.poll() is None, f"rc={victim.returncode}")
+                  victim.poll() is None and qvictim.poll() is None,
+                  f"rc={victim.returncode}/{qvictim.returncode}")
             check(f"stop {sid[:4]}: already_gone, JSON + ESP removed",
                   rc == 0 and bool(obj) and obj.get("already_gone") is True
                   and not (hdir / f"{sid}.json").exists()
@@ -2648,11 +2678,20 @@ def run_pid_identity_check():
         check("stop (matching start time) does signal its own process",
               victim.poll() is not None and bool(obj)
               and obj.get("already_gone") is False, str(obj)[:160])
+        obj, rc = _run("stop", "eeeeeeeeeeee")
+        try:
+            qvictim.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        check("stop (legacy session, QEMU-named process) signals it",
+              qvictim.poll() is not None, str(obj)[:160])
     finally:
-        if victim.poll() is None:
-            victim.kill()
-            victim.wait()
+        for proc in (victim, qvictim):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
         shutil.rmtree(hdir, ignore_errors=True)
+        shutil.rmtree(qbin_dir, ignore_errors=True)
     print()
 
 
