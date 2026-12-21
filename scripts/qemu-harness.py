@@ -254,6 +254,7 @@ from typing import Optional
 # invoked from the scripts/ dir or elsewhere.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import astryx_qemu  # noqa: E402
+import ci_verdict   # noqa: E402  — shared pass/fail rule (ci-run, watch-test.py)
 
 # ── Tier 2: GDB Remote Serial Protocol client ────────────────────────────────
 #
@@ -3043,8 +3044,11 @@ def cmd_ci_run(args):
       - Builds the kernel with --features (default: test-mode)
       - Launches QEMU and waits for the test suite to complete
       - Parses [TEST-JSON] lines from the serial log
-      - Applies --allow-fail regex to downgrade listed failures
-      - Exits 0 on pass (or when all failures are allow-listed), 1 on failure
+      - Decides pass/fail with scripts/ci_verdict.py (the same rule as
+        watch-test.py): a pass needs complete end-of-suite evidence, T at or
+        above the floor (--min-total, default ci/test-floor.json), a clean
+        page-cache audit, and every failure named and allow-listed
+      - Exits 0 on pass (or when all failures are allow-listed), 1 otherwise
 
     Example (CI):
       python3 scripts/qemu-harness.py ci-run \\
@@ -3054,7 +3058,8 @@ def cmd_ci_run(args):
 
     Output (to stdout, JSON):
       {"ok": true/false, "passed": N, "failed": N, "allowed_failures": [...],
-       "real_failures": [...], "sid": "...", "exit_cause": "..."}
+       "real_failures": [...], "sid": "...", "exit_cause": "...",
+       "verdict": {<ci_verdict object: verdict, exit_code, reason, ...>}}
     """
     import types
 
@@ -3063,6 +3068,10 @@ def cmd_ci_run(args):
     allow_fail_pat = args.allow_fail or ""
     no_build = getattr(args, "no_build", False)
     no_kvm = getattr(args, "no_kvm", False)
+    min_total = getattr(args, "min_total", None)
+    if min_total is None:
+        min_total = ci_verdict.load_min_total()
+    t_start = time.monotonic()
 
     # Compile the allow-fail regex once so a bad pattern is caught up front.
     allow_re = None
@@ -3132,6 +3141,7 @@ def cmd_ci_run(args):
     deadline = time.monotonic() + timeout_ms / 1000.0
     file_pos = 0
     suite_found = False
+    qemu_gone = False
     while time.monotonic() < deadline:
         pid = sess.get("pid", 0)
         try:
@@ -3153,6 +3163,7 @@ def cmd_ci_run(args):
         # while it lingers as a <defunct> zombie awaiting reap, instead of
         # spinning out the full --timeout-ms.
         if pid and not _pid_running(pid):
+            qemu_gone = True
             # QEMU exited — do a final drain
             try:
                 with Path(serial_log).open("r", errors="replace") as fh:
@@ -3179,6 +3190,20 @@ def cmd_ci_run(args):
     except Exception:
         pass
 
+    # The harness does not own QEMU's exit status, so qemu_rc is None: a
+    # QEMU that ended on its own without complete evidence is INCOMPLETE,
+    # and a run cut at the marker is only a pass on complete evidence.
+    if suite_found:
+        watcher_class = ci_verdict.CLASS_END_KILL
+    elif qemu_gone:
+        watcher_class = ci_verdict.CLASS_EXITED
+    else:
+        watcher_class = ci_verdict.CLASS_HARD
+    verdict = ci_verdict.decide(
+        ci_verdict.read_log_text(serial_log), None, watcher_class,
+        allow_re, min_total=min_total,
+        elapsed_s=time.monotonic() - t_start)
+
     if not suite_found:
         # QEMU died or timed out before printing the suite banner.
         exit_cause = _classify_exit_cause(serial_log, False)
@@ -3188,6 +3213,7 @@ def cmd_ci_run(args):
             "sid": sid,
             "exit_cause": exit_cause,
             "timeout_ms": timeout_ms,
+            "verdict": verdict,
         }
         print(json.dumps(result, indent=2))
         return 1
@@ -3230,7 +3256,10 @@ def cmd_ci_run(args):
             real_failures.append(name)
 
     exit_cause = _classify_exit_cause(serial_log, False)
-    overall_ok = len(real_failures) == 0
+    # The [TEST-JSON] lists above stay for compatibility, but they cannot
+    # see a test that failed without reporting, an incomplete suite, a
+    # short suite or an audit violation; the shared verdict can.
+    overall_ok = len(real_failures) == 0 and verdict["exit_code"] == 0
 
     result = {
         "ok": overall_ok,
@@ -3242,13 +3271,14 @@ def cmd_ci_run(args):
         "allowed_failures": allowed_failures,
         "real_failures": real_failures,
         "total_tests": len(tests),
+        "verdict": verdict,
     }
     print(json.dumps(result, indent=2))
 
     if not overall_ok:
         print(
-            f"[ci-run] FAILED — {len(real_failures)} unallowed failure(s): "
-            f"{real_failures}",
+            f"[ci-run] FAILED ({verdict['verdict']}: {verdict['reason']}) — "
+            f"{len(real_failures)} unallowed failure(s): {real_failures}",
             file=sys.stderr,
         )
     else:
@@ -15798,6 +15828,9 @@ def main():
                            "exit code 1. Example: 'Musl hello|pie_elf'")
     p_ci.add_argument("--no-kvm", dest="no_kvm", action="store_true",
                       help="Disable KVM (GitHub runners have no /dev/kvm)")
+    p_ci.add_argument("--min-total", type=int, default=None, dest="min_total",
+                      help="Minimum test count for a pass (default: "
+                           "ci/test-floor.json min_total; 0 disables)")
 
     # allowlist — manage ci/allow-fail.json (structured CI expected-fail list)
     p_al = sub.add_parser(

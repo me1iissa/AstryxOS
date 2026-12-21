@@ -5,7 +5,21 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    # Calibration (the `calibrate*` jobs below): dispatch this workflow on any
+    # branch with calibrate_runs > 0 to boot the suite that many times, ONE
+    # attempt each and no retry, and tabulate the outcomes.  0 (the default)
+    # skips calibration; push and pull_request events never run it.
+    inputs:
+      calibrate_runs:
+        description: "Calibration: number of single-attempt suite runs (0 = off, max 40)"
+        type: number
+        default: 0
+      calibrate_smp:
+        description: "Calibration: vCPU count for the calibration runs"
+        type: choice
+        options: ["1", "2"]
+        default: "1"
 
 # Cancel in-flight runs on the same PR when a new push lands
 concurrency:
@@ -264,6 +278,13 @@ jobs:
         # --require-tools: a runner missing e2fsprogs/psmisc/lsof FAILS here
         # instead of silently self-skipping and reducing coverage while green.
         run: bash scripts/create-data-disk-safety-smoke.sh --require-tools
+      # Unit tests for the kernel-smoke pass/fail decision (scripts/ci_verdict.py),
+      # watch-test.py driving it with a fake QEMU, and the retry accounting in
+      # scripts/ci-kernel-smoke.sh.  Standard library only, a few seconds.
+      # Failure mode this prevents: a change to the verdict rule re-opening a
+      # path where a hang, bugcheck, panic or truncated suite reports success.
+      - name: CI verdict unit tests (watch-test.py pass/fail decision)
+        run: python3 -m unittest discover -s scripts/tests -v
 
   kernel-build:
     name: bootloader + kernel builds
@@ -408,8 +429,11 @@ jobs:
       - name: Create data disk (ext2)
         run: ./scripts/create-data-disk.sh --force
 
-      # Headless kernel boot + full test suite.  Exit code 0 means all
-      # tests passed; anything else fails the job.  GitHub runners have
+      # Headless kernel boot + full test suite.  Exit code 0 means the
+      # suite ran to completion and passed (see scripts/ci_verdict.py for the
+      # exact rule: positive end-of-suite evidence, test-count floor from
+      # ci/test-floor.json, clean page-cache audit, every failure named and
+      # allow-listed); anything else fails the job.  GitHub runners have
       # no /dev/kvm, so expect ~8–15 minutes without KVM acceleration.
       #
       # The allow-fail list is structured: ci/allow-fail.json carries one
@@ -470,38 +494,26 @@ jobs:
       # is the primary lever, but the underlying W215 corruption is flaky by
       # nature, so a small residual crash/hang rate can survive even at one
       # vCPU. This retry is EXIT-CODE-PRECISE so it never masks a real
-      # regression: watch-test.py returns 0=pass, 1=real (non-allow-listed)
-      # test failure, 2=hung, 3=hard-timeout, 4=crash. We fail FAST on 1 (a
-      # genuine test regression must gate) and retry ONLY the infra/kernel-fault
-      # classes (2/3/4) — i.e. exactly the W215-timeout/double-fault signature.
-      # First attempt passes in ~3–4 min on a clean runner, so the happy path
-      # is unchanged; retries only cost time on an actual flake.
+      # regression: 0=pass, 1=real test failure, 2=hung, 3=hard-timeout,
+      # 4=crash, 6=incomplete (e.g. bugcheck exit). We fail FAST on 1 (a
+      # genuine test regression must gate) and retry ONLY the infra/kernel-
+      # fault classes (2/3/4/6) — i.e. exactly the W215-timeout/double-fault
+      # signature. First attempt passes in ~3–4 min on a clean runner, so the
+      # happy path is unchanged; retries only cost time on an actual flake.
+      #
+      # Retries are never silent: scripts/ci-kernel-smoke.sh records every
+      # attempt (exit code, verdict, passed/total, reason) in the step
+      # summary, emits a ::warning:: annotation when the job passed only after
+      # a retry, and keeps each attempt's serial log + verdict JSON, which the
+      # upload step below publishes whenever the run was not a first-try pass.
       - name: Run headless test suite (SMP=1, bounded retry on W215 flake)
+        id: smoke
         env:
           ASTRYX_SMP: "1"
         run: |
-          set +e
-          ATTEMPTS=3
-          for a in $(seq 1 "$ATTEMPTS"); do
-            echo "[ci] kernel-smoke SMP=1 attempt $a/$ATTEMPTS"
-            python3 scripts/watch-test.py --no-build --hard-timeout 900 \
-              --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})"
-            rc=$?
-            if [ "$rc" -eq 0 ]; then
-              echo "[ci] kernel-smoke passed on attempt $a"
-              exit 0
-            fi
-            if [ "$rc" -eq 1 ]; then
-              echo "[ci] attempt $a: real (non-allow-listed) test failure (rc=1) — NOT retrying, this must gate."
-              exit 1
-            fi
-            # rc in {2,3,4,5}: hung / hard-timeout / crash / other — the
-            # W215-class kernel-fault flake. Preserve the log and retry.
-            echo "[ci] attempt $a: non-test flake (watch-test rc=$rc — 2=hung 3=hard-timeout 4=crash) — retrying"
-            [ -f build/test-serial.log ] && cp build/test-serial.log "build/test-serial.attempt$a.log" || true
-          done
-          echo "[ci] exhausted $ATTEMPTS attempts, all hit the W215-class kernel-fault flake — failing the gate."
-          exit 1
+          bash scripts/ci-kernel-smoke.sh --attempts 3 \
+            --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
+            --out-dir build/ci-smoke --label "kernel-smoke SMP=1"
 
       - name: Allowlist drift check (informational, always runs)
         # If any allowlist entry did NOT match a failure this run, flag it
@@ -523,14 +535,16 @@ jobs:
           done
           echo "[ci] no serial log found — skipping drift check"
 
-      - name: Upload serial logs on failure
-        if: failure()
+      # Not only on failure: a pass that needed a retry also uploads, so the
+      # flaky attempt's evidence is never thrown away.
+      - name: Upload serial logs + verdicts (unless a first-try pass)
+        if: always() && steps.smoke.outputs.first_try_pass != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: kernel-smoke-logs
           path: |
             build/test-serial.log
-            build/test-serial.attempt*.log
+            build/ci-smoke/
             ~/.astryx-harness/*.serial.log
           retention-days: 7
           if-no-files-found: ignore
@@ -652,20 +666,25 @@ jobs:
       # Same suite as the required job, but at SMP=2 (dual vCPU). This is the
       # configuration that hits the parked W215 content-corruption race, so a
       # failure here is expected and does NOT gate merges (continue-on-error).
+      # Single attempt (no retry: the point of this job is the raw SMP=2
+      # signal), recorded in the step summary like the required job.
       - name: Run headless test suite (SMP=2)
+        id: smoke
         env:
           ASTRYX_SMP: "2"
         run: |
-          python3 scripts/watch-test.py --no-build --hard-timeout 900 \
-            --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})"
+          bash scripts/ci-kernel-smoke.sh --attempts 1 \
+            --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
+            --out-dir build/ci-smoke --label "kernel-smoke SMP=2"
 
-      - name: Upload serial logs on failure
-        if: failure()
+      - name: Upload serial logs + verdict (unless a first-try pass)
+        if: always() && steps.smoke.outputs.first_try_pass != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: kernel-smoke-smp2-logs
           path: |
             build/test-serial.log
+            build/ci-smoke/
             ~/.astryx-harness/*.serial.log
           retention-days: 7
           if-no-files-found: ignore
@@ -767,3 +786,152 @@ jobs:
             ~/.astryx-harness/*.events.jsonl
           retention-days: 7
           if-no-files-found: ignore
+
+  # ── Calibration (manual only; never on push/PR, never a merge gate) ──────────
+  # Measures the suite's real outcome distribution on CI runners: N boots, ONE
+  # attempt each, no retry, every verdict + serial log uploaded, then one table
+  # (pass / fail / hung / timeout / crash / incomplete + which tests failed).
+  # Use it to ratchet ci/test-floor.json, to size the kernel-smoke retry budget,
+  # and to check a flake fix.  Dispatch (works on an unmerged branch too):
+  #   gh workflow run build.yml --ref <branch> -f calibrate_runs=10 -f calibrate_smp=1
+  # Failure mode this prevents: tuning the gate (floor, retries, allow-list)
+  # from anecdotes because the retry loop hides how often attempts fail.
+  calibrate-plan:
+    name: calibrate (plan)
+    if: github.event_name == 'workflow_dispatch' && inputs.calibrate_runs > 0
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      runs: ${{ steps.plan.outputs.runs }}
+    steps:
+      - id: plan
+        env:
+          N: ${{ inputs.calibrate_runs }}
+        run: |
+          python3 -c 'import json,os; n=max(1,min(40,int(float(os.environ["N"])))); print("runs="+json.dumps(list(range(1,n+1))))' >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  calibrate:
+    name: calibrate run ${{ matrix.run }} (SMP=${{ inputs.calibrate_smp }})
+    needs: [kernel-build, calibrate-plan]
+    if: github.event_name == 'workflow_dispatch' && inputs.calibrate_runs > 0
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        run: ${{ fromJSON(needs.calibrate-plan.outputs.runs) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust nightly (matching rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-05-01
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-uefi, x86_64-unknown-none
+
+      - name: Install QEMU + OVMF + e2fsprogs + musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
+          mke2fs -V
+          if [ ! -e /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+            sudo install -d /usr/share/OVMF
+            for f in /usr/share/OVMF/OVMF_CODE.fd /usr/share/ovmf/OVMF.fd; do
+              if [ -e "$f" ]; then sudo cp "$f" /usr/share/OVMF/OVMF_CODE_4M.fd; break; fi
+            done
+          fi
+          if [ ! -e /usr/share/OVMF/OVMF_VARS_4M.fd ]; then
+            for f in /usr/share/OVMF/OVMF_VARS.fd; do
+              if [ -e "$f" ]; then sudo cp "$f" /usr/share/OVMF/OVMF_VARS_4M.fd; break; fi
+            done
+          fi
+
+      - name: Cache cargo + target (shares key with kernel-build)
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: kernel-build-${{ runner.os }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          restore-keys: |
+            kernel-build-${{ runner.os }}-
+
+      - name: Build kernel (test-mode)
+        run: |
+          cargo build \
+            --package astryx-kernel \
+            --target kernel/x86_64-astryx.json \
+            --profile release \
+            --features test-mode \
+            -Zbuild-std=core,alloc \
+            -Zbuild-std-features=compiler-builtins-mem \
+            -Zjson-target-spec
+
+      - name: Build bootloader (UEFI)
+        run: cargo build --package astryx-boot --target x86_64-unknown-uefi --profile release
+
+      - name: Stage ESP for watch-test
+        run: |
+          mkdir -p build/esp/EFI/BOOT build/esp/EFI/astryx
+          cp target/x86_64-unknown-uefi/release/astryx-boot.efi build/esp/EFI/BOOT/BOOTX64.EFI
+          SYSROOT=$(rustc --print sysroot)
+          OBJCOPY=$(find "$SYSROOT" -name llvm-objcopy | head -1)
+          [ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
+          "$OBJCOPY" -O binary target/x86_64-astryx/release/astryx-kernel build/esp/EFI/astryx/kernel.bin
+
+      - name: Build TCC fixture (non-fatal)
+        run: |
+          bash scripts/build-tcc.sh || echo "[ci] build-tcc.sh failed; tcc fixture absent (test_tcc_compile allow-failed)"
+
+      - name: Create data disk (ext2)
+        run: ./scripts/create-data-disk.sh --force
+
+      - name: Render allow-fail regex from ci/allow-fail.json
+        id: allowlist
+        run: |
+          set -euo pipefail
+          REGEX=$(python3 scripts/qemu-harness.py allowlist regex)
+          if [ -z "$REGEX" ]; then
+            echo "[ci] FATAL: allowlist regex rendered empty — aborting." >&2
+            exit 1
+          fi
+          { echo "regex<<EOF"; echo "$REGEX"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      - name: Run headless test suite (one attempt, no retry)
+        env:
+          ASTRYX_SMP: ${{ inputs.calibrate_smp }}
+        run: |
+          bash scripts/ci-kernel-smoke.sh --attempts 1 \
+            --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
+            --out-dir "build/calibrate/run${{ matrix.run }}" \
+            --label "calibrate run ${{ matrix.run }}" || true
+
+      - name: Upload verdict + serial log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: calibrate-run-${{ matrix.run }}
+          path: build/calibrate/
+          retention-days: 14
+          if-no-files-found: warn
+
+  calibrate-report:
+    name: calibrate (report)
+    needs: [calibrate]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.calibrate_runs > 0
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: calibrate-run-*
+          path: calibrate
+      - name: Tabulate outcomes
+        run: |
+          python3 scripts/ci_verdict.py tabulate calibrate | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""
+ci_verdict.py — the single pass/fail decision for a test-mode kernel run.
+
+Pure and importable: no QEMU, no global state, no I/O beyond the optional
+floor-file loader.  Used by ``scripts/watch-test.py`` (the CI watcher) and
+by ``scripts/qemu-harness.py ci-run`` so both apply the same rule.
+
+The rule: a run passes only on POSITIVE end-of-suite evidence.  All of these
+must hold:
+
+  1. the summary box line ``Test Results: P/T passed`` is present
+     (an optional ``, S skipped`` suffix is tolerated);
+  2. the final ``[TEST SUITE] ✓ ALL TESTS PASSED`` or
+     ``[TEST SUITE] ✗ N TESTS FAILED`` marker is present, comes after the
+     summary, and agrees with it (✓ ⇔ P == T; ✗ N ⇔ T - P == N);
+  3. the ``[TEST SUITE/AUDIT]`` page-cache invariant line is present and is
+     not a violation;
+  4. T is at least the committed floor (``ci/test-floor.json``);
+  5. every ``[FAIL]`` line matches the allow regex, and the number of
+     failures the kernel counted (T - P) equals the number of distinct
+     failing test names the log shows — a test that returns false without
+     printing ``[FAIL]`` cannot be allow-listed, so it can never be hidden;
+  6. the QEMU exit status is one the kernel produces for that outcome
+     (isa-debug-exit value 0 → status 1 for ✓, value 1 → status 3 for ✗),
+     or QEMU was killed by the watcher only AFTER the end marker was seen
+     (kdb builds keep the guest alive after the suite).
+
+Anything else is not a pass.  An idle or hard timeout is never a pass and is
+never downgraded by the allow regex.  Keyword scans ("panic", "page fault")
+never decide anything — ordinary passing runs print those words; they are
+reported only as diagnostics.
+
+Exit codes (backward compatible with the historical watcher table):
+    0 PASS        1 FAIL        2 HUNG        3 TIMEOUT
+    4 CRASH       5 BUILD_FAIL  6 INCOMPLETE
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Optional, Pattern, Union
+
+SCHEMA = "astryx-ci-verdict/1"
+
+EXIT_PASS, EXIT_FAIL, EXIT_HUNG, EXIT_TIMEOUT = 0, 1, 2, 3
+EXIT_CRASH, EXIT_BUILD_FAIL, EXIT_INCOMPLETE = 4, 5, 6
+LABELS = {
+    EXIT_PASS: "PASS", EXIT_FAIL: "FAIL", EXIT_HUNG: "HUNG",
+    EXIT_TIMEOUT: "TIMEOUT", EXIT_CRASH: "CRASH",
+    EXIT_BUILD_FAIL: "BUILD_FAIL", EXIT_INCOMPLETE: "INCOMPLETE",
+}
+
+# Watcher-observed classes.
+CLASS_EXITED = "exited"              # QEMU exited on its own
+CLASS_END_KILL = "end-marker-kill"   # watcher killed QEMU after an end marker
+CLASS_IDLE = "idle-timeout"          # no serial output for the idle window
+CLASS_HARD = "hard-timeout"          # total runtime budget exceeded
+WATCHER_CLASSES = (CLASS_EXITED, CLASS_END_KILL, CLASS_IDLE, CLASS_HARD)
+
+# isa-debug-exit: QEMU exit status = (value << 1) | 1.  The kernel writes
+# value 0 for a clean suite and value 1 for a failing suite or a bugcheck.
+_RC_FOR_END = {"pass": 1, "fail": 3}
+_QEXIT_FOR_END = {"pass": 0, "fail": 1}
+_KERNEL_RCS = (1, 3)
+
+_RESULTS_RE = re.compile(
+    r"Test Results: (\d+)/(\d+) passed(?:, (\d+) skipped)?")
+# `[TEST SUITE] ` with a closing bracket then a space: never matches the
+# `[TEST SUITE/AUDIT]` line.
+_END_RE = re.compile(
+    r"\[TEST SUITE\] (?:\u2713 ALL TESTS PASSED|\u2717 (\d+) TESTS FAILED)")
+_AUDIT_RE = re.compile(
+    r"\[TEST SUITE/AUDIT\] (?:PASS orphan_count=(\d+) total_entries=(\d+)"
+    r"|\u2717 INVARIANT VIOLATION orphan_count=(\d+) total_entries=(\d+))")
+_QEXIT_RE = re.compile(r"\[QEMU-EXIT\] code=(\d+)")
+_FAIL_NAME_RE = re.compile(r"\[FAIL\] (.*?)(?: \u2014 |$)")
+_SKIP_NAME_RE = re.compile(r"\[SKIP\] (.*?)(?: \u2014 |$)")
+
+# Diagnostics only — never part of the pass decision.
+_DIAG = {
+    "kernel_panic": re.compile(r"!!! KERNEL PANIC !!!"),
+    "bugcheck": re.compile(r"\*\*\* AETHER KERNEL BUGCHECK \*\*\*"),
+    "heap_corrupt": re.compile(r"\[HEAP CORRUPT\]"),
+}
+
+DEFAULT_FLOOR_FILE = Path(__file__).resolve().parent.parent / "ci" / "test-floor.json"
+
+
+def load_min_total(path: Union[str, Path, None] = None) -> int:
+    """Read ``min_total`` from the floor file; 0 if the file is absent."""
+    p = Path(path) if path else DEFAULT_FLOOR_FILE
+    try:
+        data = json.loads(p.read_text())
+    except FileNotFoundError:
+        return 0
+    v = data.get("min_total", 0)
+    if not isinstance(v, int) or v < 0:
+        raise ValueError(f"{p}: min_total must be a non-negative integer")
+    return v
+
+
+def read_log_text(path: Union[str, Path]) -> str:
+    """Read a serial log as text, tolerating invalid UTF-8; '' if absent."""
+    try:
+        return Path(path).read_bytes().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def _compile(allow: Union[str, Pattern, None]) -> Optional[Pattern]:
+    if allow is None or allow == "":
+        return None
+    if isinstance(allow, str):
+        return re.compile(allow)   # re.error propagates to the caller
+    return allow
+
+
+def _scan_marked(text: str, marker: str, name_re: Pattern):
+    """Yield (name, segment) for every line containing ``marker``.
+
+    The segment starts at the marker so a line that another CPU's output
+    was interleaved in front of still parses."""
+    for line in text.splitlines():
+        idx = line.find(marker)
+        if idx < 0:
+            continue
+        seg = line[idx:]
+        m = name_re.match(seg)
+        name = (m.group(1) if m else seg[len(marker):]).strip()
+        yield name, seg
+
+
+def decide(serial_text: str,
+           qemu_rc: Optional[int],
+           watcher_class: str,
+           allow_regex: Union[str, Pattern, None] = None,
+           min_total: int = 0,
+           elapsed_s: Optional[float] = None,
+           require_audit: bool = True) -> dict:
+    """Return the structured verdict for one run.  See the module docstring.
+
+    ``qemu_rc`` is QEMU's exit status, or None when it was not observed
+    (killed by the watcher, or an unrelated process).  Raises ``re.error``
+    for an invalid allow regex and ``ValueError`` for an unknown class."""
+    if watcher_class not in WATCHER_CLASSES:
+        raise ValueError(f"unknown watcher_class {watcher_class!r}")
+    allow_re = _compile(allow_regex)
+    text = serial_text.replace("\r", "")
+
+    # ── Parse ──────────────────────────────────────────────────────────────
+    results = list(_RESULTS_RE.finditer(text))
+    res = results[-1] if results else None
+    passed = int(res.group(1)) if res else None
+    total = int(res.group(2)) if res else None
+    k_failed = (total - passed) if res else None
+
+    ends = list(_END_RE.finditer(text))
+    end = ends[-1] if ends else None
+    end_kind = None if end is None else ("fail" if end.group(1) else "pass")
+    end_failed = int(end.group(1)) if end is not None and end.group(1) else (
+        0 if end is not None else None)
+
+    audits = list(_AUDIT_RE.finditer(text))
+    aud = audits[-1] if audits else None
+    if aud is None:
+        audit, orphans, entries = "missing", None, None
+    elif aud.group(1) is not None:
+        orphans, entries = int(aud.group(1)), int(aud.group(2))
+        audit = "pass" if orphans == 0 else "violation"
+    else:
+        audit = "violation"
+        orphans, entries = int(aud.group(3)), int(aud.group(4))
+
+    qexits = _QEXIT_RE.findall(text)
+    qexit_code = int(qexits[-1]) if qexits else None
+
+    fail_order: list[str] = []
+    unexpected_set: set[str] = set()
+    for name, seg in _scan_marked(text, "[FAIL]", _FAIL_NAME_RE):
+        if name not in fail_order:
+            fail_order.append(name)
+        if allow_re is None or not allow_re.search(seg):
+            unexpected_set.add(name)
+    unexpected = [n for n in fail_order if n in unexpected_set]
+    allow_listed = [n for n in fail_order if n not in unexpected_set]
+
+    skip_names: list[str] = []
+    for name, _seg in _scan_marked(text, "[SKIP]", _SKIP_NAME_RE):
+        if name not in skip_names:
+            skip_names.append(name)
+    skipped = int(res.group(3)) if res and res.group(3) else len(skip_names)
+
+    diagnostics = {k: bool(r.search(text)) for k, r in _DIAG.items()}
+
+    # ── Completeness: the end-of-suite evidence, in order, self-consistent ──
+    incomplete: list[str] = []
+    if res is None:
+        incomplete.append("no 'Test Results: P/T passed' line")
+    if end is None:
+        incomplete.append("no final '[TEST SUITE] \u2713/\u2717' marker")
+    if res is not None and end is not None:
+        if end.start() < res.start():
+            incomplete.append("end marker precedes the results line")
+        elif end_failed != k_failed:
+            incomplete.append(
+                f"end marker says {end_failed} failed but results line says "
+                f"{passed}/{total} passed")
+    if require_audit and aud is None:
+        incomplete.append("no '[TEST SUITE/AUDIT]' line")
+    suite_complete = not incomplete
+
+    reasons: list[str] = []
+
+    def _out(code: int) -> dict:
+        return {
+            "schema": SCHEMA,
+            "verdict": LABELS[code],
+            "exit_code": code,
+            "suite_complete": suite_complete,
+            "passed": passed,
+            "total": total,
+            "failed": k_failed,
+            "failed_names": fail_order,
+            "allow_listed": allow_listed,
+            "unexpected": unexpected,
+            "unnamed_failures": (max(0, k_failed - len(fail_order))
+                                 if k_failed is not None else None),
+            "skipped": skipped,
+            "skipped_names": skip_names,
+            "audit": audit,
+            "audit_orphan_count": orphans,
+            "audit_total_entries": entries,
+            "end_marker": end_kind,
+            "qemu_exit_marker": qexit_code,
+            "qemu_rc": qemu_rc,
+            "watcher_class": watcher_class,
+            "min_total": min_total,
+            "elapsed_s": None if elapsed_s is None else round(elapsed_s, 1),
+            "diagnostics": diagnostics,
+            "reason": "; ".join(reasons) if reasons else "ok",
+            "reasons": list(reasons),
+        }
+
+    # ── Timeouts: never a pass, never downgraded ───────────────────────────
+    if watcher_class == CLASS_HARD:
+        reasons.append("hard timeout")
+        return _out(EXIT_TIMEOUT)
+    if watcher_class == CLASS_IDLE:
+        reasons.append("hung: no serial output for the idle window"
+                       + (" (after the suite completed)" if suite_complete
+                          else " before the suite completed"))
+        return _out(EXIT_HUNG)
+
+    # ── QEMU ended (on its own or killed after a marker) ───────────────────
+    if not suite_complete:
+        reasons.extend(incomplete)
+        if watcher_class == CLASS_EXITED and qemu_rc is not None \
+                and qemu_rc not in _KERNEL_RCS:
+            reasons.insert(0, f"QEMU exited with status {qemu_rc}, which the "
+                              "kernel never produces")
+            return _out(EXIT_CRASH)
+        if diagnostics["bugcheck"]:
+            reasons.insert(0, "kernel bugcheck")
+        elif diagnostics["kernel_panic"]:
+            reasons.insert(0, "kernel panic")
+        return _out(EXIT_INCOMPLETE)
+
+    # Complete evidence.  The exit status must match the outcome.
+    if watcher_class == CLASS_EXITED and qemu_rc is not None \
+            and qemu_rc != _RC_FOR_END[end_kind]:
+        reasons.append(f"QEMU status {qemu_rc} does not match the "
+                       f"'{end_kind}' end marker (expected "
+                       f"{_RC_FOR_END[end_kind]})")
+        return _out(EXIT_INCOMPLETE if qemu_rc in _KERNEL_RCS else EXIT_CRASH)
+    if qexit_code is not None and qexit_code != _QEXIT_FOR_END[end_kind]:
+        reasons.append(f"[QEMU-EXIT] code={qexit_code} does not match the "
+                       f"'{end_kind}' end marker")
+        return _out(EXIT_INCOMPLETE)
+
+    if total < min_total:
+        reasons.append(f"only {total} tests ran; floor is {min_total}")
+    if audit == "violation":
+        reasons.append(f"page-cache audit violation (orphan_count={orphans})")
+    if k_failed != len(fail_order):
+        reasons.append(f"failure count mismatch: kernel counted {k_failed} "
+                       f"failed, log names {len(fail_order)} failing tests")
+    if unexpected:
+        reasons.append(f"{len(unexpected)} failure(s) not allow-listed")
+    if reasons:
+        return _out(EXIT_FAIL)
+    if allow_listed:
+        reasons.append(f"complete suite; all {len(allow_listed)} failure(s) "
+                       "allow-listed")
+    return _out(EXIT_PASS)
+
+
+def tagged_line(verdict: dict) -> str:
+    """The single-line form printed to stdout for log scrapers."""
+    return "[CI-VERDICT] " + json.dumps(verdict, sort_keys=True,
+                                        ensure_ascii=False)
+
+
+def tabulate(verdicts: list) -> str:
+    """Markdown summary of many single-attempt verdicts (calibration runs):
+    outcome counts, then how often each test failed."""
+    from collections import Counter
+    outcome = Counter(v.get("verdict", "NO-VERDICT") for v in verdicts)
+    fails: Counter = Counter()
+    unexpected: Counter = Counter()
+    for v in verdicts:
+        fails.update(v.get("failed_names") or [])
+        unexpected.update(v.get("unexpected") or [])
+    totals = sorted({v.get("total") for v in verdicts
+                     if v.get("total") is not None})
+    n = len(verdicts)
+    out = [f"### Calibration: {n} run(s), one attempt each, no retry", "",
+           "| outcome | runs |", "|---|---|"]
+    for label in ("PASS", "FAIL", "HUNG", "TIMEOUT", "CRASH", "INCOMPLETE",
+                  "BUILD_FAIL", "NO-VERDICT"):
+        out.append(f"| {label} | {outcome.get(label, 0)} |")
+    out += ["", f"Totals reported (T): {totals or 'none'}", ""]
+    if fails:
+        out += ["| failing test | runs failed | of which not allow-listed |",
+                "|---|---|---|"]
+        for name, c in fails.most_common():
+            out.append(f"| {name.replace('|', '/')} | {c}/{n} | "
+                       f"{unexpected.get(name, 0)} |")
+    else:
+        out.append("No test failed in any run.")
+    reasons = Counter(v.get("reason", "") for v in verdicts
+                      if v.get("verdict") != "PASS")
+    if reasons:
+        out += ["", "| non-pass reason | runs |", "|---|---|"]
+        for r, c in reasons.most_common():
+            out.append(f"| {str(r).replace('|', '/')[:200]} | {c} |")
+    return "\n".join(out) + "\n"
+
+
+def main(argv=None) -> int:
+    """Offline re-judge of a saved serial log (debug aid, one-shot), or
+    ``tabulate DIR...`` to summarise every *.verdict.json under DIRs."""
+    import argparse
+    import sys
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["tabulate"]:
+        vs = []
+        for d in argv[1:]:
+            for f in sorted(Path(d).rglob("*.verdict.json")):
+                try:
+                    vs.append(json.loads(f.read_text()))
+                except (OSError, ValueError):
+                    vs.append({"verdict": "NO-VERDICT", "reason": f"unreadable {f.name}"})
+        print(tabulate(vs), end="")
+        return 0
+    ap = argparse.ArgumentParser(
+        description="Re-judge a saved test-mode serial log; prints the "
+                    "verdict JSON and exits with its exit code.")
+    ap.add_argument("serial_log")
+    ap.add_argument("--qemu-rc", type=int, default=None)
+    ap.add_argument("--class", dest="watcher_class", default=CLASS_END_KILL,
+                    choices=WATCHER_CLASSES)
+    ap.add_argument("--allow-fail", default="")
+    ap.add_argument("--min-total", type=int, default=None,
+                    help="default: ci/test-floor.json")
+    a = ap.parse_args(argv)
+    mt = load_min_total() if a.min_total is None else a.min_total
+    v = decide(read_log_text(a.serial_log), a.qemu_rc, a.watcher_class,
+               a.allow_fail, mt)
+    print(json.dumps(v, indent=2, ensure_ascii=False))
+    return v["exit_code"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
