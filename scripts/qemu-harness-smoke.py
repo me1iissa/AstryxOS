@@ -2280,6 +2280,109 @@ def run_pcap_argv_check():
     print()
 
 
+def run_list_prune_stop_check():
+    """
+    Tier 1.5 host-only check: `list` is read-only, `prune` removes only
+    exited sessions past --ttl (with every per-session file and directory),
+    and `stop` on an exited session cleans up and says already_gone.
+
+    Regression guard: `list` used to delete the JSON of every session whose
+    QEMU had exited, for every caller on the machine, so a session another
+    agent had just finished became "Unknown session" to ff-progress,
+    read-ff-png, status and stop, and its ESP directory leaked.  Fake
+    sessions in a private ASTRYX_HARNESS_DIR; no QEMU launched.
+    """
+    print("=== Tier 1.5: list read-only / prune / stop already-gone ===")
+    print()
+    import os
+    import shutil
+    import tempfile
+
+    hdir = Path(tempfile.mkdtemp(prefix="smoke-listprune-"))
+    env = dict(os.environ, ASTRYX_HARNESS_DIR=str(hdir))
+    DEAD_PID = 2 ** 22 - 3
+
+    def _run(*argv):
+        r = subprocess.run([PYTHON, str(HARNESS)] + list(argv),
+                           capture_output=True, text=True, env=env)
+        try:
+            return json.loads(r.stdout.strip() or "null"), r.returncode
+        except json.JSONDecodeError:
+            return None, r.returncode
+
+    def _fake(sid, pid):
+        esp = hdir / f"{sid}.esp"
+        (esp / "EFI").mkdir(parents=True)
+        (esp / "EFI" / "kernel.bin").write_bytes(b"k" * 64)
+        files = [hdir / f"{sid}.serial.log", hdir / f"{sid}.events.jsonl",
+                 hdir / f"{sid}.pcap", hdir / f"{sid}.kdb.json",
+                 hdir / f"{sid}.qemu.stderr"]
+        for f in files:
+            f.write_text("{}\n")
+        (hdir / f"{sid}.json").write_text(json.dumps({
+            "sid": sid, "pid": pid,
+            "serial_log": str(hdir / f"{sid}.serial.log"),
+            "session_esp_dir": str(esp)}))
+        return [hdir / f"{sid}.json", esp] + files
+
+    live, dead, dead2 = "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"
+    try:
+        live_files = _fake(live, os.getpid())
+        dead_files = _fake(dead, DEAD_PID)
+        _fake(dead2, DEAD_PID)
+
+        obj, rc = _run("list")
+        rows = {r.get("sid"): r for r in (obj or []) if isinstance(r, dict)}
+        check("list leaves both session JSON files",
+              (hdir / f"{live}.json").exists() and (hdir / f"{dead}.json").exists(),
+              "")
+        check("list reports the exited session (qemu_exited=true)",
+              rows.get(dead, {}).get("qemu_exited") is True
+              and rows.get(dead, {}).get("running") is False, str(rows.get(dead)))
+        check("list reports the live session running",
+              rows.get(live, {}).get("running") is True
+              and rows.get(live, {}).get("qemu_exited") is False, "")
+        check("list skips auxiliary <sid>.kdb.json files",
+              set(rows) == {live, dead, dead2}, str(sorted(rows)))
+        obj, rc = _run("list", "--running-only")
+        check("list --running-only lists only the live session",
+              [r.get("sid") for r in (obj or [])] == [live], str(obj)[:160])
+
+        # stop on an exited session: cleans up, exit 0, already_gone.
+        obj, rc = _run("stop", dead2)
+        check("stop (QEMU already gone): ok, already_gone=true, exit 0",
+              rc == 0 and bool(obj) and obj.get("ok") is True
+              and obj.get("already_gone") is True, str(obj)[:160])
+        check("stop (QEMU already gone): JSON + ESP directory removed",
+              not (hdir / f"{dead2}.json").exists()
+              and not (hdir / f"{dead2}.esp").exists(), "")
+        check("stop (QEMU already gone): serial log kept for post-mortem",
+              (hdir / f"{dead2}.serial.log").exists(), "")
+        # stop on a session whose JSON is already gone still removes the ESP.
+        (hdir / "dddddddddddd.esp").mkdir()
+        obj, rc = _run("stop", "dddddddddddd")
+        check("stop (no session JSON): ESP removed, already_gone, exit 0",
+              rc == 0 and bool(obj) and obj.get("already_gone") is True
+              and not (hdir / "dddddddddddd.esp").exists(), str(obj)[:160])
+
+        obj, rc = _run("prune", "--ttl", "1")
+        check("prune --ttl 1 keeps a just-exited session",
+              rc == 0 and (hdir / f"{dead}.json").exists(), str(obj)[:160])
+        obj, rc = _run("prune", "--ttl", "0")
+        check("prune --ttl 0 removes the exited session",
+              bool(obj) and dead in (obj.get("pruned") or [])
+              and live not in (obj.get("pruned") or []), str(obj)[:200])
+        check("prune removes every file + the ESP dir of the exited session",
+              not any(f.exists() for f in dead_files),
+              str([f.name for f in dead_files if f.exists()]))
+        check("prune keeps every file of the live session (incl. kdb.json)",
+              all(f.exists() for f in live_files),
+              str([f.name for f in live_files if not f.exists()]))
+    finally:
+        shutil.rmtree(hdir, ignore_errors=True)
+    print()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="AstryxOS qemu-harness smoke test")
@@ -2314,6 +2417,7 @@ def main():
     run_snapgate_argv_check()
     run_read_ff_png_check()
     run_ff_readers_check()
+    run_list_prune_stop_check()
     run_read_png_disabled_check()
     run_pid_running_zombie_check()
     run_kdb_read_png_check()

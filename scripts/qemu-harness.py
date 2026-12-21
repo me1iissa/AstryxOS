@@ -119,7 +119,7 @@ Tier 1 — session management:
         <sid>.qemu.stderr regardless of these flags (see the module
         docstring above).
     python3 scripts/qemu-harness.py stop <sid>
-    python3 scripts/qemu-harness.py list
+    python3 scripts/qemu-harness.py list [--running-only]   # read-only
     python3 scripts/qemu-harness.py wait <sid> <regex> [--ms MS]
     python3 scripts/qemu-harness.py grep <sid> <regex> [--tail N]
     python3 scripts/qemu-harness.py send <sid> <text>
@@ -5058,16 +5058,46 @@ def cmd_start(args):
           "session_kernel_path": esp_paths["session_kernel_path"]})
 
 
+def _session_dirs_cleanup(sid: str, sess: Optional[dict] = None) -> list:
+    """Remove the per-session directories and sockets of a session that is
+    no longer running: the frozen ESP tree (10-20 MB) and the QMP/QGA
+    sockets.  Logs, event streams and captures are kept for post-mortem
+    (`prune` removes those once they age out).  Returns what was removed."""
+    sess = sess or {}
+    removed = []
+    for key, default in (("qmp_sock", HARNESS_DIR / f"{sid}.qmp.sock"),
+                         ("qga_sock", None)):
+        path = sess.get(key) or default
+        if path and Path(path).exists() and not Path(path).is_dir():
+            try:
+                Path(path).unlink()
+                removed.append(str(path))
+            except OSError:
+                pass
+    for esp in {sess.get("session_esp_dir") or "", str(_session_esp_dir(sid))}:
+        if esp and Path(esp).is_dir():
+            shutil.rmtree(esp, ignore_errors=True)
+            removed.append(esp)
+    return removed
+
+
 def cmd_stop(args):
     sid = args.sid
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid or "") or ".." in sid:
+        _out({"ok": False, "error": f"invalid session id {sid!r}"})
+        sys.exit(1)
     p = _session_path(sid)
     if not p.exists():
-        # Idempotent: already gone
-        _out({"ok": True, "note": "session not found (already stopped?)"})
+        # Idempotent: the session JSON is gone (already stopped, or removed
+        # by an older harness's `list`).  Still remove what it left behind.
+        _out({"ok": True, "note": "session not found (already stopped?)",
+              "session_found": False, "already_gone": True,
+              "cleaned": _session_dirs_cleanup(sid)})
         return
 
     sess = _load_session(sid)
     pid = sess.get("pid", 0)
+    already_gone = not (pid and _pid_running(pid))
     if pid and _pid_alive(pid):
         try:
             os.kill(pid, signal.SIGTERM)
@@ -5098,50 +5128,52 @@ def cmd_stop(args):
         except (ProcessLookupError, PermissionError):
             pass
 
-    # Clean up session file (leave serial log + events for post-mortem)
+    # Clean up session file (leave serial log + events for post-mortem),
+    # the QMP/QGA sockets and the session-scoped ESP directory (10-20 MB).
     p.unlink(missing_ok=True)
-    # Clean up QMP socket
-    qmp_sock = sess.get("qmp_sock", "")
-    if qmp_sock and Path(qmp_sock).exists():
-        try:
-            Path(qmp_sock).unlink()
-        except OSError:
-            pass
-    # Clean up QGA socket (Phase QGA-1)
-    qga_sock = sess.get("qga_sock", "")
-    if qga_sock and Path(qga_sock).exists():
-        try:
-            Path(qga_sock).unlink()
-        except OSError:
-            pass
+    cleaned = _session_dirs_cleanup(sid, sess)
 
-    # Clean up session-scoped ESP directory (10-20 MB per session). Tolerant
-    # of legacy sessions that pre-date the freeze feature and have no
-    # `session_esp_dir` field.
-    sess_esp = sess.get("session_esp_dir", "")
-    if sess_esp and Path(sess_esp).exists():
-        shutil.rmtree(sess_esp, ignore_errors=True)
+    # Additive: already_gone=True when QEMU had exited (or was an unreaped
+    # zombie) before this stop; the cleanup above runs either way.
+    _out({"ok": True, "session_found": True, "already_gone": already_gone,
+          "cleaned": cleaned})
 
-    _out({"ok": True})
+
+def _session_age_s(sid: str, sess: dict) -> Optional[float]:
+    """Seconds since the session last wrote anything (newest mtime of its
+    JSON, serial log and event stream) -- for an exited session, roughly how
+    long ago it ended."""
+    newest = 0.0
+    for path in (_session_path(sid), sess.get("serial_log") or "",
+                 HARNESS_DIR / f"{sid}.events.jsonl"):
+        try:
+            newest = max(newest, Path(path).stat().st_mtime) if path else newest
+        except OSError:
+            continue
+    return round(time.time() - newest, 1) if newest else None
 
 
 def cmd_list(args):
+    """List sessions.  Read-only: a listing never deletes anything, because
+    another caller on the machine may still be reading a session that has
+    just exited.  Sessions whose QEMU has exited are listed with
+    running=False / qemu_exited=True; `prune` removes them once they are
+    older than its --ttl."""
+    running_only = bool(getattr(args, "running_only", False))
     sessions = []
     for p in sorted(HARNESS_DIR.glob("*.json")):
         try:
             with p.open() as f:
                 sess = json.load(f)
-            pid = sess.get("pid", 0)
-            alive = _pid_alive(pid) if pid else False
-            stored_terminal = sess.get("terminal_cause")
-            if not alive and not stored_terminal:
-                # Prune dead session.  EXCEPTION: a session the watcher reaped
-                # for livelock carries a stored `terminal_cause` — keep it
-                # listed (with running=False) so the dashboard/agent sees the
-                # `livelock-autoreap` verdict.  An explicit `stop <sid>` removes
-                # the file when the operator is done with it.
-                p.unlink(missing_ok=True)
+            # Only canonical <sid>.json files -- not the auxiliary
+            # <sid>.kdb.json / <sid>.fdmap.*.json caches sharing the glob.
+            if not isinstance(sess, dict) or sess.get("sid") != p.stem:
                 continue
+            pid = sess.get("pid", 0)
+            alive = _pid_running(pid) if pid else False
+            if running_only and not alive:
+                continue
+            stored_terminal = sess.get("terminal_cause")
             sessions.append({
                 "sid":        sess["sid"],
                 "pid":        pid,
@@ -5157,8 +5189,13 @@ def cmd_list(args):
                 # though QEMU is still alive — lets a boot-series driver spot a
                 # dead VM holding a slot without a per-session `status` call.
                 "guest_halted_cause": _guest_halted_cause(sess.get("serial_log", "")),
+                # Additive: QEMU has exited (or is an unreaped zombie); the
+                # session's files are kept until `prune` or `stop`.
+                "qemu_exited":        not alive,
+                "idle_s":             (None if alive else
+                                       _session_age_s(sess["sid"], sess)),
             })
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, OSError):
             pass
     _out(sessions)
 
@@ -11645,6 +11682,11 @@ def cmd_rip_walk(args):
 # Housekeeping / reporting subcommands
 # ══════════════════════════════════════════════════════════════════════════════
 
+# `start` names sessions uuid4().hex[:12]; every per-session file is
+# "<sid>.<suffix>".
+_PRUNE_SID_RE = re.compile(r"^([0-9a-f]{12})\.")
+
+
 def cmd_prune(args):
     """
     Remove per-session artefacts for dead sessions older than --ttl days.
@@ -11656,7 +11698,10 @@ def cmd_prune(args):
       - the newest mtime across all its files is older than TTL days.
 
     Orphan files without any matching `.json` are always eligible if older
-    than TTL.
+    than TTL.  Every file and directory named after the sid is grouped with
+    it (state, logs, captures, sockets, the ESP tree), so nothing of a
+    pruned session is left behind.  `list` never deletes; this is the only
+    housekeeping path.
 
     Per-file permission/OS errors are swallowed so one bad file doesn't abort
     the whole sweep.
@@ -11685,17 +11730,40 @@ def cmd_prune(args):
         _out({"pruned": [], "kept": 0, "freed_bytes": 0})
         return
 
+    # Canonical sessions (a <sid>.json whose "sid" is its own stem), so the
+    # auxiliary files of a session -- <sid>.kdb.json, <sid>.pcap,
+    # <sid>.qemu.stderr, <sid>.marks.jsonl, ... -- are judged with it and
+    # never as a "session" of their own.
+    canon = set()
+    for p in entries:
+        if p.name.endswith(".json") and p.is_file():
+            try:
+                with p.open() as f:
+                    doc = json.load(f)
+                if isinstance(doc, dict) and doc.get("sid") == p.stem:
+                    canon.add(p.stem)
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                pass
+
     for p in entries:
         # Accept both files and directories (the `.esp` entry is a directory
         # tree containing the session-scoped kernel.bin + BOOTX64.EFI).
-        if not (p.is_file() or p.is_dir()):
+        if not (p.is_file() or p.is_dir() or p.is_socket()):
             continue
         name = p.name
         sid = None
-        for suf in known_suffixes:
-            if name.endswith(suf):
-                sid = name[: -len(suf)]
-                break
+        m = _PRUNE_SID_RE.match(name)
+        if m:
+            sid = m.group(1)                 # harness-generated sid
+        else:
+            owners = [c for c in canon if name.startswith(c + ".")]
+            if owners:
+                sid = max(owners, key=len)
+            else:
+                for suf in known_suffixes:
+                    if name.endswith(suf):
+                        sid = name[: -len(suf)]
+                        break
         if not sid:
             continue
         groups.setdefault(sid, []).append(p)
@@ -14293,8 +14361,9 @@ def _ffpng_reconstruct_lines(lines: list, foreign: int) -> dict:
 
 def _load_session_or_log(sid: str) -> dict:
     """`_load_session`, falling back to a read-only stub when the session JSON
-    is gone (e.g. pruned by `list` after QEMU exited) but the serial log is
-    still on disk, so post-mortem readers work on finished runs."""
+    is gone (e.g. after `stop`, or removed by an older harness's `list`) but
+    the serial log is still on disk, so post-mortem readers work on finished
+    runs."""
     if _session_path(sid).exists():
         return _load_session(sid)
     log = HARNESS_DIR / f"{sid}.serial.log"
@@ -15215,7 +15284,11 @@ def main():
     p_stop.add_argument("sid")
 
     # list
-    sub.add_parser("list", help="List active sessions")
+    p_list = sub.add_parser(
+        "list", help="List sessions (read-only; exited sessions are listed "
+                     "with qemu_exited=true until `prune` removes them)")
+    p_list.add_argument("--running-only", action="store_true",
+                        help="List only sessions whose QEMU is still running")
 
     # wait
     p_wait = sub.add_parser("wait", help="Block until regex matches in serial log")
@@ -15791,9 +15864,12 @@ def main():
 
     # prune — housekeeping for ~/.astryx-harness/
     p_prune = sub.add_parser("prune",
-        help="Delete state/log files for dead sessions older than --ttl days")
+        help="Delete every file of sessions whose QEMU has exited and that "
+             "have been idle longer than --ttl days")
     p_prune.add_argument("--ttl", type=float, default=7.0,
-                          help="Age threshold in days (default 7)")
+                          help="Age threshold in days since the session last "
+                               "wrote anything (default 7; 0 = any exited "
+                               "session)")
 
     # results — summarise [TEST-JSON] lines from a session's serial log
     p_results = sub.add_parser("results",
