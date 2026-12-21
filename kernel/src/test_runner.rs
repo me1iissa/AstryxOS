@@ -564,6 +564,12 @@ pub fn run() -> ! {
     total += 1;
     if test_xsave_avx_ymm_roundtrip() { passed += 1; }
 
+    // ── Test R0e: FPU initial state image + load + kernel-caller children ────
+    // Pure kernel state.  Guards the psABI §3.4.1 initial FPU state every new
+    // program image starts with, and that kernel-only threads own no FPU area.
+    total += 1;
+    if test_fpu_initial_state_image_and_load() { passed += 1; }
+
     // ── Test 0-heap: Heap free-list validation + canaries — healthy churn ─
     // Runs FIRST (before any test that could itself perturb the heap) so it
     // is a clean no-false-positive assertion for the hardened allocator: the
@@ -3115,6 +3121,16 @@ pub fn run() -> ! {
         if test_pf_vmaless_trampoline_store_refused() { passed += 1; }
         total += 1;
         if test_pf_vmaless_orphan_fallback() { passed += 1; }
+    }
+
+    // ── Test 250b: FPU/SSE state at the first Ring-3 instruction ───────────
+    // A new program image starts in the psABI §3.4.1 initial state; fork and
+    // clone children inherit their creator's state.  Checked by Ring-3 code
+    // at its entry point, after another process polluted the registers.
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_fpu_ring3_new_thread_state() { passed += 1; }
     }
 
     // ── Test 251: sigaction rejects out-of-range handler addresses ─────────
@@ -37588,6 +37604,137 @@ fn test_xsave_avx_ymm_roundtrip() -> bool {
     true
 }
 
+/// FPU initial state (System V AMD64 psABI §3.4.1; Intel SDM Vol. 1 §8.1.5
+/// FNINIT values, §10.2.3.1 MXCSR, §13.6 / §13.8.1 XSAVE init and standard-form
+/// XRSTOR).  Checks, without any userspace:
+///   1. `FPU_INIT_IMAGE` encodes FCW 037FH, MXCSR 1F80H, an empty x87 stack
+///      and an all-zero XSAVE header, is 64-byte aligned and passes the
+///      pre-restore structural check;
+///   2. loading it over deliberately polluted registers yields exactly that
+///      state, including the AVX upper halves when XSAVE/AVX is enabled;
+///   3. a creation path driven from a kernel-only caller hands the child the
+///      initial state, not the polluted registers (no information leak); and
+///   4. this kernel-only thread owns no FPU save area (it never touches the
+///      FPU, so it must not pay for one).
+fn test_fpu_initial_state_image_and_load() -> bool {
+    test_header!("FPU initial state: image, register load, kernel-caller children");
+
+    let img = &crate::arch::x86_64::FPU_INIT_IMAGE;
+    let d = &img.data;
+    let fcw = u16::from_le_bytes([d[0], d[1]]);
+    let fsw = u16::from_le_bytes([d[2], d[3]]);
+    let mxcsr = u32::from_le_bytes([d[24], d[25], d[26], d[27]]);
+    let others_zero = d
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| matches!(i, 0 | 1 | 24..=27) || b == 0);
+    let aligned = (img as *const crate::proc::FpuState as usize) % 64 == 0;
+    if fcw != 0x037F || fsw != 0 || d[4] != 0 || mxcsr != 0x1F80 || !others_zero || !aligned
+        || !crate::arch::x86_64::fpu_image_is_well_formed(img)
+    {
+        test_fail!(
+            "FPU init image",
+            "fcw={:#x} fsw={:#x} ftw={:#x} mxcsr={:#x} others_zero={} aligned={}",
+            fcw, fsw, d[4], mxcsr, others_zero, aligned
+        );
+        return false;
+    }
+
+    // Kernel-only threads carry no save area (and so never XSAVE).
+    let me = crate::proc::current_tid();
+    let has_area = crate::proc::THREAD_TABLE
+        .lock()
+        .iter()
+        .find(|t| t.tid == me)
+        .map_or(false, |t| t.fpu_state.is_some());
+    if has_area {
+        test_fail!("FPU init image", "kernel-only test thread tid={} owns an FPU save area", me);
+        return false;
+    }
+
+    let avx = crate::arch::x86_64::XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire);
+    let if_was_set = crate::hal::interrupts_enabled();
+    crate::hal::disable_interrupts();
+
+    // Pollute: MXCSR FF80H (FZ, round toward zero), FCW 0F7FH, one x87
+    // register in use, XMM0/XMM15 all ones, and (AVX) YMM0's upper half.
+    let pollute = |scratch: *mut u32| unsafe {
+        core::arch::asm!(
+            "mov dword ptr [{s}], 0xFF80",
+            "ldmxcsr [{s}]",
+            "mov word ptr [{s}], 0x0F7F",
+            "fldcw [{s}]",
+            "fld1",
+            "pcmpeqb xmm0, xmm0",
+            "pcmpeqb xmm15, xmm15",
+            s = in(reg) scratch,
+            options(nostack),
+        );
+        if avx {
+            core::arch::asm!("vcmpps ymm0, ymm0, ymm0, 0x0F", options(nomem, nostack));
+        }
+    };
+    let mut scratch: u32 = 0;
+    pollute(&mut scratch);
+    unsafe { crate::arch::x86_64::fpu_load_init(); }
+
+    let mut mx: u32 = 0;
+    let mut cw: u16 = 0;
+    let mut env = [0u8; 28];
+    let mut x0 = [0xEEu8; 16];
+    let mut x15 = [0xEEu8; 16];
+    let mut y0_hi = [0u8; 16];
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr [{mx}]",
+            "fnstcw [{cw}]",
+            "movdqu [{x0}], xmm0",
+            "movdqu [{x15}], xmm15",
+            "fnstenv [{env}]",
+            mx = in(reg) &mut mx as *mut u32,
+            cw = in(reg) &mut cw as *mut u16,
+            x0 = in(reg) x0.as_mut_ptr(),
+            x15 = in(reg) x15.as_mut_ptr(),
+            env = in(reg) env.as_mut_ptr(),
+            options(nostack),
+        );
+        if avx {
+            core::arch::asm!(
+                "vextractf128 xmm1, ymm0, 1",
+                "movdqu [{y}], xmm1",
+                y = in(reg) y0_hi.as_mut_ptr(),
+                options(nostack),
+            );
+        }
+    }
+    let ftw = u16::from_le_bytes([env[8], env[9]]);
+
+    // A child created by a kernel-only caller while the registers hold the
+    // pattern must get the initial image, not the pattern.
+    pollute(&mut scratch);
+    let child = crate::proc::fpu_state_for_child();
+    let child_is_init = child.data[..] == img.data[..];
+    unsafe { crate::arch::x86_64::fpu_load_init(); }
+    if if_was_set { crate::hal::enable_interrupts(); }
+
+    test_println!(
+        "  after init load: mxcsr={:#x} fcw={:#x} ftw={:#x} xmm0={:02x?} xmm15={:02x?} ymm0.hi={:02x?} (avx={}) child_is_init={}",
+        mx, cw, ftw, x0, x15, y0_hi, avx, child_is_init
+    );
+    if mx != 0x1F80 || cw != 0x037F || ftw != 0xFFFF || x0 != [0u8; 16] || x15 != [0u8; 16]
+        || y0_hi != [0u8; 16]
+    {
+        test_fail!("FPU init load", "registers not in the initial state after fpu_load_init");
+        return false;
+    }
+    if !child_is_init {
+        test_fail!("FPU init load", "child of a kernel-only caller inherited live registers");
+        return false;
+    }
+    test_pass!("FPU initial image loads FCW 037FH / MXCSR 1F80H / cleared registers");
+    true
+}
+
 fn test_smp_online_count_matches_started_flags() -> bool {
     test_header!("SMP online-count reflects every onlined AP");
 
@@ -51223,6 +51370,169 @@ fn test_pf_fork_cow_write_control() -> bool {
         return false;
     }
     test_pass!("fork CoW: child and parent stores land privately");
+    true
+}
+
+/// Spawn `proc::fpu_init_elf` in the role selected by `argv.len()`.
+#[cfg(feature = "test-mode")]
+fn fpu_probe_spawn(argv: &[&str]) -> Option<crate::proc::Pid> {
+    crate::proc::usermode::create_user_process_with_args(
+        argv[0], &crate::proc::fpu_init_elf::FPU_INIT_ELF, argv, &[],
+    )
+    .ok()
+}
+
+/// Yield until `pid` is a zombie (or `pid_of` names one) and return its exit
+/// code; `None` once `ticks` timer ticks have passed.  The bound is in time,
+/// not in yields: with two CPUs the probe may run on the other one while this
+/// thread's yields return at once, so a yield count would expire long before
+/// the probe got to run.  `pid_of` lets the caller look the process up late
+/// (a fork child does not exist when the wait starts).
+#[cfg(feature = "test-mode")]
+fn fpu_probe_wait(pid_of: &dyn Fn() -> Option<crate::proc::Pid>, ticks: u64) -> Option<i32> {
+    let deadline = crate::arch::x86_64::irq::get_ticks() + ticks;
+    loop {
+        crate::sched::yield_cpu();
+        if let Some(pid) = pid_of() {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            if let Some(p) = procs.iter().find(|p| p.pid == pid) {
+                if p.state == crate::proc::ProcessState::Zombie {
+                    return Some(p.exit_code);
+                }
+            }
+        }
+        if crate::arch::x86_64::irq::get_ticks() >= deadline {
+            return None;
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..1000 { core::hint::spin_loop(); }
+    }
+}
+
+/// New threads and program images start with a defined FPU/SSE state, read
+/// by Ring-3 code at its first instructions (`proc::fpu_init_elf`):
+///   * a new program image sees the System V AMD64 psABI §3.4.1 initial
+///     state (MXCSR 1F80H, x87 control word 037FH, empty x87 stack, XMM0-15
+///     zero) even though another process has just loaded a recognisable
+///     pattern, MXCSR FF80H and FCW 0F7FH and yielded, and the kernel thread
+///     that creates it holds the same pattern in the registers;
+///   * a fork(2) child sees its parent's MXCSR, control word and XMM pattern
+///     (the child is a duplicate of the caller);
+///   * a clone(2) CLONE_THREAD child sees its creator's MXCSR and control
+///     word (POSIX `pthread_create`: the floating-point environment is
+///     inherited from the creator);
+///   * an image started by execve(2) from a polluted process sees the initial
+///     state, not the replaced image's registers.
+/// Before the fix the new image ran with whatever the CPU last held: exit
+/// code 1 (MXCSR FF80H) is the signature.
+#[cfg(feature = "test-mode")]
+fn test_fpu_ring3_new_thread_state() -> bool {
+    test_header!("FPU/SSE state at the first Ring-3 instruction (psABI §3.4.1, fork(2), clone(2))");
+
+    // Per-probe bound: 10 s of timer ticks (TICK_HZ = 100); a probe normally
+    // exits within a few ticks.
+    const FPU_PROBE_TICKS: u64 = 1000;
+
+    let was_active = crate::sched::is_active();
+    if !was_active {
+        crate::sched::enable();
+    }
+
+    // Polluter: loads the pattern and keeps yielding.
+    let polluter = fpu_probe_spawn(&["fpu_pollute", "p"]);
+    for _ in 0..20 { crate::sched::yield_cpu(); }
+
+    // Hold the same pattern in this thread's registers, so the probe's first
+    // dispatch follows a polluted CPU whichever thread runs before it.
+    let mut scratch: u32 = 0;
+    unsafe {
+        core::arch::asm!(
+            "mov dword ptr [{s}], 0xFF80",
+            "ldmxcsr [{s}]",
+            "mov word ptr [{s}], 0x0F7F",
+            "fldcw [{s}]",
+            "fld1",
+            "pcmpeqb xmm0, xmm0",
+            "pcmpeqb xmm7, xmm7",
+            "pcmpeqb xmm15, xmm15",
+            s = in(reg) &mut scratch as *mut u32,
+            options(nostack),
+        );
+    }
+
+    let probe = fpu_probe_spawn(&["fpu_probe"]);
+    let probe_code = probe.and_then(|pid| fpu_probe_wait(&|| Some(pid), FPU_PROBE_TICKS));
+
+    let forker = fpu_probe_spawn(&["fpu_fork", "f", "f"]);
+    let fork_code = forker.and_then(|ppid| {
+        fpu_probe_wait(
+            &|| {
+                crate::proc::PROCESS_TABLE
+                    .lock()
+                    .iter()
+                    .find(|p| p.parent_pid == ppid)
+                    .map(|p| p.pid)
+            },
+            FPU_PROBE_TICKS,
+        )
+    });
+
+    let threader = fpu_probe_spawn(&["fpu_thread", "t", "t", "t"]);
+    let thread_code = threader.and_then(|pid| fpu_probe_wait(&|| Some(pid), FPU_PROBE_TICKS));
+
+    // execve(2) of a copy of the image: the replaced image (same process,
+    // same thread) must not see the polluted state of the image it replaced.
+    const EXEC_PATH: &str = "/tmp/fpu_init_exec";
+    let _ = crate::vfs::create_file(EXEC_PATH);
+    let staged = crate::vfs::write_file(EXEC_PATH, &crate::proc::fpu_init_elf::FPU_INIT_ELF)
+        .map(|n| n == crate::proc::fpu_init_elf::FPU_INIT_ELF.len())
+        .unwrap_or(false);
+    let _ = crate::vfs::chmod(EXEC_PATH, 0o755);
+    let exec_code = if staged {
+        fpu_probe_spawn(&["fpu_exec", "e", "e", "e", "e"])
+            .and_then(|pid| fpu_probe_wait(&|| Some(pid), FPU_PROBE_TICKS))
+    } else {
+        None
+    };
+
+    // The polluter and the fork parent never exit on their own.
+    for pid in [polluter, forker].into_iter().flatten() {
+        let _ = crate::signal::kill(pid as u64, 9);
+    }
+    for _ in 0..20 { crate::sched::yield_cpu(); }
+    unsafe { crate::arch::x86_64::fpu_load_init(); }
+    if !was_active {
+        crate::sched::disable();
+    }
+
+    let why = |c: Option<i32>| match c {
+        Some(0) => "pass",
+        Some(1) => "wrong MXCSR",
+        Some(2) => "wrong x87 control word",
+        Some(3) => "wrong XMM contents",
+        Some(4) => "x87 stack not empty",
+        Some(6) => "fork/clone failed",
+        Some(7) => "mmap of the thread stack failed",
+        Some(8) => "execve(2) failed",
+        Some(_) => "died without reporting",
+        None => "did not finish (or could not be spawned)",
+    };
+    test_println!("  new image : {:?} — {}", probe_code, why(probe_code));
+    test_println!("  fork child: {:?} — {}", fork_code, why(fork_code));
+    test_println!("  new thread: {:?} — {}", thread_code, why(thread_code));
+    test_println!("  execve    : {:?} — {} (staged={})", exec_code, why(exec_code), staged);
+
+    if probe_code != Some(0) || fork_code != Some(0) || thread_code != Some(0)
+        || exec_code != Some(0)
+    {
+        test_fail!(
+            "FPU Ring-3 state",
+            "new image {} / fork child {} / thread {} / execve {}",
+            why(probe_code), why(fork_code), why(thread_code), why(exec_code)
+        );
+        return false;
+    }
+    test_pass!("new image starts in the initial FPU state; fork and clone children inherit");
     true
 }
 

@@ -151,8 +151,9 @@ pub unsafe fn fpu_save(area: *mut u8) {
 ///
 /// # Safety
 /// `area` must point to a readable, 64-byte-aligned XSAVE/FXSAVE image of at
-/// least `XSAVE_AREA_SIZE` bytes produced by [`fpu_save`] (or a zeroed area,
-/// which XRSTOR interprets as the initial state).  Intel SDM Vol. 1 §13.8.
+/// least `XSAVE_AREA_SIZE` bytes produced by [`fpu_save`] (or
+/// [`FPU_INIT_IMAGE`] for the initial state — a zeroed area is NOT the
+/// initial state, it loads MXCSR = 0).  Intel SDM Vol. 1 §13.8.
 #[inline]
 pub unsafe fn fpu_restore(area: *const u8) {
     if XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
@@ -170,6 +171,69 @@ pub unsafe fn fpu_restore(area: *const u8) {
             options(nostack, preserves_flags),
         );
     }
+}
+
+/// x87 FPU control word a new program image starts with: every x87 exception
+/// masked, 64-bit (double extended) precision, round to nearest.  This is the
+/// value FNINIT loads (Intel SDM Vol. 1 §8.1.5) and the one the System V
+/// AMD64 psABI §3.4.1 specifies for process entry.
+pub const FCW_INIT: u16 = 0x037F;
+
+/// MXCSR a new program image starts with: every SIMD floating-point exception
+/// masked, round to nearest, FTZ/DAZ clear, no flags raised (Intel SDM Vol. 1
+/// §10.2.3.1 power-up value; System V AMD64 psABI §3.4.1).
+pub const MXCSR_INIT: u32 = 0x1F80;
+
+/// The architectural initial FPU/SSE/AVX state as a save image that both
+/// [`fpu_restore`] paths accept.
+///
+/// * FXRSTOR (no XSAVE): FCW = `FCW_INIT`, FSW = 0, abridged tag word = 0
+///   (every x87 register empty), MXCSR = `MXCSR_INIT`, ST0-7 and XMM0-15 = 0.
+/// * XRSTOR (standard form): the header's XSTATE_BV is 0, so every state
+///   component enabled in XCR0 is put in its initial configuration (x87 init
+///   has FCW = 037FH; SSE and AVX init zero XMM0-15 and the YMM upper halves),
+///   and MXCSR is loaded from the legacy region because RFBM[1] is set.
+///   Intel SDM Vol. 1 §13.6 (init values) and §13.8.1 (standard-form XRSTOR).
+///
+/// An all-zero image is NOT this state: it loads MXCSR = 0 and, on the FXRSTOR
+/// path, FCW = 0 — every floating-point exception unmasked.
+pub static FPU_INIT_IMAGE: crate::proc::FpuState = crate::proc::FpuState::initial();
+
+/// Load the architectural initial FPU/SSE/AVX state into this CPU's registers.
+///
+/// # Safety
+/// Clobbers the live x87/SSE/AVX registers; the caller must own them (they
+/// belong to the current thread, or no thread needs them).
+#[inline]
+pub unsafe fn fpu_load_init() {
+    fpu_restore(FPU_INIT_IMAGE.data.as_ptr());
+}
+
+/// Cheap structural check that `image` is safe to hand to [`fpu_restore`]:
+/// MXCSR has no reserved bit set (Intel SDM Vol. 1 §10.5.1.1) and, on the
+/// XSAVE path, the header names only XCR0 components in standard form
+/// (§13.8 `#GP` conditions).  XRSTOR/FXRSTOR fault in Ring 0 on a malformed
+/// image, so a creation path asserts this before the first restore.
+pub fn fpu_image_is_well_formed(image: &crate::proc::FpuState) -> bool {
+    let d = &image.data;
+    let mxcsr = u32::from_le_bytes([d[24], d[25], d[26], d[27]]);
+    if mxcsr & 0xFFFF_0000 != 0 {
+        return false;
+    }
+    if XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&d[512..520]);
+        let xstate_bv = u64::from_le_bytes(b);
+        b.copy_from_slice(&d[520..528]);
+        let xcomp_bv = u64::from_le_bytes(b);
+        if xstate_bv & !(XCR0_X87 | XCR0_SSE | XCR0_AVX) != 0 || xcomp_bv != 0 {
+            return false;
+        }
+        if d[528..576].iter().any(|&x| x != 0) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Restore FPU/SSE/AVX state from a **user-supplied** XSAVE image (the

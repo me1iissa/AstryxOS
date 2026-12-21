@@ -2381,6 +2381,13 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     exec_set_thread_tls_base(crate::proc::current_tid(), entry_tls_base);
     unsafe { crate::proc::write_fs_base(entry_tls_base); }
 
+    // 5e. The new image starts with the initial FPU/SSE/AVX state (System V
+    //     AMD64 psABI §3.4.1: x87 control word 037FH, MXCSR 1F80H, vector
+    //     registers cleared).  The kernel is built soft-float, so without
+    //     this the old image's x87/XMM/YMM contents and control state would
+    //     reach the new image's entry point intact.
+    crate::proc::fpu_reset_for_exec();
+
     // 6. Modify the syscall return frame on the kernel stack so that when
     //    we return through syscall_entry's epilogue, SYSRETQ jumps to the
     //    new entry point with the new stack.
