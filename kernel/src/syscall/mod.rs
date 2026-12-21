@@ -3249,9 +3249,13 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
 // ===== wait4 / waitpid / waitid =============================================
 //
 // POSIX.1-2017 wait(), waitpid(), waitid(); wait4(2) and waitid(2) for the
-// Linux argument layout.  Only termination is reported: stop/continue events
+// Linux argument layout.  Only termination is reported.  Stop/continue events
 // (WUNTRACED / WSTOPPED / WCONTINUED) are accepted as flags but never
-// produced, because the kernel does not track job-control state changes.
+// produced: a default-action stop signal marks the process
+// `ProcessState::Waiting`, but nothing suspends its threads (the scheduler
+// does not consult that state), so no child is ever really stopped and there
+// is no truthful stop to report.  Reporting stops (status `0x7f | sig << 8`,
+// `CLD_STOPPED`) needs real stop/continue support first; it is deferred.
 
 /// wait4/waitid `options` bits (<sys/wait.h>, <linux/wait.h>).
 pub(crate) mod wait_flags {
@@ -3332,46 +3336,72 @@ fn set_child_wait_park(tid: crate::proc::Tid, park: bool) {
     }
 }
 
-/// Wait until a child matching `selector` has terminated.
+/// Outcome of a child wait: `Ok(Some(child))` for a terminated child (reaped
+/// unless the mode says not to), `Ok(None)` for WNOHANG with nothing to
+/// report, `Err(errno)` otherwise.
+pub(crate) type ChildWaitResult = Result<Option<crate::proc::ChildExit>, i64>;
+
+/// One prepare-to-wait round of a blocking child wait, for thread `tid` of
+/// process `parent_pid`: commit the park, then scan the children.  Returns
+/// `Some(result)` — with the park undone and the sentinel cleared — when the
+/// scan decides the wait (a terminated child, or ECHILD); returns `None` with
+/// the thread left Blocked on `WAIT_CHILD_SENTINEL`, ready for `schedule()`,
+/// when matching children exist but none is reportable yet.
 ///
-/// * `Ok(Some(child))` — a terminated child (reaped unless `!consume`).
-/// * `Ok(None)` — `nohang` and matching children exist but none has
-///   terminated (wait4 returns 0).
-/// * `Err(ECHILD)` — no child matches at all; returned at once, never after a
-///   wait.
-///
-/// A blocking wait parks until a child exits; there is no retry budget, so a
-/// long-running child can never produce a spurious ECHILD.  Lost-wake-up
-/// freedom (prepare-to-wait): the thread commits Blocked under THREAD_TABLE
-/// BEFORE scanning PROCESS_TABLE.  The exit path writes Zombie into
-/// PROCESS_TABLE first and only then flips the parent's parked threads to
-/// Ready under THREAD_TABLE.  So either the scan sees the zombie (and the park
-/// is undone without scheduling), or the zombie is written after the scan —
-/// in which case the Blocked commit precedes it and the exit path's flip finds
-/// this thread Blocked and wakes it.  The two tables are never held together
-/// (THREAD_TABLE, release, PROCESS_TABLE, release), matching the exit path's
-/// ordering, so no new lock-order edge is introduced.
-fn wait_for_child(
+/// Lost-wake-up freedom: the park is committed under THREAD_TABLE BEFORE the
+/// scan reads PROCESS_TABLE.  The exit path writes Zombie into PROCESS_TABLE
+/// first and only then flips the parent's parked threads to Ready under
+/// THREAD_TABLE.  So either the scan sees the zombie, or the zombie is written
+/// after the scan — in which case the Blocked commit precedes it and the exit
+/// path's flip finds this thread Blocked and wakes it.  The two tables are
+/// never held together (THREAD_TABLE, release, PROCESS_TABLE, release),
+/// matching the exit path's ordering, so no new lock-order edge is introduced.
+pub(crate) fn wait_child_round(
+    parent_pid: crate::proc::Pid,
+    tid: crate::proc::Tid,
     selector: crate::proc::WaitSelector,
-    consume: bool,
-    nohang: bool,
-) -> Result<Option<crate::proc::ChildExit>, i64> {
+    mode: crate::proc::WaitMode,
+) -> Option<ChildWaitResult> {
+    set_child_wait_park(tid, true);
+    let result = decide_child_scan(crate::proc::wait_child(parent_pid, selector, mode))?;
+    set_child_wait_park(tid, false);
+    Some(result)
+}
+
+fn decide_child_scan(scan: crate::proc::WaitScan) -> Option<ChildWaitResult> {
     use crate::proc::WaitScan;
-    let parent_pid = crate::proc::current_pid_lockless();
-    let decide = |scan: WaitScan| match scan {
+    match scan {
         WaitScan::Reaped(c) => Some(Ok(Some(c))),
         WaitScan::NoChild => Some(Err(ECHILD)),
         WaitScan::NotYet => None,
-    };
+    }
+}
+
+/// Wait until a child matching `selector` has a reportable state change.
+///
+/// * `Ok(Some(child))` — a terminated child (reaped unless `!mode.consume`).
+/// * `Ok(None)` — `nohang` and matching children exist but none is reportable
+///   (wait4 returns 0).
+/// * `Err(ECHILD)` — no child matches at all; decided by a scan, so it is
+///   returned at once when the caller has no matching child, and otherwise
+///   only once the last matching child is gone (never on a retry budget).
+///
+/// A blocking wait parks until a child exits; there is no retry budget, so a
+/// long-running child can never produce a spurious ECHILD.  See
+/// `wait_child_round` for why the park cannot lose a wake-up.
+fn wait_for_child(
+    selector: crate::proc::WaitSelector,
+    mode: crate::proc::WaitMode,
+    nohang: bool,
+) -> ChildWaitResult {
+    let parent_pid = crate::proc::current_pid_lockless();
     if nohang {
-        return decide(crate::proc::wait_child(parent_pid, selector, consume))
+        return decide_child_scan(crate::proc::wait_child(parent_pid, selector, mode))
             .unwrap_or(Ok(None));
     }
     let tid = crate::proc::current_tid();
     loop {
-        set_child_wait_park(tid, true);
-        if let Some(result) = decide(crate::proc::wait_child(parent_pid, selector, consume)) {
-            set_child_wait_park(tid, false);
+        if let Some(result) = wait_child_round(parent_pid, tid, selector, mode) {
             return result;
         }
         // Woken by a child's exit (or spuriously): rescan from the top.
@@ -3396,7 +3426,8 @@ pub(crate) fn sys_wait4(pid: i32, wstatus: u64, options: u32, rusage: u64) -> i6
         return EFAULT;
     }
     let child = match wait_for_child(
-        crate::proc::WaitSelector::from_wait4(pid), true, options & WNOHANG != 0,
+        crate::proc::WaitSelector::from_wait4(pid), crate::proc::WaitMode::REAP,
+        options & WNOHANG != 0,
     ) {
         Ok(Some(c)) => c,
         Ok(None) => return 0,
@@ -3435,17 +3466,19 @@ pub(crate) fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, rusage:
         P_PGID if id > 0 => WaitSelector::Group(id as u32),
         _ => return EINVAL,
     };
-    // Stop/continue-only waits would need job-control state the kernel does
-    // not track; refuse rather than block forever on an event that never comes.
-    if options & WEXITED == 0 {
-        return EINVAL;
-    }
     if (infop != 0 && !validate_user_or_kdispatch_ptr(infop, SIGINFO_SIZE))
         || (rusage != 0 && !validate_user_or_kdispatch_ptr(rusage, RUSAGE_SIZE))
     {
         return EFAULT;
     }
-    let child = match wait_for_child(selector, options & WNOWAIT == 0, options & WNOHANG != 0) {
+    // A WSTOPPED/WCONTINUED-only wait is valid: it waits on live matching
+    // children (ECHILD once none is left) and reports nothing, since no stop
+    // or continue event is ever produced (see the section comment above).
+    let mode = crate::proc::WaitMode {
+        exited: options & WEXITED != 0,
+        consume: options & WNOWAIT == 0,
+    };
+    let child = match wait_for_child(selector, mode, options & WNOHANG != 0) {
         Ok(c) => c,
         Err(e) => return e,
     };

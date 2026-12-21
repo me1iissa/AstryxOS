@@ -5164,6 +5164,23 @@ impl ChildExit {
     }
 }
 
+/// What a child scan reports and whether it reaps (wait4/waitid `options`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitMode {
+    /// Report terminated children (WEXITED; always set for wait4/waitpid).
+    /// Without it only stop/continue events are wanted, which this kernel
+    /// never produces, and a terminated child is no longer an eligible child
+    /// at all: it can never stop or continue again (POSIX.1-2017 waitid()).
+    pub exited: bool,
+    /// Reap the reported child (false for waitid WNOWAIT).
+    pub consume: bool,
+}
+
+impl WaitMode {
+    /// wait4/waitpid: report and reap terminated children.
+    pub const REAP: WaitMode = WaitMode { exited: true, consume: true };
+}
+
 /// Result of one scan of the caller's children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitScan {
@@ -5184,18 +5201,20 @@ pub enum WaitScan {
 /// Returns `Some((child_pid, exit_code))` if a zombie child is found, or `None`.
 pub fn waitpid(parent_pid: Pid, wait_pid: i64) -> Option<(Pid, i32)> {
     let selector = if wait_pid < 0 { WaitSelector::Any } else { WaitSelector::Pid(wait_pid as Pid) };
-    match wait_child(parent_pid, selector, true) {
+    match wait_child(parent_pid, selector, WaitMode::REAP) {
         WaitScan::Reaped(c) => Some((c.pid, c.exit_code)),
         WaitScan::NotYet | WaitScan::NoChild => None,
     }
 }
 
 /// Scan `parent_pid`'s children for one matching `selector` that has
-/// terminated.  With `consume` the child is reaped (its process entry and
+/// terminated.  With `mode.consume` the child is reaped (its process entry and
 /// threads removed); without it (waitid WNOWAIT) it is only reported and stays
 /// waitable.  Distinguishes "no matching child" (ECHILD) from "matching
-/// children, none terminated yet" so callers never have to guess.
-pub fn wait_child(parent_pid: Pid, selector: WaitSelector, consume: bool) -> WaitScan {
+/// children, none terminated yet" so callers never have to guess.  Without
+/// `mode.exited` terminated children are neither reported nor counted, so the
+/// scan is `NotYet` while a matching child is alive and `NoChild` otherwise.
+pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> WaitScan {
     // Step 1: Find and remove zombie child from PROCESS_TABLE.
     // Collect thread TIDs while we have the lock, but do NOT lock THREAD_TABLE
     // simultaneously — that causes ABBA deadlocks on SMP.
@@ -5208,6 +5227,7 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, consume: bool) -> Wai
         for (i, p) in procs.iter().enumerate() {
             if p.parent_pid != parent_pid || p.pid == parent_pid
                 || !selector.matches(p, caller_pgid)
+                || (p.state == ProcessState::Zombie && !mode.exited)
             {
                 continue;
             }
@@ -5231,7 +5251,7 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, consume: bool) -> Wai
             term_signal: child.term_signal,
             uid: child.uid,
         };
-        if !consume {
+        if !mode.consume {
             return WaitScan::Reaped(exit);
         }
         let tids: Vec<Tid> = child.threads.clone();

@@ -14,7 +14,7 @@
  *   - wait() with no children fails with ECHILD promptly;
  *   - pid selectors 0 (caller's process group) and < -1 (group -pid);
  *   - waitid() fills si_signo/si_code/si_pid/si_uid/si_status, honours
- *     WNOHANG and WNOWAIT;
+ *     WNOHANG and WNOWAIT, and accepts a WSTOPPED/WCONTINUED-only wait;
  *   - a kernel-half or unmapped status / siginfo pointer yields EFAULT.
  *
  * One "[WAIT_TEST] PASS|FAIL <case>" line per case; exit status is the
@@ -244,6 +244,35 @@ static void case_waitid(void) {
     drain();
 }
 
+/* waitid() with only WSTOPPED/WCONTINUED is a valid request (POSIX.1-2017
+ * waitid(): "at least one of" WEXITED, WSTOPPED, WCONTINUED).  No child here
+ * ever stops, so nothing is reported: WNOHANG gives 0 with si_pid == 0, and a
+ * blocking wait ends with ECHILD once the only matching child has terminated
+ * (a terminated child can no longer stop or continue), leaving that child
+ * waitable for a WEXITED wait. */
+static void case_waitid_stop_only(void) {
+    char d[200];
+    siginfo_t si;
+    pid_t p = spawn_exit(6, 300);
+    memset(&si, 0xa5, sizeof si);
+    int r = waitid(P_PID, (id_t)p, &si, WSTOPPED | WCONTINUED | WNOHANG);
+    int ok = r == 0 && si.si_pid == 0;
+    snprintf(d, sizeof d, "r=%d errno=%d si_pid=%d", r, r ? errno : 0,
+             (int)si.si_pid);
+    report("waitid WSTOPPED|WNOHANG with live child", ok, ok ? "" : d);
+
+    errno = 0;
+    r = waitid(P_PID, (id_t)p, &si, WSTOPPED);
+    int e = errno;
+    int st = -1;
+    pid_t w = waitpid(p, &st, 0);
+    ok = r == -1 && e == ECHILD && w == p && WIFEXITED(st) && WEXITSTATUS(st) == 6;
+    snprintf(d, sizeof d, "waitid(WSTOPPED)=%d errno=%d then waitpid=%d st=0x%x",
+             r, e, (int)w, st);
+    report("waitid WSTOPPED ends ECHILD when child exits", ok, ok ? "" : d);
+    drain();
+}
+
 static void case_efault(void) {
     char d[160];
     pid_t p = spawn_exit(0, 0);
@@ -300,6 +329,7 @@ int main(void) {
     case_wnohang_then_block();
     case_pgrp_selectors();
     case_waitid();
+    case_waitid_stop_only();
     case_efault();
     /* Last: on a kernel that cannot tell "no children" from "none exited yet"
      * this is where a blocking wait() would stall. */

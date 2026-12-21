@@ -15835,7 +15835,8 @@ fn test_wait_status_encoding() -> bool {
 
     // A pid that has no children at all must be ECHILD, not "not yet".
     let childless = 0x7fff_fff0;
-    check(matches!(crate::proc::wait_child(childless, WaitSelector::Any, true),
+    check(matches!(crate::proc::wait_child(childless, WaitSelector::Any,
+                                           crate::proc::WaitMode::REAP),
                    WaitScan::NoChild),
           "childless parent → NoChild (ECHILD)");
 
@@ -50534,11 +50535,16 @@ fn test_228_auto_reap_orphan_zombies() -> bool {
 // `wake_tick=u64::MAX-1` is scan-ineligible and the parker is not on any poll
 // bell, the wait4 never returns → permanent hang.
 //
-// The fix is the prepare-to-wait discipline: after committing Blocked under
-// THREAD_TABLE (and dropping it), re-poll PROCESS_TABLE for a reapable zombie;
-// on a hit, revert Blocked→Ready and reap WITHOUT parking.  This test drives
-// that exact resolution: a child marked Zombie in the window must be reaped and
-// the parent thread must be left Ready (the wake is not lost).
+// The fix is the prepare-to-wait discipline: commit Blocked under THREAD_TABLE
+// (and drop it) BEFORE scanning PROCESS_TABLE; on a hit, revert Blocked→Ready
+// and reap WITHOUT parking.  This test drives the real wait loop body,
+// `syscall::wait_child_round`, on a synthetic parent thread:
+//   * live child → the round leaves the parent parked (Blocked + sentinel);
+//   * the exit-path flip (`wake_child_waiters`) makes it Ready;
+//   * child Zombie with NO flip (the lost wake) → a stop-only scan does not
+//     count it, and the next round reaps it, leaves the parent Ready and
+//     clears the sentinel (a stale sentinel would let a later child exit
+//     spuriously wake the thread out of an unrelated block).
 //
 // Per POSIX wait(2): "If [a child] has already terminated ... [wait] shall
 // return immediately."  An already-terminated child must be reapable without
@@ -50557,8 +50563,10 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
         Err(e) => { test_fail!("waitpid_p2w_race",
             "create_user_process(parent): {:?}", e); return false; }
     };
-    let child_pid = match crate::proc::usermode::create_user_process(
-        "wp_race_child", &crate::proc::hello_elf::HELLO_ELF
+    // Created blocked so it can never run and exit for real mid-test: the
+    // test alone decides when it becomes a zombie.
+    let child_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "wp_race_child", &crate::proc::hello_elf::HELLO_ELF, &["wp_race_child"], &[]
     ) {
         Ok(p) => p,
         Err(e) => { test_fail!("waitpid_p2w_race",
@@ -50586,32 +50594,53 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
     test_println!("  parent PID {} (tid {}), child PID {} ({} tids) ✓",
         parent_pid, parent_tid, child_pid, child_tids.len());
 
-    // ── 2. Build the prepare-to-wait window state ─────────────────────────
-    // Re-parent the child to our synthetic parent, then drive the EXACT
-    // interleaving the fix must survive:
-    //   (a) the parent has already committed Blocked + the MAX-1 sentinel
-    //       (it executed step 1 of the park),
-    //   (b) the child becomes a Zombie, and its wake-side THREAD_TABLE flip
-    //       was a no-op because at flip time the parent was still Running
-    //       (i.e. we deliberately DO NOT flip the parent here — modelling the
-    //       lost wake).
+    // ── 2. Drive the real wait-loop round against a live child ────────────
+    use crate::proc::{WaitMode, WaitSelector, WAIT_CHILD_SENTINEL};
+    let fail_cleanup = || {
+        { let mut procs = PROCESS_TABLE.lock();
+          procs.retain(|p| p.pid != child_pid && p.pid != parent_pid); }
+        { let mut threads = THREAD_TABLE.lock();
+          threads.retain(|t| t.pid != child_pid && t.pid != parent_pid); }
+    };
+    let parent_thread = || {
+        let threads = THREAD_TABLE.lock();
+        threads.iter().find(|t| t.tid == parent_tid).map(|t| (t.state, t.wake_tick))
+    };
     {
         let mut procs = PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == child_pid) {
             p.parent_pid = parent_pid;
         }
     }
-    // (a) commit Blocked + sentinel on the parent thread.
+    let sel = WaitSelector::Pid(child_pid);
+    // (a) Live child: the round must decide nothing and leave the parent
+    //     parked for schedule().
+    let r = crate::syscall::wait_child_round(parent_pid, parent_tid, sel, WaitMode::REAP);
+    let st = parent_thread();
+    if r.is_some() || st != Some((ThreadState::Blocked, WAIT_CHILD_SENTINEL)) {
+        fail_cleanup();
+        test_fail!("waitpid_p2w_race",
+            "live child: round returned {:?}, parent {:?} (want None, Blocked+sentinel)",
+            r, st);
+        return false;
+    }
+    // (b) The exit-path flip wakes exactly that park.
+    crate::proc::wake_child_waiters(parent_pid);
+    if parent_thread().map(|(s, _)| s) != Some(ThreadState::Ready) {
+        fail_cleanup();
+        test_fail!("waitpid_p2w_race", "wake_child_waiters did not make the parent Ready");
+        return false;
+    }
+    test_println!("  live child → parked Blocked+sentinel; exit-path flip → Ready ✓");
+
+    // ── 3. Lost-wake interleaving: child Zombie, NO parent flip ───────────
     {
         let mut threads = THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
             t.state = ThreadState::Blocked;
-            t.wake_tick = u64::MAX - 1; // waitpid park sentinel
+            t.wake_tick = WAIT_CHILD_SENTINEL;
         }
     }
-    // (b) child becomes a Zombie (PROCESS_TABLE write) with NO parent flip —
-    //     this is the lost-wakeup condition the old code could not recover
-    //     from.
     {
         let mut procs = PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == child_pid) {
@@ -50619,38 +50648,33 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
             p.exit_code = 0x0502;
         }
     }
-    // Sanity: confirm the lost-wakeup precondition — zombie present AND parent
-    // still parked-Blocked-on-sentinel (no wake delivered).
-    {
-        let procs = PROCESS_TABLE.lock();
-        let threads = THREAD_TABLE.lock();
-        let zombie_present = procs.iter().any(|p|
-            p.pid == child_pid && p.state == ProcessState::Zombie);
-        let parent_parked = threads.iter().find(|t| t.tid == parent_tid)
-            .map(|t| t.state == ThreadState::Blocked && t.wake_tick == u64::MAX - 1)
-            .unwrap_or(false);
-        if !zombie_present || !parent_parked {
-            drop(procs); drop(threads);
-            test_fail!("waitpid_p2w_race",
-                "precondition not set up: zombie={} parent_parked={}",
-                zombie_present, parent_parked);
+    // A stop/continue-only wait (waitid without WEXITED) must neither report
+    // nor count a terminated child: ECHILD, and the zombie stays waitable.
+    let stop_only = WaitMode { exited: false, consume: true };
+    let so = crate::proc::wait_child(parent_pid, sel, stop_only);
+    let still_there = PROCESS_TABLE.lock().iter().any(|p| p.pid == child_pid);
+    if so != crate::proc::WaitScan::NoChild || !still_there {
+        fail_cleanup();
+        test_fail!("waitpid_p2w_race",
+            "stop-only scan of a zombie: {:?}, child still present={} (want NoChild, true)",
+            so, still_there);
+        return false;
+    }
+    test_println!("  stop-only scan ignores the zombie (NoChild, not consumed) ✓");
+    let reaped = match crate::syscall::wait_child_round(parent_pid, parent_tid, sel, WaitMode::REAP) {
+        Some(Ok(Some(c))) => Some((c.pid, c.exit_code)),
+        other => {
+            fail_cleanup();
+            test_fail!("waitpid_p2w_race", "zombie child: round returned {:?}", other);
             return false;
         }
-    }
-    test_println!("  precondition: zombie child + parent parked, wake lost ✓");
-
-    // ── 3. Drive the prepare-to-wait recheck (the fix) ────────────────────
-    // This is exactly what sys_waitpid step (2) does after committing Blocked:
-    // re-poll PROCESS_TABLE for a reapable zombie (without holding
-    // THREAD_TABLE), and on a hit revert Blocked→Ready and reap.
-    let reaped = crate::proc::waitpid(parent_pid, child_pid as i64);
-    {
-        let mut threads = THREAD_TABLE.lock();
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-            if t.state == ThreadState::Blocked && t.wake_tick == u64::MAX - 1 {
-                t.state = ThreadState::Ready;
-                t.wake_tick = u64::MAX;
-            }
+    };
+    if let Some((_, wt)) = parent_thread() {
+        if wt == WAIT_CHILD_SENTINEL {
+            fail_cleanup();
+            test_fail!("waitpid_p2w_race",
+                "parent tid {} left with the wait sentinel after the round", parent_tid);
+            return false;
         }
     }
 
@@ -50672,21 +50696,18 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
             return false;
         }
     }
-    // (b) The parent thread is NOT left parked-forever: it must be runnable
-    //     (Ready), not stuck Blocked on the MAX-1 sentinel.  This is the
-    //     anti-hang assertion: no wake was lost.
-    let parent_state = {
-        let threads = THREAD_TABLE.lock();
-        threads.iter().find(|t| t.tid == parent_tid).map(|t| (t.state, t.wake_tick))
-    };
+    // (b) The parent thread is NOT left parked-forever: the round must have
+    //     undone its own park (no longer Blocked).  This is the anti-hang
+    //     assertion: no wake was lost.
+    let parent_state = parent_thread();
     match parent_state {
-        Some((ThreadState::Blocked, wt)) if wt == u64::MAX - 1 => {
+        Some((ThreadState::Blocked, _)) => {
             { let mut procs = PROCESS_TABLE.lock();
               procs.retain(|p| p.pid != parent_pid); }
             { let mut threads = THREAD_TABLE.lock();
               threads.retain(|t| t.pid != parent_pid); }
             test_fail!("waitpid_p2w_race",
-                "parent tid {} still parked Blocked on MAX-1 sentinel — \
+                "parent tid {} still Blocked after the round reaped — \
                  wait4 would hang forever", parent_tid);
             return false;
         }
