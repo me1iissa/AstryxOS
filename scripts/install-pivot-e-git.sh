@@ -84,10 +84,6 @@ ROOTFS="${CACHE_DIR}/rootfs"
 ALPINE_KEYS="${ROOTFS}/etc/apk/keys"
 APK_STATIC="${HOME}/.cache/astryxos-firefox-musl/apk-tools/sbin/apk.static"
 
-ALPINE_VERSION="v3.20"
-ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main"
-ALPINE_COMMUNITY="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/community"
-
 FORCE=false
 for arg in "$@"; do
     case "${arg}" in
@@ -118,18 +114,12 @@ fi
 # `git` pulls in libpcre2 + libexpat + libcurl + libz (latter two already
 # in the rootfs from Tier B).  `git-init-template` ships /usr/share/git-core/
 # templates which `git init` copies into freshly created .git/ dirs.
-if [ ! -f "${ROOTFS}/usr/bin/git" ] || [ "${FORCE}" = true ]; then
-    echo "[PIVOT-E-GIT] Installing git + git-init-template into ${ROOTFS} via apk ..."
-    "${APK_STATIC}" \
-        --repository "${ALPINE_MAIN}" \
-        --repository "${ALPINE_COMMUNITY}" \
-        --keys-dir "${ALPINE_KEYS}" \
-        --root "${ROOTFS}" \
-        --arch x86_64 \
-        --update-cache \
-        add git git-init-template 2>&1 \
-        | sed 's/^/[PIVOT-E-GIT]   /' || true
-fi
+# Installs the locked package set (scripts/upstream.lock) from verified files;
+# does nothing when exactly those versions are already in the rootfs.
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
+    --set pivot-e-git --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" \
+    $([ "${FORCE}" = true ] && echo --force --refresh) \
+    git git-init-template 2>&1 | sed 's/^/[PIVOT-E-GIT]   /'
 if [ ! -f "${ROOTFS}/usr/bin/git" ]; then
     echo "[PIVOT-E-GIT] ERROR: ${ROOTFS}/usr/bin/git still missing after apk add"
     exit 1

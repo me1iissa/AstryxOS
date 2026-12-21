@@ -76,10 +76,6 @@ ALPINE_KEYS="${ROOTFS}/etc/apk/keys"
 # apk-static binary is shared with firefox-musl (read-only).
 APK_STATIC="${HOME}/.cache/astryxos-firefox-musl/apk-tools/sbin/apk.static"
 
-ALPINE_VERSION="v3.20"
-ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main"
-ALPINE_COMMUNITY="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/community"
-
 FORCE=false
 for arg in "$@"; do
     case "${arg}" in
@@ -118,25 +114,12 @@ fi
 # tags), and the terminfo entries (which Tier C utilities resolve at
 # startup via TERM=xterm and /etc/terminfo/x/xterm).
 NEEDED_BINS="${ROOTFS}/usr/bin/nano ${ROOTFS}/usr/bin/vim ${ROOTFS}/usr/bin/htop ${ROOTFS}/usr/bin/tmux"
-NEED_INSTALL=false
-for b in ${NEEDED_BINS}; do
-    [ -f "${b}" ] || NEED_INSTALL=true
-done
-if [ "${NEED_INSTALL}" = true ] || [ "${FORCE}" = true ]; then
-    echo "[PIVOT-E-TUI] Installing nano + vim + htop + tmux into ${ROOTFS} via apk ..."
-    # The "errors updating directory permissions" + "busybox.trigger: chroot"
-    # warnings are expected when apk runs outside a chroot; the package
-    # contents are still extracted.  We tolerate them via `|| true`.
-    "${APK_STATIC}" \
-        --repository "${ALPINE_MAIN}" \
-        --repository "${ALPINE_COMMUNITY}" \
-        --keys-dir "${ALPINE_KEYS}" \
-        --root "${ROOTFS}" \
-        --arch x86_64 \
-        --update-cache \
-        add nano vim htop tmux ncurses ncurses-terminfo-base 2>&1 \
-        | sed 's/^/[PIVOT-E-TUI]   /' || true
-fi
+# Installs the locked package set (scripts/upstream.lock) from verified files;
+# does nothing when exactly those versions are already in the rootfs.
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
+    --set pivot-e-tui --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" \
+    $([ "${FORCE}" = true ] && echo --force --refresh) \
+    nano vim htop tmux ncurses ncurses-terminfo-base 2>&1 | sed 's/^/[PIVOT-E-TUI]   /'
 for b in ${NEEDED_BINS}; do
     if [ ! -f "${b}" ]; then
         echo "[PIVOT-E-TUI] ERROR: ${b} still missing after apk add"

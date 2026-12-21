@@ -82,9 +82,6 @@ ALPINE_KEYS="${ROOTFS}/etc/apk/keys"
 APK_STATIC="${HOME}/.cache/astryxos-firefox-musl/apk-tools/sbin/apk.static"
 APK_KEYS_SRC="${HOME}/.cache/astryxos-firefox-musl/rootfs/etc/apk/keys"
 
-ALPINE_VERSION="v3.20"
-ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main"
-
 FORCE=false
 for arg in "$@"; do
     case "${arg}" in
@@ -113,38 +110,12 @@ if [ ! -d "${ALPINE_KEYS}" ] || [ "${FORCE}" = true ]; then
     echo "[TLS-STACK] Seeded Alpine apk keys at ${ALPINE_KEYS}"
 fi
 
-# Check whether the packages we need are already present (idempotent fast
-# path — second run with no --force is a few ms, not a full apk fetch).
-NEED_INSTALL=false
-for f in \
-    "${ROOTFS}/usr/lib/libssl.so.3" \
-    "${ROOTFS}/usr/lib/libcrypto.so.3" \
-    "${ROOTFS}/usr/lib/ossl-modules/legacy.so" \
-    "${ROOTFS}/usr/bin/openssl" \
-    "${ROOTFS}/etc/ssl/certs/ca-certificates.crt"
-do
-    if [ ! -e "${f}" ]; then
-        NEED_INSTALL=true
-        break
-    fi
-done
-if [ "${FORCE}" = true ]; then
-    NEED_INSTALL=true
-fi
-
-if [ "${NEED_INSTALL}" = true ]; then
-    echo "[TLS-STACK] Installing TLS packages into ${ROOTFS} via apk ..."
-    "${APK_STATIC}" \
-        --repository "${ALPINE_MAIN}" \
-        --keys-dir "${ALPINE_KEYS}" \
-        --root "${ROOTFS}" \
-        --arch x86_64 \
-        --no-scripts \
-        --initdb \
-        --update-cache \
-        add ca-certificates ca-certificates-bundle openssl libcrypto3 libssl3 \
-            musl-utils 2>&1 | sed 's/^/[TLS-STACK]   /'
-fi
+# Installs the locked package set (scripts/upstream.lock) from verified files;
+# does nothing when exactly those versions are already in the rootfs.
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
+    --set tls --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" --no-scripts \
+    $([ "${FORCE}" = true ] && echo --force --refresh) \
+    ca-certificates ca-certificates-bundle openssl libcrypto3 libssl3 musl-utils 2>&1 | sed 's/^/[TLS-STACK]   /'
 
 # ── Step 2: stage the libraries into build/disk/usr/lib/ ─────────────────
 # libssl/libcrypto may already exist there from install-firefox-musl.sh;

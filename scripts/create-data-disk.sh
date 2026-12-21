@@ -91,10 +91,10 @@ FIREFOX_VARIANT="${ASTRYXOS_FIREFOX_VARIANT:-glibc}"
 FIREFOX_VARIANT_EXPLICIT=false
 [ -n "${ASTRYXOS_FIREFOX_VARIANT:-}" ] && FIREFOX_VARIANT_EXPLICIT=true
 
-# Skip the Alpine version pins in scripts/firefox-musl-versions.lock and build
+# Skip the Alpine package pins in scripts/upstream.lock and build
 # against whatever ${ALPINE_VERSION} (install-firefox-musl.sh) currently
 # serves.  Forwarded to install-firefox-musl.sh as --latest; off by default
-# so a plain rebuild is reproducible.  See scripts/firefox-musl-versions.lock.
+# so a plain rebuild is reproducible.  See scripts/upstream.lock.
 ALLOW_LATEST="${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}"
 
 # When set (env or --xeyes flag), also stage the Alpine xeyes binary + its
@@ -245,6 +245,18 @@ for arg in "$@"; do
         [0-9]*) SIZE_MB="$arg" ;;
     esac
 done
+
+# step_failed RC MESSAGE — an optional staging step failed.  Most failures (no
+# network, a missing host tool) only cost the image a feature.  Status 3 means
+# upstream-fetch.py refused a file that does not match scripts/upstream.lock:
+# never build an image after that.
+step_failed() {
+    if [ "$1" = 3 ]; then
+        echo "[DATA-DISK] FATAL: an upstream artefact was refused (see above) — not building an image" >&2
+        exit 3
+    fi
+    echo "$2"
+}
 
 case "${FIREFOX_VARIANT}" in
     glibc|musl) ;;
@@ -584,7 +596,7 @@ if [ -f "${ROOT_DIR}/scripts/install-firefox.sh" ]; then
     FIREFOX_FLAGS=""
     [ "${FORCE}" = true ] && FIREFOX_FLAGS="--force"
     bash "${ROOT_DIR}/scripts/install-firefox.sh" ${FIREFOX_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: install-firefox.sh failed — /opt/firefox may be absent"
+        step_failed $? "[DATA-DISK] WARNING: install-firefox.sh failed — /opt/firefox may be absent"
 fi
 
 # ── Inject debug .symtab into libxul.so (non-fatal) ──────────────────────────
@@ -598,7 +610,7 @@ if [ -f "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ] && \
     SYM_FLAGS=""
     [ "${FORCE}" = true ] && SYM_FLAGS="--force"
     bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: inject-libxul-symbols.sh failed — libxul.so will lack .symtab"
+        step_failed $? "[DATA-DISK] WARNING: inject-libxul-symbols.sh failed — libxul.so will lack .symtab"
 fi
 
 # ── Build Firefox headless stub libraries (non-fatal) ────────────────────────
@@ -666,13 +678,13 @@ fi
 # Must run AFTER install-firefox-stubs.sh (evicts its stubs) and after
 # install-fonts-real.sh / install-dbus-real.sh (its libatspi/libcairo depend on
 # the real libfontconfig/libfreetype/libdbus-1 those ship).  Requires outbound
-# access to archive.ubuntu.com; failure only produces a warning (the headless
+# access to snapshot.ubuntu.com; failure only produces a warning (the headless
 # stub build still works).
 if [ -f "${ROOT_DIR}/scripts/install-gtk-real-glibc.sh" ]; then
     GTK_FLAGS=""
     [ "${FORCE}" = true ] && GTK_FLAGS="--force"
     bash "${ROOT_DIR}/scripts/install-gtk-real-glibc.sh" ${GTK_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: install-gtk-real-glibc.sh failed — GTK/X11 stubs remain (headless only)"
+        step_failed $? "[DATA-DISK] WARNING: install-gtk-real-glibc.sh failed — GTK/X11 stubs remain (headless only)"
 fi
 
 # ── Build libfontconfig-interposer.so (defensive wrapper) ────────────────────
@@ -770,7 +782,7 @@ if [ "${FIREFOX_DEBUG_MODE}" != off ] && \
     # (only meaningful when FIREFOX_PACKAGE=firefox; firefox-esr has no -dbg).
     ASTRYXOS_FIREFOX_PACKAGE="${FIREFOX_PACKAGE}" \
         bash "${ROOT_DIR}/scripts/install-firefox-musl-debug.sh" ${DBG_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: install-firefox-musl-debug.sh failed — /usr/lib/debug not staged"
+        step_failed $? "[DATA-DISK] WARNING: install-firefox-musl-debug.sh failed — /usr/lib/debug not staged"
 fi
 
 # ── Optional: inject .symtab into the musl libxul.so ─────────────────────────
@@ -804,11 +816,10 @@ if [ "${FIREFOX_DEBUG_MODE}" != off ] && \
    [ -f "${LIBXUL_STAGED}" ]; then
     MUSL_SYM_FLAGS="--musl"
     [ "${FORCE}" = true ] && MUSL_SYM_FLAGS="${MUSL_SYM_FLAGS} --force"
-    if bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${MUSL_SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' ; then
-        :
-    else
-        echo "[DATA-DISK] WARNING: inject-libxul-symbols.sh --musl failed — libxul.so will lack .symtab"
-    fi
+    # A --latest browser has a Build ID the lock does not know.
+    case "${ALLOW_LATEST}" in 1|true) export ASTRYXOS_FETCH_ALLOW_UNPINNED=1 ;; esac
+    bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${MUSL_SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
+        step_failed $? "[DATA-DISK] WARNING: inject-libxul-symbols.sh --musl failed — libxul.so will lack .symtab"
 elif [ "${FIREFOX_DEBUG_MODE}" != off ] && [ "${FIREFOX_PACKAGE}" = "firefox" ]; then
     echo "[DATA-DISK] Skipping Mozilla tecken libxul .symtab injection — firefox-dbg companion covers libxul attribution natively via .gnu_debuglink."
 fi

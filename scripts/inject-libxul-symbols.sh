@@ -87,25 +87,24 @@ if [ "${MODE}" = "glibc" ]; then
     LIBXUL="${BUILD_DIR}/disk/opt/firefox/libxul.so"
     SYM_DIR="${HOME}/.cache/astryxos-firefox/dbg-symbols"
     SYM_FILE="${SYM_DIR}/libxul.so.sym"
-    SYM_COMPRESSED="${SYM_DIR}/libxul_sym_compressed.bin"
 
     # Firefox ESR 115.15.0 crashreporter symbols ZIP on Mozilla's CDN.
     # This is the official build1 artifact published at:
     # https://ftp.mozilla.org/pub/firefox/candidates/115.15.0esr-candidates/build1/
     SYMBOLS_ZIP_URL="https://ftp.mozilla.org/pub/firefox/candidates/115.15.0esr-candidates/build1/linux-x86_64/en-US/firefox-115.15.0esr.crashreporter-symbols.zip"
 
-    # Byte range of the compressed libxul.so.sym entry within the ZIP.
-    # File: libxul.so/05D92C491C2758BAD3544DCBC1D3DE790/libxul.so.sym
-    # Matches Build ID 492cd905271cba58d3544dcbc1d3de79e9319d2b.
-    # Computed by parsing the ZIP central directory (ELF build-id → breakpad GUID).
-    ZIP_DATA_BYTE_OFFSET=246431325
-    ZIP_DATA_BYTE_SIZE=135889978   # 129.6 MiB compressed
+    # Only one member of that ZIP is fetched:
+    #   libxul.so/05D92C491C2758BAD3544DCBC1D3DE790/libxul.so.sym
+    # (Build ID 492cd905271cba58d3544dcbc1d3de79e9319d2b).  Its byte range, from
+    # the ZIP central directory, and the SHA-256 of the decompressed member are
+    # in scripts/upstream.lock.  Pinning the ZIP itself would need its own
+    # digest: Mozilla's SHA256SUMS does not list it, so it would take one full
+    # download, and a ranged fetch could still not be checked against it.
 else
     # --musl
     LIBXUL="${BUILD_DIR}/disk/usr/lib/firefox-esr/libxul.so"
     SYM_DIR="${HOME}/.cache/astryxos-firefox-musl/dbg-symbols"
     SYM_FILE="${SYM_DIR}/libxul.so.sym"
-    SYM_GZ="${SYM_DIR}/libxul.so.sym.gz"
 fi
 
 # ── Required-tools check (defensive: keep .text-SHA invariant probe intact) ──
@@ -165,52 +164,8 @@ fi
 rm -f "${PRE_TEXT_TMP}"
 
 if [ "${MODE}" = "glibc" ]; then
-    # ── glibc mode: HTTP-range-slice the crashreporter ZIP ───────────────────
-    ACTUAL_SIZE=0
-    if [ -f "${SYM_COMPRESSED}" ]; then
-        ACTUAL_SIZE=$(stat -c%s "${SYM_COMPRESSED}" 2>/dev/null || echo 0)
-    fi
-
-    if [ "${FORCE}" = true ] || [ "${ACTUAL_SIZE}" -ne "${ZIP_DATA_BYTE_SIZE}" ]; then
-        echo "[INJECT-SYMS] Downloading libxul.so.sym from Mozilla CDN (~130 MiB)..."
-        RANGE_END=$(( ZIP_DATA_BYTE_OFFSET + ZIP_DATA_BYTE_SIZE - 1 ))
-        if command -v curl &>/dev/null; then
-            curl -L --max-time 600 \
-                -H "Range: bytes=${ZIP_DATA_BYTE_OFFSET}-${RANGE_END}" \
-                "${SYMBOLS_ZIP_URL}" \
-                -o "${SYM_COMPRESSED}"
-        elif command -v wget &>/dev/null; then
-            wget --header="Range: bytes=${ZIP_DATA_BYTE_OFFSET}-${RANGE_END}" \
-                 --timeout=600 -q \
-                 -O "${SYM_COMPRESSED}" \
-                 "${SYMBOLS_ZIP_URL}"
-        else
-            echo "[INJECT-SYMS] ERROR: curl or wget is required" >&2
-            exit 1
-        fi
-        echo "[INJECT-SYMS] Downloaded $(du -sh "${SYM_COMPRESSED}" | cut -f1)"
-    else
-        echo "[INJECT-SYMS] Using cached compressed symbols (${SYM_COMPRESSED})"
-    fi
-
-    if [ "${FORCE}" = true ] || [ ! -f "${SYM_FILE}" ]; then
-        echo "[INJECT-SYMS] Decompressing libxul.so.sym (~690 MiB)..."
-        python3 -c "
-import zlib, time, sys
-compressed_file = sys.argv[1]
-output_file     = sys.argv[2]
-start = time.time()
-with open(compressed_file, 'rb') as f:
-    data = f.read()
-dec = zlib.decompressobj(wbits=-15)
-out = dec.decompress(data)
-with open(output_file, 'wb') as f:
-    f.write(out)
-print(f'[INJECT-SYMS] Decompressed {len(out)/1024/1024:.1f} MiB in {time.time()-start:.1f}s')
-" "${SYM_COMPRESSED}" "${SYM_FILE}"
-    else
-        echo "[INJECT-SYMS] Using cached ${SYM_FILE} ($(wc -l < "${SYM_FILE}") lines)"
-    fi
+    # ── glibc mode: one member of the crashreporter ZIP ──────────────────────
+    SYM_URL="${SYMBOLS_ZIP_URL}"
 else
     # ── musl mode: query Mozilla symbol server by BuildID-derived GUID ───────
     BUILD_ID="$(readelf -n "${LIBXUL}" 2>/dev/null | awk '/Build ID:/ {print $NF}')"
@@ -235,58 +190,13 @@ print(g.hex().upper() + '0')
 
     SYM_URL="https://symbols.mozilla.org/libxul.so/${GUID}/libxul.so.sym"
 
-    if [ "${FORCE}" = true ] || [ ! -f "${SYM_GZ}" ]; then
-        echo "[INJECT-SYMS] Downloading libxul.so.sym from Mozilla tecken (~9 MiB gz)..."
-        # Mozilla's symbol server returns 200 with a redirect Location header
-        # even for unknown GUIDs (it always replies with the CDN URL).  We must
-        # follow the redirect (-L) and inspect the actual response to detect
-        # MISS vs HIT.  A HIT returns gzip-magic (\037\213) bytes; a MISS
-        # returns text "Symbol not found" / 404 from the CDN.
-        SYM_GZ_TMP="${SYM_GZ}.tmp"
-        if command -v curl &>/dev/null; then
-            HTTP_CODE="$(curl -sL --max-time 120 \
-                -w '%{http_code}' \
-                -o "${SYM_GZ_TMP}" \
-                "${SYM_URL}")"
-        elif command -v wget &>/dev/null; then
-            wget --timeout=120 -q -O "${SYM_GZ_TMP}" "${SYM_URL}" \
-                && HTTP_CODE=200 || HTTP_CODE=404
-        else
-            echo "[INJECT-SYMS] ERROR: curl or wget is required" >&2
-            exit 1
-        fi
-        if [ "${HTTP_CODE}" != "200" ]; then
-            echo "[INJECT-SYMS] ERROR: Mozilla symbol server returned HTTP ${HTTP_CODE}" >&2
-            echo "[INJECT-SYMS]        URL: ${SYM_URL}" >&2
-            echo "[INJECT-SYMS]        The Alpine libxul BuildID is not in Mozilla's index." >&2
-            echo "[INJECT-SYMS]        Consider scripts/install-firefox-musl-debug.sh for non-libxul" >&2
-            echo "[INJECT-SYMS]        coverage, or building firefox-esr from Alpine source." >&2
-            rm -f "${SYM_GZ_TMP}"
-            exit 1
-        fi
-        # Verify the payload is actually gzip (first two bytes 0x1f 0x8b).
-        MAGIC_HEX="$(head -c2 "${SYM_GZ_TMP}" | od -An -tx1 | tr -d ' \n')"
-        if [ "${MAGIC_HEX}" != "1f8b" ]; then
-            echo "[INJECT-SYMS] ERROR: downloaded payload is not gzip (magic=${MAGIC_HEX})" >&2
-            echo "[INJECT-SYMS]        First 200 bytes:" >&2
-            head -c200 "${SYM_GZ_TMP}" >&2
-            rm -f "${SYM_GZ_TMP}"
-            exit 1
-        fi
-        mv "${SYM_GZ_TMP}" "${SYM_GZ}"
-        echo "[INJECT-SYMS] Downloaded $(du -sh "${SYM_GZ}" | cut -f1)"
-    else
-        echo "[INJECT-SYMS] Using cached compressed symbols (${SYM_GZ})"
-    fi
+fi
 
-    if [ "${FORCE}" = true ] || [ ! -f "${SYM_FILE}" ]; then
-        echo "[INJECT-SYMS] Decompressing libxul.so.sym ..."
-        gunzip -c "${SYM_GZ}" > "${SYM_FILE}"
-        echo "[INJECT-SYMS] Decompressed $(du -sh "${SYM_FILE}" | cut -f1)"
-    else
-        echo "[INJECT-SYMS] Using cached ${SYM_FILE} ($(wc -l < "${SYM_FILE}") lines)"
-    fi
+# Downloaded, decompressed and verified (also when it was already cached).
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" \
+    get "${SYM_URL}" --dest "${SYM_FILE}" $([ "${FORCE}" = true ] && echo --refresh)
 
+if [ "${MODE}" = "musl" ]; then
     # Sanity: the .sym file MUST carry the same Build ID we read from libxul.
     # A mismatch means tecken returned the wrong .sym (GUID derivation bug,
     # index inconsistency, or the .sym was rebuilt against a different binary).

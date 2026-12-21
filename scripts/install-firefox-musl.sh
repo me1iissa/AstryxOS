@@ -89,10 +89,9 @@
 #                                                   # today (also:
 #                                                   # ASTRYXOS_FIREFOX_ALLOW_LATEST=1)
 #
-# Reproducibility: firefox-esr and the Mesa GL packages are pinned to exact
-# versions in scripts/firefox-musl-versions.lock (${ALPINE_VERSION} is a
-# rolling branch, not a frozen release, so an unpinned `apk add` is not
-# reproducible across two runs made days apart — see the lockfile header).
+# Reproducibility: every package of the closure is pinned by version and
+# SHA-256 in scripts/upstream.lock and installed from verified files (Alpine's
+# "vX.Y" directory is rolling, not a frozen release).
 #
 set -euo pipefail
 
@@ -110,46 +109,16 @@ ROOTFS="${CACHE_DIR}/rootfs"
 # ── Pinned versions ──────────────────────────────────────────────────────────
 # Bumping these is a deliberate act; do not auto-update.
 ALPINE_VERSION="v3.20"
-APK_TOOLS_VERSION="2.14.4-r1"
 ALPINE_KEY="alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub"
-ALPINE_KEY_URL="https://alpinelinux.org/keys/${ALPINE_KEY}"
-APK_STATIC_URL="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main/x86_64/apk-tools-static-${APK_TOOLS_VERSION}.apk"
 
-# ── Per-package version pins (reproducibility — incident 2026-07-22) ────────
-# ${ALPINE_VERSION} above is a rolling branch alias, not a frozen release
-# tree: `apk add pkgname` fetches whatever build is current on that branch
-# *today*, so two `create-data-disk.sh` runs made days apart can silently
-# pull different transitive dependency versions even though this script's
-# own source never changed.  scripts/firefox-musl-versions.lock records the
-# exact `pkgname=version` last verified to install together; we pass those
-# pins to `apk add` so a drifted repo FAILS the build loudly (apk exits
-# non-zero on an unsatisfiable version pin) instead of silently shipping a
-# different image.  --latest / ASTRYXOS_FIREFOX_ALLOW_LATEST=1 opts out for a
-# deliberate "pull whatever Alpine has now" build.
-LOCKFILE="${ROOT_DIR}/scripts/firefox-musl-versions.lock"
+# ── Package pins (reproducibility — incident 2026-07-22) ────────────────────
+# Two builds made days apart used to pull different dependency versions from
+# the rolling ${ALPINE_VERSION} repository.  scripts/upstream.lock now records
+# version and SHA-256 of all of them; upstream-fetch.py apk-add installs exactly
+# those files or fails.  --latest / ASTRYXOS_FIREFOX_ALLOW_LATEST=1 opts out for
+# a deliberate "pull whatever Alpine has now" build.
+FETCH="${ROOT_DIR}/scripts/upstream-fetch.py"
 ALLOW_LATEST="${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}"
-
-# _pinned_version <pkgname> — print the pinned version for <pkgname> from
-# ${LOCKFILE}, or nothing if unpinned.  Lockfile format: `pkg=version`, one
-# per line, '#'-comments and blank lines ignored.
-_pinned_version() {
-    [ -f "${LOCKFILE}" ] || return 0
-    grep -m1 "^${1}=" "${LOCKFILE}" 2>/dev/null | cut -d= -f2- || true
-}
-
-# _apk_spec <pkgname> — print "pkgname" or "pkgname=version" per the lock,
-# honouring --latest/ASTRYXOS_FIREFOX_ALLOW_LATEST.
-_apk_spec() {
-    local pkg="$1" pin=""
-    if [ "${ALLOW_LATEST}" != "1" ] && [ "${ALLOW_LATEST}" != "true" ]; then
-        pin="$(_pinned_version "${pkg}")"
-    fi
-    if [ -n "${pin}" ]; then
-        echo "${pkg}=${pin}"
-    else
-        echo "${pkg}"
-    fi
-}
 
 # Package selection (env var + CLI override).  Default firefox-esr to preserve
 # every existing caller's behaviour.
@@ -226,16 +195,6 @@ esac
 # 1.4 spec, EGL 1.5 spec.
 FIREFOX_GL_PACKAGES="mesa-gl mesa-egl mesa-dri-gallium mesa-gbm"
 
-# Pinned apk specs ("pkg" or "pkg=version" per scripts/firefox-musl-versions.lock
-# — see _apk_spec above).  Used for the actual `apk add` invocations below; the
-# plain FIREFOX_PKG / FIREFOX_GL_PACKAGES names stay as-is for log messages.
-FIREFOX_PKG_SPEC="$(_apk_spec "${FIREFOX_PKG}")"
-FIREFOX_GL_PACKAGES_SPEC=""
-for _gl_pkg in ${FIREFOX_GL_PACKAGES}; do
-    FIREFOX_GL_PACKAGES_SPEC="${FIREFOX_GL_PACKAGES_SPEC} $(_apk_spec "${_gl_pkg}")"
-done
-FIREFOX_GL_PACKAGES_SPEC="${FIREFOX_GL_PACKAGES_SPEC# }"
-
 # Mozilla artefacts ship with DT_RUNPATH=/usr/lib/<package> baked into the
 # ELF .dynamic section (where <package> is either "firefox-esr" or "firefox"
 # depending on the build).  Per the ELF gABI (System V ABI §5.4 "Dynamic
@@ -283,14 +242,13 @@ mkdir -p "${APK_STATIC_DIR}" "${CACHE_DIR}"
 APK_STATIC_APK="${APK_STATIC_DIR}/apk-tools-static.apk"
 APK_BIN="${APK_STATIC_DIR}/sbin/apk.static"
 
-if [ ! -x "${APK_BIN}" ] || [ "${FORCE}" = true ]; then
-    echo "[FF-MUSL] Fetching apk-tools-static from ${APK_STATIC_URL}"
-    curl -fsSL --max-time 120 -o "${APK_STATIC_APK}" "${APK_STATIC_URL}"
-    tar -xzf "${APK_STATIC_APK}" -C "${APK_STATIC_DIR}" 2>/dev/null || true
-    if [ ! -x "${APK_BIN}" ]; then
-        echo "[FF-MUSL] ERROR: ${APK_BIN} not present after extraction"
-        exit 1
-    fi
+REFRESH=""
+[ "${FORCE}" = true ] && REFRESH="--refresh"
+python3 "${FETCH}" get apk-tools-static --dest "${APK_STATIC_APK}" ${REFRESH}
+tar -xzf "${APK_STATIC_APK}" -C "${APK_STATIC_DIR}" 2>/dev/null || true
+if [ ! -x "${APK_BIN}" ]; then
+    echo "[FF-MUSL] ERROR: ${APK_BIN} not present after extraction"
+    exit 1
 fi
 
 # ── Step 2: Bootstrap Alpine rootfs ──────────────────────────────────────────
@@ -311,63 +269,33 @@ fi
 # Sentinel for "package already installed in rootfs": the canonical binary file
 # the package owns (firefox-esr's own ELF for ESR; "firefox-bin" for 132).
 ROOTFS_FF_SENTINEL="${ROOTFS}/usr/lib/${FF_INSTALL_DIR_NAME}/${FF_SENTINEL_BIN_NAME}"
-if [ ! -f "${ROOTFS_FF_SENTINEL}" ]; then
-    echo "[FF-MUSL] Bootstrapping Alpine rootfs at ${ROOTFS}"
-    mkdir -p "${ROOTFS}/etc/apk/keys" "${ROOTFS}/var/cache/apk"
-
-    # Fetch signing key (public; published by Alpine for years)
-    if [ ! -f "${ROOTFS}/etc/apk/keys/${ALPINE_KEY}" ]; then
-        curl -fsSL --max-time 60 -o "${ROOTFS}/etc/apk/keys/${ALPINE_KEY}" "${ALPINE_KEY_URL}"
-    fi
-
+mkdir -p "${ROOTFS}/etc/apk/keys" "${ROOTFS}/var/cache/apk"
+python3 "${FETCH}" get alpine-signing-key --dest "${ROOTFS}/etc/apk/keys/${ALPINE_KEY}" ${REFRESH}
+if [ ! -f "${ROOTFS}/etc/apk/repositories" ]; then
     cat > "${ROOTFS}/etc/apk/repositories" <<EOF
 https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main
 https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/community
 EOF
-
-    # apk.static will print chroot errors for post-install triggers because we
-    # are running unprivileged; those affect only icon-cache regeneration and
-    # similar housekeeping — the actual file install succeeds.  We exit 0 on
-    # the trigger failures and verify the result by file presence below.
-    "${APK_BIN}" \
-        --root="${ROOTFS}" \
-        --arch=x86_64 \
-        --no-cache \
-        --initdb \
-        add "${FIREFOX_PKG_SPEC}" ${FIREFOX_GL_PACKAGES_SPEC} 2>&1 \
-        | sed 's/^/[FF-MUSL apk] /' \
-        | tail -40 || true
-
-    if [ ! -f "${ROOTFS_FF_SENTINEL}" ]; then
-        echo "[FF-MUSL] ERROR: ${FIREFOX_PKG} not present in rootfs after apk add"
-        echo "[FF-MUSL]        Expected file: ${ROOTFS_FF_SENTINEL}"
-        exit 1
-    fi
 fi
 
-# ── Ensure the Mesa software-GL stack is present in the rootfs ───────────────
-# The bootstrap block above only runs when the FF sentinel is absent, so a
-# rootfs cached from a pre-Mesa build of this script would otherwise never gain
-# libGL.  Detect the GL runtime by its canonical SONAME and `apk add` the Mesa
-# package set into the existing rootfs when missing — idempotent, and a no-op
-# once present.  The sentinel is libGL.so.1 (owned by mesa-gl).
-ROOTFS_GL_SENTINEL="${ROOTFS}/usr/lib/libGL.so.1"
-if [ ! -e "${ROOTFS_GL_SENTINEL}" ]; then
-    echo "[FF-MUSL] Adding Mesa software-GL stack to rootfs (${FIREFOX_GL_PACKAGES})"
-    "${APK_BIN}" \
-        --root="${ROOTFS}" \
-        --arch=x86_64 \
-        --no-cache \
-        add ${FIREFOX_GL_PACKAGES_SPEC} 2>&1 \
-        | sed 's/^/[FF-MUSL apk-gl] /' \
-        | tail -30 || true
-    if [ ! -e "${ROOTFS_GL_SENTINEL}" ]; then
-        echo "[FF-MUSL] ERROR: libGL.so.1 not present in rootfs after Mesa apk add"
-        echo "[FF-MUSL]        Expected file: ${ROOTFS_GL_SENTINEL}"
-        echo "[FF-MUSL]        The windowed (--ff-gui) GLX/WebRender path needs it."
+# Installs the browser, the Mesa software-GL stack and their whole dependency
+# closure at the locked versions, or does nothing when the rootfs already holds
+# exactly those.  A rootfs cached by an older build is brought to the lock.
+# (apk prints chroot errors for post-install triggers because we run
+# unprivileged; those affect only icon-cache regeneration and the like.)
+APK_ADD=(--set "${FIREFOX_PKG}" --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" ${REFRESH})
+if [ "${ALLOW_LATEST}" = "1" ] || [ "${ALLOW_LATEST}" = "true" ]; then
+    APK_ADD+=(--latest)
+fi
+python3 "${FETCH}" apk-add "${APK_ADD[@]}" "${FIREFOX_PKG}" ${FIREFOX_GL_PACKAGES} 2>&1 \
+    | sed 's/^/[FF-MUSL apk] /'
+
+for _sentinel in "${ROOTFS_FF_SENTINEL}" "${ROOTFS}/usr/lib/libGL.so.1"; do
+    if [ ! -e "${_sentinel}" ]; then
+        echo "[FF-MUSL] ERROR: ${_sentinel} not present in rootfs after apk add"
         exit 1
     fi
-fi
+done
 
 # _rootfs_installed_version <pkgname> — read the actually-installed version of
 # <pkgname> out of the bootstrapped Alpine rootfs's own apk database (works
@@ -382,37 +310,11 @@ INSTALLED_VERSION="$(_rootfs_installed_version "${FIREFOX_PKG}")"
 echo "[FF-MUSL] Alpine rootfs contains ${FIREFOX_PKG} ${INSTALLED_VERSION}"
 echo "[FF-MUSL]   rootfs size: $(du -sh "${ROOTFS}" | cut -f1)"
 
-# ── Verify pins actually landed (reproducibility — incident 2026-07-22) ─────
-# `apk add pkg=version` fails the whole `add` transaction when the repo can't
-# satisfy the exact pin, which already surfaces as the sentinel-missing ERROR
-# above.  This is a second, explicit check across every pinned package (not
-# just the sentinel one) so a partial/silent resolver substitution is caught
-# too, and so a successful pinned build says so plainly in the log.
-if [ "${ALLOW_LATEST}" != "1" ] && [ "${ALLOW_LATEST}" != "true" ]; then
-    PIN_MISMATCH=""
-    for _pin_pkg in "${FIREFOX_PKG}" ${FIREFOX_GL_PACKAGES}; do
-        _pin_want="$(_pinned_version "${_pin_pkg}")"
-        [ -n "${_pin_want}" ] || continue
-        _pin_got="$(_rootfs_installed_version "${_pin_pkg}")"
-        if [ "${_pin_got}" = "${_pin_want}" ]; then
-            echo "[FF-MUSL] pin verified: ${_pin_pkg}=${_pin_want}"
-        else
-            echo "[FF-MUSL] ERROR: pin mismatch for ${_pin_pkg}: locked=${_pin_want} installed=${_pin_got}"
-            PIN_MISMATCH=1
-        fi
-    done
-    if [ -n "${PIN_MISMATCH}" ]; then
-        echo "[FF-MUSL]        scripts/firefox-musl-versions.lock is stale for ${ALPINE_VERSION}, or the"
-        echo "[FF-MUSL]        cached rootfs (${ROOTFS}) predates the pins.  Re-run with --force to"
-        echo "[FF-MUSL]        rebuild against the pins, or --latest / ASTRYXOS_FIREFOX_ALLOW_LATEST=1"
-        echo "[FF-MUSL]        to intentionally build unpinned and then promote the resolved versions"
-        echo "[FF-MUSL]        into the lockfile."
-        exit 1
-    fi
-else
-    echo "[FF-MUSL] unpinned build (--latest) — resolved versions for promotion into the lockfile:"
-    for _pin_pkg in "${FIREFOX_PKG}" ${FIREFOX_GL_PACKAGES}; do
-        echo "[FF-MUSL]   ${_pin_pkg}=$(_rootfs_installed_version "${_pin_pkg}")"
+if [ "${ALLOW_LATEST}" = "1" ] || [ "${ALLOW_LATEST}" = "true" ]; then
+    echo "[FF-MUSL] unpinned build (--latest) — resolved versions; to adopt them, see"
+    echo "[FF-MUSL] 'update-set' in the header of scripts/upstream.lock:"
+    for _pkg in "${FIREFOX_PKG}" ${FIREFOX_GL_PACKAGES}; do
+        echo "[FF-MUSL]   ${_pkg}=$(_rootfs_installed_version "${_pkg}")"
     done
 fi
 
@@ -805,7 +707,7 @@ package=${FIREFOX_PKG}
 install_dir=/usr/lib/${FF_INSTALL_DIR_NAME}
 alpine_version=${ALPINE_VERSION}
 firefox_version=${INSTALLED_VERSION}
-apk_tools_version=${APK_TOOLS_VERSION}
+apk_tools_version=$(sed -n 's/^pkgver = //p' "${APK_STATIC_DIR}/.PKGINFO")
 installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 

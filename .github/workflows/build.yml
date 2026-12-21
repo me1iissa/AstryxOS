@@ -311,6 +311,13 @@ jobs:
       # path where a hang, bugcheck, panic or truncated suite reports success.
       - name: CI verdict unit tests (watch-test.py pass/fail decision)
         run: python3 -m unittest discover -s scripts/tests -v
+      # scripts/upstream.lock pins every upstream file the scripts download, by
+      # SHA-256; scripts/upstream-fetch.py verifies it before use (its unit tests
+      # run in the step above).  Failure mode this prevents: a script fetching
+      # something around the lock, so that a changed upstream package silently
+      # changes the test image.  Host-only, no network.
+      - name: Upstream lock + raw-download ratchet
+        run: python3 scripts/upstream-fetch.py lint
 
   kernel-build:
     name: bootloader + kernel builds

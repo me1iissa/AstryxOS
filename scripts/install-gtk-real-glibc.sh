@@ -28,8 +28,8 @@
 # Source
 # ──────
 # The real libraries are upstream Ubuntu 24.04 LTS ("noble") binaries, fetched
-# with `apt-get download` into an isolated apt sandbox (no system-wide install,
-# no /etc/apt changes) and unpacked with `dpkg-deb -x`.  noble is chosen because:
+# from snapshot.ubuntu.com at the versions and SHA-256 digests recorded in
+# scripts/upstream.lock (set gtk-noble), and unpacked with `dpkg-deb -x`.  noble is chosen because:
 #
 #   * noble's glibc is 2.39, which is <= the glibc the image ships (the image
 #     carries the host's glibc via install-glibc.sh; this build host is 2.43).
@@ -146,9 +146,8 @@
 #   ./scripts/install-gtk-real-glibc.sh            # idempotent
 #   ./scripts/install-gtk-real-glibc.sh --force    # re-download + re-stage
 #
-# Requires (host): apt-get, dpkg-deb, readelf (binutils), the ubuntu archive
-# keyring (/usr/share/keyrings/ubuntu-archive-keyring.gpg, package
-# ubuntu-keyring), and outbound access to archive.ubuntu.com.  No root, no sudo.
+# Requires (host): python3, dpkg-deb, readelf (binutils), and outbound access to
+# snapshot.ubuntu.com unless the packages are cached.  No root, no sudo.
 #
 # References:
 #   GTK3:        https://docs.gtk.org/gtk3/
@@ -166,16 +165,15 @@ DISK_GNU="${BUILD_DIR}/disk/lib/x86_64-linux-gnu"
 
 # Reusable noble deb cache + extraction tree (like ~/.cache/astryxos-firefox).
 CACHE_DIR="${ASTRYXOS_GTK_CACHE:-${HOME}/.cache/astryxos-gtk-glibc}"
-APTROOT="${CACHE_DIR}/aptroot"
 DEBS_DIR="${CACHE_DIR}/debs"
 EXTRACT_DIR="${CACHE_DIR}/noble-extract"
 
-# Ubuntu release to source the GTK/X11 closure from.  noble = 24.04 LTS, glibc
-# 2.39.  Overridable for a different <= image-glibc release if ever needed.
-NOBLE_SUITE="${ASTRYXOS_GTK_SUITE:-noble}"
-ARCHIVE_MIRROR="http://archive.ubuntu.com/ubuntu"
-SECURITY_MIRROR="http://security.ubuntu.com/ubuntu"
-UBUNTU_KEYRING="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+# The closure comes from noble (24.04 LTS, glibc 2.39); another suite would need
+# its own locked set.
+if [ "${ASTRYXOS_GTK_SUITE:-noble}" != noble ]; then
+    echo "[gtk-real] ERROR: ASTRYXOS_GTK_SUITE=${ASTRYXOS_GTK_SUITE}: only noble is in scripts/upstream.lock" >&2
+    exit 1
+fi
 
 FORCE=false
 for arg in "$@"; do
@@ -188,34 +186,14 @@ log() { echo "[gtk-real] $*"; }
 die() { echo "[gtk-real] ERROR: $*" >&2; exit 1; }
 
 # ── The noble package set that OWNS the display-critical .so closure ──────────
-# Curated so the .so DT_NEEDED closure of the display-critical libraries resolves
-# transitively (the completeness check below verifies this and ERRORS on a gap,
-# so a future noble edge change fails the build loudly instead of shipping a
-# broken image).  Suite-pinned (not version-pinned): `apt-get download` always
-# fetches the current candidate, and the completeness check is the safety net.
-NOBLE_PKGS=(
-    # X11 client libraries (X ships every extension as its own tiny .so)
-    libx11-6 libx11-xcb1 libxau6 libxdmcp6 libxcb1 libxcb-shm0 libxcb-render0
-    libxext6 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libxrender1
-    libxtst6 libxcursor1 libxi6 libxinerama1
-    # GTK3 + GDK + toolkit stack
-    libgtk-3-0t64 libgdk-pixbuf-2.0-0 libatk1.0-0t64 libatk-bridge2.0-0t64
-    libatspi2.0-0t64 libcairo2 libcairo-gobject2 libpango-1.0-0
-    libpangocairo-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libgraphite2-3
-    libfribidi0 libthai0 libdatrie1 libpixman-1-0 libepoxy0 libxkbcommon0
-    libwayland-client0 libwayland-cursor0 libwayland-egl1
-    # GLib
-    libglib2.0-0t64
-    # transitive .so support libraries
-    libpng16-16t64 libjpeg-turbo8 libbrotli1 libexpat1 libffi8 libpcre2-8-0
-    libblkid1 libmount1 libselinux1 libbsd0 libmd0 zlib1g
-    # GTK runtime-DATA sources (closure B — not part of the .so BFS):
-    #   libgtk-3-common          → org.gtk.Settings.* GSettings schema XML
-    #   gsettings-desktop-schemas→ org.gnome.desktop.* GSettings schema XML
-    #   libgdk-pixbuf2.0-bin     → gdk-pixbuf-query-loaders (generates loaders.cache)
-    #   shared-mime-info         → /usr/share/mime source + update-mime-database
-    libgtk-3-common gsettings-desktop-schemas libgdk-pixbuf2.0-bin shared-mime-info
-)
+# is the set "gtk-noble" in scripts/upstream.lock: the X11 client libraries, the
+# GTK3/GDK/Pango/Cairo stack, GLib, their transitive support libraries, and the
+# GTK runtime-DATA sources (closure B — not part of the .so BFS):
+#   libgtk-3-common          → org.gtk.Settings.* GSettings schema XML
+#   gsettings-desktop-schemas→ org.gnome.desktop.* GSettings schema XML
+#   libgdk-pixbuf2.0-bin     → gdk-pixbuf-query-loaders (generates loaders.cache)
+#   shared-mime-info         → /usr/share/mime source + update-mime-database
+# The completeness check below ERRORS on a gap in the DT_NEEDED closure.
 
 # ── The display-critical sonames libxul.so DT_NEEDEDs (BFS roots) ─────────────
 # These are exactly the entries install-firefox-stubs.sh stubs that this script
@@ -240,64 +218,32 @@ PROVIDED_SONAMES=(
 
 # ── Step 1: acquire the noble closure into the reusable cache ─────────────────
 acquire_noble() {
-    [ -f "${UBUNTU_KEYRING}" ] || die \
-        "missing ${UBUNTU_KEYRING} — install the 'ubuntu-keyring' package"
-    command -v apt-get  >/dev/null || die "apt-get not found on host"
     command -v dpkg-deb >/dev/null || die "dpkg-deb not found on host"
 
-    # Sentinel: a completed extraction with the marquee .so AND a marquee
-    # runtime-DATA source present (so a stale extract from before the data
-    # packages were added is refreshed rather than reused).
-    local sentinel="${EXTRACT_DIR}/.gtk-real-complete"
-    if [ "${FORCE}" = false ] && [ -f "${sentinel}" ] \
-       && [ -e "${EXTRACT_DIR}/usr/lib/x86_64-linux-gnu/libgtk-3.so.0" ] \
-       && [ -e "${EXTRACT_DIR}/usr/share/glib-2.0/schemas/org.gtk.Settings.FileChooser.gschema.xml" ]; then
+    # Verified on every run, also when nothing has to be downloaded.
+    local refresh="" debs rc=0
+    [ "${FORCE}" = true ] && refresh="--refresh"
+    debs="$(python3 "${ROOT_DIR}/scripts/upstream-fetch.py" get-set gtk-noble \
+        --cache "${DEBS_DIR}" --paths ${refresh})" || rc=$?
+    [ "${rc}" = 0 ] || exit "${rc}"
+
+    # Sentinel: digest of the exact package files the extracted tree came from,
+    # so a tree from any other package set is rebuilt rather than reused.
+    local sentinel="${EXTRACT_DIR}/.gtk-real-complete" want
+    want="$(xargs -d '\n' cat <<<"${debs}" | sha256sum)"
+    if [ "${FORCE}" = false ] && [ "$(cat "${sentinel}" 2>/dev/null)" = "${want}" ]; then
         log "noble closure already extracted in ${EXTRACT_DIR} (use --force to refresh)"
         return 0
     fi
 
-    log "Preparing isolated apt sandbox for ${NOBLE_SUITE} in ${APTROOT}"
-    rm -rf "${APTROOT}"
-    mkdir -p "${APTROOT}/etc/apt/sources.list.d" \
-             "${APTROOT}/etc/apt/preferences.d" \
-             "${APTROOT}/var/lib/apt/lists/partial" \
-             "${APTROOT}/var/cache/apt/archives/partial" \
-             "${APTROOT}/var/lib/dpkg"
-    # Empty dpkg status so apt-get download never assumes host state.
-    : > "${APTROOT}/var/lib/dpkg/status"
-    cat > "${APTROOT}/etc/apt/sources.list" <<EOF
-deb [signed-by=${UBUNTU_KEYRING}] ${ARCHIVE_MIRROR} ${NOBLE_SUITE} main universe
-deb [signed-by=${UBUNTU_KEYRING}] ${ARCHIVE_MIRROR} ${NOBLE_SUITE}-updates main universe
-deb [signed-by=${UBUNTU_KEYRING}] ${SECURITY_MIRROR} ${NOBLE_SUITE}-security main universe
-EOF
-
-    local -a APT_OPTS=(
-        -o Dir::Etc::sourcelist="${APTROOT}/etc/apt/sources.list"
-        -o Dir::Etc::sourceparts="${APTROOT}/etc/apt/sources.list.d"
-        -o Dir::Etc::preferencesparts="${APTROOT}/etc/apt/preferences.d"
-        -o Dir::State::lists="${APTROOT}/var/lib/apt/lists"
-        -o Dir::State::status="${APTROOT}/var/lib/dpkg/status"
-        -o Dir::Cache="${APTROOT}/var/cache/apt"
-        -o Dir::Cache::archives="${APTROOT}/var/cache/apt/archives"
-        -o Acquire::Languages=none
-    )
-
-    log "apt-get update (isolated ${NOBLE_SUITE} indices)"
-    apt-get "${APT_OPTS[@]}" update 2>&1 | sed 's/^/[gtk-real apt] /'
-
-    log "Downloading ${#NOBLE_PKGS[@]} packages"
-    rm -rf "${DEBS_DIR}"; mkdir -p "${DEBS_DIR}"
-    ( cd "${DEBS_DIR}" && apt-get "${APT_OPTS[@]}" download "${NOBLE_PKGS[@]}" ) \
-        2>&1 | sed 's/^/[gtk-real apt] /'
-
     log "Extracting into ${EXTRACT_DIR}"
     rm -rf "${EXTRACT_DIR}"; mkdir -p "${EXTRACT_DIR}"
     local d
-    for d in "${DEBS_DIR}"/*.deb; do
+    while IFS= read -r d; do
         dpkg-deb -x "${d}" "${EXTRACT_DIR}"
-    done
-    touch "${sentinel}"
-    log "Acquired $(ls "${DEBS_DIR}"/*.deb | wc -l) debs, $(find "${EXTRACT_DIR}" -name '*.so*' -type f | wc -l) .so files"
+    done <<<"${debs}"
+    echo "${want}" > "${sentinel}"
+    log "Acquired $(wc -l <<<"${debs}") debs, $(find "${EXTRACT_DIR}" -name '*.so*' -type f | wc -l) .so files"
 }
 
 # ── Step 2: BFS the closure over the extracted tree and stage it ─────────────
@@ -372,7 +318,7 @@ if gaps:
         "[gtk-real] ERROR: DT_NEEDED closure incomplete — these sonames are not\n"
         "[gtk-real]        present in the noble tree and are not provided by a\n"
         "[gtk-real]        sibling script:\n           " + " ".join(sorted(gaps)) + "\n"
-        "[gtk-real]        Add the owning package(s) to NOBLE_PKGS and rebuild.\n")
+        "[gtk-real]        Add the owning package(s) to set gtk-noble in scripts/upstream.lock and rebuild.\n")
     sys.exit(2)
 
 def copy_lib(soname, real_src):
