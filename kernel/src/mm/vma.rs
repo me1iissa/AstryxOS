@@ -361,8 +361,8 @@ fn randomised_stack_aslr_base() -> u64 {
     STACK_ASLR_MIN.saturating_add(page_offset).min(STACK_ASLR_MAX - 0x1000)
 }
 
-/// Default user-space heap start.
-const HEAP_BASE: u64 = 0x0000_0040_0000_0000;
+/// Default user-space heap start (also every new process's initial break).
+pub const HEAP_BASE: u64 = 0x0000_0040_0000_0000;
 
 /// Dedicated VA window for `MAP_STACK | MAP_ANONYMOUS` thread-stack allocations
 /// chosen by the kernel (i.e. when the caller passes no fixed address).  The

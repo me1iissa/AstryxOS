@@ -163,6 +163,15 @@ pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
             Some(s) => s,
             None => return -22, // EINVAL (bad shmid)
         };
+        // POSIX shmat: EINVAL when shmaddr "is an illegal address for
+        // attaching shared memory".  An explicit address must place the whole
+        // segment in the user half; checked before any page table is touched
+        // (the attach below installs entries without consulting a VMA).
+        if shmaddr != 0
+            && crate::syscall::user_page_range(shmaddr & !(PAGE_SIZE - 1), seg.size).is_err()
+        {
+            return -22; // EINVAL
+        }
         seg.refcount += 1;
         (seg.size, seg.phys_base)
     };
