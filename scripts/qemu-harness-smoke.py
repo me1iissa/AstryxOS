@@ -1335,6 +1335,12 @@ def run_ff_readers_check():
     check("read-ff-png live: other kernel lines do not reset the stall",
           bool(obj) and obj.get("gave_up") == "stalled"
           and obj.get("received") == 40, str(obj)[:240])
+    for cmd in ("read-ff-png", "read-png"):
+        r = subprocess.run([PYTHON, str(HARNESS), cmd, "x", "y",
+                            "--stall-ms", "0"], capture_output=True,
+                           text=True, env=env)
+        check(f"{cmd} --stall-ms 0 is rejected", r.returncode == 2
+              and "must be > 0" in r.stderr, r.stderr[-120:])
     # read-png (Test 198's [SCREENSHOT-B64] stream) had the same fixed 30 s.
     sb_lines = [f"[SCREENSHOT-B64:{i}/{total}] {d}\r\n"
                 for i, d in enumerate(datas)] + ["[SCREENSHOT-B64-END]\r\n"]

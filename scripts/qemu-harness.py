@@ -13957,6 +13957,17 @@ STREAM_STALL_MS_DEFAULT = 30000
 STREAM_MIN_LINES_PER_S = 10.0
 
 
+def _positive_ms(value: str) -> int:
+    """argparse type for --stall-ms: a whole number of milliseconds > 0."""
+    try:
+        ms = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}")
+    if ms <= 0:
+        raise argparse.ArgumentTypeError(f"must be > 0, got {ms}")
+    return ms
+
+
 class _StreamProgress:
     """Progress-based collect deadline for `read-ff-png` and `read-png`."""
 
@@ -16372,7 +16383,7 @@ def main():
              "(default 120000 = 2 min, covers build + boot + test run)"
     )
     p_read_png.add_argument(
-        "--stall-ms", type=int, default=STREAM_STALL_MS_DEFAULT,
+        "--stall-ms", type=_positive_ms, default=STREAM_STALL_MS_DEFAULT,
         dest="stall_ms",
         help="Once the stream has started, keep reading while chunk lines "
              "keep arriving; give up after this many ms without a new one "
@@ -16401,7 +16412,7 @@ def main():
              "(default 120000 = 2 min)"
     )
     p_read_ff_png.add_argument(
-        "--stall-ms", type=int, default=STREAM_STALL_MS_DEFAULT,
+        "--stall-ms", type=_positive_ms, default=STREAM_STALL_MS_DEFAULT,
         dest="stall_ms",
         help="Once the stream has started, keep reading while chunk lines "
              "keep arriving; give up after this many ms without a new one "
