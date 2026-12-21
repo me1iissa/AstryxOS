@@ -1687,7 +1687,7 @@ fn install_anon_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> b
 /// no claim to become user-writable on a write fault.
 ///
 /// The entry must also not map one of the kernel's system-wide read-only user
-/// frames (see [`is_global_shared_user_frame`]).  Those are installed without
+/// frames (see [`crate::mm::vma::is_global_shared_user_frame`]).  Those are installed without
 /// a VMA or outside page-reference accounting, so neither the absence of a
 /// VMA nor their reference count says anything about who else maps them: a
 /// count of 1 on one of them is not sole ownership, and copying one away
@@ -1700,25 +1700,10 @@ fn orphan_leaf_ok(cr3: u64, page_addr: u64) -> bool {
             let phys = pte & ADDR_MASK;
             pte & PAGE_USER != 0
                 && !crate::mm::vmm::is_identity_map_phys(page_addr, phys)
-                && !is_global_shared_user_frame(phys)
+                && !crate::mm::vma::is_global_shared_user_frame(phys)
         }
         _ => false,
     }
-}
-
-/// True for a physical frame the kernel maps read-only into every (or every
-/// matching) user address space as one shared page: the signal-return
-/// trampoline, the vDSO and vvar pages, and anything inside the kernel image
-/// (KUSER_SHARED_DATA lives in kernel `.bss`).  None of them may ever be
-/// written through a user mapping, and their page-reference counts do not
-/// track their mappers — the trampoline is mapped with no reference at all
-/// while every fork(2) adds one — so they must be recognised by identity, not
-/// by count.
-fn is_global_shared_user_frame(phys: u64) -> bool {
-    let tramp = crate::signal::trampoline_phys();
-    (tramp != 0 && phys == tramp)
-        || crate::proc::vdso::is_vdso_frame(phys)
-        || crate::mm::pmm::is_kernel_static_phys(phys)
 }
 
 fn revalidate_anon_vma_generation(
@@ -1952,8 +1937,22 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER
             }
         };
-        let is_shared_writable =
-            write_action == crate::mm::vma::WriteFaultAction::WriteThrough;
+        // W216 H_5j-B (unified concurrency): sample VmSpace generation before
+        // the CoW copy + install sequence.  A sibling CPU running
+        // `sys_munmap` / `MAP_FIXED` Phase 2b / `MADV_DONTNEED` /
+        // `clone_for_fork` can mutate the address space — and free `old_phys`
+        // — while we are mid-copy.  Re-checking the generation immediately
+        // before the install ensures we abort instead of installing a PTE
+        // pointing at a frame the sibling has just queued for free.  See
+        // `VmSpace::generation` doc-comment.
+        let gen_at_start = vm_space.generation.load(core::sync::atomic::Ordering::Acquire);
+
+        let pte = crate::mm::vmm::read_pte(cr3, page_addr);
+        let old_phys = pte & 0x000F_FFFF_FFFF_F000;
+        // One decision, shared with mprotect(2): write through, write in place,
+        // copy, or refuse.  See `mm::vma::resolve_present_write`.
+        let resolution = crate::mm::vma::resolve_present_write(write_action, old_phys, vma_less);
+        let is_shared_writable = resolution == crate::mm::vma::PresentWrite::WriteThrough;
 
         // MAP_SHARED + writable: write THROUGH the shared frame.  Never CoW —
         // the store must be visible to every other mapping of this region
@@ -1964,8 +1963,6 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
         // shootdown drops any sibling's stale read-only translation so its
         // next write also write-throughs instead of faulting forever.
         if is_shared_writable {
-            let pte = crate::mm::vmm::read_pte(cr3, page_addr);
-            let old_phys = pte & 0x000F_FFFF_FFFF_F000;
             let new_pte = old_phys | page_flags | PAGE_PRESENT;
             if !crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte) {
                 return false;
@@ -1995,20 +1992,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             return true;
         }
 
-        // W216 H_5j-B (unified concurrency): sample VmSpace generation before
-        // the CoW copy + install sequence.  A sibling CPU running
-        // `sys_munmap` / `MAP_FIXED` Phase 2b / `MADV_DONTNEED` /
-        // `clone_for_fork` can mutate the address space — and free `old_phys`
-        // — while we are mid-copy.  Re-checking the generation immediately
-        // before the install ensures we abort instead of installing a PTE
-        // pointing at a frame the sibling has just queued for free.  See
-        // `VmSpace::generation` doc-comment.
-        let gen_at_start = vm_space.generation.load(core::sync::atomic::Ordering::Acquire);
-
-        let pte = crate::mm::vmm::read_pte(cr3, page_addr);
-        let old_phys = pte & 0x000F_FFFF_FFFF_F000;
-
-        if crate::mm::refcount::page_ref_count(old_phys) > 1 {
+        if resolution == crate::mm::vma::PresentWrite::Copy {
             // Shared page — make a private copy
             if let Some(new_phys) = crate::mm::pmm::alloc_page() {
                 unsafe {
@@ -2163,7 +2147,11 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             // altogether (device, shared-memory segment or kernel memory), so
             // refuse rather than grant write access to it.  A VMA-backed fault
             // keeps the old rule: its VMA already declared the page writable.
-            if vma_less && crate::mm::refcount::page_ref_count(old_phys) != 1 {
+            // Count 0 or 1 here.  `resolve_present_write` refuses a VMA-less
+            // entry unless the count is exactly 1, and any system-wide special
+            // frame; a VMA-backed count-0 frame (`Unaccounted`) keeps the old
+            // rule and is upgraded in place.
+            if resolution == crate::mm::vma::PresentWrite::Refuse {
                 return false;
             }
             // Single owner — just make it writable.  The in-place PTE bit

@@ -1264,6 +1264,77 @@ pub fn flip_writable_if_sole_owner(
     true
 }
 
+/// Rewrite the access-right bits of the present 4 KiB user leaf mapping
+/// `virt_addr`, deciding the new value from the current one in the same
+/// critical section that writes it.
+///
+/// `decide` receives the current entry and returns the replacement; it may
+/// change only the R/W, U/S and XD bits (Intel SDM Vol. 3A §4.5, Table 4-19).
+/// Every other bit — the frame address, present, accessed, dirty, PWT/PCD/PAT
+/// and the ignored bits — is carried over from the current entry whatever
+/// `decide` returns, so a protection change never drops a caching attribute
+/// or the hardware's accessed/dirty record.
+///
+/// Returns `Some((old, new))` when a present 4 KiB leaf was found (written
+/// only if `new != old`), `None` when the address is not mapped by one: not
+/// present at some level, or covered by a large-page (PS = 1) entry, whose
+/// access rights this per-page rewrite cannot change without splitting it.
+///
+/// Locking: `mm_sem` in read mode (draining acquire, so a caller that holds
+/// `PROCESS_TABLE` stays shootdown-responsive while it waits) then
+/// `VMM_LOCK`, the same order every page-table writer uses.  `mm_sem` read
+/// excludes `VmSpace::clone_for_fork` and `cow_break_if_unchanged` (both take
+/// it for writing), so a frame's reference count cannot be raised by a fork,
+/// nor the entry replaced by a copy-on-write break, between `decide` reading
+/// it and the write.  The caller performs the TLB shootdown (§4.10.4.2).
+pub fn reprotect_user_leaf(
+    pml4_phys: u64,
+    virt_addr: u64,
+    decide: impl FnOnce(u64) -> u64,
+) -> Option<(u64, u64)> {
+    const RIGHTS: u64 = PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE;
+    if crate::syscall::user_page_range(virt_addr, 1).is_err() {
+        return None;
+    }
+    let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
+    let _mm_read = _mm_guard
+        .as_ref()
+        .map(|s| crate::mm::vma::mm_sem_read_draining(s));
+    let _lock = VMM_LOCK.lock();
+
+    let pml4_idx = ((virt_addr >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((virt_addr >> 30) & 0x1FF) as usize;
+    let pd_idx = ((virt_addr >> 21) & 0x1FF) as usize;
+    let pt_idx = ((virt_addr >> 12) & 0x1FF) as usize;
+    unsafe {
+        let pml4_entry = *p2v(pml4_phys).add(pml4_idx);
+        if pml4_entry & PAGE_PRESENT == 0 { return None; }
+        let pdpt_entry = *p2v(pml4_entry & ADDR_MASK).add(pdpt_idx);
+        if pdpt_entry & PAGE_PRESENT == 0 || pdpt_entry & PAGE_HUGE != 0 { return None; }
+        let pd_entry = *p2v(pdpt_entry & ADDR_MASK).add(pd_idx);
+        if pd_entry & PAGE_PRESENT == 0 || pd_entry & PAGE_HUGE != 0 { return None; }
+        let leaf = p2v(pd_entry & ADDR_MASK).add(pt_idx);
+        let old = *leaf;
+        if old & PAGE_PRESENT == 0 { return None; }
+        let new = (old & !RIGHTS) | (decide(old) & RIGHTS);
+        if new != old {
+            // Present to present on the same frame: nothing enters or leaves
+            // the resident set, so no `account_leaf_pte`.
+            *leaf = new;
+            #[cfg(feature = "firefox-test-core")]
+            crate::mm::w215_diag::pte_change_record(
+                virt_addr,
+                new & ADDR_MASK,
+                old & ADDR_MASK,
+                crate::mm::w215_diag::PTE_KIND_WRITE,
+                ring_caller_rip(),
+                pml4_phys,
+            );
+        }
+        Some((old, new))
+    }
+}
+
 /// Reason a user page-table entry was cleared.
 ///
 /// Mirrors the `PTE_KIND_*` codes the diagnostic ring records, but lives here

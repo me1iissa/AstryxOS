@@ -5509,8 +5509,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // Returning 0 silently is dangerous (caller believes data is durable).
         // Return ENOSYS until a real writeback path exists.
         26 => {
-            // POSIX msync: ENOMEM for a range outside the address space.
-            if crate::syscall::user_page_range(arg1, arg2).is_err() {
+            // POSIX msync: ENOMEM for a range outside the address space.  A
+            // zero length names no page, so there is nothing to refuse (or to
+            // write back): 0, as for mprotect.
+            if arg2 == 0 {
+                0
+            } else if crate::syscall::user_page_range(arg1, arg2).is_err() {
                 -12 // ENOMEM
             } else {
                 crate::serial_println!("[msync] {:#x} len={} flags={} -> ENOSYS (no writeback infrastructure)", arg1, arg2, arg3);
@@ -5838,7 +5842,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 150: munlock(addr, len) — no-op
         // POSIX mlock/munlock: ENOMEM when the range is not in the address
         // space of the process; otherwise nothing to do.
-        149 | 150 => if crate::syscall::user_page_range(arg1, arg2).is_ok() { 0 } else { -12 },
+        // A zero length names no page: 0 whatever the address.
+        149 | 150 => if arg2 == 0 || crate::syscall::user_page_range(arg1, arg2).is_ok() { 0 } else { -12 },
         // 151: mlockall(flags)    — no-op
         151 => 0,
         // 152: munlockall()       — no-op
@@ -8127,12 +8132,21 @@ pub fn sys_clock_gettime(clk_id: u64, tp: u64) -> i64 {
 
 /// mprotect(addr, len, prot) — Change protection on memory region.
 ///
-/// Walks the page table for every mapped page in [addr, addr+len) and updates
-/// the PTE flags to match the requested protection.  Also updates the VMA prot
-/// field so future page-fault allocations use the right flags.
+/// Sets the protection of every mapping in [addr, addr+len) (splitting VMAs at
+/// the range ends) and rewrites the access rights of the pages already present
+/// in it, under the rule stated at the retag below.
+///
+/// POSIX mprotect: ENOMEM when the range "specify one or more pages which are
+/// not mapped".  The protection is applied to the mapped pages before the
+/// first unmapped one and the call then fails — the partial change POSIX
+/// allows for any failure other than EINVAL ("the protections on some of the
+/// pages in the range [addr,addr+len) may have been changed").  A range whose
+/// first page is unmapped changes nothing.  Pages the kernel maps with no VMA
+/// (the signal-return trampoline) are unmapped as far as this call is
+/// concerned and are never retagged.
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     use crate::mm::vma::{PROT_READ, PROT_WRITE, PROT_EXEC};
-    use crate::mm::vmm::{read_pte, write_pte, PAGE_PRESENT, PAGE_WRITABLE,
+    use crate::mm::vmm::{read_pte, PAGE_PRESENT, PAGE_WRITABLE,
                          PAGE_USER, PAGE_NO_EXECUTE, PAGE_HUGE};
 
     if len == 0 {
@@ -8205,6 +8219,14 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             }
         }
     }
+
+    // Unmapped pages: apply up to the first one, then fail (see above).
+    let apply_end = space.mapped_prefix_end(base, end);
+    if apply_end == base {
+        return -12; // ENOMEM
+    }
+    let result = if apply_end < end { -12 } else { 0 };
+    let end = apply_end;
 
     // W216 H_5j-B: mprotect rewrites VMA prot/areas in place; bump generation
     // to invalidate any in-flight PFH install loop that snapshotted the old
@@ -8305,10 +8327,66 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         i += n;
     }
 
-    // Release PROCESS_TABLE before the (lock-free) PTE retag below: the PTE
-    // walk and TLB shootdown use only the copied `cr3`, not the address-space
-    // record, so the lock is no longer needed here.  Dropping it now also lets
-    // the inode reaper run outside the critical section.
+    // Retag the present pages of [base, end), one VMA at a time.
+    //
+    // INVARIANT (enforced here and in the write-fault handler through the one
+    // predicate `mm::vma::resolve_present_write`): a present user page-table
+    // entry is writable only if (a) its mapping is MAP_SHARED and writable —
+    // the frame is the shared object's own frame and stores must reach it — or
+    // (b) the frame is owned by this address space alone.  Everything else (a
+    // frame still shared after fork(2), a page-cache frame under a MAP_PRIVATE
+    // file mapping, a system-wide special frame, a frame outside reference
+    // accounting) stays read-only even when the mapping is now writable; the
+    // next store takes the write fault, which gives the writer a private copy.
+    // An exclusively owned anonymous page becomes writable here, so the
+    // RW/RX toggling of a JIT costs no extra fault.
+    //
+    // Atomicity: PROCESS_TABLE is still held, and `clone_for_fork` runs under
+    // it (proc::fork_process), so no fork can share a frame between the
+    // decision and the write; `reprotect_user_leaf` makes the decision and the
+    // write under this address space's `mm_sem` (read) + `VMM_LOCK`, which
+    // also excludes a concurrent copy-on-write break.  The VMA update above
+    // and this retag are one PROCESS_TABLE critical section, so a sibling's
+    // munmap/mmap cannot slip a different mapping between them.  Only pages
+    // inside a VMA are visited.  The TLB shootdown waits until the lock is
+    // released (lock-vs-IPI rule; see the write-fault handler).
+    let segments: alloc::vec::Vec<(u64, u64, crate::mm::vma::WriteFaultAction)> = space.areas.iter()
+        .filter(|v| v.base < end && v.end() > base)
+        .map(|v| (v.base.max(base), v.end().min(end), crate::mm::vma::write_fault_action(v.flags)))
+        .collect();
+    let mut changed = false;
+    for (lo, hi, action) in segments {
+        let mut page = lo;
+        while page < hi {
+            // Unlocked hint only: an absent entry is skipped; a present one is
+            // re-read and decided under the locks.
+            if read_pte(cr3, page) & PAGE_PRESENT != 0 {
+                let r = crate::mm::vmm::reprotect_user_leaf(cr3, page, |old| {
+                    use crate::mm::vma::PresentWrite;
+                    let mut rights = old & PAGE_USER;
+                    if prot & PROT_EXEC == 0 {
+                        rights |= PAGE_NO_EXECUTE;
+                    }
+                    if prot & PROT_WRITE != 0 {
+                        let phys = old & crate::mm::vmm::ADDR_MASK;
+                        match crate::mm::vma::resolve_present_write(action, phys, false) {
+                            PresentWrite::WriteThrough | PresentWrite::Exclusive => {
+                                rights |= PAGE_WRITABLE;
+                            }
+                            PresentWrite::Copy | PresentWrite::Unaccounted
+                            | PresentWrite::Refuse => {}
+                        }
+                    }
+                    rights
+                });
+                if let Some((old, new)) = r {
+                    changed |= old != new;
+                }
+            }
+            page += 0x1000;
+        }
+    }
+
     drop(procs);
 
     // A partial-overlap split above may have dropped the last pin of an
@@ -8318,35 +8396,13 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     // unpinned.  See vfs::reap_pending_inodes.
     crate::vfs::reap_pending_inodes();
 
-    // Walk every page and retag PTEs.  TLB invalidation is coalesced
-    // into a single shootdown over [base, end) after the loop so that
-    // mprotect of a 1000-page range issues one IPI not 1000.
-    let mut page = base;
-    while page < end {
-        let pte = read_pte(cr3, page);
-        if pte & PAGE_PRESENT != 0 {
-            let phys = pte & 0x000F_FFFF_FFFF_F000;
-            // Start from PRESENT | USER; add WRITABLE or NO_EXECUTE as needed.
-            let mut new_flags = PAGE_PRESENT | PAGE_USER;
-            if prot & PROT_WRITE != 0 {
-                new_flags |= PAGE_WRITABLE;
-            }
-            if prot & PROT_EXEC == 0 {
-                new_flags |= PAGE_NO_EXECUTE;
-            }
-            // [base, end) was gated to the user half above and the entry was
-            // just read present, so a refusal here is impossible; no per-page
-            // bookkeeping follows, and the range shootdown below is harmless
-            // for an entry left unchanged.
-            let _written = write_pte(cr3, page, phys | new_flags);
-        }
-        page = page.wrapping_add(0x1000);
-    }
-    if end > base {
+    // One coalesced shootdown for the whole range (Intel SDM Vol. 3A
+    // §4.10.4.2): a 1000-page mprotect issues one IPI, not 1000.
+    if changed {
         crate::mm::tlb::shootdown_range(cr3, base, end);
     }
 
-    0
+    result
 }
 
 /// writev(fd, iov, iovcnt) — Write from multiple buffers.

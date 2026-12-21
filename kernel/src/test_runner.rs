@@ -1224,6 +1224,14 @@ pub fn run() -> ! {
     total += 1;
     if test_mprotect_syscall() { passed += 1; }
 
+    // ── Test 49c/49d: mprotect respects frame ownership ───────────────────
+
+    total += 1;
+    if test_mprotect_cow_userspace() { passed += 1; }
+
+    total += 1;
+    if test_mprotect_page_table_effects() { passed += 1; }
+
     // ── Test 49b: task#4 identity-range write-protect guard ───────────────
 
     total += 1;
@@ -16940,6 +16948,237 @@ fn test_mprotect_syscall() -> bool {
 
     test_pass!("mprotect page-table protection changes");
     true
+}
+
+// ── Test 49c: mprotect never makes a shared frame writable (userspace) ─────
+//
+// Runs /disk/bin/mprotect_test (userspace/mprotect_test.c): a private
+// read-only file mapping made writable keeps its store private (the page
+// cache, a second mapping and read() keep the file's byte); a fork
+// copy-on-write page re-protected R -> RW on one side keeps the other side's
+// copy, in both directions; an exclusively owned page refuses a store after
+// RW -> R and takes one after R -> RW; shared mappings still write through;
+// a range with an unmapped page fails with ENOMEM.  Exit status = failed
+// cases.
+
+fn test_mprotect_cow_userspace() -> bool {
+    const NAME: &str = "mprotect frame ownership (userspace)";
+    const PATH: &str = "/disk/bin/mprotect_test";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "mprotect_test", &elf_data, &["mprotect_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut drain = |line: &mut alloc::vec::Vec<u8>| {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    test_println!("  {}", core::str::from_utf8(line).unwrap_or("<non-utf8>"));
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    };
+
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 120 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome: Option<(crate::proc::ProcessState, i32, u8, crate::proc::Pid)> = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain(&mut line);
+        outcome = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
+        };
+        match outcome {
+            Some((crate::proc::ProcessState::Zombie, ..)) | None => break,
+            _ => {}
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    drain(&mut line);
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (state, exit_code, term_signal, parent) = match outcome {
+        Some(o) => o,
+        None => {
+            test_fail!(NAME, "mprotect_test was reaped before its status could be read");
+            return false;
+        }
+    };
+    if state != crate::proc::ProcessState::Zombie {
+        test_fail!(NAME, "mprotect_test did not finish within 120 s (state={:?})", state);
+        return false;
+    }
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME,
+            "{} failed case(s) (exit_code={}, term_signal={}) — see [MPROTECT_TEST] FAIL lines",
+            exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 49d: mprotect page-table effects (in-kernel) ─────────────────────
+//
+// What ring 3 cannot see: (a) an exclusively owned anonymous page made
+// R -> RW is writable at once, on the same frame (no copy, no extra fault);
+// (b) a present entry that no mapping describes is left exactly as it was,
+// and a range with such a page reports ENOMEM after changing only the pages
+// before it; (c) a zero length succeeds for mprotect, msync, mlock and munlock
+// whatever the address (POSIX: a zero-length range names no page).
+
+fn test_mprotect_page_table_effects() -> bool {
+    use crate::mm::vmm::{read_pte, PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER,
+                         PAGE_NO_EXECUTE, ADDR_MASK};
+    const NAME: &str = "mprotect page-table effects";
+    test_header!(NAME);
+    const PROT_READ: u64 = 1;
+    const PROT_RW: u64 = 3;
+    let mut ok = true;
+
+    // (c) Zero length.
+    for (call, nr) in [("mprotect", 10u64), ("msync", 26), ("mlock", 149), ("munlock", 150)] {
+        for addr in [0x1000_0000u64, 0xFFFF_8000_0000_0000] {
+            let arg3 = if nr == 10 { PROT_READ } else if nr == 26 { 4 /*MS_SYNC*/ } else { 0 };
+            let r = crate::syscall::dispatch_linux_kernel(nr, addr, 0, arg3, 0, 0, 0);
+            if r != 0 {
+                test_fail!(NAME, "{}({:#x}, 0) = {} (want 0)", call, addr, r);
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        test_println!("  zero-length mprotect/msync/mlock/munlock → 0 for in- and out-of-range addresses ✓");
+    }
+
+    // (a) Exclusively owned anonymous page.  Two pages are mapped and the
+    // upper one unmapped again, so (b) has an address right after `a` that no
+    // mapping covers.
+    let a = crate::syscall::dispatch_linux_kernel(9, 0, 0x2000, PROT_RW, 0x22, u64::MAX, 0);
+    if a <= 0 {
+        test_fail!(NAME, "mmap failed: {}", a);
+        return false;
+    }
+    let a = a as u64;
+    let _ = crate::syscall::dispatch_linux_kernel(11, a + 0x1000, 0x1000, 0, 0, 0, 0);
+    let cr3 = {
+        let pid = crate::proc::current_pid_lockless();
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter().find(|p| p.pid == pid).and_then(|p| p.vm_space.as_ref()).map(|v| v.cr3)
+    };
+    let cr3 = match cr3 {
+        Some(c) => c,
+        None => {
+            test_fail!(NAME, "runner has no address space after mmap");
+            return false;
+        }
+    };
+    unsafe {
+        let _g = crate::arch::x86_64::smap::UserGuard::new();
+        core::ptr::write_volatile(a as *mut u64, 0x0DDB_A11);
+    }
+    let phys0 = read_pte(cr3, a) & ADDR_MASK;
+    let rc0 = crate::mm::refcount::page_ref_count(phys0);
+    let r1 = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_READ, 0, 0, 0);
+    let pte_r = read_pte(cr3, a);
+    let r2 = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_RW, 0, 0, 0);
+    let pte_rw = read_pte(cr3, a);
+    test_println!("  exclusive anon: phys={:#x} rc={} R:{} pte={:#x} RW:{} pte={:#x}",
+        phys0, rc0, r1, pte_r, r2, pte_rw);
+    let anon_ok = rc0 == 1 && r1 == 0 && r2 == 0
+        && pte_r & PAGE_WRITABLE == 0 && pte_r & ADDR_MASK == phys0
+        && pte_rw & PAGE_WRITABLE != 0 && pte_rw & ADDR_MASK == phys0;
+    if !anon_ok {
+        test_fail!(NAME, "exclusive anon page: rc {} R->{} pte {:#x}, RW->{} pte {:#x} \
+            (want rc 1, read-only then writable on frame {:#x})", rc0, r1, pte_r, r2, pte_rw, phys0);
+        ok = false;
+    }
+
+    // (b) A present user entry no VMA describes, right after `a`.
+    let hole = a + 0x1000;
+    let hole_free = {
+        let pid = crate::proc::current_pid_lockless();
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter().find(|p| p.pid == pid).and_then(|p| p.vm_space.as_ref())
+            .map_or(false, |vs| vs.find_vma(hole).is_none())
+    } && read_pte(cr3, hole) & PAGE_PRESENT == 0;
+    if anon_ok && !hole_free {
+        test_fail!(NAME, "page after the fresh mapping {:#x} is already in use", a);
+        ok = false;
+    } else if anon_ok {
+        let frame = match crate::mm::pmm::alloc_page() {
+            Some(f) => f,
+            None => {
+                test_fail!(NAME, "alloc_page failed");
+                let _ = crate::syscall::dispatch_linux_kernel(11, a, 0x1000, 0, 0, 0, 0);
+                return false;
+            }
+        };
+        let flags = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE | PAGE_NO_EXECUTE;
+        if crate::mm::vmm::map_page_in(cr3, hole, frame, flags) {
+            let before = read_pte(cr3, hole);
+            let r = crate::syscall::dispatch_linux_kernel(10, a, 0x2000, PROT_READ, 0, 0, 0);
+            let after = read_pte(cr3, hole);
+            let a_pte = read_pte(cr3, a);
+            test_println!("  range over a VMA-less page: r={} entry {:#x} -> {:#x}, mapped page pte={:#x}",
+                r, before, after, a_pte);
+            if r != -12 || after != before || a_pte & PAGE_WRITABLE != 0 {
+                test_fail!(NAME, "mprotect over a VMA-less entry: r={} (want -12), entry {:#x} -> {:#x} \
+                    (want unchanged), mapped page pte {:#x} (want read-only)", r, before, after, a_pte);
+                ok = false;
+            }
+            crate::mm::vmm::unmap_page_in(cr3, hole);
+            crate::mm::tlb::shootdown_page(cr3, hole);
+        } else {
+            test_fail!(NAME, "map_page_in of the VMA-less page failed");
+            ok = false;
+        }
+        crate::mm::pmm::free_page(frame);
+    }
+
+    let _ = crate::syscall::dispatch_linux_kernel(11, a, 0x1000, 0, 0, 0, 0);
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
 }
 
 /// Test 49b — task#4 identity-range write-protect guard.

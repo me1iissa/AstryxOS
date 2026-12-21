@@ -1453,6 +1453,28 @@ impl VmSpace {
         self.areas.iter().find(|vma| vma.contains(addr))
     }
 
+    /// End of the run of mappings that covers `[base, end)` without a gap,
+    /// starting at `base`: `end` when every page is mapped, `base` when the
+    /// first page is not, otherwise the start of the first unmapped page.
+    /// Relies on `areas` being sorted by `base` and non-overlapping (see
+    /// [`VmSpace::insert_vma`]).
+    pub fn mapped_prefix_end(&self, base: u64, end: u64) -> u64 {
+        let mut cursor = base;
+        for vma in &self.areas {
+            if cursor >= end {
+                break;
+            }
+            if vma.end() <= cursor {
+                continue;
+            }
+            if vma.base > cursor {
+                break;
+            }
+            cursor = vma.end();
+        }
+        cursor.min(end)
+    }
+
     /// Find the VMA containing the given virtual address (mutable).
     pub fn find_vma_mut(&mut self, addr: u64) -> Option<&mut VmArea> {
         self.areas.iter_mut().find(|vma| vma.contains(addr))
@@ -1991,6 +2013,77 @@ pub fn write_fault_action(vma_flags: VmFlags) -> WriteFaultAction {
     } else {
         WriteFaultAction::CopyOnWrite
     }
+}
+
+/// How a store to a present user page whose entry is read-only is resolved,
+/// given the mapping's [`WriteFaultAction`] and the frame the entry maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentWrite {
+    /// MAP_SHARED writable mapping: the entry may be made writable onto the
+    /// frame it already maps (the object's own frame).
+    WriteThrough,
+    /// The frame has exactly one counted owner, this address space: the entry
+    /// may be made writable in place.
+    Exclusive,
+    /// The frame has more than one owner (fork copy-on-write, the page cache):
+    /// the writer must be given a private copy.
+    Copy,
+    /// Count 0 — the frame is outside page-reference accounting — under a VMA
+    /// that declares the page writable.  Exclusivity is not provable.  The
+    /// write fault keeps its long-standing rule and upgrades such an entry in
+    /// place; nothing else may make it writable ahead of a fault.
+    Unaccounted,
+    /// The store must be refused (SIGSEGV).
+    Refuse,
+}
+
+/// Single source of truth for "may this present, read-only user entry become
+/// writable, and how": used by the write-fault handler and by mprotect(2).
+///
+/// The invariant it encodes: a present user page-table entry is writable only
+/// if (a) its mapping is MAP_SHARED and writable, so the frame is the shared
+/// object's own frame and stores must reach it (POSIX mmap(2)), or (b) the
+/// frame is owned by this address space alone.  Every other frame — one still
+/// shared after fork(2), a page-cache frame mapped by a MAP_PRIVATE file
+/// mapping, a system-wide special frame — stays read-only in the page table
+/// even when the VMA is writable, and the write fault gives the writer a
+/// private copy.
+///
+/// `vma_less` is true when no VMA covers the address (a fork orphan): the
+/// mapping then defaults to copy-on-write and only a count of exactly 1 may be
+/// written in place.
+pub fn resolve_present_write(action: WriteFaultAction, phys: u64, vma_less: bool) -> PresentWrite {
+    if action == WriteFaultAction::WriteThrough && !vma_less {
+        return PresentWrite::WriteThrough;
+    }
+    let rc = crate::mm::refcount::page_ref_count(phys);
+    if rc > 1 {
+        return PresentWrite::Copy;
+    }
+    // A count of 0 or 1 on one of these says nothing about who else maps it.
+    if is_global_shared_user_frame(phys) {
+        return PresentWrite::Refuse;
+    }
+    match (rc, vma_less) {
+        (1, _) => PresentWrite::Exclusive,
+        (_, true) => PresentWrite::Refuse,
+        (_, false) => PresentWrite::Unaccounted,
+    }
+}
+
+/// True for a physical frame the kernel maps read-only into every (or every
+/// matching) user address space as one shared page: the signal-return
+/// trampoline, the vDSO and vvar pages, and anything inside the kernel image
+/// (KUSER_SHARED_DATA lives in kernel `.bss`).  None of them may ever be
+/// written through a user mapping, and their page-reference counts do not
+/// track their mappers — the trampoline is mapped with no reference at all
+/// while every fork(2) adds one — so they must be recognised by identity, not
+/// by count.
+pub fn is_global_shared_user_frame(phys: u64) -> bool {
+    let tramp = crate::signal::trampoline_phys();
+    (tramp != 0 && phys == tramp)
+        || crate::proc::vdso::is_vdso_frame(phys)
+        || crate::mm::pmm::is_kernel_static_phys(phys)
 }
 
 // ============================================================================
