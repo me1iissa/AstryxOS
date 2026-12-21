@@ -2101,9 +2101,7 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     };
 
     // Insert VMAs into the new VmSpace.
-    for vma in result.vmas {
-        let _ = new_vm_space.insert_vma(vma);
-    }
+    new_vm_space.insert_loader_vmas(result.vmas);
 
     let new_cr3 = new_vm_space.cr3;
     let entry_rip = result.entry_point;
@@ -3189,7 +3187,7 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
                 // the one `mm_sem.write()` holder on thread exit, has returned
                 // well before the CLEARTID store is attempted.
                 match crate::mm::vmm::cow_break_if_unchanged(
-                    cr3, page_addr, new_phys, flags, old_phys,
+                    cr3, page_addr, new_phys, flags, old_phys, None,
                 ) {
                     crate::mm::vmm::CowBreak::Installed { .. } => {
                         // Won: release this address space's reference to

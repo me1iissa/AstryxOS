@@ -1233,6 +1233,37 @@ for bin in "${TEST_BINS[@]}"; do
     fi
 done
 
+# ── mprotect_test (static musl): compile and stage ──────────────────────────
+# Checks that mprotect(2) never lets a store reach a frame another mapping or
+# process still owns (page cache, fork copy-on-write), that shared mappings
+# still write through, and that a range with a hole fails with ENOMEM.  Run by
+# the kernel test runner as /disk/bin/mprotect_test.  Kept in its own block,
+# compiled and staged here, so other test programs can be added elsewhere in
+# this script without touching it.
+MPROTECT_TEST_SRC="${ROOT_DIR}/userspace/mprotect_test.c"
+MPROTECT_TEST_BIN="${BUILD_DIR}/mprotect_test"
+if [ -f "${MPROTECT_TEST_SRC}" ]; then
+    if [ ! -f "${MPROTECT_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${MPROTECT_TEST_SRC}" -nt "${MPROTECT_TEST_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -o "${MPROTECT_TEST_BIN}" "${MPROTECT_TEST_SRC}"
+            echo "[DATA-DISK] Compiled mprotect_test (musl static ELF, $(stat -c%s "${MPROTECT_TEST_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/mprotect_test will be absent"
+        fi
+    fi
+    if [ -f "${MPROTECT_TEST_BIN}" ]; then
+        cp -f "${MPROTECT_TEST_BIN}" "${STAGING_TREE}/bin/mprotect_test"
+        echo "[DATA-DISK] Staged mprotect_test to /bin/mprotect_test"
+    fi
+fi
+
 # ── mke2fs -d: format + populate in one unprivileged step ───────────────────
 # -t ext2           : no journal (our kernel driver is ext2, not ext4)
 # -L ASTRYXDATA     : volume label (matches old FAT32 label; kernel reads it)

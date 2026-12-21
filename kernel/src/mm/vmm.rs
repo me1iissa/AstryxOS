@@ -1009,9 +1009,11 @@ pub enum CowBreak {
     /// case a deferred force-flush was posted to them — see
     /// `mm::tlb::shootdown_range`).
     Installed { flush_acked: bool },
-    /// The leaf no longer mapped `expected_phys` (a sibling CPU CoW-broke the
-    /// same page first, or the mapping was torn down).  Nothing was written and
-    /// no flush was issued; the caller must drop its copy.
+    /// The leaf no longer mapped `expected_phys` read-only (a sibling CPU
+    /// CoW-broke the same page first, the mapping was torn down, or the entry
+    /// was made writable in place), or the address space's generation moved
+    /// since the caller sampled it.  Nothing was written and no flush was
+    /// issued; the caller must drop its copy and let the access retry.
     Lost,
 }
 
@@ -1021,9 +1023,11 @@ pub enum CowBreak {
 ///
 /// Sequence, entirely under this address space's `mm_sem` in **write** mode:
 ///
-/// 1. **Re-validate + break** — under `VMM_LOCK`, confirm the leaf is present
-///    and still maps `expected_phys`, then clear it to zero.  A mismatch
-///    returns [`CowBreak::Lost`] having written nothing.
+/// 1. **Re-validate + break** — under `VMM_LOCK`, confirm the leaf is present,
+///    still read-only and still maps `expected_phys`, and (when `generation`
+///    is given) that the address space's generation still equals the caller's
+///    sample; then clear it to zero.  A mismatch returns [`CowBreak::Lost`]
+///    having written nothing.
 /// 2. **Flush** — release `VMM_LOCK`, then `tlb::shootdown_page`.  After this
 ///    returns, no CPU holds a cached translation from `virt_addr` to
 ///    `expected_phys`.
@@ -1086,6 +1090,7 @@ pub fn cow_break_if_unchanged(
     new_phys: u64,
     flags: u64,
     expected_phys: u64,
+    generation: Option<(&core::sync::atomic::AtomicU64, u64)>,
 ) -> CowBreak {
     // Draining write acquire: this runs inside the `#PF` handler with IF=0, so
     // a plain blocking `write()` would make this CPU unserviceable to a peer's
@@ -1134,6 +1139,26 @@ pub fn cow_break_if_unchanged(
             // A sibling CPU already replaced this mapping, or it was torn
             // down.  Nothing broken, nothing to flush.
             return CowBreak::Lost;
+        }
+        // Still the same frame, but already writable: since the caller copied
+        // it, the frame became this address space's alone and the entry was
+        // upgraded in place (a sibling's in-place write fault, or mprotect(2)).
+        // Stores may already have landed in it, after the copy was taken, so
+        // installing the copy would silently discard them.
+        if existing & PAGE_WRITABLE != 0 {
+            return CowBreak::Lost;
+        }
+        // The caller's `flags` came from the VMA as it stood when the fault was
+        // decided.  A VMA change since then (mprotect(2) dropping PROT_WRITE,
+        // or the range being remapped) bumps the generation before it touches
+        // any entry, and its own entry rewrite needs `mm_sem`, which this call
+        // holds for writing.  So if the generation has not moved, the flags are
+        // still current for the whole break; if it has, give up and let the
+        // store fault again against the new mapping.
+        if let Some((gen, sampled)) = generation {
+            if gen.load(core::sync::atomic::Ordering::Acquire) != sampled {
+                return CowBreak::Lost;
+            }
         }
         // Break: the old translation is now unreachable by a page walk.  Any
         // CPU that already cached it is retired by the flush below.
@@ -1262,6 +1287,117 @@ pub fn flip_writable_if_sole_owner(
     );
 
     true
+}
+
+/// Rewrite the access-right bits of every present 4 KiB user leaf in
+/// `[lo, hi)`, deciding each new value from the current one in the same
+/// critical section that writes it.  Reports whether any entry changed and
+/// whether any present leaf was visited at all (see [`Reprotected`]).
+///
+/// `decide` receives a present leaf and returns the replacement; it may change
+/// only the R/W, U/S and XD bits (Intel SDM Vol. 3A §4.5, Table 4-19).  Every
+/// other bit — the frame address, present, accessed, dirty, PWT/PCD/PAT and the
+/// ignored bits — is carried over from the current entry whatever `decide`
+/// returns, so a protection change never drops a caching attribute or the
+/// hardware's accessed/dirty record.  Absent leaves are not visited, and a
+/// range whose upper-level entry is absent is skipped at that entry's
+/// granularity (512 GiB, 1 GiB or 2 MiB) without visiting its pages.  A
+/// large-page (PS = 1) entry is skipped as well: this per-page rewrite cannot
+/// change its access rights without splitting it.
+///
+/// Locking: `mm_sem` in read mode once for the whole range (draining acquire,
+/// so a caller that holds `PROCESS_TABLE` stays shootdown-responsive while it
+/// waits), then `VMM_LOCK` per page-table page, the order every page-table
+/// writer uses.  `mm_sem` read excludes `VmSpace::clone_for_fork` and
+/// `cow_break_if_unchanged` (both take it for writing), so a frame's reference
+/// count cannot be raised by a fork, nor the entry replaced by a copy-on-write
+/// break, between `decide` reading an entry and the write.  The caller
+/// performs the TLB shootdown (§4.10.4.2).
+pub fn reprotect_user_range(
+    pml4_phys: u64,
+    lo: u64,
+    hi: u64,
+    mut decide: impl FnMut(u64) -> u64,
+) -> Reprotected {
+    const RIGHTS: u64 = PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE;
+    const SPAN_PT: u64 = 1 << 21;
+    const SPAN_PD: u64 = 1 << 30;
+    const SPAN_PDPT: u64 = 1 << 39;
+    let lo = lo & !0xFFF;
+    let mut out = Reprotected { changed: false, present: false };
+    if hi <= lo || crate::syscall::user_page_range(lo, hi - lo).is_err() {
+        return out;
+    }
+    let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
+    let _mm_read = _mm_guard
+        .as_ref()
+        .map(|s| crate::mm::vma::mm_sem_read_draining(s));
+
+    let next = |va: u64, span: u64| (va & !(span - 1)).saturating_add(span).min(hi);
+    let mut va = lo;
+    while va < hi {
+        let _lock = VMM_LOCK.lock();
+        let pml4_idx = ((va >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((va >> 30) & 0x1FF) as usize;
+        let pd_idx = ((va >> 21) & 0x1FF) as usize;
+        unsafe {
+            let pml4_entry = *p2v(pml4_phys).add(pml4_idx);
+            if pml4_entry & PAGE_PRESENT == 0 {
+                va = next(va, SPAN_PDPT);
+                continue;
+            }
+            let pdpt_entry = *p2v(pml4_entry & ADDR_MASK).add(pdpt_idx);
+            if pdpt_entry & PAGE_PRESENT == 0 || pdpt_entry & PAGE_HUGE != 0 {
+                va = next(va, SPAN_PD);
+                continue;
+            }
+            let pd_entry = *p2v(pdpt_entry & ADDR_MASK).add(pd_idx);
+            if pd_entry & PAGE_PRESENT == 0 || pd_entry & PAGE_HUGE != 0 {
+                va = next(va, SPAN_PT);
+                continue;
+            }
+            // One page-table page under one VMM_LOCK hold.
+            let pt = p2v(pd_entry & ADDR_MASK);
+            let stop = next(va, SPAN_PT);
+            while va < stop {
+                let leaf = pt.add(((va >> 12) & 0x1FF) as usize);
+                let old = *leaf;
+                if old & PAGE_PRESENT != 0 {
+                    out.present = true;
+                    let new = (old & !RIGHTS) | (decide(old) & RIGHTS);
+                    if new != old {
+                        // Present to present on the same frame: nothing enters
+                        // or leaves the resident set, so no `account_leaf_pte`.
+                        *leaf = new;
+                        out.changed = true;
+                        #[cfg(feature = "firefox-test-core")]
+                        crate::mm::w215_diag::pte_change_record(
+                            va,
+                            new & ADDR_MASK,
+                            old & ADDR_MASK,
+                            crate::mm::w215_diag::PTE_KIND_WRITE,
+                            ring_caller_rip(),
+                            pml4_phys,
+                        );
+                    }
+                }
+                va += 0x1000;
+            }
+        }
+    }
+    out
+}
+
+/// What [`reprotect_user_range`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reprotected {
+    /// At least one entry was rewritten.
+    pub changed: bool,
+    /// At least one present 4 KiB leaf was visited, changed or not.  A caller
+    /// that reduced access rights must flush the range whenever this is set,
+    /// not only when `changed` is: an entry it found already reduced may have
+    /// been reduced by a concurrent call that has not flushed yet.
+    pub present: bool,
 }
 
 /// Reason a user page-table entry was cleared.

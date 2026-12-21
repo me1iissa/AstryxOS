@@ -1224,6 +1224,14 @@ pub fn run() -> ! {
     total += 1;
     if test_mprotect_syscall() { passed += 1; }
 
+    // ── Test 49c/49d: mprotect respects frame ownership ───────────────────
+
+    total += 1;
+    if test_mprotect_cow_userspace() { passed += 1; }
+
+    total += 1;
+    if test_mprotect_page_table_effects() { passed += 1; }
+
     // ── Test 49b: task#4 identity-range write-protect guard ───────────────
 
     total += 1;
@@ -1793,6 +1801,14 @@ pub fn run() -> ! {
     {
         total += 1;
         if test_cow_break_flushes_before_install() { passed += 1; }
+    }
+
+    // Test 98g2c: a CoW break gives up when its decision went stale (entry
+    // made writable in place, or the mapping changed) while it copied.
+    #[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+    {
+        total += 1;
+        if test_cow_break_refuses_stale_decision() { passed += 1; }
     }
 
     // Test 98g3: demand-paging gen-revalidate file-VMA identity predicate
@@ -16940,6 +16956,286 @@ fn test_mprotect_syscall() -> bool {
 
     test_pass!("mprotect page-table protection changes");
     true
+}
+
+// ── Test 49c: mprotect never makes a shared frame writable (userspace) ─────
+//
+// Runs /disk/bin/mprotect_test (userspace/mprotect_test.c): a private
+// read-only file mapping made writable keeps its store private (the page
+// cache, a second mapping and read() keep the file's byte); a fork
+// copy-on-write page re-protected R -> RW on one side keeps the other side's
+// copy, in both directions; an exclusively owned page refuses a store after
+// RW -> R and takes one after R -> RW; shared mappings still write through;
+// a range with an unmapped page fails with ENOMEM.  Exit status = failed
+// cases.
+
+fn test_mprotect_cow_userspace() -> bool {
+    const NAME: &str = "mprotect frame ownership (userspace)";
+    const PATH: &str = "/disk/bin/mprotect_test";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "mprotect_test", &elf_data, &["mprotect_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut drain = |line: &mut alloc::vec::Vec<u8>| {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    test_println!("  {}", core::str::from_utf8(line).unwrap_or("<non-utf8>"));
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    };
+
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 120 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome: Option<(crate::proc::ProcessState, i32, u8, crate::proc::Pid)> = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain(&mut line);
+        outcome = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
+        };
+        match outcome {
+            Some((crate::proc::ProcessState::Zombie, ..)) | None => break,
+            _ => {}
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    drain(&mut line);
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (state, exit_code, term_signal, parent) = match outcome {
+        Some(o) => o,
+        None => {
+            test_fail!(NAME, "mprotect_test was reaped before its status could be read");
+            return false;
+        }
+    };
+    if state != crate::proc::ProcessState::Zombie {
+        test_fail!(NAME, "mprotect_test did not finish within 120 s (state={:?})", state);
+        return false;
+    }
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME,
+            "{} failed case(s) (exit_code={}, term_signal={}) — see [MPROTECT_TEST] FAIL lines",
+            exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 49d: mprotect page-table effects (in-kernel) ─────────────────────
+//
+// What ring 3 cannot see: (a) an exclusively owned anonymous page made
+// R -> RW is writable at once, on the same frame (no copy, no extra fault),
+// with accessed/dirty and every other non-access-right bit kept;
+// (b) a present entry that no mapping describes is left exactly as it was,
+// and a range with such a page reports ENOMEM after changing only the pages
+// before it; (c) a zero length succeeds for mprotect, msync, mlock and munlock
+// whatever the address (POSIX: a zero-length range names no page).
+
+fn test_mprotect_page_table_effects() -> bool {
+    use crate::mm::vmm::{read_pte, PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER,
+                         PAGE_NO_EXECUTE, ADDR_MASK};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "mprotect page-table effects";
+    test_header!(NAME);
+    const PROT_READ: u64 = 1;
+    const PROT_RW: u64 = 3;
+    let mut ok = true;
+
+    // (c) Zero length.
+    for (call, nr) in [("mprotect", 10u64), ("msync", 26), ("mlock", 149), ("munlock", 150)] {
+        for addr in [0x1000_0000u64, 0xFFFF_8000_0000_0000] {
+            let arg3 = if nr == 10 { PROT_READ } else if nr == 26 { 4 /*MS_SYNC*/ } else { 0 };
+            let r = crate::syscall::dispatch_linux_kernel(nr, addr, 0, arg3, 0, 0, 0);
+            if r != 0 {
+                test_fail!(NAME, "{}({:#x}, 0) = {} (want 0)", call, addr, r);
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        test_println!("  zero-length mprotect/msync/mlock/munlock → 0 for in- and out-of-range addresses ✓");
+    }
+
+    // (a) Exclusively owned anonymous page.  Two pages are mapped and the
+    // upper one unmapped again, so (b) has an address right after `a` that no
+    // mapping covers.
+    let a = crate::syscall::dispatch_linux_kernel(9, 0, 0x2000, PROT_RW, 0x22, u64::MAX, 0);
+    if a <= 0 {
+        test_fail!(NAME, "mmap failed: {}", a);
+        return false;
+    }
+    let a = a as u64;
+    let _ = crate::syscall::dispatch_linux_kernel(11, a + 0x1000, 0x1000, 0, 0, 0, 0);
+    let cr3 = {
+        let pid = crate::proc::current_pid_lockless();
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter().find(|p| p.pid == pid).and_then(|p| p.vm_space.as_ref()).map(|v| v.cr3)
+    };
+    let cr3 = match cr3 {
+        Some(c) => c,
+        None => {
+            test_fail!(NAME, "runner has no address space after mmap");
+            return false;
+        }
+    };
+    unsafe {
+        let _g = crate::arch::x86_64::smap::UserGuard::new();
+        core::ptr::write_volatile(a as *mut u64, 0x0DDB_A11);
+    }
+    let pte0 = read_pte(cr3, a);
+    let phys0 = pte0 & ADDR_MASK;
+    let rc0 = crate::mm::refcount::page_ref_count(phys0);
+    let r1 = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_READ, 0, 0, 0);
+    let pte_r = read_pte(cr3, a);
+    let r2 = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_RW, 0, 0, 0);
+    let pte_rw = read_pte(cr3, a);
+    test_println!("  exclusive anon: phys={:#x} rc={} R:{} pte={:#x} RW:{} pte={:#x}",
+        phys0, rc0, r1, pte_r, r2, pte_rw);
+    // Only R/W, U/S and XD may change: the frame, accessed/dirty (set by the
+    // store above, so the check is not vacuous), PWT/PCD/PAT and the ignored
+    // bits are carried over.
+    const ACC_DIRTY: u64 = 0x60;
+    const KEEP: u64 = !(PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE);
+    let anon_ok = rc0 == 1 && r1 == 0 && r2 == 0
+        && pte_r & PAGE_WRITABLE == 0 && pte_r & ADDR_MASK == phys0
+        && pte_rw & PAGE_WRITABLE != 0 && pte_rw & ADDR_MASK == phys0;
+    if !anon_ok {
+        test_fail!(NAME, "exclusive anon page: rc {} R->{} pte {:#x}, RW->{} pte {:#x} \
+            (want rc 1, read-only then writable on frame {:#x})", rc0, r1, pte_r, r2, pte_rw, phys0);
+        ok = false;
+    }
+    if pte0 & ACC_DIRTY != ACC_DIRTY || pte_r & KEEP != pte0 & KEEP || pte_rw & KEEP != pte0 & KEEP {
+        test_fail!(NAME, "exclusive anon page: bits outside R/W, U/S, XD changed: \
+            before {:#x}, R {:#x}, RW {:#x} (want accessed+dirty set before and kept)",
+            pte0, pte_r, pte_rw);
+        ok = false;
+    }
+
+    // (b) A present user entry no VMA describes, right after `a`.
+    let hole = a + 0x1000;
+    let hole_free = {
+        let pid = crate::proc::current_pid_lockless();
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter().find(|p| p.pid == pid).and_then(|p| p.vm_space.as_ref())
+            .map_or(false, |vs| vs.find_vma(hole).is_none())
+    } && read_pte(cr3, hole) & PAGE_PRESENT == 0;
+    if anon_ok && !hole_free {
+        test_fail!(NAME, "page after the fresh mapping {:#x} is already in use", a);
+        ok = false;
+    } else if anon_ok {
+        let frame = match crate::mm::pmm::alloc_page() {
+            Some(f) => f,
+            None => {
+                test_fail!(NAME, "alloc_page failed");
+                let _ = crate::syscall::dispatch_linux_kernel(11, a, 0x1000, 0, 0, 0, 0);
+                return false;
+            }
+        };
+        let flags = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE | PAGE_NO_EXECUTE;
+        if crate::mm::vmm::map_page_in(cr3, hole, frame, flags) {
+            let before = read_pte(cr3, hole);
+            let enomem0 = crate::subsys::linux::syscall::MPROTECT_ENOMEM_TOTAL.load(Ordering::Relaxed);
+            let r = crate::syscall::dispatch_linux_kernel(10, a, 0x2000, PROT_READ, 0, 0, 0);
+            let enomem1 = crate::subsys::linux::syscall::MPROTECT_ENOMEM_TOTAL.load(Ordering::Relaxed);
+            let after = read_pte(cr3, hole);
+            let a_pte = read_pte(cr3, a);
+            test_println!("  range over a VMA-less page: r={} entry {:#x} -> {:#x}, mapped page pte={:#x}, \
+                ENOMEM count {} -> {}", r, before, after, a_pte, enomem0, enomem1);
+            if r != -12 || after != before || a_pte & PAGE_WRITABLE != 0 {
+                test_fail!(NAME, "mprotect over a VMA-less entry: r={} (want -12), entry {:#x} -> {:#x} \
+                    (want unchanged), mapped page pte {:#x} (want read-only)", r, before, after, a_pte);
+                ok = false;
+            }
+            if enomem1 != enomem0 + 1 {
+                test_fail!(NAME, "ENOMEM counter {} -> {} (want +1)", enomem0, enomem1);
+                ok = false;
+            }
+            crate::mm::vmm::unmap_page_in(cr3, hole);
+            crate::mm::tlb::shootdown_page(cr3, hole);
+        } else {
+            test_fail!(NAME, "map_page_in of the VMA-less page failed");
+            ok = false;
+        }
+        crate::mm::pmm::free_page(frame);
+    }
+
+    // (d) Flush rule: a call that reduces rights over a present entry issues
+    // the range shootdown even when it changes nothing (a concurrent call may
+    // have made the change and not flushed yet); a call that only grants and
+    // changes nothing issues none.  `a` is read-only here: (b) left it so,
+    // and if (b) was skipped the first call below makes it so.
+    if anon_ok {
+        let shoots = || crate::subsys::linux::syscall::MPROTECT_RANGE_SHOOTDOWNS.load(Ordering::Relaxed);
+        let _ = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_READ, 0, 0, 0);
+        let s0 = shoots();
+        let r_same = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_READ, 0, 0, 0);
+        let s1 = shoots();
+        let _ = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_RW | 4, 0, 0, 0);
+        let s2 = shoots();
+        let r_grant_again = crate::syscall::dispatch_linux_kernel(10, a, 0x1000, PROT_RW | 4, 0, 0, 0);
+        let s3 = shoots();
+        test_println!("  flush rule: unchanged R->R r={} shootdowns +{}, unchanged RWX->RWX r={} shootdowns +{}",
+            r_same, s1 - s0, r_grant_again, s3 - s2);
+        if r_same != 0 || s1 != s0 + 1 {
+            test_fail!(NAME, "repeat mprotect(PROT_READ) over a present page: r={}, shootdowns +{} \
+                (want 0 and +1)", r_same, s1 - s0);
+            ok = false;
+        }
+        if r_grant_again != 0 || s3 != s2 {
+            test_fail!(NAME, "repeat mprotect(RWX) that changed nothing: r={}, shootdowns +{} \
+                (want 0 and +0)", r_grant_again, s3 - s2);
+            ok = false;
+        }
+    }
+
+    let _ = crate::syscall::dispatch_linux_kernel(11, a, 0x1000, 0, 0, 0, 0);
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
 }
 
 /// Test 49b — task#4 identity-range write-protect guard.
@@ -38123,7 +38419,7 @@ fn test_cow_break_flushes_before_install() -> bool {
 
     // (1) The break wins: the leaf still maps frame_shared, so the private copy
     //     is published writable.
-    let outcome = cow_break_if_unchanged(cr3, page, frame_priv, rw_flags, frame_shared);
+    let outcome = cow_break_if_unchanged(cr3, page, frame_priv, rw_flags, frame_shared, None);
     let pte1 = read_pte(cr3, va);
     if !matches!(outcome, CowBreak::Installed { .. })
         || (pte1 & ADDR_MASK) != (frame_priv & ADDR_MASK)
@@ -38176,7 +38472,7 @@ fn test_cow_break_flushes_before_install() -> bool {
     //     nothing, and leave the winner's mapping intact.  It must not flush
     //     either: it never broke a mapping, so the witness stays at the sentinel.
     COW_BREAK_PTE_AT_FLUSH.store(u64::MAX, Ordering::Relaxed);
-    let lost = cow_break_if_unchanged(cr3, page, frame_loser, rw_flags, frame_shared);
+    let lost = cow_break_if_unchanged(cr3, page, frame_loser, rw_flags, frame_shared, None);
     let pte2 = read_pte(cr3, va);
     if !matches!(lost, CowBreak::Lost) || (pte2 & ADDR_MASK) != (frame_priv & ADDR_MASK) {
         crate::mm::refcount::page_ref_set(frame_shared, 0);
@@ -38205,6 +38501,104 @@ fn test_cow_break_flushes_before_install() -> bool {
 
     test_pass!("cow_break_if_unchanged break-before-make");
     true
+}
+
+/// `cow_break_if_unchanged` must give up when the decision to copy has gone
+/// stale while the copy was being made, even though the entry still maps the
+/// frame that was copied:
+///
+/// (a) the entry is already writable — the frame became this address space's
+///     alone and was upgraded in place (a sibling's in-place write fault, or
+///     mprotect(2)), so stores may have landed after the copy was taken and
+///     installing the copy would discard them;
+/// (b) the address space's generation moved — the VMA the caller's flags came
+///     from changed (mprotect(2) dropping PROT_WRITE), so installing a
+///     writable copy would leave a writable entry under a read-only mapping.
+///
+/// (c) is the positive control: same state as (b) with an unchanged generation
+/// installs the copy.
+#[cfg(any(feature = "test-mode", feature = "firefox-test-core"))]
+fn test_cow_break_refuses_stale_decision() -> bool {
+    const NAME: &str = "cow_break_if_unchanged: refuses a writable entry or a moved generation";
+    test_header!(NAME);
+
+    use crate::mm::vmm::{read_pte, write_pte, map_page_in, cow_break_if_unchanged, CowBreak,
+                         COW_BREAK_PTE_AT_FLUSH, PAGE_PRESENT, PAGE_WRITABLE,
+                         PAGE_USER, ADDR_MASK};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let vm = match crate::mm::vma::VmSpace::new_user() {
+        Some(vs) => vs,
+        None => { test_fail!(NAME, "VmSpace::new_user() OOM"); return false; }
+    };
+    let cr3 = vm.cr3;
+    let page: u64 = 0x7fff_fffd_b000;
+    let (frame_old, frame_copy) = match (crate::mm::pmm::alloc_page(), crate::mm::pmm::alloc_page()) {
+        (Some(a), Some(b)) if a != b => (a, b),
+        (a, b) => {
+            if let Some(f) = a { crate::mm::pmm::free_page(f); }
+            if let Some(f) = b { crate::mm::pmm::free_page(f); }
+            crate::proc::free_vm_space(vm);
+            test_fail!(NAME, "could not allocate two distinct frames");
+            return false;
+        }
+    };
+    let ro_flags = PAGE_PRESENT | PAGE_USER;
+    let rw_flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    let mut ok = true;
+
+    // (a) Writable entry on the expected frame.
+    map_page_in(cr3, page, frame_old, rw_flags);
+    crate::mm::refcount::page_ref_set(frame_old, 1);
+    let before = read_pte(cr3, page);
+    COW_BREAK_PTE_AT_FLUSH.store(u64::MAX, Ordering::Relaxed);
+    let r = cow_break_if_unchanged(cr3, page, frame_copy, rw_flags, frame_old, None);
+    let after = read_pte(cr3, page);
+    test_println!("  (a) writable entry: {:?}, pte {:#x} -> {:#x}", r, before, after);
+    if r != CowBreak::Lost || after != before
+        || COW_BREAK_PTE_AT_FLUSH.load(Ordering::Relaxed) != u64::MAX
+    {
+        test_fail!(NAME, "(a) break over a writable entry: {:?}, pte {:#x} -> {:#x} \
+            (want Lost, unchanged, no flush)", r, before, after);
+        ok = false;
+    }
+
+    // (b) Read-only, shared, expected frame — but the generation moved.
+    write_pte(cr3, page, (frame_old & ADDR_MASK) | ro_flags);
+    crate::mm::refcount::page_ref_set(frame_old, 2);
+    let gen = AtomicU64::new(7);
+    let before = read_pte(cr3, page);
+    let r = cow_break_if_unchanged(cr3, page, frame_copy, rw_flags, frame_old, Some((&gen, 6)));
+    let after = read_pte(cr3, page);
+    test_println!("  (b) generation moved: {:?}, pte {:#x} -> {:#x}", r, before, after);
+    if r != CowBreak::Lost || after != before {
+        test_fail!(NAME, "(b) break after a generation change: {:?}, pte {:#x} -> {:#x} \
+            (want Lost, unchanged)", r, before, after);
+        ok = false;
+    }
+
+    // (c) Same state, generation unchanged: the copy is installed.
+    let r = cow_break_if_unchanged(cr3, page, frame_copy, rw_flags, frame_old, Some((&gen, 7)));
+    let after = read_pte(cr3, page);
+    test_println!("  (c) generation unchanged: {:?}, pte {:#x}", r, after);
+    if !matches!(r, CowBreak::Installed { .. }) || after & ADDR_MASK != frame_copy & ADDR_MASK {
+        test_fail!(NAME, "(c) control: {:?}, pte {:#x} (want Installed on {:#x})", r, after, frame_copy);
+        ok = false;
+    }
+
+    // frame_old is unmapped after (c), or still mapped by this throw-away
+    // space if (c) failed; either way the space is freed with it in place.
+    crate::mm::refcount::page_ref_set(frame_old, 0);
+    if after & ADDR_MASK == frame_copy & ADDR_MASK {
+        crate::mm::pmm::free_page(frame_old);
+    } else {
+        crate::mm::pmm::free_page(frame_copy);
+    }
+    crate::proc::free_vm_space(vm);
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
 }
 
 /// Regression test for the demand-paging generation-revalidation predicate
