@@ -46564,6 +46564,8 @@ fn test_serial_port_holders_mask_interrupts() -> bool {
     enable_interrupts();
     let _ = try_read_byte();
     let after_read = interrupts_enabled();
+    // `stop` prints "[SERIAL] stop: flushing TX..." and only drains the TX
+    // FIFO; that line is expected here, mid-suite, and the port keeps working.
     stop();
     let after_stop = interrupts_enabled();
     restore(entry_if);
