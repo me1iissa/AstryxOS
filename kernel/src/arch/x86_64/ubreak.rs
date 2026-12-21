@@ -451,7 +451,11 @@ fn arm_at_cr3_idx(
         );
     }
     let new_pte = new_phys | flags | vmm::PAGE_WRITABLE;
-    vmm::write_pte(cr3, page, new_pte);
+    if !vmm::write_pte(cr3, page, new_pte) {
+        // Not installed: the old frame keeps its reference, the copy goes back.
+        crate::mm::pmm::free_page(new_phys);
+        return Err("write_pte refused");
+    }
     vmm::invlpg(page);
     // Refcount bookkeeping: the PTE now references `new_phys` (set its ref to 1,
     // mirroring the demand-paging private-copy install) and no longer references
@@ -559,7 +563,11 @@ pub fn arm(pid: u64, va: u64) -> Result<(u64, u64, u8), &'static str> {
     // and the page is process-private now so a stray user write would only
     // corrupt this one process (which is already being debugged).
     let new_pte = new_phys | flags | vmm::PAGE_WRITABLE;
-    vmm::write_pte(cr3, page, new_pte);
+    if !vmm::write_pte(cr3, page, new_pte) {
+        // Not installed: the old frame keeps its reference, the copy goes back.
+        crate::mm::pmm::free_page(new_phys);
+        return Err("write_pte refused");
+    }
     vmm::invlpg(page);
     // Refcount bookkeeping: the PTE now references `new_phys` (set its ref to 1,
     // mirroring the demand-paging private-copy install) and no longer references

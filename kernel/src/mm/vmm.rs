@@ -1624,8 +1624,13 @@ pub fn read_leaf(pml4_phys: u64, virt_addr: u64) -> Option<(u64, LeafSize)> {
 /// serves user mappings only (mprotect, madvise, copy-on-write, breakpoints),
 /// and the kernel half is shared by every address space.
 ///
+/// The result is `#[must_use]`: a caller that goes on to move a frame
+/// reference, flush or shoot down a translation for an entry that was never
+/// written would corrupt the reference counts, so every caller must act on it.
+///
 /// See `map_page_in` for the W216 `mm_sem` read-lock invariant.
 #[track_caller]
+#[must_use = "false means the entry was NOT written; skip any refcount or TLB work for it"]
 pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     let site = core::panic::Location::caller();
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
@@ -1641,6 +1646,7 @@ pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
 /// path and the other IF=1 `write_pte` callers run with interrupts enabled and
 /// stay on the plain `write_pte` above.
 #[track_caller]
+#[must_use = "false means the entry was NOT written; skip any refcount or TLB work for it"]
 pub fn write_pte_fault_path(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     let site = core::panic::Location::caller();
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);

@@ -272,7 +272,7 @@ pub fn siginfo_probe(target: u64, store: bool) -> [u8; 287] {
 }
 
 /// Size of a [`syscall_probe`] image.
-pub const SYSCALL_PROBE_LEN: usize = 0xE4;
+pub const SYSCALL_PROBE_LEN: usize = 0x106;
 
 /// Build a probe that makes ONE system call with the given number and six
 /// arguments (x86-64 psABI §A.2.1: rax, rdi, rsi, rdx, r10, r8, r9) and exits
@@ -281,6 +281,10 @@ pub const SYSCALL_PROBE_LEN: usize = 0xE4;
 /// * `errno` (1..=4095) when the call returned `-errno`;
 /// * 255 when it returned its own first argument (a fixed `mmap` or `brk`
 ///   that took the requested address, an `mremap` that kept it);
+/// * 254 when it returned `expect` (pass `u64::MAX`, which is always an
+///   error return, to disable this outcome);
+/// * 253 when it returned any other value at or above the user-half limit
+///   (bit 47 or above set: a kernel-half or non-canonical address);
 /// * 0 for any other non-error return.
 ///
 /// It touches no memory of its own (no stack, no data), so it survives a call
@@ -296,12 +300,20 @@ pub const SYSCALL_PROBE_LEN: usize = 0xE4;
 ///     movabs  r10, A4
 ///     movabs  r8,  A5
 ///     movabs  r9,  A6
+///     movabs  r12, EXPECT                 /* callee-saved: survives SYSCALL */
 ///     syscall
 ///     cmp     rax, -4095
 ///     jae     err
 ///     cmp     rax, rdi                    /* rdi survives SYSCALL          */
 ///     mov     edi, 255
 ///     je      done
+///     mov     edi, 254
+///     cmp     rax, r12
+///     je      done
+///     mov     edi, 253
+///     mov     rdx, rax
+///     shr     rdx, 47
+///     jnz     done
 ///     xor     edi, edi
 ///     jmp     done
 /// err:
@@ -311,38 +323,46 @@ pub const SYSCALL_PROBE_LEN: usize = 0xE4;
 ///     mov     eax, 60
 ///     syscall
 ///     hlt
-pub fn syscall_probe(nr: u64, args: [u64; 6]) -> [u8; SYSCALL_PROBE_LEN] {
+pub fn syscall_probe(nr: u64, args: [u64; 6], expect: u64) -> [u8; SYSCALL_PROBE_LEN] {
     let mut image = [0u8; SYSCALL_PROBE_LEN];
     image[..0x78].copy_from_slice(&KERNEL_VA_PROBE[..0x78]);
     // p_filesz and p_memsz of the single PT_LOAD.
     image[0x60..0x68].copy_from_slice(&(SYSCALL_PROBE_LEN as u64).to_le_bytes());
     image[0x68..0x70].copy_from_slice(&(SYSCALL_PROBE_LEN as u64).to_le_bytes());
-    // movabs r64, imm64 for rax, rdi, rsi, rdx, r10, r8, r9 (Intel SDM Vol. 2B, MOV).
-    const MOVABS: [[u8; 2]; 7] = [
+    // movabs r64, imm64 for rax, rdi, rsi, rdx, r10, r8, r9, r12
+    // (Intel SDM Vol. 2B, MOV).
+    const MOVABS: [[u8; 2]; 8] = [
         [0x48, 0xB8], [0x48, 0xBF], [0x48, 0xBE], [0x48, 0xBA],
-        [0x49, 0xBA], [0x49, 0xB8], [0x49, 0xB9],
+        [0x49, 0xBA], [0x49, 0xB8], [0x49, 0xB9], [0x49, 0xBC],
     ];
-    let values = [nr, args[0], args[1], args[2], args[3], args[4], args[5]];
+    let values = [nr, args[0], args[1], args[2], args[3], args[4], args[5], expect];
     for (i, (op, v)) in MOVABS.iter().zip(values.iter()).enumerate() {
         let at = 0x78 + i * 10;
         image[at..at + 2].copy_from_slice(op);
         image[at + 2..at + 10].copy_from_slice(&v.to_le_bytes());
     }
-    const TAIL: [u8; 0x26] = [
-        0x0F, 0x05,                         // 0xBE syscall
-        0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, // 0xC0 cmp rax, -4095
-        0x73, 0x0E,                         // 0xC6 jae err (0xD6)
-        0x48, 0x39, 0xF8,                   // 0xC8 cmp rax, rdi
-        0xBF, 0xFF, 0x00, 0x00, 0x00,       // 0xCB mov edi, 255
-        0x74, 0x0A,                         // 0xD0 je done (0xDC)
-        0x31, 0xFF,                         // 0xD2 xor edi, edi
-        0xEB, 0x06,                         // 0xD4 jmp done (0xDC)
-        0x48, 0x89, 0xC7,                   // 0xD6 err: mov rdi, rax
-        0x48, 0xF7, 0xDF,                   // 0xD9 neg rdi
-        0xB8, 0x3C, 0x00, 0x00, 0x00,       // 0xDC done: mov eax, 60
-        0x0F, 0x05,                         // 0xE1 syscall
-        0xF4,                               // 0xE3 hlt
+    const TAIL: [u8; 0x3E] = [
+        0x0F, 0x05,                         // 0xC8 syscall
+        0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, // 0xCA cmp rax, -4095
+        0x73, 0x26,                         // 0xD0 jae err (0xF8)
+        0x48, 0x39, 0xF8,                   // 0xD2 cmp rax, rdi
+        0xBF, 0xFF, 0x00, 0x00, 0x00,       // 0xD5 mov edi, 255
+        0x74, 0x22,                         // 0xDA je done (0xFE)
+        0xBF, 0xFE, 0x00, 0x00, 0x00,       // 0xDC mov edi, 254
+        0x4C, 0x39, 0xE0,                   // 0xE1 cmp rax, r12
+        0x74, 0x18,                         // 0xE4 je done (0xFE)
+        0xBF, 0xFD, 0x00, 0x00, 0x00,       // 0xE6 mov edi, 253
+        0x48, 0x89, 0xC2,                   // 0xEB mov rdx, rax
+        0x48, 0xC1, 0xEA, 0x2F,             // 0xEE shr rdx, 47
+        0x75, 0x0A,                         // 0xF2 jnz done (0xFE)
+        0x31, 0xFF,                         // 0xF4 xor edi, edi
+        0xEB, 0x06,                         // 0xF6 jmp done (0xFE)
+        0x48, 0x89, 0xC7,                   // 0xF8 err: mov rdi, rax
+        0x48, 0xF7, 0xDF,                   // 0xFB neg rdi
+        0xB8, 0x3C, 0x00, 0x00, 0x00,       // 0xFE done: mov eax, 60
+        0x0F, 0x05,                         // 0x103 syscall
+        0xF4,                               // 0x105 hlt
     ];
-    image[0xBE..].copy_from_slice(&TAIL);
+    image[0xC8..].copy_from_slice(&TAIL);
     image
 }

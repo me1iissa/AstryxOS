@@ -1900,7 +1900,9 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             let pte = crate::mm::vmm::read_pte(cr3, page_addr);
             let old_phys = pte & 0x000F_FFFF_FFFF_F000;
             let new_pte = old_phys | page_flags | PAGE_PRESENT;
-            crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte);
+            if !crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte) {
+                return false;
+            }
             // Release PROCESS_TABLE before the cross-CPU shootdown.  The
             // shootdown IPI needs every target CPU to run its handler to ACK,
             // but any peer CPU that is itself in `handle_page_fault` spins on
@@ -2099,7 +2101,9 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             // pays for itself by keeping the source readable as a single
             // entry-point for the whole CoW arm.
             let new_pte = old_phys | page_flags | PAGE_PRESENT;
-            crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte);
+            if !crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte) {
+                return false;
+            }
             // Release PROCESS_TABLE before the shootdown (lock-vs-IPI deadlock;
             // see the MAP_SHARED arm above).
             drop(procs);
@@ -2148,7 +2152,9 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             // an NX-marked TLB entry for the same page and #PF on the
             // first ifetch.
             let new_pte = pte & !crate::mm::vmm::PAGE_NO_EXECUTE;
-            crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte);
+            if !crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte) {
+                return false;
+            }
             // Release PROCESS_TABLE before the shootdown (lock-vs-IPI deadlock;
             // see the MAP_SHARED arm above).  `vma` is not read past its
             // PROT_EXEC test in the guard, so the borrow is already released.

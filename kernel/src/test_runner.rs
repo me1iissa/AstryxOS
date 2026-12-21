@@ -25641,9 +25641,12 @@ fn test_signal_user_writable_range() -> bool {
     // ── Case 2: first page RO, second page RW → false (the bug) ──────────────
     if ok {
         // Clear PAGE_WRITABLE on first leaf.
-        write_pte(cr3, va, p0 | PAGE_PRESENT | PAGE_USER);
+        let written = write_pte(cr3, va, p0 | PAGE_PRESENT | PAGE_USER);
         invlpg(va);
-        if crate::signal::is_user_writable_range(cr3, va + 0x100, len - 0x200) {
+        if !written {
+            test_fail!("sigwritable", "case 2: write_pte refused a user address");
+            ok = false;
+        } else if crate::signal::is_user_writable_range(cr3, va + 0x100, len - 0x200) {
             test_fail!("sigwritable", "case 2: RO-then-RW range reported writable");
             ok = false;
         } else {
@@ -25665,9 +25668,12 @@ fn test_signal_user_writable_range() -> bool {
     // ── Case 4: PRESENT + WRITABLE but missing PAGE_USER (kernel page) ──────
     // Models a kernel page that somehow ended up at a user VA; must reject.
     if ok {
-        write_pte(cr3, va, p0 | PAGE_PRESENT | PAGE_WRITABLE);
+        let written = write_pte(cr3, va, p0 | PAGE_PRESENT | PAGE_WRITABLE);
         invlpg(va);
-        if crate::signal::is_user_writable_range(cr3, va + 0x100, 0x10) {
+        if !written {
+            test_fail!("sigwritable", "case 4: write_pte refused a user address");
+            ok = false;
+        } else if crate::signal::is_user_writable_range(cr3, va + 0x100, 0x10) {
             test_fail!("sigwritable", "case 4: non-USER page reported writable");
             ok = false;
         } else {
@@ -51765,7 +51771,9 @@ impl OwnedKernelVaFrames {
 
 /// Run one ring-3 [`syscall_probe`](crate::proc::pf_probe_elf::syscall_probe)
 /// per case and compare its exit code (errno, 255 = returned its first
-/// argument, 0 = other success) with the expected one; after each, check the
+/// argument, 254 = returned the initial break `HEAP_BASE`, 253 = returned a
+/// kernel-half or non-canonical value, 0 = other success below the user-half
+/// limit) with the expected one; after each, check the
 /// owned frames, restoring them after any damage.  With `stop_on_fail` the
 /// first mismatch ends the phase, for cases that are only safe to run once the
 /// check is known to be present.
@@ -51779,7 +51787,7 @@ fn run_mm_range_cases(
 ) -> bool {
     let mut ok = true;
     for &(what, nr, args, want) in cases {
-        let image = crate::proc::pf_probe_elf::syscall_probe(nr, args);
+        let image = crate::proc::pf_probe_elf::syscall_probe(nr, args, crate::mm::vma::HEAP_BASE);
         let code = run_pf_probe(name, "mm_range", &image);
         let damage = owned.damage();
         test_println!("  [{}] {}: exit={:?} want={}{}", phase, what, code, want,
@@ -51856,6 +51864,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
     const ENOMEM: i32 = 12;
     const ENOSYS: i32 = 38;
     const SAME: i32 = 255;                            // returned its first argument
+    const BREAK: i32 = 254;                           // returned the initial break
 
     let owned = match OwnedKernelVaFrames::new(NAME) {
         Some(o) => o,
@@ -51865,7 +51874,14 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
     test_println!("  owned frame={:#x} kva={:#x} leaf={:?}", owned.frame, k, owned.leaf[0]);
 
     // Controls — valid user ranges, unchanged behaviour on any kernel.
-    let controls: [(&str, u64, [u64; 6], i32); 10] = [
+    // A non-fixed mmap hint in the kernel half is a hint only: the call
+    // succeeds at an address the kernel chose below the limit (exit 0, not
+    // 255 = the hint, not 253 = any other kernel-half value).  Every probe
+    // starts with its break at HEAP_BASE: brk(0) reports it (254).
+    let controls: [(&str, u64, [u64; 6], i32); 13] = [
+        ("mmap non-fixed with a kernel-half hint", MMAP, [k, 0x1000, RW, ANON, NONE, 0], 0),
+        ("mmap non-fixed with a hint past the limit", MMAP, [LIMIT, 0x1000, RW, ANON, NONE, 0], 0),
+        ("brk(0) reports the initial break", BRK, [0, 0, 0, 0, 0, 0], BREAK),
         ("munmap last user page", MUNMAP, [LIMIT - 0x1000, 0x1000, 0, 0, 0, 0], 0),
         ("munmap length rounding up to the limit", MUNMAP, [LIMIT - 0x2000, 0x1FFF, 0, 0, 0, 0], 0),
         ("mmap MAP_FIXED last user page", MMAP, [LIMIT - 0x1000, 0x1000, RW, ANON_FIXED, NONE, 0], SAME),
@@ -51889,7 +51905,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         crate::ipc::sysv_shm::IPC_PRIVATE, 0x2000, crate::ipc::sysv_shm::IPC_CREAT | 0o600);
     let shm = if shmid >= 0 { shmid as u64 } else { u64::MAX };
     // Phase 2 — only once phase 1 has shown the check is present.
-    let phase2: [(&str, u64, [u64; 6], i32); 36] = [
+    let phase2: [(&str, u64, [u64; 6], i32); 37] = [
         // Wrapping lengths.
         ("munmap wrapping length", MUNMAP, [W, WLEN, 0, 0, 0, 0], EINVAL),
         ("munmap length u64::MAX", MUNMAP, [W, u64::MAX, 0, 0, 0, 0], EINVAL),
@@ -51919,8 +51935,9 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         ("mmap NOREPLACE kernel half", MMAP, [k, 0x1000, RW, ANON_NOREPLACE, NONE, 0], ENOMEM),
         ("mremap MREMAP_FIXED kernel-half target", MREMAP, [CODE, 0x1000, 0x2000, MREMAP_MAYMOVE_FIXED, k, 0], EINVAL),
         ("mremap grow of a kernel-half source", MREMAP, [k + 0x1000, 0x1000, 0x2000, 1, 0, 0], EFAULT),
-        ("brk into the kernel half (break unchanged)", BRK, [k, 0, 0, 0, 0, 0], 0),
-        ("brk just past the limit (break unchanged)", BRK, [LIMIT + 0x1000, 0, 0, 0, 0, 0], 0),
+        ("brk into the kernel half (break unchanged)", BRK, [k, 0, 0, 0, 0, 0], BREAK),
+        ("brk just past the limit (break unchanged)", BRK, [LIMIT + 0x1000, 0, 0, 0, 0, 0], BREAK),
+        ("brk one byte past the limit (break unchanged)", BRK, [LIMIT + 1, 0, 0, 0, 0, 0], BREAK),
         ("shmat kernel half", SHMAT, [shm, k, 0, 0, 0, 0], EINVAL),
         ("mincore kernel half", MINCORE, [k, 0x1000, 0, 0, 0, 0], ENOMEM),
         ("msync kernel half", MSYNC, [k, 0x1000, MS_SYNC, 0, 0, 0], ENOMEM),
@@ -51941,6 +51958,18 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         ok = run_mm_range_cases(NAME, "wrap/straddle/other", &owned, &phase2, true);
     } else {
         test_println!("  remaining cases not run: the check is absent, and they could reach memory this test does not own");
+    }
+    // brk's gate is `user_page_range(0, new_brk)`: a heap may end exactly at
+    // the limit and not one byte past it.  The accepted edge is checked on the
+    // predicate rather than by a probe, because a heap reaching the limit
+    // spans ~2^35 pages and process teardown walks a VMA page by page.
+    let brk_at_limit = crate::syscall::user_page_range(0, LIMIT);
+    let brk_past_limit = crate::syscall::user_page_range(0, LIMIT + 1);
+    test_println!("  brk gate: break=LIMIT -> {:?}, break=LIMIT+1 -> {:?}", brk_at_limit, brk_past_limit);
+    if brk_at_limit != Ok((0, LIMIT)) || brk_past_limit.is_ok() {
+        test_fail!(NAME, "brk gate: LIMIT -> {:?} (want accepted), LIMIT+1 -> {:?} (want refused)",
+            brk_at_limit, brk_past_limit);
+        ok = false;
     }
     if shmid >= 0 {
         let _ = crate::ipc::sysv_shm::shmctl(shmid as u32, crate::ipc::sysv_shm::IPC_RMID, 0);
@@ -51977,11 +52006,13 @@ fn test_mm_walkers_refuse_kernel_half() -> bool {
         ok = false;
     }
 
-    let _ = crate::mm::vmm::write_pte(kcr3, owned.va(1), 0);
+    // The result must say "not written": callers skip their refcount and TLB
+    // work on it (it is #[must_use]).
+    let written = crate::mm::vmm::write_pte(kcr3, owned.va(1), 0);
     let d2 = owned.damage();
-    test_println!("  write_pte(kva, 0): damage={:?}", d2);
-    if d2.is_some() {
-        test_fail!(NAME, "entry rewrite acted on a kernel-half address: {:?}", d2);
+    test_println!("  write_pte(kva, 0): written={} damage={:?}", written, d2);
+    if written || d2.is_some() {
+        test_fail!(NAME, "entry rewrite acted on a kernel-half address: written {} damage {:?}", written, d2);
         owned.restore();
         ok = false;
     }
@@ -51990,7 +52021,7 @@ fn test_mm_walkers_refuse_kernel_half() -> bool {
     // routines still do their job.
     const VA: u64 = 0x6000_0000;
     let mut control = (false, 0usize);
-    let image = crate::proc::pf_probe_elf::syscall_probe(60, [0; 6]);
+    let image = crate::proc::pf_probe_elf::syscall_probe(60, [0; 6], u64::MAX);
     let _ = run_pf_probe_with(NAME, "mm_walk_ctl", &image, &mut |_pid, cr3| {
         let f = match crate::mm::pmm::alloc_page() { Some(f) => f, None => return false };
         use crate::mm::vmm::{PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
@@ -51999,9 +52030,10 @@ fn test_mm_walkers_refuse_kernel_half() -> bool {
             return false;
         }
         crate::mm::refcount::page_ref_set(f, 1);
-        let _ = crate::mm::vmm::write_pte(cr3, VA, f | PAGE_PRESENT | PAGE_USER);
-        let rewritten = crate::mm::vmm::read_pte(cr3, VA) & (PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE)
-            == PAGE_PRESENT | PAGE_USER;
+        let written = crate::mm::vmm::write_pte(cr3, VA, f | PAGE_PRESENT | PAGE_USER);
+        let rewritten = written
+            && crate::mm::vmm::read_pte(cr3, VA) & (PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE)
+                == PAGE_PRESENT | PAGE_USER;
         let freed = crate::mm::vmm::unmap_and_free_range_in(cr3, VA, 0x1000);
         control = (rewritten && crate::mm::vmm::read_pte(cr3, VA) == 0, freed);
         false // tear the process down unrun
@@ -56499,7 +56531,10 @@ fn test_644_teardown_skips_nonrefcountable_pte() -> bool {
         return false;
     }
     // Present + writable + user, but phys field = 0.
-    vmm::write_pte(cr3, bogus_va, flags);
+    if !vmm::write_pte(cr3, bogus_va, flags) {
+        test_fail!("test264", "write_pte(bogus_va) refused a user address");
+        return false;
+    }
     // Sanity: the leaf reads back present with masked phys 0.
     match vmm::lookup_pte_in(cr3, bogus_va) {
         Some(pte) if pte & vmm::PAGE_PRESENT != 0

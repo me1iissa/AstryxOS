@@ -8276,7 +8276,11 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
             if prot & PROT_EXEC == 0 {
                 new_flags |= PAGE_NO_EXECUTE;
             }
-            write_pte(cr3, page, phys | new_flags);
+            // [base, end) was gated to the user half above and the entry was
+            // just read present, so a refusal here is impossible; no per-page
+            // bookkeeping follows, and the range shootdown below is harmless
+            // for an entry left unchanged.
+            let _written = write_pte(cr3, page, phys | new_flags);
         }
         page = page.wrapping_add(0x1000);
     }
