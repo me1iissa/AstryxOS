@@ -104,6 +104,29 @@ fn nest_safe<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
+// Why the page-fault resolver refuses a fault on the user operand, and what
+// a caller of this module sees for each kind of refusal.  `transfer_with_retry`
+// cannot tell them apart; it re-issues the remainder once and lets a second
+// refusal at the same byte stand.
+//
+// * Permanent: the address is at or above the user limit; there is no
+//   current process or address space; an orphan leaf entry is refused; a
+//   VMA-less entry has a share count other than one; no VMA covers the
+//   address; the VMA's protection denies the access.  The retry re-faults
+//   at the same byte, so the call returns `Fault` (EFAULT) after exactly
+//   one retry.  The first kind never reaches the resolver from here: the
+//   range check refuses such a user operand first (`BadRange`), and a fault
+//   at or above the limit can only be the kernel operand, which is fatal.
+// * Transient: a generation abort or a VMA replaced while the fault was
+//   being resolved; a stale revalidation after the file read; the bounded
+//   spin on the mount table giving up.  The retry normally completes the
+//   transfer (`Ok`); only the same race recurring at the same byte turns
+//   it into `Fault` (EFAULT).
+// * Exhaustion: no physical frame available; the file read failed after
+//   its own retries.  Retried once like the others; if it persists the call
+//   returns `Fault` (EFAULT), not ENOMEM or SIGBUS: the system call fails
+//   and the process is not signalled.
+
 /// Drive `op(offset)`, which transfers bytes `offset..total` of a request
 /// and returns how many of them it did NOT transfer, until the request is
 /// complete or two attempts in a row stop at the same byte.  Returns the
