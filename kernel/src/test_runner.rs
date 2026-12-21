@@ -17177,14 +17177,20 @@ fn test_mprotect_page_table_effects() -> bool {
         let flags = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE | PAGE_NO_EXECUTE;
         if crate::mm::vmm::map_page_in(cr3, hole, frame, flags) {
             let before = read_pte(cr3, hole);
+            let enomem0 = crate::subsys::linux::syscall::MPROTECT_ENOMEM_TOTAL.load(Ordering::Relaxed);
             let r = crate::syscall::dispatch_linux_kernel(10, a, 0x2000, PROT_READ, 0, 0, 0);
+            let enomem1 = crate::subsys::linux::syscall::MPROTECT_ENOMEM_TOTAL.load(Ordering::Relaxed);
             let after = read_pte(cr3, hole);
             let a_pte = read_pte(cr3, a);
-            test_println!("  range over a VMA-less page: r={} entry {:#x} -> {:#x}, mapped page pte={:#x}",
-                r, before, after, a_pte);
+            test_println!("  range over a VMA-less page: r={} entry {:#x} -> {:#x}, mapped page pte={:#x}, \
+                ENOMEM count {} -> {}", r, before, after, a_pte, enomem0, enomem1);
             if r != -12 || after != before || a_pte & PAGE_WRITABLE != 0 {
                 test_fail!(NAME, "mprotect over a VMA-less entry: r={} (want -12), entry {:#x} -> {:#x} \
                     (want unchanged), mapped page pte {:#x} (want read-only)", r, before, after, a_pte);
+                ok = false;
+            }
+            if enomem1 != enomem0 + 1 {
+                test_fail!(NAME, "ENOMEM counter {} -> {} (want +1)", enomem0, enomem1);
                 ok = false;
             }
             crate::mm::vmm::unmap_page_in(cr3, hole);

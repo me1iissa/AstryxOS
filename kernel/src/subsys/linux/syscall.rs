@@ -8223,9 +8223,11 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     // Unmapped pages: apply up to the first one, then fail (see above).
     let apply_end = space.mapped_prefix_end(base, end);
     if apply_end == base {
+        drop(procs);
+        mprotect_note_enomem(pid, base, end, apply_end);
         return -12; // ENOMEM
     }
-    let result = if apply_end < end { -12 } else { 0 };
+    let hole = if apply_end < end { Some((end, apply_end)) } else { None };
     let end = apply_end;
 
     // W216 H_5j-B: mprotect rewrites VMA prot/areas in place; bump generation
@@ -8428,12 +8430,41 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         crate::mm::tlb::shootdown_range(cr3, base, end);
     }
 
-    result
+    match hole {
+        Some((req_end, first_unmapped)) => {
+            mprotect_note_enomem(pid, base, req_end, first_unmapped);
+            -12 // ENOMEM
+        }
+        None => 0,
+    }
 }
 
 /// Range shootdowns issued by mprotect(2) (test witness for the flush rule).
 pub(crate) static MPROTECT_RANGE_SHOOTDOWNS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
+/// mprotect(2) calls that failed with ENOMEM because the range crossed an
+/// unmapped page.  A dynamic loader treats a failed RELRO mprotect as fatal,
+/// so this is the first number to read when a program dies at start-up.
+pub(crate) static MPROTECT_ENOMEM_TOTAL: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Count an ENOMEM return for a range with an unmapped page and, in the
+/// diagnostic builds, report the first 8 since boot on one line each.  Called
+/// with no lock held; user addresses only.
+#[cold]
+fn mprotect_note_enomem(pid: u64, base: u64, end: u64, first_unmapped: u64) {
+    let n = MPROTECT_ENOMEM_TOTAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+    if n <= 8 {
+        crate::serial_println!(
+            "[MPROTECT/ENOMEM] pid={} range=[{:#x},{:#x}) first_unmapped={:#x} (#{})",
+            pid, base, end, first_unmapped, n,
+        );
+    }
+    #[cfg(not(any(feature = "firefox-test-core", feature = "test-mode")))]
+    let _ = (pid, base, end, first_unmapped, n);
+}
 
 /// writev(fd, iov, iovcnt) — Write from multiple buffers.
 pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
