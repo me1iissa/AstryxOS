@@ -645,7 +645,8 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
     // held, its ring stays pending (`BELL_RING_PENDING`) instead of being
     // serialized here, and is delivered once both are free, by the next
     // timer tick on any CPU or the next thread-context flush (the entry of
-    // this function, the idle reactor), whichever comes first.  A poller it
+    // this function; in firefox-test builds also the idle reactor),
+    // whichever comes first.  A poller it
     // misses here is therefore woken late, not lost; the park deadline (at
     // most `RESYNC_INTERVAL_TICKS`, about 1 s) remains the backstop.
     if ready_now() {
@@ -744,7 +745,9 @@ fn drain_bell_and_wake() -> bool {
 /// the bell) and from the idle reactor (`irq::idle_tick`), so a deferred ring
 /// does not depend on timer interrupts alone: when the timer still ticks,
 /// the next tick on any CPU usually delivers it first; when it does not (a
-/// dead LAPIC timer), the next poller or the next idle pass does.
+/// dead LAPIC timer), the next poller or the next idle pass does.  The idle
+/// reactor exists only in firefox-test builds; every other build relies on
+/// the tick retry, the next poller and thread-context rings.
 pub fn flush_deferred_ring() {
     if !BELL_RING_PENDING.load(Ordering::Acquire) {
         return;
@@ -771,7 +774,8 @@ pub fn flush_deferred_ring() {
 /// by whichever comes first of the next timer tick on any CPU
 /// ([`retry_deferred_ring_from_tick`]), a later interrupt-context ring, or a
 /// thread-context drain ([`flush_deferred_ring`] on entry to
-/// [`wait_poll_event`] and in the idle reactor, or any [`ring_poll_bell_for`]).
+/// [`wait_poll_event`] and, in firefox-test builds, in the idle reactor, or
+/// any [`ring_poll_bell_for`]).
 /// Every poller parked when the ring was made is therefore woken at least
 /// once, late by one tick per tick on which a lock is still busy; the
 /// pollers' park deadline is only the backstop.  Readiness itself is never
