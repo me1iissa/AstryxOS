@@ -849,13 +849,46 @@ fn syn_offers_sack(segment: &[u8], data_offset: u8) -> bool {
     false
 }
 
+/// What to do with a received RST — see [`check_rst`].
+enum RstAction { Close, Challenge, Drop }
+
+/// Decide whether a RST belongs to this connection as it stands now.
+///
+/// A reset answering a segment we sent earlier carries that segment's
+/// acknowledgment number, so by the time it arrives newer data may have moved
+/// RCV.NXT past it; obeying it would discard a live connection together with
+/// received data the application has not read yet.  The same check stops a
+/// third party from closing a connection by guessing only its 4-tuple.
+///
+///   * SYN-SENT: nothing received yet, so the reset must acknowledge our SYN
+///     (SND.UNA < SEG.ACK =< SND.NXT) — RFC 9293 §3.10.7.3.
+///   * Every other state: SEG.SEQ == RCV.NXT closes; elsewhere in the receive
+///     window draws a challenge ACK, which a peer that really has no such
+///     connection answers with a reset we do accept; outside the window is
+///     dropped silently — RFC 9293 §3.10.7.4, RFC 5961 §3.2.
+fn check_rst(conn: &TcpConnection, hdr: &TcpHeader) -> RstAction {
+    if conn.state == TcpState::SynSent {
+        let acks_our_syn = hdr.flags & ACK != 0
+            && seq_gt(hdr.ack_num, conn.send_unack)
+            && seq_le(hdr.ack_num, conn.send_next);
+        return if acks_our_syn { RstAction::Close } else { RstAction::Drop };
+    }
+    // Offset into the receive window; 65535 is the window we always advertise.
+    match hdr.seq_num.wrapping_sub(conn.recv_next) {
+        0          => RstAction::Close,
+        1..=65534  => RstAction::Challenge,
+        _          => RstAction::Drop,
+    }
+}
+
 /// Handle an incoming TCP segment dispatched from the IPv4 layer.
 pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
     let hdr = match TcpHeader::parse(data) { Some(h) => h, None => return };
     let hlen = hdr.header_len().min(data.len());
     let payload = &data[hlen..];
 
-    // RST: immediately close matching connection.
+    // RST: close the matching connection if `check_rst` finds the reset
+    // genuine.
     //
     // We MUST match against the connection's lifecycle state too — once a
     // TCB is already in `Closed`, a second RST arriving for the same
@@ -879,9 +912,19 @@ pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
             c.remote_port == hdr.src_port
             && !matches!(c.state, TcpState::Closed | TcpState::TimeWait)
         ) {
-            crate::serial_println!("[TCP] RST: closing port {}", c.local_port);
-            mark_closed(c);
-            c.retransmit_queue.clear();
+            match check_rst(c, &hdr) {
+                RstAction::Close => {
+                    crate::serial_println!("[TCP] RST: closing port {}", c.local_port);
+                    mark_closed(c);
+                    c.retransmit_queue.clear();
+                }
+                RstAction::Challenge => {
+                    let (rip, ack) = (c.remote_ip, build_ack_reply(c, hdr.seq_num));
+                    drop(conns); // never transmit under the lock — see `OutSeg`
+                    super::ipv4::send_ipv4(rip, super::ipv4::PROTO_TCP, &ack);
+                }
+                RstAction::Drop => {}
+            }
         }
         return;
     }
@@ -1423,6 +1466,11 @@ pub struct ConnSnap {
     pub recv_len:    usize,
     /// Bytes queued in the send buffer (not yet on the wire).
     pub send_len:    usize,
+    /// SND.NXT — the acknowledgment number the peer owes us once it has
+    /// received everything sent so far (RFC 9293 §3.3.1).
+    pub send_next:   u32,
+    /// RCV.NXT — the next sequence number expected from the peer.
+    pub recv_next:   u32,
 }
 
 /// Return a snapshot of every connection in the TCP table.  Caller-owned
@@ -1437,6 +1485,8 @@ pub fn snapshot_connections() -> alloc::vec::Vec<ConnSnap> {
         state:       c.state,
         recv_len:    c.recv_buffer.len(),
         send_len:    c.send_buffer.len(),
+        send_next:   c.send_next,
+        recv_next:   c.recv_next,
     }).collect()
 }
 

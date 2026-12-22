@@ -3866,6 +3866,12 @@ pub fn run() -> ! {
     total += 1;
     if test_522_tcp_rx_poll_bell() { passed += 1; }
 
+    // ── Test 530: TCP RST obeyed only at the expected sequence number ───
+    // A stale or guessed RST must not close the connection and strand the
+    // data already received on it (RFC 9293 §3.10.7.4, RFC 5961 §3.2).
+    total += 1;
+    if test_530_tcp_rst_sequence_check() { passed += 1; }
+
     // ── Test 524: TCP stream recv is length-bounded (no truncation loss) ─
     // Regression gate for the recv truncation seam: a short read must
     // return at most the requested octet count AND leave the surplus
@@ -42258,31 +42264,21 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     use crate::net::tcp;
     use crate::ipc::waitlist::{BELL_RINGS_BY_SOURCE, PollBellSource};
 
-    const LOCAL_PORT: u16 = 47018; // distinct from the 3WHS test's 47017
-    let client_ip: [u8; 4] = [10, 0, 2, 9];
+    const LOCAL_PORT: u16 = 47030; // used by no other test
+    // The peer is synthetic but the replies to it are real packets.  Give it a
+    // loopback address so they stay inside the machine: on the wire, whatever
+    // host answers for that address has no such connection and correctly
+    // resets it (RFC 9293 §3.10.7.1) while the test is still running.
+    let client_ip: [u8; 4] = [127, 0, 0, 9];
     let client_port: u16   = 54399;
     let our_ip = crate::net::our_ip();
     let inet_rx = PollBellSource::InetRx as usize;
 
-    // Build a data-bearing segment inline so the test compiles in every
-    // lane (the shared payload helper is kdb-gated).  Layout matches
-    // `make_tcp_seg`: 20-byte header (data-offset 5) then the payload.
-    fn data_seg(src: u16, dst: u16, seq: u32, ack: u32, flags: u8,
-                payload: &[u8]) -> alloc::vec::Vec<u8> {
-        let mut s = alloc::vec::Vec::with_capacity(20 + payload.len());
-        s.extend_from_slice(&src.to_be_bytes());
-        s.extend_from_slice(&dst.to_be_bytes());
-        s.extend_from_slice(&seq.to_be_bytes());
-        s.extend_from_slice(&ack.to_be_bytes());
-        s.push(5 << 4);          // data offset = 5 words (20 bytes), no options
-        s.push(flags);
-        s.extend_from_slice(&65535u16.to_be_bytes()); // window
-        s.push(0); s.push(0);    // checksum (unchecked on this synthetic path)
-        s.push(0); s.push(0);    // urgent pointer
-        s.extend_from_slice(payload);
-        s
-    }
+    let child = || tcp::snapshot_connections().into_iter().find(|c|
+        c.local_port == LOCAL_PORT && c.remote_ip == client_ip
+        && c.remote_port == client_port);
 
+    tcp_test_teardown(LOCAL_PORT);
     if let Err(e) = tcp::listen(LOCAL_PORT) {
         test_fail!("test_522_tcp_rx_poll_bell", "listen({}) failed: {}", LOCAL_PORT, e);
         return false;
@@ -42299,7 +42295,7 @@ fn test_522_tcp_rx_poll_bell() -> bool {
         test_fail!("test_522_tcp_rx_poll_bell",
             "SYN (half-open child) rang InetRx (delta {}) — not an accept edge",
             after_syn - before_syn);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  SYN → SynReceived: no spurious ring ✓");
@@ -42307,25 +42303,25 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     // ── Edge 2: ACK completes the handshake (SynReceived → Established).
     // accept(2) will not block → InetRx must ring. ──
     let before_ack = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
+    // A real peer acknowledges our SYN: SEG.ACK = SND.NXT (RFC 9293 §3.5).
+    let snd_nxt = child().map_or(0, |c| c.send_next);
     let ack = make_tcp_seg(client_port, LOCAL_PORT,
-                           client_isn.wrapping_add(1), 0, tcp::ACK);
+                           client_isn.wrapping_add(1), snd_nxt, tcp::ACK);
     tcp::handle_tcp(client_ip, our_ip, &ack);
     let after_ack = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
     // Confirm the child actually reached Established (guards against the
     // ring firing for an unrelated reason).
-    let established = tcp::snapshot_connections().iter().any(|c|
-        c.local_port == LOCAL_PORT && c.remote_ip == client_ip
-        && c.remote_port == client_port && c.state == tcp::TcpState::Established);
+    let established = child().map_or(false, |c| c.state == tcp::TcpState::Established);
     if !established {
         test_fail!("test_522_tcp_rx_poll_bell", "child not Established after ACK");
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     if after_ack <= before_ack {
         test_fail!("test_522_tcp_rx_poll_bell",
             "handshake-complete edge did not ring InetRx (delta {})",
             after_ack - before_ack);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  ACK → Established: accept edge rang InetRx (Δ{}) ✓",
@@ -42334,32 +42330,145 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     // ── Edge 3: in-order data arrival on the Established connection. ──
     let before_data = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
     const PAYLOAD: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
-    let seg = data_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
-                       0, tcp::PSH | tcp::ACK, PAYLOAD);
+    let mut seg = make_tcp_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
+                               snd_nxt, tcp::PSH | tcp::ACK);
+    seg.extend_from_slice(PAYLOAD);
     tcp::handle_tcp(client_ip, our_ip, &seg);
     let after_data = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
     let got = tcp::read_from(LOCAL_PORT, client_ip, client_port, usize::MAX);
     if got != PAYLOAD {
         test_fail!("test_522_tcp_rx_poll_bell",
             "data not buffered: read {} bytes, expected {}", got.len(), PAYLOAD.len());
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     if after_data <= before_data {
         test_fail!("test_522_tcp_rx_poll_bell",
             "data-arrival edge did not ring InetRx (delta {})",
             after_data - before_data);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  in-order data arrival: POLLIN edge rang InetRx (Δ{}) ✓",
         after_data - before_data);
 
-    // Hermetic teardown — drop the synthetic child and the listener so
-    // sibling tests on neighbouring ports are unaffected.
-    let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+    tcp_test_teardown(LOCAL_PORT);
 
     test_pass!("TCP RX rings InetRx poll-bell on accept + data readiness edges");
+    true
+}
+
+/// Drop the listener on `port` and reset the connection accepted from it, so a
+/// synthetic-segment test leaves no TCP state behind.
+fn tcp_test_teardown(port: u16) {
+    crate::net::tcp::close_listener(port);
+    let _ = crate::net::tcp::abort(port);
+}
+
+/// Test 530: a RST is obeyed only when its sequence number proves it belongs
+/// to the connection (RFC 9293 §3.10.7.4, RFC 5961 §3.2; SYN-SENT: RFC 9293
+/// §3.10.7.3).
+///
+/// Data the peer sent before a stale reset must stay readable: honouring the
+/// reset would close the connection and strand the bytes.  Loopback peer, so
+/// the challenge ACK is counted in the loopback transmit statistics.
+fn test_530_tcp_rst_sequence_check() -> bool {
+    test_header!("TCP RST obeyed only at the expected sequence number");
+
+    use crate::net::{tcp, loopback};
+    use crate::net::tcp::TcpState;
+
+    const NAME: &str = "test_530_tcp_rst_sequence_check";
+    const LOCAL_PORT: u16 = 47031;
+    const REFUSED_PORT: u16 = 47032;
+    const PEER_ISN: u32 = 0xFFFF_FFF0; // window straddles the 2^32 wrap
+    const PAYLOAD: &[u8] = b"sent before the reset";
+    let peer_ip: [u8; 4] = [127, 0, 0, 9];
+    let peer_port: u16 = 54400;
+    let our_ip = crate::net::our_ip();
+    let child = || tcp::snapshot_connections().into_iter().find(|c|
+        c.local_port == LOCAL_PORT && c.remote_port == peer_port);
+
+    tcp_test_teardown(LOCAL_PORT);
+    if let Err(e) = tcp::listen(LOCAL_PORT) {
+        test_fail!(NAME, "listen failed: {}", e);
+        return false;
+    }
+    let feed = |seq: u32, ack: u32, flags: u8, data: &[u8]| {
+        let mut seg = make_tcp_seg(peer_port, LOCAL_PORT, seq, ack, flags);
+        seg.extend_from_slice(data);
+        tcp::handle_tcp(peer_ip, our_ip, &seg);
+    };
+    feed(PEER_ISN, 0, tcp::SYN, &[]);
+    let snd_nxt = child().map_or(0, |c| c.send_next);
+    let seq = PEER_ISN.wrapping_add(1);
+    feed(seq, snd_nxt, tcp::ACK, &[]);
+    feed(seq, snd_nxt, tcp::PSH | tcp::ACK, PAYLOAD);
+    let rcv_nxt = seq.wrapping_add(PAYLOAD.len() as u32);
+    if !child().map_or(false, |c| c.state == TcpState::Established
+                       && c.recv_next == rcv_nxt && c.recv_len == PAYLOAD.len()) {
+        test_fail!(NAME, "setup: connection not Established with the data queued");
+        tcp_test_teardown(LOCAL_PORT);
+        return false;
+    }
+
+    // (what, sequence number, state afterwards, segments sent in reply)
+    let cases = [
+        ("below the window",     seq,                         TcpState::Established, 0),
+        ("beyond the window",    rcv_nxt.wrapping_add(65535), TcpState::Established, 0),
+        ("in window, not exact", rcv_nxt.wrapping_add(1),     TcpState::Established, 1),
+        ("exactly RCV.NXT",      rcv_nxt,                     TcpState::Closed,      0),
+    ];
+    for &(what, rst_seq, want_state, want_replies) in cases.iter() {
+        if want_state == TcpState::Closed {
+            // Every refused reset is behind us: the data must still be there.
+            let got = tcp::read_from(LOCAL_PORT, peer_ip, peer_port, usize::MAX);
+            if got != PAYLOAD {
+                test_fail!(NAME, "refused resets lost data: read {} of {} bytes",
+                    got.len(), PAYLOAD.len());
+                tcp_test_teardown(LOCAL_PORT);
+                return false;
+            }
+        }
+        let sent_before = loopback::stats().1;
+        feed(rst_seq, 0, tcp::RST, &[]);
+        let replies = loopback::stats().1 - sent_before;
+        let state = child().map(|c| c.state);
+        if state != Some(want_state) || replies != want_replies {
+            test_fail!(NAME, "RST {}: state {:?} with {} replies, expected {:?} with {}",
+                what, state, replies, want_state, want_replies);
+            tcp_test_teardown(LOCAL_PORT);
+            return false;
+        }
+        test_println!("  RST {} → {:?}, {} replies ✓", what, want_state, replies);
+    }
+    tcp_test_teardown(LOCAL_PORT);
+
+    // SYN-SENT has no RCV.NXT yet: a reset counts only if it acknowledges our
+    // SYN, which is what a refusing peer sends (RFC 9293 §3.10.7.1).
+    let port = match tcp::connect(peer_ip, REFUSED_PORT) {
+        Ok(p) => p,
+        Err(e) => { test_fail!(NAME, "connect failed: {}", e); return false; }
+    };
+    let snd_nxt = tcp::get_send_next(port);
+    let cases = [
+        ("without ACK",         0,                       tcp::RST,            TcpState::SynSent),
+        ("acknowledging ISS",   snd_nxt.wrapping_sub(1), tcp::RST | tcp::ACK, TcpState::SynSent),
+        ("acknowledging a SYN", snd_nxt,                 tcp::RST | tcp::ACK, TcpState::Closed),
+    ];
+    for &(what, ack, flags, want_state) in cases.iter() {
+        tcp::handle_tcp(peer_ip, our_ip, &make_tcp_seg(REFUSED_PORT, port, 0, ack, flags));
+        let state = tcp::get_state(port);
+        if state != Some(want_state) {
+            test_fail!(NAME, "SYN-SENT, RST {}: state {:?}, expected {:?}",
+                what, state, want_state);
+            let _ = tcp::abort(port);
+            return false;
+        }
+        test_println!("  SYN-SENT, RST {} → {:?} ✓", what, want_state);
+    }
+
+    test_pass!("TCP RST obeyed only at the expected sequence number");
     true
 }
 
