@@ -1,0 +1,29 @@
+# terminal: what an image built with create-data-disk.sh --terminal must hold.
+# Format and check: scripts/image-check.py.  Staged by install-pivot-e-tui.sh and install-program-set.sh.
+
+# Programs
+prog /bin/bash interp=/lib/ld-musl-x86_64.so.1 needs=libreadline.so.8,libc.musl-x86_64.so.1
+prog /usr/bin/less interp=/lib/ld-musl-x86_64.so.1 needs=libncursesw.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/nano interp=/lib/ld-musl-x86_64.so.1 needs=libncursesw.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/vim interp=/lib/ld-musl-x86_64.so.1 needs=libncursesw.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/htop interp=/lib/ld-musl-x86_64.so.1 needs=libncursesw.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/tmux interp=/lib/ld-musl-x86_64.so.1 needs=libncursesw.so.6,libevent_core-2.1.so.7,libc.musl-x86_64.so.1
+
+# Terminal descriptions, one per value of TERM: terminfo(5)
+file /usr/share/terminfo/l/linux
+file /usr/share/terminfo/v/vt100
+file /usr/share/terminfo/x/xterm
+file /usr/share/terminfo/x/xterm-256color
+file /usr/share/terminfo/s/screen
+file /usr/share/terminfo/s/screen-256color
+file /usr/share/terminfo/t/tmux
+file /usr/share/terminfo/t/tmux-256color
+
+# Configuration
+file /etc/passwd
+file /etc/group
+file /etc/hosts
+file /etc/resolv.conf
+file /etc/nsswitch.conf
+file /etc/shells
+file /etc/machine-id

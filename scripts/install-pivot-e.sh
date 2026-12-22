@@ -142,96 +142,16 @@ cp -fL "${ROOTFS}/usr/bin/jq" "${DISK_USR_BIN}/jq"
 chmod +x "${DISK_USR_BIN}/jq"
 echo "[PIVOT-E] Staged /usr/bin/jq ($(stat -c%s "${DISK_USR_BIN}/jq") bytes)"
 
-cp -fL "${ROOTFS}/bin/tar" "${DISK_BIN}/tar"
+# The names may be busybox applet links: replace the link, never what it names.
+cp -L --remove-destination "${ROOTFS}/bin/tar" "${DISK_BIN}/tar"
 chmod +x "${DISK_BIN}/tar"
-cp -fL "${ROOTFS}/bin/tar" "${DISK_USR_BIN}/tar"
+cp -L --remove-destination "${ROOTFS}/bin/tar" "${DISK_USR_BIN}/tar"
 chmod +x "${DISK_USR_BIN}/tar"
 echo "[PIVOT-E] Staged /bin/tar + /usr/bin/tar ($(stat -c%s "${DISK_BIN}/tar") bytes each)"
 
 # ── Step 3: walk DT_NEEDED transitive closure for each Tier B binary ─────────
-# Pattern mirrors install-oracle.sh's BFS walker (PR #441) but targets the
-# musl runtime tree.  Library names are resolved by:
-#   1. ${ROOTFS}/usr/lib/${soname}
-#   2. ${ROOTFS}/lib/${soname}
-# This stays inside the Alpine rootfs so we never accidentally cross-pollute
-# with a host glibc .so.
-#
-# Skip-list: musl libc itself (libc.musl-x86_64.so.1) is already staged by
-# install-firefox-musl.sh as /lib/ld-musl-x86_64.so.1 (the same file
-# under two names — musl ld is musl libc).  We do not re-stage it.
-declare -A STAGED_SOS
-MUSL_LIBC="libc.musl-x86_64.so.1"
-SKIP_BASE_SET="${MUSL_LIBC} ld-musl-x86_64.so.1"
-
-resolve_in_rootfs() {
-    local soname="$1"
-    for d in usr/lib lib; do
-        if [ -e "${ROOTFS}/${d}/${soname}" ]; then
-            echo "${ROOTFS}/${d}/${soname}"
-            return 0
-        fi
-    done
-    return 1
-}
-
-stage_one_so() {
-    local soname="$1"
-    local src_path="$2"
-    local real_path real_name dest_dir
-    real_path="$(readlink -f "${src_path}")"
-    real_name="$(basename "${real_path}")"
-    # Mirror the source directory layout (usr/lib stays in usr/lib;
-    # lib stays in lib) so musl ld's search order works without an
-    # /etc/ld-musl-x86_64.path file.
-    case "${src_path}" in
-        "${ROOTFS}/usr/lib/"*) dest_dir="${DISK_USR_LIB}" ;;
-        "${ROOTFS}/lib/"*)     dest_dir="${DISK_LIB}" ;;
-        *)                     dest_dir="${DISK_USR_LIB}" ;;
-    esac
-    cp -fL "${real_path}" "${dest_dir}/${soname}"
-    if [ "${soname}" != "${real_name}" ]; then
-        cp -fL "${real_path}" "${dest_dir}/${real_name}"
-    fi
-    STAGED_SOS["${soname}"]=1
-    STAGED_SOS["${real_name}"]=1
-    local size; size="$(stat -c%s "${dest_dir}/${soname}")"
-    echo "[PIVOT-E]   staged ${dest_dir#${DISK_DIR}}/${soname}$([ "${soname}" != "${real_name}" ] && echo " (+${real_name})") (${size} bytes)"
-}
-
-walk_dt_needed_closure() {
-    local label="$1"; shift
-    local -a queue=("$@")
-    local -A visited
-    for r in "${queue[@]}"; do visited["$(readlink -f "${r}")"]=1; done
-    local total=0 skipped=0 missing=0
-    while [ ${#queue[@]} -gt 0 ]; do
-        local cur="${queue[0]}"
-        queue=("${queue[@]:1}")
-        while IFS= read -r dep; do
-            [ -z "${dep}" ] && continue
-            if printf '%s' "${SKIP_BASE_SET}" | tr ' ' '\n' | grep -qFx "${dep}"; then
-                skipped=$((skipped + 1)); continue
-            fi
-            [ -n "${STAGED_SOS[${dep}]:-}" ] && continue
-            local resolved
-            if ! resolved="$(resolve_in_rootfs "${dep}")"; then
-                echo "[PIVOT-E]   MISSING dep: ${dep} (no copy in rootfs)"
-                missing=$((missing + 1))
-                STAGED_SOS["${dep}"]=1
-                continue
-            fi
-            local real_resolved
-            real_resolved="$(readlink -f "${resolved}")"
-            if [ -n "${visited[${real_resolved}]:-}" ]; then continue; fi
-            visited["${real_resolved}"]=1
-            stage_one_so "${dep}" "${resolved}"
-            queue+=("${real_resolved}")
-            total=$((total + 1))
-        done < <(readelf -d "${cur}" 2>/dev/null \
-                 | awk -F'[][]' '/NEEDED/ {print $2}')
-    done
-    echo "[PIVOT-E] [${label}] closure: ${total} staged, ${skipped} skipped (base musl), ${missing} missing"
-}
+LOG_TAG=PIVOT-E
+. "${ROOT_DIR}/scripts/musl-closure.sh"
 
 echo "[PIVOT-E] Walking DT_NEEDED transitive closure for Tier B binaries ..."
 walk_dt_needed_closure "curl" "${ROOTFS}/usr/bin/curl"

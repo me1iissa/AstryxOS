@@ -15985,6 +15985,7 @@ def main():
     # shell out directly, before argparse even runs.
     _DELEGATE_SCRIPTS = {
         "differential-soak": "differential-soak.py",
+        "image-check": "image-check.py",
         # Note: strace-ref and context still flow through argparse because
         # they're always invoked with a positional subcommand first, which
         # REMAINDER handles correctly.
@@ -17639,6 +17640,10 @@ def main():
         help="Arguments forwarded to differential-soak.py "
              "(see --help on that script for the full list)",
     )
+
+    sub.add_parser("image-check", help="IMAGE --manifest FILE: does a data-disk image hold "
+                   "every path, interpreter and library a manifest lists?  Read-only.  "
+                   "Forwarded to scripts/image-check.py; see its --help.")
 
     # strace-ref — Linux reference strace captures (delegates to strace-ref.py)
     p_sref = sub.add_parser(

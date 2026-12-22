@@ -68,6 +68,51 @@ bash scripts/install-xeyes.sh              # xeyes + libxcb
 
 These stage into `build/disk/` — a plain Unix directory tree.
 
+## Program sets: a terminal image, an X image
+
+Two options of `scripts/create-data-disk.sh` add a whole set of programs with the
+libraries and data files they need. Everything comes from the pinned Alpine v3.20
+packages in `scripts/upstream.lock`. In a clean staging tree, a build without the
+options downloads nothing for them and gives the image it always gave.
+
+| Option | Environment | Adds |
+|---|---|---|
+| `--terminal` | `ASTRYXOS_TERMINAL=1` | bash, less, nano, vim, htop, tmux; terminfo for `linux`, `vt100`, `xterm`, `screen`, `tmux` and their 256-colour forms; also what `--pivot-e-tui` brings (busybox, curl, jq, tar, openssl) |
+| `--x-apps` | `ASTRYXOS_X_APPS=1` | xterm, twm, xclock, xev, xdpyinfo, xsetroot, xmessage, the GTK 3 demos (`gtk3-demo`, `gtk3-widget-factory`, ...); core X fonts, DejaVu Sans Mono, icon theme and GTK's indexes. Selects the musl browser, and does not go with `--firefox-variant=glibc` |
+
+```bash
+bash scripts/create-data-disk.sh --terminal            # or --x-apps, or both
+python3 scripts/qemu-harness.py start --no-regen-data-img
+```
+
+The harness rebuilds an image it finds out of date, and passes on the environment
+but not the options: use `--no-regen-data-img`, or export the variable.
+
+A set stays in `build/disk` once it is staged. A later build there without its option
+prints a warning and gives an image with parts of the set; after `--x-apps`, a build
+that names no browser variant stops with an error. To go back to an image without
+the sets, remove the staging tree first:
+
+```bash
+rm -rf build/disk && bash scripts/create-data-disk.sh --force
+```
+
+`scripts/image-manifests/terminal.txt` and `x-apps.txt` list what an image with the
+set must hold. The build checks the new image against them and keeps the old image
+if anything is missing. To check any image, without mounting or changing it:
+
+```bash
+python3 scripts/qemu-harness.py image-check build/data.img \
+    --manifest scripts/image-manifests/terminal.txt
+```
+
+It prints JSON (`missing`, `wrong_type`, `programs`: an interpreter or a library
+that is not in the image) and exits 1 on any miss, 2 if it cannot read the image.
+
+Known limits: the kernel makes the guest's `/etc` itself, so the image's
+`/etc/shells` and `/etc/nsswitch.conf` are at `/disk/etc/` in the guest; vim's
+runtime files are not included.
+
 ## Build the data disk image (ext2)
 
 After staging, snap the tree into an ext2 image:

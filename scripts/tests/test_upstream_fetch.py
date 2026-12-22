@@ -923,7 +923,8 @@ class CallerTest(unittest.TestCase):
                 ("firefox-musl",), ("firefox-musl", "--package=firefox"), ("firefox-musl-debug",),
                 ("firefox-musl-debug", "--musl-only"), ("firefox-musl-debug", "--package=firefox"),
                 ("xeyes",), ("busybox-cli",), ("sshd",), ("tls-stack",), ("pivot-e",),
-                ("pivot-e-tui",), ("pivot-e-git",)):
+                ("pivot-e-tui",), ("pivot-e-git",), ("program-set", "terminal"),
+                ("program-set", "x-apps")):
             with self.subTest(script=script, args=args):
                 log.write_text("")
                 path = shutil.copy(REPO / f"scripts/install-{script}.sh", self.root / "scripts")
