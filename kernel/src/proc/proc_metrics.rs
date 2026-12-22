@@ -25,9 +25,11 @@
 //! PIDs no-op the increment helpers — the only cost is one bounds-check
 //! plus one `Acquire` load of the registration `AtomicBool`.
 //!
-//! The table size matches `SIGNAL_HINT_TABLE_SIZE` (256) which is the same
-//! bound used for the signal-pending hint table.  Bump together if PIDs
-//! ever exceed that count.
+//! PIDs are never re-used, so a process created after `METRICS_TABLE_SIZE`
+//! others is not measured.  The kernel test suite creates several hundred and
+//! waits on these counters in some of its tests, so the bound must stay above
+//! that.  (The signal-pending hint table, `SIGNAL_HINT_TABLE_SIZE`, can be
+//! smaller: a PID beyond it only takes the slow path.)
 //!
 //! ## Hot-path discipline
 //!
@@ -44,9 +46,9 @@ use crate::proc::Pid;
 
 /// Upper bound on PIDs covered by the metrics table.
 ///
-/// Matches `SIGNAL_HINT_TABLE_SIZE` for symmetry — both tables index by
-/// PID without hashing.  Out-of-range PIDs silently no-op.
-pub const METRICS_TABLE_SIZE: usize = 256;
+/// The table is indexed by PID without hashing.  Out-of-range PIDs silently
+/// no-op.  About 120 bytes of `.bss` per entry.
+pub const METRICS_TABLE_SIZE: usize = 1024;
 
 /// One per-process activity record.  All fields are `AtomicU64` so any CPU
 /// can update them with a single `fetch_add(Relaxed)` in hot paths.
@@ -477,8 +479,8 @@ fn emit_periodic(tick: u64) {
 
 #[cfg(feature = "test-mode")]
 pub fn run_self_test() -> bool {
-    // Pick a PID well above the boot bringup range and below table size.
-    let pid: Pid = 200;
+    // The last PID the table covers: no process in the suite gets that far.
+    let pid: Pid = METRICS_TABLE_SIZE as Pid - 1;
     register(pid);
 
     // Category bucketing
@@ -533,7 +535,7 @@ pub fn run_self_test() -> bool {
 /// `true` iff the counter did not advance — i.e. the emit path is alloc-free.
 #[cfg(feature = "test-mode")]
 pub fn emit_no_alloc_selftest() -> bool {
-    let pid: Pid = 201;
+    let pid: Pid = METRICS_TABLE_SIZE as Pid - 1; // not a live process's
     register(pid);
     bump_page_fault(pid);        // activity so the pid isn't skipped
     enter_syscall(pid, 202, 5);  // last_sc_nr=202, last_sc_tick=5

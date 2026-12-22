@@ -232,29 +232,83 @@ static int vfork_child(void *arg) {
     _exit(3);
 }
 
+/* The test kernel's clone diagnostics read 8 KiB above the caller's stack
+ * pointer; a function that calls clone() keeps that much stack above itself. */
+#define CLONE_HEADROOM() \
+    volatile char headroom[12288]; \
+    headroom[0] = headroom[sizeof headroom - 1] = 0
+
+static int wait_exit(pid_t c) {
+    int st = -1;
+    return waitpid(c, &st, 0) == c && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int mapping_grandchild(void *arg) {
+    (void)arg;
+    child_map = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (child_map == MAP_FAILED) _exit(4);
+    memset(child_map, 0x6C, 2 * PAGE);
+    _exit(3);
+}
+
+/* A vfork child that itself vforks: the inner child runs on the address space
+ * of its parent's parent, and must be able to use what it maps there. */
+static int nesting_child(void *arg) {
+    static char stack[16384] __attribute__((aligned(16)));
+    CLONE_HEADROOM();
+    (void)arg;
+    if (wait_exit(clone(mapping_grandchild, stack + sizeof stack,
+                        CLONE_VM | CLONE_VFORK | SIGCHLD, NULL)) != 3) _exit(4);
+    for (long k = 0; k < 2 * PAGE; k += 511) if (child_map[k] != 0x6C) _exit(5);
+    _exit(munmap(child_map, 2 * PAGE) == 0 ? 3 : 6);
+}
+
+/* fork(2) from a vfork child copies the memory it runs on (POSIX.1-2017
+ * fork()), stack included, whether or not the vfork child has mapped any
+ * (arg != NULL). */
+static int forking_child(void *arg) {
+    static volatile int global;
+    volatile int local = 1, *mapped = &local;
+    if (arg) {
+        mapped = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED) _exit(4);
+        *mapped = 1;
+    }
+    global = 1;
+    pid_t c = (pid_t)syscall(SYS_fork);
+    if (c == 0) {
+        int copied = local == 1 && global == 1 && *mapped == 1;
+        local = global = *mapped = 2;
+        syscall(SYS_exit_group, copied ? 8 : 9);
+    }
+    if (wait_exit(c) != 8) _exit(5);
+    if (local != 1 || global != 1 || *mapped != 1) _exit(6);
+    if (arg) munmap((void *)mapped, PAGE);
+    _exit(3);
+}
+
 /* A vfork-style child (the clone(2) flags posix_spawn() uses) runs on its
- * parent's pages: its exit must not free them.  With `maps`, the child also
+ * parent's pages: its exit must not free them.  With `maps`, vfork_child() also
  * changes the mappings: they are the parent's too (clone(2), CLONE_VM), must not
  * land on anything the parent has mapped, and outlive the child. */
-static void case_vfork(const char *name, int maps) {
+static void case_vfork(const char *name, int (*child)(void *), int maps, int rounds) {
     static char stack[16384] __attribute__((aligned(16)));
-    /* The test kernel's clone diagnostics read 8 KiB above the caller's stack
-     * pointer; keep that much of the stack mapped above this frame. */
-    volatile char headroom[12288];
-    headroom[0] = headroom[sizeof headroom - 1] = 0;
+    CLONE_HEADROOM();
     char d[160] = "";
     unsigned char *p = mmap(NULL, 64 * PAGE, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     int bad = p == MAP_FAILED;
-    for (int i = 0; !bad && i < 5; i++) {
+    for (int i = 0; !bad && i < rounds; i++) {
         memset(p, 0xA0 + i, 64 * PAGE);
         int st = -1;
-        pid_t c = clone(vfork_child, stack + sizeof stack,
+        pid_t c = clone(child, stack + sizeof stack,
                         CLONE_VM | CLONE_VFORK | SIGCHLD, maps ? d : NULL);
         pid_t r = waitpid(c, &st, 0);
         for (long k = 0; k < 64 * PAGE; k += 511) bad |= p[k] != 0xA0 + i;
         bad |= r != c || !WIFEXITED(st) || WEXITSTATUS(st) != 3;
-        if (maps && !bad) {
+        if (child == vfork_child && maps && !bad) {
             for (long k = 0; k < 3 * PAGE; k += 511) bad |= child_map[k] != 0x5A;
             bad |= *(volatile char *)child_brk != 0x5B;
             bad |= munmap(child_map, 3 * PAGE) != 0;
@@ -296,8 +350,11 @@ int main(int argc, char **argv) {
                 body_killed_in_clone, 3, 5, 5);
     status_case("exit_group while a sibling creates threads",
                 body_sibling_creates_threads, 10, 5, 5);
-    case_vfork("vfork child leaves its parent's memory alone", 0);
-    case_vfork("vfork child's mappings belong to its parent", 1);
+    case_vfork("vfork child leaves its parent's memory alone", vfork_child, 0, 5);
+    case_vfork("vfork child's mappings belong to its parent", vfork_child, 1, 5);
+    case_vfork("vfork child of a vfork child maps memory", nesting_child, 0, 3);
+    case_vfork("fork from a vfork child copies its memory", forking_child, 0, 2);
+    case_vfork("fork from a vfork child that has mapped memory", forking_child, 1, 2);
     ctl(OP_HOLD, 1);
     status_case("two threads call exit at the same time", body_two_exits, 4, 6, 6);
     status_case("parent and child exit together", body_orphan, 4, 5, 5);

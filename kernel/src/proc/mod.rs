@@ -2475,11 +2475,14 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
 }
 
 /// Index in `procs` of the process whose `VmSpace` describes the address space
-/// `pid` runs on: its own, or its parent's while it is a vfork(2)/CLONE_VM
-/// child (`vm_space == None` with a user `cr3`).  Such a child never gets a
-/// `VmSpace` of its own over borrowed page tables: its mapping calls act on the
-/// owner's record, as clone(2) specifies for CLONE_VM, and only the owner
-/// releases them.  `None`: no such process, a kernel process with no address
+/// `pid` runs on: its own, or, while it is a vfork(2)/CLONE_VM child
+/// (`vm_space == None` with a user `cr3`), that of the process that owns those
+/// page tables: its parent, or a more distant ancestor if the parent is such a
+/// child too.  Every lookup that serves a fault, a mapping call or fork(2) must
+/// use this rule, or they disagree about what is mapped.  Such a child never
+/// gets a `VmSpace` of its own over borrowed page tables: its mapping calls act
+/// on the owner's record, as clone(2) specifies for CLONE_VM, and only the
+/// owner releases them.  `None`: no such process, a kernel process with no address
 /// space, or an owner that has already released it.
 pub fn address_space_owner(procs: &[Process], pid: Pid) -> Option<usize> {
     let i = procs.iter().position(|p| p.pid == pid)?;
@@ -4266,18 +4269,17 @@ pub fn get_process_cr3(pid: Pid) -> Option<u64> {
 /// page tables (same CR3) but the kernel records its `Process.vm_space` as
 /// `None` so the parent retains exclusive ownership of the VMA list and the
 /// child's exit path is a no-op for the parent's address space.  That works
-/// for fault handling (the PFH already has the parent-CR3 fallback path,
-/// see `arch/x86_64/idt.rs::handle_page_fault`), but it misleads the
+/// for fault handling (the PFH resolves the owner of the page tables, see
+/// `arch/x86_64/idt.rs::handle_page_fault`), but it misleads the
 /// **diagnostic** printers: a fault inside the parent's text segment in a
 /// shared-VM child reports `no_vma=1` / `vma_offset=NO_VMA` even though the
 /// physical mapping is valid — because the lookup short-circuits on the
 /// child's empty VMA list before consulting the parent's.
 ///
-/// This helper does the obvious thing: try the child's VmSpace first, then
-/// — if the child is in the `CLONE_VM` shared-VM state (no VmSpace + same
-/// CR3 as the parent) — re-try against the parent's.  The `inherited` flag
-/// lets the caller annotate the diagnostic line so a reader can tell at a
-/// glance which address space the VMA came from.
+/// This helper looks in the VmSpace that describes the page tables the process
+/// runs on (`address_space_owner`).  The `inherited` flag lets the caller
+/// annotate the diagnostic line so a reader can tell at a glance which address
+/// space the VMA came from.
 #[derive(Copy, Clone, Default)]
 pub struct VmaLookupHit {
     pub vma_base: u64,
@@ -4289,22 +4291,20 @@ pub struct VmaLookupHit {
     pub elf_load_delta: u64,
     pub mount_idx: usize,
     pub inode: u64,
-    /// True when the VMA was resolved via the parent's VmSpace (the calling
+    /// True when the VMA was resolved via another process's VmSpace (the calling
     /// process is a CLONE_VM child whose own bookkeeping is empty).
     pub inherited: bool,
 }
 
-/// Look up `addr` in `pid`'s VmSpace, transparently falling back to the
-/// parent's when `pid` is a CLONE_VM child (no own VmSpace, same CR3 as
-/// parent).
+/// Look up `addr` in the VmSpace `pid` runs on: its own, or the owner's when
+/// `pid` is a CLONE_VM child (`address_space_owner`).
 ///
-/// `None` means neither child nor parent has a VMA covering `addr`.
+/// `None` means no VMA covers `addr`.
 ///
 /// Acquires `PROCESS_TABLE` briefly; the returned value owns no borrows so
 /// the caller can use it after the lock is dropped.  Diagnostic-only — the
-/// PFH at `arch/x86_64/idt.rs::handle_page_fault` performs its own
-/// parent-VmSpace fallback for the actual fault path and does not call
-/// this helper.
+/// PFH at `arch/x86_64/idt.rs::handle_page_fault` does its own lookup, by the
+/// same rule.
 pub fn find_vma_with_parent_fallback(pid: Pid, addr: u64) -> Option<VmaLookupHit> {
     use crate::mm::vma::VmBacking;
 
@@ -4330,34 +4330,9 @@ pub fn find_vma_with_parent_fallback(pid: Pid, addr: u64) -> Option<VmaLookupHit
     }
 
     let procs = PROCESS_TABLE.lock();
-    let child = procs.iter().find(|p| p.pid == pid)?;
-
-    // Direct hit on the child's own VmSpace.
-    if let Some(space) = child.vm_space.as_ref() {
-        if let Some(vma) = space.find_vma(addr) {
-            return Some(extract(vma, false));
-        }
-        // Child has its own VmSpace but it doesn't cover `addr`.  Do NOT
-        // fall back to the parent: that child has diverged (post-execve or
-        // fork-with-CoW) and its VMA list is authoritative.
-        return None;
-    }
-
-    // Child has no VmSpace (CLONE_VM shared-VM state).  Try the parent if
-    // the CR3 matches — otherwise the relationship is something else
-    // (kernel thread, idle, AP) and we have no VMA list to consult.
-    let child_cr3 = child.cr3;
-    let parent_pid = child.parent_pid;
-    if child_cr3 == 0 || parent_pid == 0 {
-        return None;
-    }
-    let parent = procs.iter().find(|p| p.pid == parent_pid)?;
-    if parent.cr3 != child_cr3 {
-        return None;
-    }
-    let parent_space = parent.vm_space.as_ref()?;
-    let vma = parent_space.find_vma(addr)?;
-    Some(extract(vma, true))
+    let owner = &procs[address_space_owner(&procs, pid)?];
+    let vma = owner.vm_space.as_ref()?.find_vma(addr)?;
+    Some(extract(vma, owner.pid != pid))
 }
 
 /// Store the clear_child_tid address in a thread for CLONE_CHILD_CLEARTID.
@@ -4609,9 +4584,11 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
 
 /// Fork a process: create a child that is a copy of the parent.
 ///
-/// If the parent has a VmSpace, performs Copy-on-Write (CoW) fork:
-/// both parent and child share the same physical pages, marked read-only.
-/// Write faults trigger a copy via the page fault handler.
+/// If the parent runs on a user address space, performs Copy-on-Write (CoW)
+/// fork: both parent and child share the same physical pages, marked read-only.
+/// Write faults trigger a copy via the page fault handler.  That holds for a
+/// vfork(2)/CLONE_VM child too: what it forks is a copy of the address space it
+/// runs on (POSIX.1-2017 `fork()`), never a third user of the original.
 ///
 /// The child gets:
 /// - New PID and TID
@@ -4621,13 +4598,45 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
 /// - Parent PID set to the caller
 /// - (If user-mode) Returns to the same instruction as the parent with RAX=0
 ///
-/// Returns the child PID, or None on failure.
+/// Returns the child PID, or None on failure: no memory for the copy, too many
+/// processes, or the parent is terminating.
 pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserRegs) -> Option<(Pid, Tid)> {
     let child_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let child_tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
 
+    // Copy the address space first: this is the step that can fail, and nothing
+    // else has been taken yet.
+    let (child_cr3, child_vm_space) = {
+        let mut procs = PROCESS_TABLE.lock();
+        // Enforce RLIMIT_NPROC: count non-zombie processes.
+        let count = procs.iter().filter(|p| p.state != ProcessState::Zombie).count();
+        let parent = procs.iter().find(|p| p.pid == parent_pid)?;
+        if count >= parent.rlimits_soft[6] as usize || parent.state.is_terminating() {
+            return None;
+        }
+        // The actual running CR3, so that clone_for_fork walks the correct page
+        // tables even if the VmSpace's own copy is stale.
+        let parent_cr3 = parent.cr3;
+        match address_space_mut(&mut procs, parent_pid) {
+            Some(parent_vs) => {
+                let child_vs = parent_vs.clone_for_fork(parent_cr3)?;
+                (child_vs.cr3, Some(child_vs))
+            }
+            // Kernel process, no user address space.
+            None if parent_cr3 == 0 || parent_cr3 == crate::mm::vmm::get_kernel_cr3() =>
+                (crate::mm::vmm::get_cr3(), None),
+            // A vfork child whose address space its owner has released.
+            None => return None,
+        }
+    };
+
     // Allocate kernel stack for the child (higher-half virtual address).
-    let (stack_base, stack_top) = alloc_kernel_stack()?;
+    let Some((stack_base, stack_top)) = alloc_kernel_stack() else {
+        if let Some(vs) = child_vm_space {
+            free_vm_space(vs);
+        }
+        return None;
+    };
     let kstack_span = stack_top - stack_base; // honest span (may be 4 KiB)
 
     // Copy parent's file descriptors, CWD, and security credentials.
@@ -4636,7 +4645,14 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
          parent_pgid, parent_sid, parent_no_new_privs, parent_cap_permitted,
          parent_cap_effective, parent_rlimits_soft, parent_exe_path) = {
         let procs = PROCESS_TABLE.lock();
-        let parent = procs.iter().find(|p| p.pid == parent_pid)?;
+        let Some(parent) = procs.iter().find(|p| p.pid == parent_pid) else {
+            // Ended and reaped meanwhile (its caller was killed by a sibling).
+            drop(procs);
+            if let Some(vs) = child_vm_space {
+                free_vm_space(vs);
+            }
+            return None;
+        };
         (
             parent.file_descriptors.clone(),
             parent.cwd.clone(),
@@ -4673,15 +4689,6 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
     // not free a counter the parent still posts to (AudioIPC waker case).
     inc_eventfd_refs_for_fork(&fds);
 
-    // Enforce RLIMIT_NPROC: count non-zombie processes.
-    {
-        let procs = PROCESS_TABLE.lock();
-        let count = procs.iter().filter(|p| p.state != ProcessState::Zombie).count();
-        if count >= parent_rlimits_soft[6] as usize {
-            return None; // EAGAIN: too many processes
-        }
-    }
-
     // Read the parent's user-mode return address, stack pointer, and TLS base
     // from the parent's thread struct / kernel stack.
     let (user_rip, user_rsp, parent_tls_base) = {
@@ -4701,31 +4708,6 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
             }
         } else {
             (0u64, 0u64, 0u64)
-        }
-    };
-
-    // Perform CoW clone of the parent's VmSpace (if it has one).
-    let (child_cr3, child_vm_space) = {
-        let mut procs = PROCESS_TABLE.lock();
-        let parent = procs.iter_mut().find(|p| p.pid == parent_pid)?;
-        // Read the actual running CR3 before mutably borrowing vm_space.
-        // This ensures clone_for_fork walks the correct page tables even
-        // if vm_space.cr3 is stale (e.g., after exec updated proc.cr3).
-        let actual_cr3 = parent.cr3;
-        if let Some(ref mut parent_vs) = parent.vm_space {
-            match parent_vs.clone_for_fork(actual_cr3) {
-                Some(child_vs) => {
-                    let cr3 = child_vs.cr3;
-                    (cr3, Some(child_vs))
-                }
-                None => {
-                    // CoW clone failed (OOM) — fall back to shared CR3
-                    (parent.cr3, None)
-                }
-            }
-        } else {
-            // Kernel process, no user address space
-            (crate::mm::vmm::get_cr3(), None)
         }
     };
 
@@ -5280,8 +5262,7 @@ pub fn alloc_vfork_child_stack(parent_pid: Pid, parent_new_stack: u64) -> Option
     let length = page_align_up(VFORK_STACK_SIZE);
     let (parent_cr3, base) = {
         let mut procs = PROCESS_TABLE.lock();
-        let p = procs.iter_mut().find(|p| p.pid == parent_pid)?;
-        let space = p.vm_space.as_mut()?;
+        let space = address_space_mut(&mut procs, parent_pid)?;
         let base = space.find_free_stack_range(length)?;
 
         // Insert the VMA so subsequent page-faults inside the range are
@@ -5301,7 +5282,7 @@ pub fn alloc_vfork_child_stack(parent_pid: Pid, parent_new_stack: u64) -> Option
             // was clear.  Bail rather than corrupting the VMA list.
             return None;
         }
-        (p.cr3, base)
+        (space.cr3, base)
     };
 
     // ── Phase 3: eagerly back the top page with a fresh frame, write the
@@ -5380,9 +5361,9 @@ pub fn vfork_isolated_stack_cleanup(parent_pid: Pid, base: u64, length: u64) {
     );
 }
 
-/// Remove the records for `[base, base+length)` from `parent_pid`'s address
-/// space and then clear the range's page-table entries, keeping the range
-/// accounted for throughout.  Returns `(cr3, pages_unmapped)`, or `None` when
+/// Remove the records for `[base, base+length)` from the address space
+/// `parent_pid` runs on (`address_space_owner`) and then clear the range's
+/// page-table entries, keeping the range accounted for throughout.  Returns `(cr3, pages_unmapped)`, or `None` when
 /// the process is gone or has no address space.
 ///
 /// # Why the records must go first
@@ -5413,52 +5394,21 @@ pub fn vfork_isolated_stack_cleanup(parent_pid: Pid, base: u64, length: u64) {
 fn teardown_range_in_parent(parent_pid: Pid, base: u64, length: u64) -> Option<(u64, usize)> {
     // ── Phase 1 (lock) — drop the records, then reserve the range they
     // described, before the lock is released.
-    let (parent_cr3, teardown_slot, had_records) = {
+    let (parent_cr3, teardown_slot) = {
         let mut procs = PROCESS_TABLE.lock();
-        let p = procs.iter_mut().find(|p| p.pid == parent_pid)?;
-        let cr3 = p.cr3;
-        if cr3 == 0 {
-            return None;
-        }
-        match p.vm_space.as_mut() {
-            Some(space) => {
-                // The cr3 used to publish is the cr3 used to sweep, carried out
-                // together, so the range reserved is provably the range cleared.
-                let sweep_cr3 = space.cr3;
-                let _ = space.remove_range(base, length);
-                let slot = crate::mm::vma::teardown_publish(
-                    sweep_cr3, base, base.saturating_add(length),
-                );
-                (sweep_cr3, slot, true)
-            }
-            // A process with a cr3 but no `VmSpace`.  Returning here would skip
-            // the sweep entirely, leaving the entries present and their frames
-            // never decremented — a leaked writable user mapping plus leaked
-            // frames — where the code this helper replaced swept on `cr3` alone.
-            // So sweep anyway, unreserved: with no records there is nothing to
-            // remove, nothing to go stale, and hence no ordering to preserve and
-            // nothing for a reservation to protect; the entries still have to go.
-            //
-            // Not reachable today — `alloc_vfork_child_stack` needs a `VmSpace`
-            // to create the range at all, and `vm_space.take()` is paired with
-            // `proc.cr3 = 0` under one lock acquisition, so exit cannot produce
-            // `(cr3 != 0, vm_space == None)`.  Handled regardless: the state is
-            // that of a vfork child itself, and the failure mode of guessing
-            // wrong is a silent leak rather than a loud error.
-            None => (cr3, crate::mm::vma::TEARDOWN_NO_SLOT, false),
-        }
+        // None: the owner has released the address space, this range included.
+        let space = address_space_mut(&mut procs, parent_pid)?;
+        // The cr3 used to publish is the cr3 used to sweep, carried out
+        // together, so the range reserved is provably the range cleared.
+        let cr3 = space.cr3;
+        let _ = space.remove_range(base, length);
+        let slot = crate::mm::vma::teardown_publish(cr3, base, base.saturating_add(length));
+        (cr3, slot)
     }; // PROCESS_TABLE released here
 
     // ── Phase 2 (lock-free) — clear the entries and release the frames.
-    // The invariant sampled below is about records versus reservation, so it
-    // only means anything when there were records; the no-`VmSpace` sweep above
-    // is unreserved by design and must not be counted as a defect.
     #[cfg(feature = "test-mode")]
-    if had_records {
-        teardown_gap_observe(parent_pid, parent_cr3, base, length);
-    }
-    #[cfg(not(feature = "test-mode"))]
-    let _ = had_records; // only the sampled build reads it
+    teardown_gap_observe(parent_pid, parent_cr3, base, length);
     let unmapped = crate::mm::vmm::unmap_and_free_range_in(parent_cr3, base, length);
     crate::mm::vma::teardown_retire(teardown_slot);
 
@@ -5493,13 +5443,8 @@ static TEARDOWN_UNACCOUNTED: core::sync::atomic::AtomicU64 =
 #[cfg(feature = "test-mode")]
 fn teardown_gap_observe(parent_pid: Pid, cr3: u64, base: u64, length: u64) {
     use core::sync::atomic::Ordering;
-    let still_described = {
-        let procs = PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == parent_pid)
-            .and_then(|p| p.vm_space.as_ref())
-            .map(|s| s.find_vma(base).is_some())
-            .unwrap_or(false)
-    };
+    let still_described = address_space_mut(&mut PROCESS_TABLE.lock(), parent_pid)
+        .map_or(false, |s| s.find_vma(base).is_some());
     if still_described {
         TEARDOWN_STALE_RECORD.fetch_add(1, Ordering::Relaxed);
     }
@@ -5628,8 +5573,7 @@ pub fn alloc_vfork_child_tls(parent_pid: Pid) -> Option<u64> {
     // ── Phase 1: locate the parent's VmSpace and find a free range.
     let (parent_cr3, base) = {
         let mut procs = PROCESS_TABLE.lock();
-        let p = procs.iter_mut().find(|p| p.pid == parent_pid)?;
-        let space = p.vm_space.as_mut()?;
+        let space = address_space_mut(&mut procs, parent_pid)?;
         let base = space.find_free_range(length)?;
 
         let vma = VmArea {
@@ -5643,7 +5587,7 @@ pub fn alloc_vfork_child_tls(parent_pid: Pid) -> Option<u64> {
         if let Err(VmaError::Overlap) = space.insert_vma(vma) {
             return None;
         }
-        (p.cr3, base)
+        (space.cr3, base)
     };
 
     // ── Phase 2: allocate the backing frame, zero it, and lay down the
@@ -5677,11 +5621,8 @@ pub fn alloc_vfork_child_tls(parent_pid: Pid) -> Option<u64> {
     let flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE;
     if !crate::mm::vmm::map_page_in(parent_cr3, base, frame, flags) {
         crate::mm::pmm::free_page(frame);
-        let mut procs = PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == parent_pid) {
-            if let Some(space) = p.vm_space.as_mut() {
-                let _ = space.remove_range(base, length);
-            }
+        if let Some(space) = address_space_mut(&mut PROCESS_TABLE.lock(), parent_pid) {
+            let _ = space.remove_range(base, length);
         }
         return None;
     }

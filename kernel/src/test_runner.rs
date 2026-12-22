@@ -15817,11 +15817,14 @@ fn test_exit_never_returns_to_user() -> bool {
     true
 }
 
-/// Two endings that no wait follows.  (1) A child handed to pid 1 ends when
+/// Endings the test program cannot arrange.  (1) A child handed to pid 1 ends when
 /// pid 1 is itself terminating (or absent): nobody will ever wait for it, so
 /// its entry must not stay behind as a Zombie; with pid 1 alive it must.
 /// (2) The shell's `kill <tid>` of a user process's only thread ends the
 /// process like SIGKILL does.
+/// (3) fork(2) from a vfork child whose parent has already released the address
+/// space they shared: there is nothing left to copy, so it must fail instead
+/// of starting a child on page tables that have been freed.
 fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
     use crate::proc::{self, ProcessState, PROCESS_TABLE};
     let spawn = |parent: u64| {
@@ -15861,7 +15864,25 @@ fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
     let _ = proc::waitpid(0, c as i64);
     test_println!("  child of a dead pid 1 (present: {}) at its end: {:?}; after kill <tid>: {:?} {:?}",
         init_state.is_some(), without, killed, after_kill);
-    without.is_none() && with_ok && killed == Some(true)
+
+    let Some(owner) = spawn(0) else { return false; };
+    let regs = proc::ForkUserRegs::default();
+    let Some((borrower, btid)) = proc::fork_process_share_vm(owner, 0, &regs) else { return false; };
+    let copy = proc::fork_process(borrower, btid, &regs);
+    let copied = copy.and_then(|(p, _)| state_of(p)).map(|s| !s.2);
+    proc::exit_group_pid(owner, 0);
+    let orphaned = proc::fork_process(borrower, btid, &regs);
+    test_println!("  fork from a vfork child: own address space {:?}; after its parent's exit: {:?}",
+        copied, orphaned);
+    for pid in [copy, orphaned].into_iter().flatten().map(|c| c.0).chain([borrower]) {
+        proc::exit_group_pid(pid, 0);
+    }
+    for parent in [borrower, owner, 1, 0] {
+        while let Some(_) = proc::waitpid(parent, if parent == 0 { owner as i64 } else { -1 }) {}
+    }
+
+    copied == Some(true) && orphaned.is_none()
+        && without.is_none() && with_ok && killed == Some(true)
         && matches!(after_kill, Some((ProcessState::Zombie, 9, true)))
 }
 
@@ -15878,6 +15899,9 @@ fn test_exit_release_before_wait() -> bool {
     use crate::proc::{exit_test_hook as hook, ProcessState, PROCESS_TABLE};
     use core::sync::atomic::Ordering;
     const NAME: &str = "exit releases memory before wait reports it";
+    /// Children the test program starts on its own memory: two cases of 5, one
+    /// of 3 with a second child inside each, two of 2.
+    const BORROWERS: u32 = 5 + 5 + 3 * 2 + 2 + 2;
     test_header!(NAME);
 
     let elf_data = match crate::vfs::read_file("/disk/bin/exit_release_test") {
@@ -16000,9 +16024,9 @@ fn test_exit_release_before_wait() -> bool {
              timeout); see [EXIT_RELEASE] lines", status);
         return false;
     }
-    if wrong != 0 || lives < 100 || borrowers != 10 {
-        test_fail!(NAME, "{} of {} processes did not end exactly once ({} on a parent's memory, want 10)",
-            wrong, lives, borrowers);
+    if wrong != 0 || lives < 100 || borrowers != BORROWERS {
+        test_fail!(NAME, "{} of {} processes did not end exactly once ({} on a parent's memory, want {})",
+            wrong, lives, borrowers, BORROWERS);
         return false;
     }
     if late != 0 {
@@ -16014,7 +16038,7 @@ fn test_exit_release_before_wait() -> bool {
         return false;
     }
     if !late_ok {
-        test_fail!(NAME, "a child that outlived pid 1, or a thread-id kill, left a process behind");
+        test_fail!(NAME, "an ending without a waiter, a thread-id kill or a fork from a vfork child went wrong");
         return false;
     }
     test_pass!(NAME);
