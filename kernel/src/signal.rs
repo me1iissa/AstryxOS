@@ -92,6 +92,17 @@ pub fn signal_for_fault_vector(vector: u64) -> u8 {
     }
 }
 
+/// RFLAGS a user signal handler starts with, given the interrupted RFLAGS.
+///
+/// A handler is entered as a function, and the System V AMD64 psABI (section
+/// 3.2.1) requires the direction flag (bit 10, Intel SDM Vol. 1 section 3.4.3)
+/// to be clear on function entry; the interrupted code may have set it.  Every
+/// delivery path loads this value into the handler and stores the unmodified
+/// flags in the signal frame, from which sigreturn(2) restores them.
+const fn handler_entry_rflags(interrupted: u64) -> u64 {
+    interrupted & !(1 << 10)
+}
+
 /// Virtual address where the signal-return trampoline is mapped for every
 /// user-mode process.  The page contains two entry points:
 ///   offset 0:  AstryxOS sigreturn (syscall 39)
@@ -923,9 +934,11 @@ pub const UCONTEXT_SIZE_EXPORT: u64 = UCONTEXT_SIZE;
 /// differ; `syscall_entry`'s epilogue selects SYSRETQ or IRETQ accordingly.
 ///
 /// If a pending signal has a user handler, this function builds a `SignalFrame`
-/// on the user stack and rewrites `frame[14]` (RIP → handler) and `frame[15]`
-/// (RSP → signal frame).  For SA_SIGINFO handlers it also builds a `ucontext_t`
-/// and patches `frame[2]` (RSI → &siginfo_t) and `frame[3]` (RDX → &ucontext_t).
+/// on the user stack and rewrites the RIP slots `frame[14]`/`frame[16]` (→
+/// handler), `frame[15]` (RSP → signal frame) and the RFLAGS slots
+/// `frame[13]`/`frame[17]` (see [`handler_entry_rflags`]).  For SA_SIGINFO
+/// handlers it also builds a `ucontext_t` and patches `frame[2]` (RSI →
+/// &siginfo_t) and `frame[3]` (RDX → &ucontext_t).
 ///
 /// Returns the signal number (> 0) when a handler was delivered so the asm
 /// stub can place it in RDI.  Returns 0 when no signal was delivered.
@@ -1219,17 +1232,21 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             }
 
             // Rewrite the kernel stack frame so the epilogue enters the handler.
-            // Both the RIP slot and the RCX slot are set: keeping them equal
-            // keeps this return on the cheap SYSRETQ path (which takes RIP
-            // from RCX — Intel SDM Vol. 2B).  RCX/R11 at handler *entry* are
-            // caller-saved and therefore undefined per the psABI, so pointing
-            // RCX at the handler costs nothing; the handler's own return goes
+            // Both the RIP slot and the RCX slot are set, and both the RFLAGS
+            // slot and the R11 slot: keeping each pair equal keeps this return
+            // on the cheap SYSRETQ path (which takes RIP from RCX and RFLAGS
+            // from R11 — Intel SDM Vol. 2B).  RCX/R11 at handler *entry* are
+            // caller-saved and therefore undefined per the psABI, so
+            // overwriting them costs nothing; the handler's own return goes
             // through sigreturn, which reinstates the true values.
+            let entry_rflags = handler_entry_rflags(saved_rflags);
             unsafe {
                 *frame.add(1)  = sig as u64;   // RDI = signo (first arg)
+                *frame.add(13) = entry_rflags; // R11 → handler RFLAGS
                 *frame.add(14) = handler_addr; // RCX → handler RIP
                 *frame.add(15) = new_rsp;      // user RSP → signal frame
                 *frame.add(16) = handler_addr; // RIP  → handler
+                *frame.add(17) = entry_rflags; // RFLAGS → handler RFLAGS
             }
 
             sig_state.block_for_handler(sig);
@@ -1263,7 +1280,8 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 /// 2. Writes a minimal 128-byte `siginfo_t` with `si_addr = cr2` above the
 ///    signal frame so that `RSI` can point to it.
 /// 3. Modifies `frame.rip` → handler address and `frame.rsp` → new stack so
-///    that `iretq` in the ISR stub lands directly in the user handler.
+///    that `iretq` in the ISR stub lands directly in the user handler, and
+///    clears the direction flag in `frame.rflags` ([`handler_entry_rflags`]).
 /// 4. Patches the saved `RDI`/`RSI` on the kernel ISR stack so the handler
 ///    receives `(signo=11, siginfo_ptr, 0)` per the Linux SA_SIGINFO ABI.
 ///
@@ -1583,6 +1601,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
     // ── Redirect IRET ─────────────────────────────────────────────────────────
     (*frame).rip = handler_addr;
     (*frame).rsp = new_rsp;
+    (*frame).rflags = handler_entry_rflags(user_rflags);
 
     // ── Patch saved RDI/RSI/RDX on the ISR kernel stack ──────────────────────
     // After iretq, the ISR stub pops these back into the live registers, so
