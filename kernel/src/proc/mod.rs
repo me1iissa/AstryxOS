@@ -658,7 +658,8 @@ pub struct Process {
     pub supplementary_groups: Vec<u32>,
     /// File creation mask (umask).
     pub umask: u32,
-    /// Virtual memory address space.
+    /// Virtual memory address space this process owns.  `None` with a user
+    /// `cr3`: it runs on its parent's (vfork); see `address_space_owner`.
     pub vm_space: Option<crate::mm::vma::VmSpace>,
     /// Signal handling state.
     pub signal_state: Option<crate::signal::SignalState>,
@@ -2472,6 +2473,63 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
     note_kstack_alloc(pid, tid, stack_base, kstack_span);
     Some(tid)
 }
+
+/// Index in `procs` of the process whose `VmSpace` describes the address space
+/// `pid` runs on: its own, or its parent's while it is a vfork(2)/CLONE_VM
+/// child (`vm_space == None` with a user `cr3`).  Such a child never gets a
+/// `VmSpace` of its own over borrowed page tables: its mapping calls act on the
+/// owner's record, as clone(2) specifies for CLONE_VM, and only the owner
+/// releases them.  `None`: no such process, a kernel process with no address
+/// space, or an owner that has already released it.
+pub fn address_space_owner(procs: &[Process], pid: Pid) -> Option<usize> {
+    let i = procs.iter().position(|p| p.pid == pid)?;
+    if procs[i].vm_space.is_some() {
+        return Some(i);
+    }
+    let cr3 = procs[i].cr3;
+    if cr3 == 0 || cr3 == crate::mm::vmm::get_kernel_cr3() {
+        return None;
+    }
+    procs.iter().position(|o| o.vm_space.as_ref().map_or(false, |vs| vs.cr3 == cr3))
+}
+
+/// The `VmSpace` that describes the address space `pid` runs on
+/// (`address_space_owner`).
+pub fn address_space_mut(procs: &mut [Process], pid: Pid) -> Option<&mut crate::mm::vma::VmSpace> {
+    let i = address_space_owner(procs, pid)?;
+    procs[i].vm_space.as_mut()
+}
+
+/// `address_space_mut` for a call that adds mappings: gives a kernel process
+/// that has none a `VmSpace` on the kernel's page tables.  Errors are negative
+/// errno values: ESRCH if the process is gone or terminating, ENOMEM if its
+/// address space belonged to a process that has released it.
+pub fn address_space_or_kernel(
+    procs: &mut [Process], pid: Pid,
+) -> Result<&mut crate::mm::vma::VmSpace, i64> {
+    use crate::mm::vma::VmSpace;
+    let i = match address_space_owner(procs, pid) {
+        Some(i) => i,
+        None => {
+            let i = procs.iter().position(|p| p.pid == pid).ok_or(-3i64)?;
+            let p = &mut procs[i];
+            if p.state.is_terminating() {
+                return Err(-3); // ESRCH
+            }
+            if p.cr3 != 0 && p.cr3 != crate::mm::vmm::get_kernel_cr3() {
+                return Err(-12); // ENOMEM
+            }
+            p.vm_space = Some(match crate::mm::vma::mm_sem_for_cr3(p.cr3) {
+                // Keep the lock already registered for these page tables.
+                Some(sem) => VmSpace::from_existing_cr3(p.cr3, sem),
+                None => VmSpace::new_kernel(),
+            });
+            i
+        }
+    };
+    procs[i].vm_space.as_mut().ok_or(-3)
+}
+
 /// Take ownership of `pid`'s exit and record how it ended.  Exactly one caller
 /// per process gets `true`: that one releases the address space, publishes the
 /// Zombie state and notifies the parent, and its status is the one a wait
@@ -2495,20 +2553,39 @@ fn claim_exit(pid: Pid, exit_code: i64, term_signal: u8) -> bool {
 /// and marks its threads Dead; the caller, still running on its own kernel
 /// stack, is protected by the reaper's on-CPU checks (`park_exited_thread`).
 ///
-/// Returns the parent to wake and to send SIGCHLD to.  It is read here, not at
-/// the start of the exit, because the parent may have exited meanwhile and
-/// handed this process to pid 1.
+/// Returns the parent to wake and to send SIGCHLD to (0 = none).  It is read
+/// here, not at the start of the exit, because the parent may have exited
+/// meanwhile and handed this process to pid 1 (POSIX.1-2017 `_exit()`).  If the
+/// parent is terminating or gone, pid 1 is the parent; if pid 1 is too, nobody
+/// will ever wait, and the entry is removed instead of being left as a Zombie:
+/// the parent's own sweep of its children may already have run.  Parent 0 is
+/// the kernel, which collects its children itself.
 fn publish_zombie(pid: Pid) -> Pid {
     let mut procs = PROCESS_TABLE.lock();
-    match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => {
-            p.state = ProcessState::Zombie;
-            #[cfg(feature = "test-mode")]
-            exit_test_hook::life(pid, exit_test_hook::ZOMBIE);
-            p.parent_pid
-        }
-        None => 0,
-    }
+    let Some(i) = procs.iter().position(|p| p.pid == pid) else { return 0 };
+    let can_wait = |q: Pid| q != pid
+        && procs.iter().any(|p| p.pid == q && !p.state.is_terminating());
+    let parent = procs[i].parent_pid;
+    let parent = if parent == 0 || can_wait(parent) {
+        parent
+    } else if can_wait(1) {
+        1
+    } else {
+        #[cfg(feature = "test-mode")]
+        exit_test_hook::life(pid, exit_test_hook::DISCARDED);
+        let entry = procs.remove(i);
+        drop(procs);
+        drop(entry);
+        proc_metrics::unregister(pid);
+        crate::serial_println!("[PROC] PID {} ended with no process left to wait for it", pid);
+        return 0;
+    };
+    let p = &mut procs[i];
+    p.parent_pid = parent;
+    p.state = ProcessState::Zombie;
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::life(pid, exit_test_hook::ZOMBIE);
+    parent
 }
 
 pub fn exit_thread(exit_code: i64) -> ! {
@@ -2572,8 +2649,8 @@ pub fn exit_thread(exit_code: i64) -> ! {
     };
 
     // Step 3: The last thread ends the process, unless a group exit already
-    // owns that (this thread was killed on its way here).
-    let ends_process = all_dead && claim_exit(pid, exit_code, 0);
+    // owns that (this thread was killed on its way here).  Checked again below.
+    let mut ends_process = all_dead && claim_exit(pid, exit_code, 0);
 
     // ALWAYS switch to kernel CR3 before any cleanup or schedule().
     // This ensures the CPU never holds a stale user CR3 when entering
@@ -2581,6 +2658,10 @@ pub fn exit_thread(exit_code: i64) -> ! {
     // incoming thread's CR3, but the outgoing thread must not leave
     // a user CR3 that could be freed underneath it.
     leave_user_address_space();
+    #[cfg(feature = "test-mode")]
+    if !ends_process {
+        exit_test_hook::hold(pid);
+    }
 
     // Release the address space before the process becomes a Zombie, so that a
     // parent that has collected the status finds the memory free.  No locks held.
@@ -2678,6 +2759,30 @@ pub fn exit_thread(exit_code: i64) -> ! {
             }
             // Futex-wake any thread waiting on this address.
             crate::syscall::futex_wake_for_exit(pid, clear_addr, 1);
+        }
+    }
+
+    // A sibling whose own exit(2) overlapped this one was not Dead yet at the
+    // check above, and neither was this thread at the sibling's.  Decide again,
+    // now in the THREAD_TABLE hold in which a thread that is not the last one
+    // becomes Dead: of any number of threads exiting together, exactly one
+    // finds all the others Dead, and it ends the process.
+    if !ends_process {
+        let last = {
+            let mut threads = THREAD_TABLE.lock();
+            let last = threads.iter()
+                .all(|t| t.pid != pid || t.tid == tid || t.state == ThreadState::Dead);
+            if !last {
+                if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
+                    t.state = ThreadState::Dead;
+                }
+            }
+            last
+        };
+        if last && claim_exit(pid, exit_code, 0) {
+            free_process_memory(pid);
+            parent_pid = publish_zombie(pid);
+            ends_process = true;
         }
     }
 
@@ -2848,15 +2953,57 @@ pub mod exit_test_hook {
     pub const SIGCHLD: u32 = 1 << 18;
     /// Reaped while it still owned its address space.
     pub const REAPED_EARLY: u32 = 1 << 24;
+    /// Started on its parent's address space (vfork, CLONE_VM).
+    pub const BORROWED: u32 = 1 << 30;
+    /// Nobody could wait for it: its entry was removed instead of published.
+    pub const DISCARDED: u32 = 1 << 31;
     /// Indexed by pid modulo the length (pids only grow; the test uses ~150).
     pub static LIFE: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
     static HOLD: AtomicBool = AtomicBool::new(false);
     const HOLD_TICKS: u64 = 3;
 
+    /// Points at which `group_exit_at` can end the calling process.
+    pub const AT_EXEC: u64 = 1;
+    pub const AT_CLONE_ENTRY: u64 = 2;
+    pub const AT_CLONE_READY: u64 = 3;
+    pub const AT_INT2E_END: u64 = 4;
+    /// (point << 8 | exit status) of the one group exit to run, 0 = none.
+    static GROUP_EXIT_AT: AtomicU64 = AtomicU64::new(0);
+    /// Threads left able to run in a process that had begun to terminate.
+    pub static LATE_THREADS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn arm_group_exit(point: u64, status: u8) {
+        GROUP_EXIT_AT.store(point << 8 | status as u64, Ordering::SeqCst);
+    }
+
+    /// Called with no lock held: if armed for `point`, run a complete group
+    /// exit of the calling process here, as a sibling on another CPU could
+    /// while the caller is at this point of its system call.
+    pub fn group_exit_at(point: u64) {
+        let armed = GROUP_EXIT_AT.load(Ordering::SeqCst);
+        if armed >> 8 == point
+            && GROUP_EXIT_AT.compare_exchange(armed, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            super::leave_user_address_space();
+            super::exit_group_pid(super::current_pid_lockless(), (armed & 0xff) as i64);
+        }
+    }
+
+    /// clone(CLONE_THREAD) finished creating `tid`: count it if its process
+    /// is terminating (or gone) and the thread was not marked Dead.
+    pub fn after_clone(pid: super::Pid, tid: super::Tid) {
+        let ending = super::PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid).map_or(true, |p| p.state.is_terminating());
+        if ending && !super::current_is_dead(tid) {
+            LATE_THREADS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     pub fn count_lives(on: bool) {
         HOLD.store(false, Ordering::SeqCst);
         if on {
             for c in &LIFE { c.store(0, Ordering::SeqCst); }
+            LATE_THREADS.store(0, Ordering::SeqCst);
         }
         COUNTING.store(on, Ordering::SeqCst);
     }
@@ -2866,10 +3013,11 @@ pub mod exit_test_hook {
         }
     }
 
-    /// Called with no lock held just before `pid`'s address space is released:
-    /// while a hold is on, sleep a few ticks so that the parent polls inside
-    /// this window even on one CPU.
-    pub(super) fn before_release(pid: super::Pid) {
+    /// Called with no lock held just before `pid`'s address space is released,
+    /// and when a thread that is not its process's last has begun to exit:
+    /// while a hold is on, sleep a few ticks so that the parent polls, or the
+    /// other thread exits, inside this window even on one CPU.
+    pub(super) fn hold(pid: super::Pid) {
         if HOLD.load(Ordering::SeqCst)
             && super::current_pid_lockless() == pid
             && !super::current_is_dead(super::current_tid())
@@ -2885,7 +3033,9 @@ pub mod exit_test_hook {
     /// Serves the test program's side channel, getpid(CTL_MAGIC, op, arg):
     /// op 1 turns the hold above on or off; op 2 makes the caller find itself
     /// killed by a group exit that ran to completion while it was in the
-    /// kernel, which otherwise takes a sibling on another CPU.
+    /// kernel, which otherwise takes a sibling on another CPU; op 3 makes the
+    /// same happen at a point inside a later system call (`arm_group_exit`,
+    /// arg = point << 8 | status).
     ///
     /// Then holds a killed thread, off its address space, until every other
     /// thread of its process is Dead (0.5 s at most), as if the CPU had been
@@ -2904,6 +3054,7 @@ pub mod exit_test_hook {
                     super::leave_user_address_space();
                     super::exit_group_pid(pid, arg as i64);
                 }
+                3 => arm_group_exit(arg >> 8, arg as u8),
                 _ => {}
             }
         }
@@ -2921,6 +3072,8 @@ pub mod exit_test_hook {
         }
     }
 
+    /// `WATCH_PID` value that counts every process.
+    pub const WATCH_ANY: u64 = u64::MAX;
     /// Pid whose exit is watched/counted (0 = none).
     pub static WATCH_PID: AtomicU64 = AtomicU64::new(0);
     /// Pid whose next calling-thread `exit_group` disables the scheduler.
@@ -2945,7 +3098,8 @@ pub mod exit_test_hook {
         crate::sched::test_cancel_reenable();
     }
     pub(super) fn note(pid: super::Pid, ctr: &AtomicU64) {
-        if pid != 0 && WATCH_PID.load(Ordering::SeqCst) == pid as u64 {
+        let watched = WATCH_PID.load(Ordering::SeqCst);
+        if pid != 0 && (watched == pid as u64 || watched == WATCH_ANY) {
             ctr.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -2975,6 +3129,36 @@ static GROUP_KILL_SEEN: [AtomicU64; crate::arch::x86_64::apic::MAX_CPUS] =
 fn mark_dead_by_other(t: &mut Thread) {
     GROUP_KILL_EPOCH.fetch_add(1, Ordering::Release);
     t.state = ThreadState::Dead;
+}
+
+/// Give up a thread that was created `Blocked` and never made runnable: the
+/// reaper frees it and its kernel stack.
+pub(crate) fn kill_unstarted_thread(tid: Tid) {
+    if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        mark_dead_by_other(t);
+    }
+}
+
+/// Kill the thread `tid` from outside (the shell's `kill`).  A thread that runs
+/// user code takes its whole process with it, as SIGKILL does (signal(7)); the
+/// process releases its memory and becomes waitable.  A thread of a kernel
+/// process only becomes Dead.  Returns whether the thread exists.  Call with no
+/// lock held.
+pub fn kill_thread(tid: Tid) -> bool {
+    let Some(pid) = THREAD_TABLE.lock().iter().find(|t| t.tid == tid).map(|t| t.pid) else {
+        return false;
+    };
+    let kernel_cr3 = crate::mm::vmm::get_kernel_cr3();
+    let is_user = PROCESS_TABLE.lock().iter()
+        .any(|p| p.pid == pid && (p.vm_space.is_some() || (p.cr3 != 0 && p.cr3 != kernel_cr3)));
+    if is_user && pid != current_pid_lockless() {
+        let sig = crate::signal::SIGKILL;
+        exit_group_pid_signaled(pid, sig, -(sig as i64));
+    } else if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        mark_dead_by_other(t);
+        t.exit_code = 128 + crate::signal::SIGKILL as i64;
+    }
+    true
 }
 
 /// Move the calling thread `t` into a wait state (`Blocked`/`Sleeping`) with
@@ -3084,13 +3268,14 @@ pub fn test_kill_check_would_park(tid: Tid) -> bool {
 /// Dead and before `publish_zombie`: a reaped process has no entry to release
 /// from, and dropping a `VmSpace` frees no frames.  Runs on the exiting
 /// thread's own kernel stack.  A process that borrows its parent's address
-/// space (vfork child, `vm_space == None`) releases nothing here.
+/// space (vfork child) releases nothing here: its `vm_space` stays `None` even
+/// if it maps memory (`address_space_owner`).
 pub fn free_process_memory(pid: Pid) {
     use crate::mm::{refcount, pmm, vmm};
     use crate::mm::vma::VmBacking;
 
     #[cfg(feature = "test-mode")]
-    exit_test_hook::before_release(pid);
+    exit_test_hook::hold(pid);
 
     // ── Cross-CPU CR3 drain wait ────────────────────────────────────────────
     // `exit_group` force-marks every sibling thread `Dead` up front, but a
@@ -4924,6 +5109,8 @@ pub fn fork_process_share_vm(
         idle_role: IdleRole::None,
     };
 
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::life(child_pid, exit_test_hook::BORROWED);
     PROCESS_TABLE.lock().push(child_proc);
     push_user_thread(child_thread, fpu_state_for_child());
     proc_metrics::register(child_pid);
@@ -5256,9 +5443,8 @@ fn teardown_range_in_parent(parent_pid: Pid, base: u64, length: u64) -> Option<(
             // to create the range at all, and `vm_space.take()` is paired with
             // `proc.cr3 = 0` under one lock acquisition, so exit cannot produce
             // `(cr3 != 0, vm_space == None)`.  Handled regardless: the state is
-            // contemplated elsewhere in the tree (`sys_mmap` lazily initialises
-            // exactly it), and the failure mode of guessing wrong is a silent
-            // leak rather than a loud error.
+            // that of a vfork child itself, and the failure mode of guessing
+            // wrong is a silent leak rather than a loud error.
             None => (cr3, crate::mm::vma::TEARDOWN_NO_SLOT, false),
         }
     }; // PROCESS_TABLE released here
@@ -5748,6 +5934,8 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         idle_role: IdleRole::None,
     };
 
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::life(child_pid, exit_test_hook::BORROWED);
     PROCESS_TABLE.lock().push(child_proc);
     push_user_thread(child_thread, fpu_state_for_child());
     proc_metrics::register(child_pid);

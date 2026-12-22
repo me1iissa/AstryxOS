@@ -16,7 +16,8 @@
  * just before its address space is released, so the parent's poll runs in that
  * window even on one CPU.  OP_GROUP_EXIT ends the caller's process with status
  * `arg` the way a sibling thread's exit_group(2) on another CPU does, while the
- * caller is still inside its system call.
+ * caller is still inside its system call.  OP_GROUP_EXIT_AT does so at a point
+ * inside the caller's next execve(2) or clone(2).
  *
  * One "[EXIT_RELEASE] PASS|FAIL <case>" line per case; the exit status is the
  * number of failed cases.
@@ -38,6 +39,10 @@
 #define CTL_MAGIC     0x45584954524c53UL
 #define OP_HOLD       1
 #define OP_GROUP_EXIT 2
+#define OP_GROUP_EXIT_AT 3
+#define AT_EXEC        1             /* new image built, not yet installed */
+#define AT_CLONE_ENTRY 2             /* new thread not yet created */
+#define AT_CLONE_READY 3             /* new thread created, not yet runnable */
 #define PAGE          4096L
 #define MAP_PAGES     2048L          /* 8 MiB per child */
 #define TOLERANCE     512L           /* kernel stacks, page tables, others */
@@ -92,12 +97,18 @@ static void start_sibling(void *(*fn)(void *)) {
 }
 
 /* How a child of poll_case() ends. */
-enum how { BY_EXIT_GROUP, BY_EXIT, BY_SIGKILL, BY_SIGKILL_THREADED };
+enum how { BY_EXIT_GROUP, BY_EXIT, BY_EXIT_IN_EXEC, BY_SIGKILL, BY_SIGKILL_THREADED };
 
 static void child_body(enum how how) {
     touch_mapping();
     if (how == BY_EXIT_GROUP) syscall(SYS_exit_group, 7);
     if (how == BY_EXIT) syscall(SYS_exit, 7);
+    if (how == BY_EXIT_IN_EXEC) {
+        char *argv[] = { "exit_release_test", "exec", NULL }, *envp[] = { NULL };
+        ctl(OP_GROUP_EXIT_AT, AT_EXEC << 8 | 7);
+        execve("/disk/bin/exit_release_test", argv, envp);
+        _exit(122);
+    }
     if (how == BY_SIGKILL_THREADED) start_sibling(spin_in_syscalls);
     kill(getpid(), SIGKILL);
     for (;;) sched_yield();
@@ -137,7 +148,12 @@ static void status_case(const char *name, void (*body)(void), int rounds, int a,
         pid_t p = fork();
         if (p == 0) { body(); _exit(99); }
         sleep_ms(60);
-        pid_t r = waitpid(p, &st, 0);
+        /* 3 s at most: a process whose exit is lost never becomes waitable. */
+        pid_t r = waitpid(p, &st, WNOHANG);
+        for (int ms = 0; r == 0 && ms < 3000; ms += 20) {
+            sleep_ms(20);
+            r = waitpid(p, &st, WNOHANG);
+        }
         if ((r != p || !WIFEXITED(st) || (WEXITSTATUS(st) != a && WEXITSTATUS(st) != b))
             && bad++ == 0)
             snprintf(d, sizeof d, "round %d: waitpid=%d (child %d) status=0x%x, "
@@ -160,14 +176,67 @@ static void body_two_group_exits(void) {
     syscall(SYS_exit_group, 5);
 }
 
+static void *exit_6(void *arg) {
+    sibling_up = 1;
+    syscall(SYS_exit, 6);
+    return arg;
+}
+
+/* Both threads end by exit(2); whichever is last ends the process. */
+static void body_two_exits(void) {
+    start_sibling(exit_6);
+    syscall(SYS_exit, 6);
+}
+
+static void *return_at_once(void *arg) { return arg; }
+
+static void create_thread_after(long point) {
+    pthread_t t;
+    ctl(OP_GROUP_EXIT_AT, point << 8 | 5);
+    pthread_create(&t, NULL, return_at_once, NULL);
+}
+static void body_killed_before_clone(void) { create_thread_after(AT_CLONE_ENTRY); }
+static void body_killed_in_clone(void) { create_thread_after(AT_CLONE_READY); }
+
+static void *create_threads(void *arg) {
+    pthread_attr_t a;
+    pthread_t t;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    sibling_up = 1;
+    for (;;) pthread_create(&t, &a, return_at_once, NULL);
+    return arg;
+}
+
+static void body_sibling_creates_threads(void) {
+    start_sibling(create_threads);
+    sleep_ms(10);
+    syscall(SYS_exit_group, 5);
+}
+
+static unsigned char *child_map;
+static long child_brk;
+
+/* arg != NULL: use mmap(2), mprotect(2), munmap(2) and brk(2) before exiting. */
 static int vfork_child(void *arg) {
-    (void)arg;
+    if (arg) {
+        child_map = mmap(NULL, 4 * PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (child_map == MAP_FAILED
+            || mprotect(child_map, 4 * PAGE, PROT_READ | PROT_WRITE) != 0) _exit(4);
+        memset(child_map, 0x5A, 4 * PAGE);
+        if (munmap(child_map + 3 * PAGE, PAGE) != 0) _exit(5);
+        child_brk = syscall(SYS_brk, 0);
+        if (syscall(SYS_brk, child_brk + PAGE) != child_brk + PAGE) _exit(6);
+        *(volatile char *)child_brk = 0x5B;
+    }
     _exit(3);
 }
 
 /* A vfork-style child (the clone(2) flags posix_spawn() uses) runs on its
- * parent's pages: its exit must not free them. */
-static void case_vfork(void) {
+ * parent's pages: its exit must not free them.  With `maps`, the child also
+ * changes the mappings: they are the parent's too (clone(2), CLONE_VM), must not
+ * land on anything the parent has mapped, and outlive the child. */
+static void case_vfork(const char *name, int maps) {
     static char stack[16384] __attribute__((aligned(16)));
     /* The test kernel's clone diagnostics read 8 KiB above the caller's stack
      * pointer; keep that much of the stack mapped above this frame. */
@@ -181,14 +250,21 @@ static void case_vfork(void) {
         memset(p, 0xA0 + i, 64 * PAGE);
         int st = -1;
         pid_t c = clone(vfork_child, stack + sizeof stack,
-                        CLONE_VM | CLONE_VFORK | SIGCHLD, NULL);
+                        CLONE_VM | CLONE_VFORK | SIGCHLD, maps ? d : NULL);
         pid_t r = waitpid(c, &st, 0);
         for (long k = 0; k < 64 * PAGE; k += 511) bad |= p[k] != 0xA0 + i;
         bad |= r != c || !WIFEXITED(st) || WEXITSTATUS(st) != 3;
+        if (maps && !bad) {
+            for (long k = 0; k < 3 * PAGE; k += 511) bad |= child_map[k] != 0x5A;
+            bad |= *(volatile char *)child_brk != 0x5B;
+            bad |= munmap(child_map, 3 * PAGE) != 0;
+            bad |= syscall(SYS_brk, child_brk) != child_brk;
+        }
         if (bad) snprintf(d, sizeof d, "round %d: waitpid=%d status=0x%x or parent page changed",
                           i, (int)r, st);
     }
-    report("vfork child leaves its parent's memory alone", !bad, d);
+    if (p != MAP_FAILED) munmap(p, 64 * PAGE);
+    report(name, !bad, d);
 }
 
 /* Parent and child end at about the same time (either order). */
@@ -199,7 +275,9 @@ static void body_orphan(void) {
     syscall(SYS_exit_group, 5);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) _exit(123);        /* the image BY_EXIT_IN_EXEC must not reach */
     setvbuf(stdout, NULL, _IONBF, 0);
     poll_case("exit_group, polled", BY_EXIT_GROUP, 40, 0);
     poll_case("exit of the last thread, polled", BY_EXIT, 40, 0);
@@ -211,8 +289,17 @@ int main(void) {
                 body_sibling_in_syscall, 15, 5, 5);
     status_case("thread killed inside its system call", body_killed_in_syscall, 5, 5, 5);
     status_case("two threads call exit_group", body_two_group_exits, 15, 5, 6);
-    case_vfork();
+    poll_case("process ends while in execve", BY_EXIT_IN_EXEC, 5, 0);
+    status_case("process ends before a clone creates its thread",
+                body_killed_before_clone, 3, 5, 5);
+    status_case("process ends while a clone creates its thread",
+                body_killed_in_clone, 3, 5, 5);
+    status_case("exit_group while a sibling creates threads",
+                body_sibling_creates_threads, 10, 5, 5);
+    case_vfork("vfork child leaves its parent's memory alone", 0);
+    case_vfork("vfork child's mappings belong to its parent", 1);
     ctl(OP_HOLD, 1);
+    status_case("two threads call exit at the same time", body_two_exits, 4, 6, 6);
     status_case("parent and child exit together", body_orphan, 4, 5, 5);
     ctl(OP_HOLD, 0);
     return failures;

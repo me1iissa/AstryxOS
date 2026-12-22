@@ -1210,9 +1210,11 @@ pub fn dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64,
     crate::proc::exit_test_hook::at_syscall_end(num, arg1, arg2, arg3);
 
     // A thread killed by a sibling's exit_group(2) while it was in this call is
-    // parked by the caller, `syscall::dispatch` (`proc::park_if_killed`), as for
-    // the native ABI.  It must not run an exit of its own here: the group exit
-    // owns the process's status and its SIGCHLD.
+    // parked (`proc::park_if_killed`) where the caller is about to return to
+    // ring 3: in `syscall::dispatch`, as for the native ABI, or in
+    // `nt::dispatch_nt_int2e` for an NT service built on this call.  It must not
+    // run an exit of its own here: the group exit owns the process's status and
+    // its SIGCHLD.
     ret
 }
 
@@ -6285,9 +6287,8 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
     // type.  Each page simply re-faults on the next access (fresh zeros for
     // anon, authoritative cache content for file-backed).
     let cr3 = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let p = procs.iter().find(|p| p.pid == pid);
-        p.and_then(|p| p.vm_space.as_ref()).map(|vs| vs.cr3)
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        crate::proc::address_space_mut(&mut procs, pid).map(|vs| vs.cr3)
     };
     let cr3 = match cr3 { Some(c) => c, None => return 0 };
 
@@ -8135,12 +8136,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     let pid   = crate::proc::current_pid_lockless();
 
     let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3,
-    };
-
-    let space = match proc.vm_space.as_mut() {
+    let space = match crate::proc::address_space_mut(&mut procs, pid) {
         Some(s) => s,
         None => return -22,
     };
@@ -8149,7 +8145,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     // task#4 identity-map guard.  Refuse to retag the kernel's own 1:1
     // identity map (PML4[0]).  Only a caller running on `kernel_cr3` — the
     // in-kernel test runner, whose lazily-created VmSpace adopts `kernel_cr3`
-    // (see sys_mmap's from_existing_cr3 path) — can name identity pages.  A
+    // (see `proc::address_space_or_kernel`) — can name identity pages.  A
     // normal user address space never maps `phys == va`, so this rejects
     // nothing a real program does.  Without the guard an mprotect(PROT_READ)
     // on an identity-mapped page would clear PAGE_WRITABLE on a kernel-owned

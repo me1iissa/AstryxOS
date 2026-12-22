@@ -15819,6 +15819,54 @@ fn test_exit_never_returns_to_user() -> bool {
     true
 }
 
+/// Two endings that no wait follows.  (1) A child handed to pid 1 ends when
+/// pid 1 is itself terminating (or absent): nobody will ever wait for it, so
+/// its entry must not stay behind as a Zombie; with pid 1 alive it must.
+/// (2) The shell's `kill <tid>` of a user process's only thread ends the
+/// process like SIGKILL does.
+fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
+    use crate::proc::{self, ProcessState, PROCESS_TABLE};
+    let spawn = |parent: u64| {
+        let pid = proc::usermode::create_user_process_with_args_blocked("no_waiter", elf, &["x"], &[]).ok()?;
+        PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)?.parent_pid = parent;
+        Some(pid)
+    };
+    let state_of = |pid: u64| PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .map(|p| (p.state, p.term_signal, p.vm_space.is_none()));
+    let (Some(a), Some(b), Some(c)) = (spawn(1), spawn(1), spawn(0)) else { return false; };
+
+    // Pid 1's state is changed only around each exit, then restored.  Where the
+    // suite has no pid 1, only the first half can be checked.
+    let init_state = PROCESS_TABLE.lock().iter().find(|p| p.pid == 1).map(|p| p.state);
+    let set_init = |s: ProcessState| {
+        if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == 1) { p.state = s; }
+    };
+    set_init(ProcessState::Exiting);
+    proc::exit_group_pid(a, 0);
+    let without = state_of(a);
+    let mut with_ok = true;
+    if init_state.is_some() {
+        set_init(ProcessState::Active);
+        proc::exit_group_pid(b, 0);
+        let with = state_of(b);
+        with_ok = matches!(with, Some((ProcessState::Zombie, 0, true)));
+        test_println!("  child of a live pid 1 at its end: {:?}", with);
+        let _ = proc::waitpid(1, b as i64);
+        set_init(init_state.unwrap());
+    } else {
+        proc::exit_group_pid(b, 0);
+    }
+
+    let tid = proc::THREAD_TABLE.lock().iter().find(|t| t.pid == c).map(|t| t.tid);
+    let killed = tid.map(proc::kill_thread);
+    let after_kill = state_of(c);
+    let _ = proc::waitpid(0, c as i64);
+    test_println!("  child of a dead pid 1 (present: {}) at its end: {:?}; after kill <tid>: {:?} {:?}",
+        init_state.is_some(), without, killed, after_kill);
+    without.is_none() && with_ok && killed == Some(true)
+        && matches!(after_kill, Some((ProcessState::Zombie, 9, true)))
+}
+
 /// Exit releases a process's memory before a wait can report it, and runs once.
 ///
 /// Runs /disk/bin/exit_release_test (userspace/exit_release_test.c), which
@@ -15891,23 +15939,32 @@ fn test_exit_release_before_wait() -> bool {
     // Every process that ended: one release (or nothing to release), one
     // Zombie transition, one SIGCHLD (none for the program itself, whose
     // parent is the idle process), and not reaped before the release.
-    let (mut lives, mut wrong) = (0u32, 0u32);
+    let (mut lives, mut wrong, mut borrowers) = (0u32, 0u32, 0u32);
     for (i, c) in hook::LIFE.iter().enumerate() {
         let v = c.load(Ordering::SeqCst);
         if v == 0 { continue; }
         lives += 1;
         let has_parent = i != pid as usize % hook::LIFE.len() || parent != 0;
-        let once = hook::ZOMBIE + if has_parent { hook::SIGCHLD } else { 0 };
-        if v != once + hook::RELEASED && v != once + hook::NOTHING_OWNED {
+        // Who must release depends on how the process started: one that runs
+        // on its parent's address space releases nothing, any other its own.
+        let borrowed = v & hook::BORROWED != 0;
+        let discarded = v & hook::DISCARDED != 0;
+        borrowers += borrowed as u32;
+        let want = if borrowed { hook::BORROWED + hook::NOTHING_OWNED } else { hook::RELEASED }
+            + if discarded { hook::DISCARDED }
+              else { hook::ZOMBIE + if has_parent { hook::SIGCHLD } else { 0 } };
+        if v != want {
             wrong += 1;
             if wrong <= 5 {
                 test_println!("  pid {} (mod {}): released={} nothing_owned={} zombie={} sigchld={} \
-                     reaped_early={}", i, hook::LIFE.len(),
-                    v & 63, v >> 6 & 63, v >> 12 & 63, v >> 18 & 63, v >> 24);
+                     reaped_early={} borrowed={} discarded={}", i, hook::LIFE.len(),
+                    v & 63, v >> 6 & 63, v >> 12 & 63, v >> 18 & 63, v >> 24 & 63, borrowed, discarded);
             }
         }
     }
-    test_println!("  status={:?} processes ended={} not exactly once={}", status, lives, wrong);
+    let late = hook::LATE_THREADS.load(Ordering::SeqCst);
+    test_println!("  status={:?} processes ended={} (on a parent's memory: {}) not exactly once={} \
+         threads created into an ended process={}", status, lives, borrowers, wrong, late);
     // Orphans handed to pid 1, which does not wait for them here.
     while let Some((p, _)) = crate::proc::waitpid(1, -1) {
         test_println!("  reaped orphan pid {}", p);
@@ -15937,6 +15994,7 @@ fn test_exit_release_before_wait() -> bool {
         if let Some((.., pp)) = end { let _ = crate::proc::waitpid(pp, victim as i64); }
     }
     hook::count_lives(false);
+    let late_ok = test_exit_with_no_waiter(&elf_data);
     if !was_active { crate::sched::disable(); }
 
     if status != Some((0, 0)) {
@@ -15944,12 +16002,21 @@ fn test_exit_release_before_wait() -> bool {
              timeout); see [EXIT_RELEASE] lines", status);
         return false;
     }
-    if wrong != 0 || lives < 100 {
-        test_fail!(NAME, "{} of {} processes did not end exactly once", wrong, lives);
+    if wrong != 0 || lives < 100 || borrowers != 10 {
+        test_fail!(NAME, "{} of {} processes did not end exactly once ({} on a parent's memory, want 10)",
+            wrong, lives, borrowers);
+        return false;
+    }
+    if late != 0 {
+        test_fail!(NAME, "{} threads were left runnable in a process that had ended", late);
         return false;
     }
     if !kill_ok {
         test_fail!(NAME, "SIGKILL of a process without signal state did not release its memory");
+        return false;
+    }
+    if !late_ok {
+        test_fail!(NAME, "a child that outlived pid 1, or a thread-id kill, left a process behind");
         return false;
     }
     test_pass!(NAME);
@@ -22985,6 +23052,31 @@ fn test_nt_int2e_gate() -> bool {
     if word_now() != PATTERN {
         test_fail!(NAME, "nt caller's ReadFile wrote the kernel word: {:#x}", word_now());
         ok = false;
+    }
+
+    // (e) NT personality, its process ended by a group exit (status 0x33)
+    //     while the thread is in the service: it must not reach ring 3 again,
+    //     where it would fault on the kernel's page tables.
+    {
+        use crate::proc::exit_test_hook as hook;
+        use core::sync::atomic::Ordering;
+        hook::FAULT_KILLS.store(0, Ordering::SeqCst);
+        hook::arm_group_exit(hook::AT_INT2E_END, 0x33);
+        hook::WATCH_PID.store(hook::WATCH_ANY, Ordering::SeqCst);
+        let (code, _) = run_int2e_probe(NAME, "int2e_nt_killed",
+            &crate::proc::pf_probe_elf::nt_qst_probe(0), true, None);
+        let was_active = crate::sched::is_active();
+        if !was_active { crate::sched::enable(); }
+        crate::sched::wait_dead_stacks_quiesced();
+        if !was_active { crate::sched::disable(); }
+        hook::WATCH_PID.store(0, Ordering::SeqCst);
+        let faults = hook::FAULT_KILLS.load(Ordering::SeqCst);
+        test_println!("  [e] nt, killed in the service: exit={:?} faults afterwards={}", code, faults);
+        if code != Some(0x33) || faults != 0 {
+            test_fail!(NAME, "nt caller killed in a service: expected exit 0x33 and no return to \
+                 ring 3, got {:?} and {} faults", code, faults);
+            ok = false;
+        }
     }
 
     // (c) NT personality, valid user pointer (the probe's own stack slot).
