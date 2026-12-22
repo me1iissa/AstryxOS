@@ -37,19 +37,30 @@ pub fn create_user_thread(
     // `__clone` epilogue can dispatch through R9 to the entry function.  See
     // `crate::syscall::read_fork_user_regs` and the doc on `ForkUserRegs::r9`.
     let parent_regs = crate::syscall::read_fork_user_regs()?;
+    #[cfg(feature = "test-mode")]
+    proc::exit_test_hook::group_exit_at(proc::exit_test_hook::AT_CLONE_ENTRY);
 
     // Create the thread as Blocked so the scheduler cannot run it before
     // user_entry_rip / user_entry_rsp / tls_base are set.
     let tid = proc::create_thread_blocked(pid, "clone-child", user_mode_bootstrap as *const () as u64)?;
 
+    // A sibling's group exit marks Dead the threads it finds in THREAD_TABLE.
+    // The new one is there now: an exit claimed after this check will find it,
+    // one claimed before is seen here and the thread must not start.
     let cr3 = {
         let procs = PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)?.cr3
+        procs.iter().find(|p| p.pid == pid && !p.state.is_terminating()).map(|p| p.cr3)
+    };
+    let Some(cr3) = cr3 else {
+        proc::kill_unstarted_thread(tid);
+        return None;
     };
 
     // The creator's floating-point environment (POSIX pthread_create); taken
     // here, in the creator's own system call, where its state is live.
     let fpu = proc::fpu_state_for_child();
+    #[cfg(feature = "test-mode")]
+    proc::exit_test_hook::group_exit_at(proc::exit_test_hook::AT_CLONE_READY);
 
     // Populate the run-time fields and mark the thread Ready in one lock region.
     {
@@ -67,9 +78,15 @@ pub fn create_user_thread(
             t.tls_base       = tls;
             t.context.cr3    = cr3;
             t.fork_user_regs = parent_regs;
-            t.state          = proc::ThreadState::Ready; // safe to schedule now
+            // Safe to schedule now, unless a group exit has marked it Dead.
+            if t.state == proc::ThreadState::Blocked {
+                t.state = proc::ThreadState::Ready;
+            }
         }
     }
+
+    #[cfg(feature = "test-mode")]
+    proc::exit_test_hook::after_clone(tid);
 
     // Per-thread clone-create trace: fires once per pthread_create, so it
     // spikes during Firefox thread-churn phases.  Diagnostic only — gate it

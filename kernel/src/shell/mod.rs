@@ -1376,18 +1376,7 @@ fn cmd_kill(parts: &[&str]) {
             if tid == 0 {
                 orbit_println!("kill: cannot kill idle thread");
             } else {
-                // Mark the target thread as Dead.
-                let found = {
-                    let mut threads = crate::proc::THREAD_TABLE.lock();
-                    if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                        t.state = crate::proc::ThreadState::Dead;
-                        t.exit_code = 137; // SIGKILL
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if found {
+                if crate::proc::kill_thread(tid) {
                     orbit_println!("Killed thread TID {}", tid);
                 } else {
                     orbit_println!("kill: thread {} not found", tid);

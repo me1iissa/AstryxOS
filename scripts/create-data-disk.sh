@@ -1121,10 +1121,13 @@ mkdir -p "${BUILD_DIR}"
 build_test_prog musl hello
 build_test_prog musl wait_test
 build_test_prog musl sigabi_test
+build_test_prog musl uaccess_test
 build_test_prog musl timerfd_poll_test
 build_test_prog musl syscall_state_test -pthread
 build_test_prog musl mprotect_test
 build_test_prog musl exec_cloexec_test
+build_test_prog musl exit_release_test -pthread
+build_test_prog musl entry_df_test
 if [ "${FIREFOX_VARIANT}" = glibc ]; then
     build_test_prog glibc glibc_hello
 else

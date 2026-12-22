@@ -335,18 +335,11 @@ fn deliver_sigkill_oom(victim: Pid, needed_frames: usize) {
     };
     match procs.iter_mut().find(|p| p.pid == victim) {
         Some(p) => {
-            // Mirror `signal::kill`'s two dispositions for SIGKILL: mark it
-            // pending when the process has signal state, otherwise apply the
-            // default action (Terminate) directly.  A process selected by
-            // resident-page score always has an address space and thus signal
-            // state, so the fallback is defensive.
+            // The victim runs its own exit, and so releases its memory, when
+            // it next returns to user mode.  `is_eligible` admits only
+            // processes with signal state.
             if let Some(ss) = p.signal_state.as_mut() {
                 ss.send_for_pid(crate::signal::SIGKILL, victim);
-            } else {
-                p.state = crate::proc::ProcessState::Zombie;
-                p.exit_code = -(crate::signal::SIGKILL as i32);
-                p.term_signal = crate::signal::SIGKILL;
-                crate::proc::proc_metrics::mark_exited(victim);
             }
         }
         None => {
@@ -405,12 +398,17 @@ pub fn mapped_pages(vm_space: Option<&crate::mm::vma::VmSpace>) -> u64 {
 ///
 /// * PID 0 (idle/kernel) and PID 1 (init) are protected.
 /// * A process with no `vm_space` is a kernel thread — nothing to reclaim.
-/// * A zombie is already dying; killing it again frees nothing.
+/// * A process that is exiting or a zombie is already dying; killing it again
+///   frees nothing.
+/// * A process without signal state cannot be sent the SIGKILL, and its exit
+///   cannot be run from here (interrupts are masked), so it would be chosen
+///   for no gain.
 pub fn is_eligible(proc: &crate::proc::Process) -> bool {
     proc.pid != 0
         && proc.pid != 1
         && proc.vm_space.is_some()
-        && proc.state != crate::proc::ProcessState::Zombie
+        && proc.signal_state.is_some()
+        && !proc.state.is_terminating()
 }
 
 /// Build the [`Candidate`] for an eligible process.
