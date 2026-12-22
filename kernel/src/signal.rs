@@ -656,6 +656,7 @@ pub fn kill(target_pid: u64, sig: u8) -> i64 {
                 proc.state = crate::proc::ProcessState::Zombie;
                 proc.exit_code = -(sig as i32);
                 proc.term_signal = sig;
+                crate::proc::proc_metrics::mark_exited(target_pid);
                 zombie_parent = Some(proc.parent_pid);
             }
             _ => {}
