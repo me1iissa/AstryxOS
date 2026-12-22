@@ -1700,7 +1700,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             -4 // EINTR
         }
         // 35: nanosleep(req, rem) — struct timespec { tv_sec: i64, tv_nsec: i64 }
-        35 => sys_nanosleep_linux(arg1, arg2),
+        35 => sys_clock_nanosleep(1, 0, arg1, arg2),
         // 40: sendfile(out_fd, in_fd, offset_ptr, count)
         40 => sys_sendfile(arg1 as usize, arg2 as usize, arg3, arg4 as usize),
         // ── Phase 4: Socket syscalls (sockets as file descriptors) ───────────
@@ -5339,7 +5339,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             procs.iter().find(|p| p.pid == target).map(|p| p.sid as i64).unwrap_or(-3)
         }
         // 230: clock_nanosleep(clockid, flags, req, rem)
-        230 => sys_nanosleep_linux(arg3, arg4),
+        230 => sys_clock_nanosleep(arg1, arg2, arg3, arg4),
         // 292: dup3(oldfd, newfd, flags) — like dup2 + optional O_CLOEXEC
         292 => {
             let ret = crate::syscall::sys_dup2(arg1 as usize, arg2 as usize);
@@ -5825,10 +5825,28 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
 
 // ── Linux-ABI syscall wrappers ──────────────────────────────────────────────
 
-/// nanosleep(req, rem) — struct timespec { tv_sec: i64, tv_nsec: i64 }.
-/// Also used by clock_nanosleep() (syscall 230) for the `req` field.
-/// Timer resolution: 100 Hz → 1 tick = 10 ms.
-fn sys_nanosleep_linux(req_ptr: u64, _rem_ptr: u64) -> i64 {
+/// clock_nanosleep(clockid, flags, req, rem), and nanosleep(req, rem) as its
+/// relative form.  Does not return 0 before the interval has elapsed or, with
+/// TIMER_ABSTIME, before `clockid` has reached the requested time.  `rem` is
+/// for a sleep that a signal ends, which does not happen yet.
+///
+/// A sleep ends at a timer tick (10 ms), so it can be up to one tick too long.
+/// That is out of proportion below one millisecond; such a sleep yields the CPU
+/// until its time has passed instead.
+fn sys_clock_nanosleep(clockid: u64, flags: u64, req_ptr: u64, _rem_ptr: u64) -> i64 {
+    const TIMER_ABSTIME: u64 = 1;
+    const YIELD_BELOW_NS: u64 = 1_000_000;
+    // clock_gettime(2) numbers; clockid_t is an int.  An absolute time counts
+    // from the same start as what sys_clock_gettime reports for that clock.
+    let wall_clock = match clockid as u32 {
+        0 => true,                       // REALTIME
+        1 | 7 | 8 | 9 | 11 => false,     // MONOTONIC, BOOTTIME, the _ALARM clocks, TAI
+        // Clocks that cannot be waited for: ENOTSUP.  A relative sleep on them
+        // is measured on CLOCK_MONOTONIC.
+        2 | 4 | 5 | 6 if flags & TIMER_ABSTIME != 0 => return -95,
+        2 | 4 | 5 | 6 => false,
+        _ => return -22, // EINVAL
+    };
     if req_ptr == 0 {
         // NULL req pointer — a bad address, but yield the CPU first so callers that
         // use nanosleep(NULL,NULL) as a cooperative yield hint don't busy-spin.
@@ -5842,16 +5860,28 @@ fn sys_nanosleep_linux(req_ptr: u64, _rem_ptr: u64) -> i64 {
     if tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1_000_000_000 {
         return -22; // EINVAL
     }
-    // Convert timespec → timer ticks (100 Hz, 10 ms/tick), rounded up.
-    let ms = (tv_sec as u64) * 1000 + (tv_nsec as u64) / 1_000_000;
-    let ticks = (ms + 9) / 10;
-    if ticks > 0 {
-        crate::proc::sleep_ticks(ticks);
-    } else {
-        // Zero-duration sleep — still yield so other threads can run.
-        crate::sched::yield_cpu();
+    let mut ns = (tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(tv_nsec as u64);
+    let mut start = crate::proc::vdso::monotonic_ns();
+    if flags & TIMER_ABSTIME != 0 {
+        if start == 0 {
+            // No calibrated clock yet: what sys_clock_gettime reports then.
+            start = crate::arch::x86_64::irq::get_ticks() * 10_000_000;
+        }
+        let epoch = if wall_clock { crate::proc::vdso::wall_secs_at_boot() } else { 0 };
+        ns = ns.saturating_sub(epoch.saturating_mul(1_000_000_000).saturating_add(start));
     }
-    0
+    if ns >= YIELD_BELOW_NS {
+        crate::proc::sleep_until(crate::arch::x86_64::irq::relative_ns_to_wake_tick(ns));
+        return 0;
+    }
+    loop {
+        // Also for a sleep of no length: let other threads run.
+        crate::sched::yield_cpu();
+        let now = crate::proc::vdso::monotonic_ns();
+        if now == 0 || now.saturating_sub(start) >= ns {
+            return 0;
+        }
+    }
 }
 
 /// getrlimit(resource, rlim) — fill `struct rlimit { rlim_cur, rlim_max }` (2×u64).
@@ -10171,42 +10201,16 @@ pub fn sys_futex_linux(
             #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
             crate::subsys::linux::futex_cluster::record_wait(pid, uaddr);
 
-            crate::sched::schedule();
-
-            // Woken (or timed out). Clean up from wait queue.
-            //
-            // A FUTEX_REQUEUE may have moved this TID off its original
-            // `(pid, uaddr)` bucket into `(pid, uaddr2)` while it slept (per
-            // `futex(2)`, requeue updates the waiter's queue key).  Scan the
-            // bucket the waiter ACTUALLY sits in — the requeue destination if
-            // one was recorded, else the original `uaddr` — so a
-            // timeout-after-requeue removes the real orphan rather than
-            // leaving a stale waiter in the uaddr2 bucket and misreporting the
-            // timeout as a wake.
-            let mut timed_out = false;
-            {
-                let mut waiters = crate::syscall::FUTEX_WAITERS.lock();
-                // Consume any requeue destination recorded for this TID
-                // (FUTEX_WAITERS → FUTEX_REQUEUE_DEST lock order, matching the
-                // requeue insert).  `take`-style: remove it so the map does
-                // not leak across this waiter's lifetime.
-                let dest = crate::syscall::FUTEX_REQUEUE_DEST.lock().remove(&(pid, tid));
-                // `dest` is already a full FutexKey (the requeue destination
-                // bucket, private or shared); absent a requeue we dequeue from
-                // the exact key we enqueued under.
-                let key = dest.unwrap_or(wait_key);
-                if let Some(list) = waiters.get_mut(&key) {
-                    let before = list.len();
-                    list.retain(|&t| t != tid);
-                    if list.len() < before { timed_out = true; } // still in list → timed out; already gone → woken
-                    if list.is_empty() {
-                        waiters.remove(&key);
-                    }
+            // Wait until a wake has taken this thread off the queue or the
+            // deadline has passed.  Neither is implied by running again, so a
+            // stray wake-up sends the thread back to the same wait.
+            let end = loop {
+                crate::proc::schedule_parked(tid);
+                if let Some(end) = crate::syscall::futex_wait_end_or_repark(pid, wait_key, tid, wake_tick) {
+                    break end;
                 }
-            }
-            // If we removed ourselves from the waiter list, the scheduler woke us = timeout.
-            // If the list entry was already gone, FUTEX_WAKE removed us = success.
-            //
+            };
+            let timed_out = end == crate::syscall::FutexWaitEnd::TimedOut;
             // Op-trace wake-source annotation: FutexTimeout vs FutexWake so an
             // offline chain reconstruction can tell "gave up on a timeout"
             // apart from "woken by a matching FUTEX_WAKE".  Gated on

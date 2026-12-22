@@ -5,6 +5,7 @@
 //! and removed from the scheduler's run queue until the target object is
 //! signaled or the timeout expires.
 
+use alloc::collections::BTreeMap;
 use super::dispatcher::{
     DispatcherObjectType, DispatcherEntry, WaitType, DISPATCHER_REGISTRY,
     dispatcher_header_mut, WaitBlock,
@@ -38,87 +39,122 @@ pub fn wait_for_single_object(
     object_id: u64,
     timeout_ticks: Option<u64>,
 ) -> WaitStatus {
-    let tid = crate::proc::current_tid();
+    wait_for_any(&[object_id], timeout_ticks, |map, ids| try_satisfy_single(map, ids[0]))
+}
 
-    // ── Phase 1: Try immediate satisfaction (poll) ──────────────────
-    {
-        let result = try_satisfy_single(object_id);
-        if let Some(status) = result {
+/// The registered dispatcher objects, as DISPATCHER_REGISTRY holds them.
+pub(crate) type Objects = BTreeMap<u64, DispatcherEntry>;
+
+/// Block the calling thread until one of `object_ids` is signaled for it
+/// (`Satisfied` with its index) or `timeout_ticks` have passed (`Timeout`).
+/// `Failed` if an object does not exist, or none of them does any more.
+/// `try_satisfy` takes a signal that is already there.
+fn wait_for_any(
+    object_ids: &[u64],
+    timeout_ticks: Option<u64>,
+    try_satisfy: impl FnOnce(&mut Objects, &[u64]) -> Option<WaitStatus>,
+) -> WaitStatus {
+    let tid = crate::proc::current_tid();
+    let deadline = timeout_ticks.map(|t| crate::arch::x86_64::irq::get_ticks().saturating_add(t));
+    let poll_only = timeout_ticks == Some(0);
+    if let Some(status) = satisfy_or_enqueue(object_ids, tid, poll_only, try_satisfy) {
+        return status;
+    }
+    // Being made runnable is no result: only a satisfied WaitBlock or the
+    // deadline ends the wait.
+    loop {
+        if let Some(status) = wait_end_or_park(object_ids, tid, deadline) {
             return status;
         }
+        crate::proc::schedule_parked(tid);
     }
+}
 
-    // Poll mode — we already tried.
-    if timeout_ticks == Some(0) {
-        return WaitStatus::Timeout;
+/// Begin a wait of `tid`: return the result if `try_satisfy` finds a signal (or
+/// `Timeout` if not and `poll_only`), otherwise add a WaitBlock to every object.
+///
+/// Both happen in one DISPATCHER_REGISTRY hold.  A signal operation marks only
+/// the WaitBlocks it finds, so one that came between the two would leave the
+/// object signaled and this thread waiting for it.
+pub(crate) fn satisfy_or_enqueue(
+    object_ids: &[u64],
+    tid: u64,
+    poll_only: bool,
+    try_satisfy: impl FnOnce(&mut Objects, &[u64]) -> Option<WaitStatus>,
+) -> Option<WaitStatus> {
+    let mut reg = DISPATCHER_REGISTRY.lock();
+    let Some(map) = reg.as_mut() else { return Some(WaitStatus::Failed) };
+    if let Some(status) = try_satisfy(map, object_ids) {
+        return Some(status);
     }
-
-    // ── Phase 2: Set up true blocking wait ──────────────────────────
-    let deadline = timeout_ticks.map(|t| {
-        crate::arch::x86_64::irq::get_ticks().wrapping_add(t)
-    });
-
-    // Add a WaitBlock to the object's wait_list.
-    {
-        let mut reg = DISPATCHER_REGISTRY.lock();
-        if let Some(map) = reg.as_mut() {
-            if let Some(entry) = map.get_mut(&object_id) {
-                let header = dispatcher_header_mut(entry);
-                header.wait_list.push(WaitBlock {
-                    thread_id: tid,
-                    wait_type: WaitType::WaitAny,
-                    wait_key: 0,
-                    satisfied: false,
-                });
-            } else {
-                return WaitStatus::Failed;
-            }
-        } else {
-            return WaitStatus::Failed;
+    if poll_only {
+        return Some(WaitStatus::Timeout);
+    }
+    for (idx, id) in object_ids.iter().enumerate() {
+        if let Some(entry) = map.get_mut(id) {
+            dispatcher_header_mut(entry).wait_list.push(WaitBlock {
+                thread_id: tid,
+                wait_type: WaitType::WaitAny,
+                wait_key: idx as u32,
+                satisfied: false,
+            });
         }
     }
+    None
+}
 
-    // Set the thread to Blocked with a timeout deadline.
-    // The scheduler will skip this thread until it is set back to Ready
-    // (either by a signal operation or by the timeout path in the scheduler tick).
-    {
-        let mut threads = crate::proc::THREAD_TABLE.lock();
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-            // INVARIANT: Release-store ctx_rsp_valid=false BEFORE transitioning to
-            // Blocked.  A peer CPU that wakes this thread between the state write and
-            // the schedule() call must not see ctx_rsp_valid==true and pick up a
-            // stale user-space RSP as the kernel stack pointer.
-            t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-            crate::proc::enter_wait_unless_dead(
-                t, crate::proc::ThreadState::Blocked, deadline.unwrap_or(u64::MAX));
-        }
-    }
-
-    // Yield to the scheduler.  This call will not return until this thread
-    // is set back to Ready (by the signal operation or by timeout).
-    crate::sched::schedule();
-
-    // ── Phase 3: Woken up — determine the result ────────────────────
-    let was_satisfied = {
-        let mut reg = DISPATCHER_REGISTRY.lock();
-        let mut satisfied = false;
-        if let Some(map) = reg.as_mut() {
-            if let Some(entry) = map.get_mut(&object_id) {
-                let header = dispatcher_header_mut(entry);
-                if let Some(pos) = header.wait_list.iter().position(|wb| wb.thread_id == tid) {
-                    satisfied = header.wait_list[pos].satisfied;
-                    header.wait_list.remove(pos);
-                }
+/// One look at the WaitBlocks of `tid`: remove them and return the result if
+/// the wait is over, otherwise park the thread and return `None`.
+///
+/// Signal operations mark a WaitBlock and wake its thread under
+/// DISPATCHER_REGISTRY, so check and park in one hold cannot miss one that comes
+/// after the WaitBlock was added; `satisfy_or_enqueue` sees the earlier ones.
+/// Lock order: DISPATCHER_REGISTRY → THREAD_TABLE.
+pub(crate) fn wait_end_or_park(
+    object_ids: &[u64], tid: u64, deadline: Option<u64>,
+) -> Option<WaitStatus> {
+    let mut reg = DISPATCHER_REGISTRY.lock();
+    let Some(map) = reg.as_mut() else { return Some(WaitStatus::Failed) };
+    let mut listed = false;
+    let mut satisfied: Option<u32> = None;
+    for id in object_ids {
+        let Some(entry) = map.get_mut(id) else { continue };
+        for wb in dispatcher_header_mut(entry).wait_list.iter().filter(|wb| wb.thread_id == tid) {
+            listed = true;
+            if wb.satisfied && satisfied.is_none() {
+                satisfied = Some(wb.wait_key);
             }
         }
-        satisfied
+    }
+    let expired = deadline.is_some_and(|d| crate::arch::x86_64::irq::get_ticks() >= d);
+    let status = match satisfied {
+        Some(key) => WaitStatus::Satisfied(key),
+        None if !listed => WaitStatus::Failed,
+        None if expired => WaitStatus::Timeout,
+        None if park(tid, deadline.unwrap_or(u64::MAX)) => return None,
+        None => WaitStatus::Failed, // the thread has been killed
     };
-
-    if was_satisfied {
-        WaitStatus::Satisfied(0)
-    } else {
-        WaitStatus::Timeout
+    for id in object_ids {
+        if let Some(entry) = map.get_mut(id) {
+            dispatcher_header_mut(entry).wait_list.retain(|wb| wb.thread_id != tid);
+        }
     }
+    Some(status)
+}
+
+/// Mark the calling thread `tid` Blocked until `wake_tick`; the caller then
+/// lets the scheduler run.  False if the thread has been killed.
+fn park(tid: u64, wake_tick: u64) -> bool {
+    let mut threads = crate::proc::THREAD_TABLE.lock();
+    threads.iter_mut().find(|t| t.tid == tid).is_some_and(|t| {
+        // INVARIANT: Release-store ctx_rsp_valid=false BEFORE transitioning to
+        // Blocked.  A peer CPU that wakes this thread between the state write and
+        // the schedule() call must not see ctx_rsp_valid==true and pick up a
+        // stale user-space RSP as the kernel stack pointer.
+        t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
+        crate::proc::enter_wait_unless_dead(t, crate::proc::ThreadState::Blocked, wake_tick,
+            crate::proc::WaitClass::Uninterruptible)
+    })
 }
 
 /// Wait for multiple dispatcher objects.
@@ -136,97 +172,24 @@ pub fn wait_for_multiple_objects(
     wait_type: WaitType,
     timeout_ticks: Option<u64>,
 ) -> WaitStatus {
-    let tid = crate::proc::current_tid();
-    let start = crate::arch::x86_64::irq::get_ticks();
-
-    // ── Phase 1: Try immediate satisfaction ──────────────────────────
-    {
-        let result = try_satisfy_multiple(object_ids, wait_type);
-        if let Some(status) = result {
-            return status;
-        }
-    }
-
-    if timeout_ticks == Some(0) {
-        return WaitStatus::Timeout;
-    }
-
     match wait_type {
         WaitType::WaitAny => {
             // True blocking for WaitAny: add WaitBlocks to all objects.
-            let deadline = timeout_ticks.map(|t| start.wrapping_add(t));
-
-            {
-                let mut reg = DISPATCHER_REGISTRY.lock();
-                if let Some(map) = reg.as_mut() {
-                    for (idx, &id) in object_ids.iter().enumerate() {
-                        if let Some(entry) = map.get_mut(&id) {
-                            let header = dispatcher_header_mut(entry);
-                            header.wait_list.push(WaitBlock {
-                                thread_id: tid,
-                                wait_type: WaitType::WaitAny,
-                                wait_key: idx as u32,
-                                satisfied: false,
-                            });
-                        } else {
-                            // Clean up any WaitBlocks we already inserted.
-                            for &prev_id in &object_ids[..idx] {
-                                if let Some(prev_entry) = map.get_mut(&prev_id) {
-                                    let h = dispatcher_header_mut(prev_entry);
-                                    h.wait_list.retain(|wb| wb.thread_id != tid);
-                                }
-                            }
-                            return WaitStatus::Failed;
-                        }
-                    }
-                } else {
-                    return WaitStatus::Failed;
-                }
-            }
-
-            // Block the thread.
-            {
-                let mut threads = crate::proc::THREAD_TABLE.lock();
-                if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                    // INVARIANT: Release-store ctx_rsp_valid=false BEFORE Blocked.
-                    t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-                    crate::proc::enter_wait_unless_dead(
-                        t, crate::proc::ThreadState::Blocked, deadline.unwrap_or(u64::MAX));
-                }
-            }
-
-            crate::sched::schedule();
-
-            // Find which object was satisfied and clean up all WaitBlocks.
-            let result = {
-                let mut reg = DISPATCHER_REGISTRY.lock();
-                let mut result = WaitStatus::Timeout;
-                if let Some(map) = reg.as_mut() {
-                    for &id in object_ids {
-                        if let Some(entry) = map.get_mut(&id) {
-                            let header = dispatcher_header_mut(entry);
-                            if let Some(pos) = header.wait_list.iter().position(|wb| wb.thread_id == tid) {
-                                let wb = &header.wait_list[pos];
-                                if wb.satisfied && result == WaitStatus::Timeout {
-                                    result = WaitStatus::Satisfied(wb.wait_key);
-                                }
-                                header.wait_list.remove(pos);
-                            }
-                        }
-                    }
-                }
-                result
-            };
-
-            result
+            wait_for_any(object_ids, timeout_ticks,
+                |map, ids| try_satisfy_multiple(map, ids, WaitType::WaitAny))
         }
         WaitType::WaitAll => {
             // WaitAll: use blocking with periodic re-check.
             // We block with a short timeout cut and re-check on each wake.
-            let deadline = timeout_ticks.map(|t| start.wrapping_add(t));
+            let tid = crate::proc::current_tid();
+            let start = crate::arch::x86_64::irq::get_ticks();
+            let deadline = timeout_ticks.map(|t| start.saturating_add(t));
 
             loop {
-                let result = try_satisfy_multiple(object_ids, WaitType::WaitAll);
+                let result = match DISPATCHER_REGISTRY.lock().as_mut() {
+                    Some(map) => try_satisfy_multiple(map, object_ids, WaitType::WaitAll),
+                    None => Some(WaitStatus::Failed),
+                };
                 if let Some(status) = result {
                     return status;
                 }
@@ -249,17 +212,9 @@ pub fn wait_for_multiple_objects(
                     }
                 };
 
-                {
-                    let mut threads = crate::proc::THREAD_TABLE.lock();
-                    if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                        // INVARIANT: Release-store ctx_rsp_valid=false BEFORE Blocked.
-                        t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-                        crate::proc::enter_wait_unless_dead(
-                            t, crate::proc::ThreadState::Blocked, short_deadline);
-                    }
-                }
-
-                crate::sched::schedule();
+                // Woken for whatever reason: look again.
+                park(tid, short_deadline);
+                crate::proc::schedule_parked(tid);
             }
         }
     }
@@ -267,13 +222,7 @@ pub fn wait_for_multiple_objects(
 
 /// Try to satisfy a wait on a single object.
 /// Returns `Some(status)` if satisfied, `None` if not yet signaled.
-fn try_satisfy_single(object_id: u64) -> Option<WaitStatus> {
-    let mut reg = DISPATCHER_REGISTRY.lock();
-    let map = match reg.as_mut() {
-        Some(m) => m,
-        None => return Some(WaitStatus::Failed),
-    };
-
+pub(crate) fn try_satisfy_single(map: &mut Objects, object_id: u64) -> Option<WaitStatus> {
     let entry = match map.get_mut(&object_id) {
         Some(e) => e,
         None => return Some(WaitStatus::Failed),
@@ -329,13 +278,9 @@ fn try_satisfy_single(object_id: u64) -> Option<WaitStatus> {
 }
 
 /// Try to satisfy a multi-object wait.
-fn try_satisfy_multiple(object_ids: &[u64], wait_type: WaitType) -> Option<WaitStatus> {
-    let mut reg = DISPATCHER_REGISTRY.lock();
-    let map = match reg.as_mut() {
-        Some(m) => m,
-        None => return Some(WaitStatus::Failed),
-    };
-
+pub(crate) fn try_satisfy_multiple(
+    map: &mut Objects, object_ids: &[u64], wait_type: WaitType,
+) -> Option<WaitStatus> {
     match wait_type {
         WaitType::WaitAll => {
             // Check if ALL objects are signaled

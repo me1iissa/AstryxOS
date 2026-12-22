@@ -120,6 +120,22 @@ pub enum ThreadState {
     Dead,
 }
 
+/// Which signals may end the wait of a `Blocked` or `Sleeping` thread early.
+///
+/// Recorded by the park itself, in the THREAD_TABLE hold that makes the thread
+/// wait, so it always describes the current wait; in any other state it means
+/// nothing.  Nothing acts on it yet: every wait is `Uninterruptible`, and one
+/// that wants to be ended by a signal has to say so where it parks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitClass {
+    /// None: a signal takes effect when the wait is over.
+    Uninterruptible,
+    /// Only one that ends the process.
+    Killable,
+    /// Any that ends the process or runs a handler (EINTR, signal(7)).
+    Interruptible,
+}
+
 /// Saved CPU register context for context switching.
 ///
 /// This matches the stack layout used by our context switch assembly.
@@ -231,6 +247,8 @@ pub struct Thread {
     pub kernel_stack_size: u64,
     /// If sleeping, the tick count at which to wake.
     pub wake_tick: u64,
+    /// While `Blocked` or `Sleeping`: which signals may end the wait.
+    pub wait_class: WaitClass,
     /// Thread name (for debugging).
     pub name: [u8; 32],
     /// Exit code.
@@ -418,6 +436,7 @@ impl Thread {
             kernel_stack_base: 0,
             kernel_stack_size: 0,
             wake_tick: u64::MAX - 2,
+            wait_class: WaitClass::Uninterruptible,
             name: [0u8; 32],
             exit_code: 0,
             fpu_state: None,
@@ -1885,6 +1904,7 @@ pub fn init() -> u64 {
         kernel_stack_base: idle_stack_base,
         kernel_stack_size: IDLE_STACK_SIZE,
         wake_tick: u64::MAX,
+        wait_class: WaitClass::Uninterruptible,
         name: {
             let mut name = [0u8; 32];
             name[..11].copy_from_slice(b"idle_thread");
@@ -2362,6 +2382,7 @@ fn create_kernel_process_inner(name: &str, entry_point: u64, initial_state: Thre
         kernel_stack_base: stack_base,
         kernel_stack_size: kstack_span,
         wake_tick: u64::MAX,
+        wait_class: WaitClass::Uninterruptible,
         name: thread_name,
         exit_code: 0,
         fpu_state: None,
@@ -2434,6 +2455,7 @@ pub fn create_thread(pid: Pid, name: &str, entry_point: u64) -> Option<Tid> {
         kernel_stack_base: stack_base,
         kernel_stack_size: kstack_span,
         wake_tick: u64::MAX,
+        wait_class: WaitClass::Uninterruptible,
         name: thread_name,
         exit_code: 0,
         fpu_state: None,
@@ -2510,6 +2532,7 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
         kernel_stack_base: stack_base,
         kernel_stack_size: kstack_span,
         wake_tick: u64::MAX, // indefinite — caller marks Ready explicitly
+        wait_class: WaitClass::Uninterruptible,
         name: thread_name,
         exit_code: 0,
         fpu_state: None,
@@ -3542,18 +3565,26 @@ pub fn kill_thread(tid: Tid) -> bool {
 }
 
 /// Move the calling thread `t` into a wait state (`Blocked`/`Sleeping`) with
-/// `wake_tick`, unless another thread has already marked it `Dead`.  A Dead
-/// thread must stay Dead: overwriting the state would let a waker or a
+/// `wake_tick` and `class`, unless another thread has already marked it `Dead`.
+/// A Dead thread must stay Dead: overwriting the state would let a waker or a
 /// timeout make it runnable again in a process that has been torn down.  On
 /// `false` the caller's `schedule()` switches the Dead thread away for good
 /// (while the scheduler is disabled, it parks a thread that is on a user address
 /// space and returns to any other).  THREAD_TABLE held.
-pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64) -> bool {
+///
+/// The thread may be made runnable for reasons that have nothing to do with
+/// this wait, for instance by a wake-up aimed at an earlier one.  So after
+/// `schedule()` the caller tests its condition and its deadline, and parks again
+/// if neither holds.
+pub fn enter_wait_unless_dead(
+    t: &mut Thread, state: ThreadState, wake_tick: u64, class: WaitClass,
+) -> bool {
     if t.state == ThreadState::Dead {
         return false;
     }
     t.state = state;
     t.wake_tick = wake_tick;
+    t.wait_class = class;
     true
 }
 
@@ -3688,7 +3719,7 @@ pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline:
             t.wake_tick = u64::MAX;
         }
     } else {
-        enter_wait_unless_dead(t, ThreadState::Blocked, deadline);
+        enter_wait_unless_dead(t, ThreadState::Blocked, deadline, WaitClass::Uninterruptible);
     }
 }
 
@@ -4773,7 +4804,52 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     }
 }
 
-/// Put the current thread to sleep for `ticks` timer ticks.
+/// `schedule()` for a thread `tid` that has parked itself and will look at its
+/// condition again.  While the scheduler is disabled `schedule()` returns at
+/// once with the thread still marked as waiting; then this marks it `Running`
+/// again and halts until the next interrupt, so that the caller's loop neither
+/// spins nor returns with a running thread that the scheduler takes for a
+/// waiting one.  Call with no lock held.
+pub fn schedule_parked(tid: Tid) {
+    let was_active = crate::sched::is_active();
+    crate::sched::schedule();
+    if was_active && crate::sched::is_active() {
+        return;
+    }
+    if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        if matches!(t.state, ThreadState::Blocked | ThreadState::Sleeping) {
+            t.state = ThreadState::Running;
+        }
+    }
+    crate::arch::x86_64::irq::reset_watchdog_counter();
+    crate::arch::x86_64::irq::sched_wait_quantum();
+    crate::hal::enable_interrupts();
+}
+
+/// Sleep until the tick counter has reached `deadline`, an absolute tick; do
+/// nothing if it already has.  Being made runnable earlier does not end the
+/// sleep.  Returns early only to a kernel thread that has been killed.
+pub fn sleep_until(deadline: u64) {
+    let tid = current_tid();
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        let parked = {
+            let mut threads = THREAD_TABLE.lock();
+            threads.iter_mut().find(|t| t.tid == tid).is_some_and(|t| {
+                // As in `sleep_ticks`.
+                t.ctx_rsp_valid.store(false, Ordering::Release);
+                enter_wait_unless_dead(t, ThreadState::Sleeping, deadline, WaitClass::Uninterruptible)
+            })
+        };
+        schedule_parked(tid);
+        if !parked {
+            return;
+        }
+    }
+}
+
+/// Put the current thread to sleep for `ticks` timer ticks: one park, for
+/// kernel loops that look at their condition again anyway.  A sleep whose
+/// length matters uses [`sleep_until`].
 pub fn sleep_ticks(ticks: u64) {
     let tid = current_tid();
     let current_tick = crate::arch::x86_64::irq::get_ticks();
@@ -4785,7 +4861,8 @@ pub fn sleep_ticks(ticks: u64) {
             // Sleeping.  A peer CPU that wakes this thread (via the scheduler tick)
             // between the state write and schedule() must not load a stale RSP.
             t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-            enter_wait_unless_dead(t, ThreadState::Sleeping, current_tick + ticks);
+            enter_wait_unless_dead(
+                t, ThreadState::Sleeping, current_tick + ticks, WaitClass::Uninterruptible);
         }
     }
 
@@ -5485,6 +5562,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         kernel_stack_base: stack_base,
         kernel_stack_size: kstack_span,
         wake_tick: u64::MAX,
+        wait_class: WaitClass::Uninterruptible,
         name: thread_name,
         exit_code: 0,
         fpu_state: None,
@@ -5753,6 +5831,7 @@ pub fn fork_process_share_vm(
         kernel_stack_base: stack_base,
         kernel_stack_size: kstack_span,
         wake_tick: u64::MAX,
+        wait_class: WaitClass::Uninterruptible,
         name: thread_name,
         exit_code: 0,
         fpu_state: None,
@@ -6540,6 +6619,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         kernel_stack_base: stack_base,
         kernel_stack_size: kstack_span,
         wake_tick: u64::MAX,
+        wait_class: WaitClass::Uninterruptible,
         name: thread_name,
         exit_code: 0,
         fpu_state: None,

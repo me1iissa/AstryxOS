@@ -152,7 +152,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 31 | `shmdt` | Full (but note UAPI has shmdt=67; 31 is this alias in dispatch) |
 | 32 | `dup` | Full |
 | 33 | `dup2` | Full |
-| 35 | `nanosleep` | Full; tick-based, zero yields |
+| 35 | `nanosleep` | Never shorter than asked; ends at a 10 ms tick, below 1 ms it yields until the time is up. Not ended by signals, `rem` not written |
 | 39 | `getpid` | Full |
 | 40 | `sendfile` | Full; 64 KiB chunked copy |
 | 41 | `socket` | Full; AF_UNIX, AF_INET, AF_INET6 |
@@ -225,7 +225,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 218 | `set_tid_address` | Full |
 | 228 | `clock_gettime` | Full; CLOCK_REALTIME, CLOCK_MONOTONIC |
 | 229 | `clock_getres` | Stub; always returns 1 ns |
-| 230 | `clock_nanosleep` | Full; delegates to nanosleep impl |
+| 230 | `clock_nanosleep` | As `nanosleep`; TIMER_ABSTIME on the realtime, monotonic and boottime clocks |
 | 231 | `exit_group` | Full; kills all threads in process group |
 | 232 | `epoll_wait` | Full |
 | 233 | `epoll_ctl` | Full |

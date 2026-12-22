@@ -1345,6 +1345,10 @@ pub fn run() -> ! {
     total += 1;
     if test_futex_shared_dead_skip_and_drain() { passed += 1; }
 
+    // ── what a futex waiter that runs again makes of its queue entry ──────
+    total += 1;
+    if test_futex_waiter_end_or_repark() { passed += 1; }
+
     // ── Test 53: AF_UNIX socketpair + write/read ──────────────────────────
 
     total += 1;
@@ -2943,6 +2947,14 @@ pub fn run() -> ! {
     // ── a vfork parent stays suspended across stray wake-ups (userspace) ──
     total += 1;
     if test_vfork_parent_survives_stray_wakes() { passed += 1; }
+
+    // ── ... and so does every other wait: it ends by its event or deadline ──
+    total += 1;
+    if test_waits_survive_stray_wakes() { passed += 1; }
+    total += 1;
+    if test_nt_waits_survive_stray_wakes() { passed += 1; }
+    total += 1;
+    if test_nt_wait_begins_and_ends_right() { passed += 1; }
 
     // ── ... is not woken before its killed child is done with the memory ──
     total += 1;
@@ -19828,10 +19840,8 @@ fn test_musl_abi_clock_surface() -> bool {
     // TIMER_ABSTIME, `request` is an absolute time; if it is already in the
     // past the call returns immediately (success).  A deadline of {tv_sec=1}
     // (one second after the epoch) is far in the past, so the call MUST NOT
-    // park for ~1 second of wall time.  We bound the observed park to ≤ 50 ms
-    // of monotonic time.  Until gap #1 is fixed this sub-case is *soft* (a
-    // diagnostic note, not a hard fail) so the tier stays green; the
-    // accompanying note documents the expected post-fix behaviour.
+    // park for ~1 second of wall time.  We bound the observed park to 500 ms of
+    // monotonic time, which leaves room for a stalled host.
     let mut before = [0u64; 2];
     let _ = crate::syscall::dispatch_linux_kernel(228, CLOCK_MONOTONIC, before.as_mut_ptr() as u64, 0, 0, 0, 0);
     let past_abs: [u64; 2] = [1, 0]; // absolute deadline: 1 s after the epoch — long past
@@ -19845,15 +19855,11 @@ fn test_musl_abi_clock_surface() -> bool {
         test_fail!("musl_abi_clock", "clock_nanosleep(TIMER_ABSTIME, past) returned {} (expected 0)", r);
         return false;
     }
-    if parked_ns > 50_000_000 {
-        // Diagnostic: a long park here means TIMER_ABSTIME was mishandled as
-        // a relative interval (audit gap #1).  Reported, not hard-failed, so
-        // the tier remains green pre-fix; the regression becomes a hard fail
-        // once the gap-#1 handler lands and a `> 50 ms` park is impossible.
-        test_println!("  NOTE clock_nanosleep(TIMER_ABSTIME, past) parked {} ns (> 50 ms) — audit gap #1 (clock_nanosleep flags ignored)", parked_ns);
-    } else {
-        test_println!("  clock_nanosleep(TIMER_ABSTIME, past deadline) → 0, parked {} ns (< 50 ms) ✓", parked_ns);
+    if parked_ns > 500_000_000 {
+        test_fail!("musl_abi_clock", "clock_nanosleep(TIMER_ABSTIME, past) parked {} ns (> 500 ms)", parked_ns);
+        return false;
     }
+    test_println!("  clock_nanosleep(TIMER_ABSTIME, past deadline) → 0, parked {} ns (< 500 ms) ✓", parked_ns);
 
     test_pass!("musl-abi: clock surface");
     true
@@ -20342,6 +20348,7 @@ fn test_futex_shared_crossmm_wake() -> bool {
             kernel_stack_base: 0,
             kernel_stack_size: 0,
             wake_tick: u64::MAX - 2,
+            wait_class: crate::proc::WaitClass::Uninterruptible,
             name: [0u8; 32],
             exit_code: 0,
             fpu_state: None,
@@ -20503,6 +20510,7 @@ fn test_futex_shared_dead_skip_and_drain() -> bool {
         kernel_stack_base: 0,
         kernel_stack_size: 0,
         wake_tick: u64::MAX - 2,
+        wait_class: crate::proc::WaitClass::Uninterruptible,
         name: [0u8; 32],
         exit_code: 0,
         fpu_state: None,
@@ -20613,6 +20621,125 @@ fn test_futex_shared_dead_skip_and_drain() -> bool {
     test_println!("  futex_drain_pid swept the dying process's shared-bucket TID ✓");
 
     test_pass!("shared-futex Dead-skip wake budget + shared-bucket drain (F1)");
+    true
+}
+
+/// Run `f` with a thread row `(pid, tid)` that is never scheduled, and remove the
+/// row again.  Interrupts and the scheduler are off meanwhile, so that no other
+/// thread of this CPU sees it.
+fn with_synthetic_thread<R>(pid: u64, tid: u64, f: impl FnOnce() -> R) -> R {
+    use crate::proc::{Thread, ThreadState, THREAD_TABLE};
+    crate::hal::disable_interrupts();
+    let was_active = crate::sched::is_active();
+    if was_active { crate::sched::disable(); }
+    let mut row = Thread::new_for_test(0);
+    (row.pid, row.tid) = (pid, tid);
+    THREAD_TABLE.lock().push(row);
+    let result = f();
+    {
+        let mut threads = THREAD_TABLE.lock();
+        if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) { t.state = ThreadState::Dead; }
+        threads.retain(|t| t.tid != tid);
+    }
+    if was_active { crate::sched::enable(); }
+    crate::hal::enable_interrupts();
+    result
+}
+
+/// `futex_wait_end_or_repark`, the waiter's look at its queue entry, in the
+/// states that a user program cannot be steered into: the thread killed before
+/// it parks again, a real wake or the deadline while a stray wake-up has it
+/// runnable, and a FUTEX_REQUEUE by another process that is still there or has
+/// exited.  Synthetic thread, queue entries and requeue records.
+fn test_futex_waiter_end_or_repark() -> bool {
+    use crate::proc::{ThreadState::{self, Blocked, Dead, Ready}, THREAD_TABLE};
+    use crate::syscall::{futex_shared_key_from_phys, futex_wait_end_or_repark, futex_wake_bucket_live,
+        FutexKey, FutexWaitEnd::{self, TimedOut, Woken}, FUTEX_REQUEUE_DEST, FUTEX_WAITERS};
+    const NAME: &str = "futex waiter: end the wait or park again";
+    const PID: u64 = 0x5EED_1A01;
+    const OTHER_PID: u64 = 0x5EED_1A02;
+    const TID: u64 = 0x5EED_1A77;
+    // Waiters without a thread, before and after TID in its queue.
+    const BEFORE: u64 = TID + 1;
+    const AFTER: u64 = TID + 2;
+    const NEVER: u64 = u64::MAX;
+    const PAST: u64 = 0;
+    test_header!(NAME);
+    let private = (PID, 0x7F00_3333_0000);
+    let private2 = (PID, 0x7F00_3333_1000);
+    let shared = futex_shared_key_from_phys(0x7_2345_6040);
+    let shared2 = futex_shared_key_from_phys(0x7_2345_7040);
+
+    struct Case {
+        name: &'static str,
+        state: ThreadState,
+        /// Where the wait began, and where the queue entry is now.
+        began: FutexKey,
+        queue: FutexKey,
+        /// The process that holds the requeue record.
+        record: Option<u64>,
+        /// A real FUTEX_WAKE has removed the entry before the look.
+        woken: bool,
+        deadline: u64,
+        /// `None`: the thread is parked again.
+        end: Option<FutexWaitEnd>,
+    }
+    let base = Case { name: "", state: Ready, began: private, queue: private, record: None,
+        woken: false, deadline: NEVER, end: None };
+    let cases = [
+        Case { name: "stray wake-up", ..base },
+        Case { name: "stray wake-up after a requeue", queue: private2, record: Some(PID), ..base },
+        Case { name: "real wake", woken: true, end: Some(Woken), ..base },
+        Case { name: "real wake after a requeue, past the deadline", queue: private2, record: Some(PID),
+            woken: true, deadline: PAST, end: Some(Woken), ..base },
+        Case { name: "deadline", deadline: PAST, end: Some(TimedOut), ..base },
+        Case { name: "deadline after a requeue", queue: private2, record: Some(PID),
+            deadline: PAST, end: Some(TimedOut), ..base },
+        Case { name: "killed", state: Dead, end: Some(Woken), ..base },
+        Case { name: "killed after a requeue", state: Dead, queue: private2, record: Some(PID),
+            end: Some(Woken), ..base },
+        Case { name: "shared, stray wake-up", began: shared, queue: shared, ..base },
+        Case { name: "shared, requeued by another process", began: shared, queue: shared2,
+            record: Some(OTHER_PID), ..base },
+        Case { name: "shared, requeued by a process that has exited", began: shared, queue: shared2, ..base },
+        Case { name: "shared, requeued by another process, deadline", began: shared, queue: shared2,
+            record: Some(OTHER_PID), deadline: PAST, end: Some(TimedOut), ..base },
+        Case { name: "shared, requeued by another process, real wake", began: shared, queue: shared2,
+            record: Some(OTHER_PID), woken: true, end: Some(Woken), ..base },
+    ];
+    let mut bad = 0;
+    for c in &cases {
+        let (end, state, wake_tick, queue, records) = with_synthetic_thread(PID, TID, || {
+            if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == TID) { t.state = c.state; }
+            if let Some(pid) = c.record { FUTEX_REQUEUE_DEST.lock().insert((pid, TID), c.queue); }
+            // TID is first in line for the real wake, which drops the entry of a
+            // runnable waiter; else in the middle, to see that it stays there.
+            let line = if c.woken { alloc::vec![TID, AFTER] } else { alloc::vec![BEFORE, TID, AFTER] };
+            FUTEX_WAITERS.lock().insert(c.queue, line);
+            if c.woken { futex_wake_bucket_live(&mut FUTEX_WAITERS.lock(), c.queue, 1, 0); }
+            let end = futex_wait_end_or_repark(PID, c.began, TID, c.deadline);
+            let (state, wake_tick) = THREAD_TABLE.lock().iter().find(|t| t.tid == TID)
+                .map(|t| (t.state, t.wake_tick)).unwrap_or((Dead, 0));
+            let queue = FUTEX_WAITERS.lock().remove(&c.queue).unwrap_or_default();
+            let mut records = 0;
+            FUTEX_REQUEUE_DEST.lock().retain(|&(_, tid), _| { records += (tid == TID) as u32; tid != TID });
+            (end, state, wake_tick, queue, records)
+        });
+        let ok = end == c.end && match c.end {
+            None => state == Blocked && wake_tick == c.deadline && queue == [BEFORE, TID, AFTER]
+                && records == c.record.is_some() as u32,
+            Some(_) => state == c.state && !queue.contains(&TID) && records == 0
+                && (c.woken || queue == [BEFORE, AFTER]),
+        };
+        test_println!("  {}: {:?}, thread {:?}, {} in the queue, {} requeue record(s) {}",
+            c.name, end, state, queue.len(), records, if ok { "ok" } else { "FAILED" });
+        if !ok { bad += 1; }
+    }
+    if bad != 0 {
+        test_fail!(NAME, "{} of {} cases; see the lines above", bad, cases.len());
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 
@@ -49985,7 +50112,7 @@ fn test_poll_bell_recheck_under_lock() -> bool {
         // Use a synthetic TID that matches no real thread so `wake_tids`'
         // THREAD_TABLE pass is a no-op (no scheduler state touched).
         const SYNTH_TID: u64 = u64::MAX - 1;
-        wl.enqueue_self_blocked(SYNTH_TID, u64::MAX);
+        wl.enqueue_self_blocked(SYNTH_TID, u64::MAX, crate::proc::WaitClass::Uninterruptible);
         if wl.len() != 1 {
             test_fail!("poll_bell_recheck", "enqueue did not register waiter (len={})", wl.len());
             return false;
@@ -53823,6 +53950,289 @@ fn test_vfork_parent_survives_stray_wakes() -> bool {
         test_fail!(NAME, "held children={} (want {}) strays={} (want {}) not parked again={} \
             deadline moved={}", seen.len(), HELD_CASES, strays, HELD_CASES * STRAYS,
             not_reparked, deadline_moved);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Make the waiting thread `tid` runnable although nothing it waits for has
+/// happened, as a late wake-up through an old wait-list entry does.  False if it
+/// is not waiting.
+fn stray_wake(tid: u64) -> bool {
+    use crate::proc::ThreadState;
+    let mut threads = crate::proc::THREAD_TABLE.lock();
+    match threads.iter_mut().find(|t| t.tid == tid) {
+        Some(t) if matches!(t.state, ThreadState::Blocked | ThreadState::Sleeping) => {
+            t.state = ThreadState::Ready;
+            t.wake_tick = 0;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Stray wake-ups given to each wait in the two tests below.
+const STRAY_WAKES: usize = 20;
+
+/// nanosleep(2), clock_nanosleep(2) and futex(2) waits end by their event or at
+/// their deadline, not when something else makes the thread runnable.
+///
+/// Runs /disk/bin/wait_deadline_test (userspace/wait_deadline_test.c), one
+/// process per case.  The program judges what it sees; this function gives its
+/// waiting thread `STRAY_WAKES` stray wake-ups, each one only after the thread
+/// has gone back to the same wait, and requires that it always did.  A wait with a
+/// deadline may get fewer if the deadline comes first.
+fn test_waits_survive_stray_wakes() -> bool {
+    use crate::proc::{self, ProcessState, ThreadState, PROCESS_TABLE, THREAD_TABLE};
+    use crate::syscall::{FutexKey, FUTEX_WAITERS};
+    const NAME: &str = "sleeps and futex waits survive stray wake-ups";
+    const HOLD_RD: usize = 10; // HOLD_RD in wait_deadline_test.c
+    const REPARK_TICKS: u64 = 100;
+    const CASE_TICKS: u64 = 20 * crate::arch::x86_64::irq::TICK_HZ;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Wait { Sleep, Futex, Requeued }
+    test_header!(NAME);
+
+    let elf = match crate::vfs::read_file("/disk/bin/wait_deadline_test") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "wait_deadline_test: {:?} — rebuild data.img", e); return false; }
+    };
+    /// The futex queue that `tid` is in.
+    fn queue_of(tid: u64) -> Option<FutexKey> {
+        FUTEX_WAITERS.lock().iter().find(|(_, l)| l.contains(&tid)).map(|(&k, _)| k)
+    }
+    /// The thread of `pid` that is in the given kind of wait; `Requeued` is a
+    /// futex wait in another queue than `first`.
+    fn waiting(pid: u64, wait: Wait, first: Option<FutexKey>) -> Option<u64> {
+        let futex = FUTEX_WAITERS.lock(); // before THREAD_TABLE
+        let threads = THREAD_TABLE.lock();
+        let tid = threads.iter().find(|t| t.pid == pid && match wait {
+            Wait::Sleep => t.state == ThreadState::Sleeping,
+            _ => t.state == ThreadState::Blocked && futex.values().any(|l| l.contains(&t.tid)),
+        })?.tid;
+        drop((threads, futex));
+        (wait != Wait::Requeued || queue_of(tid) != first).then_some(tid)
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let run = |case: &str, wait: Option<Wait>, held: bool| -> Option<bool> {
+        let out = crate::ipc::pipe::create_pipe();
+        let pid = blocked_user_process("wait_deadline", &elf, &["wait_deadline_test", case])?;
+        proc::attach_stdout_pipe(pid, out);
+        proc::unblock_process(pid);
+        let ended = || PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .map_or(Some((-1, 0)), |p| (p.state == ProcessState::Zombie)
+                .then_some((p.exit_code, p.term_signal)));
+        let release = || {
+            let hold = crate::syscall::get_pipe_id(pid, HOLD_RD);
+            let _ = crate::ipc::pipe::pipe_write(hold, b"x");
+            crate::ipc::pipe::wake_readers_all(hold);
+        };
+        let (mut strays, mut settled) = (0, true);
+        // The deadline came before the last stray wake-up, as on a stalled host.
+        // The program has checked that it did not return before the deadline.
+        let mut cut_off = false;
+        if let Some(wait) = wait {
+            let mut first = None;
+            if held && yield_until_ticks(CASE_TICKS, || {
+                first = waiting(pid, Wait::Futex, None).and_then(queue_of);
+                first.is_some()
+            }) {
+                release();
+            }
+            let parked = || waiting(pid, wait, first);
+            let mut tid = None;
+            yield_until_ticks(CASE_TICKS, || { tid = parked(); tid.is_some() || ended().is_some() });
+            if held { yield_until_ticks(5, || false); } // let the main thread change the futex word
+            let mut lost = false; // neither back in the wait nor at its end
+            while tid.is_some() && strays < STRAY_WAKES {
+                lost = !yield_until_ticks(REPARK_TICKS, || parked() == tid || ended().is_some());
+                if lost || !tid.is_some_and(stray_wake) { break; }
+                strays += 1;
+            }
+            cut_off = !held && strays > 0 && !lost;
+            // The last one too must have ended in the same wait.
+            if held {
+                settled = tid.is_some() && yield_until_ticks(REPARK_TICKS, || parked() == tid);
+                release();
+            }
+        }
+        yield_until_ticks(CASE_TICKS, || ended().is_some());
+        let end = ended();
+        if end.is_none() { proc::exit_group_pid(pid, 0); }
+        let _ = proc::waitpid(0, pid as i64);
+        let (mut text, mut buf) = (alloc::vec::Vec::new(), [0u8; 512]);
+        while let Some(n @ 1..) = crate::ipc::pipe::pipe_read(out, &mut buf) {
+            text.extend_from_slice(&buf[..n]);
+        }
+        crate::ipc::pipe::pipe_close_reader(out);
+        for l in core::str::from_utf8(&text).unwrap_or("<non-utf8>").lines() { test_println!("  {}", l); }
+        test_println!("  {}: stray wake-ups={} still waiting after the last={} (exit status, signal)={:?}",
+            case, strays, settled, end);
+        Some(end == Some((0, 0)) && settled && (wait.is_none() || strays == STRAY_WAKES || cut_off))
+    };
+    let mut bad = 0;
+    for (case, wait, held) in [
+        ("sleep", Some(Wait::Sleep), false), ("abs", Some(Wait::Sleep), false),
+        ("untimed", Some(Wait::Futex), true), ("timed", Some(Wait::Futex), false),
+        ("requeue", Some(Wait::Requeued), true), ("shared", Some(Wait::Requeued), true), ("short", None, false), ("past", None, false),
+    ] {
+        if run(case, wait, held) != Some(true) {
+            test_println!("  case {} FAILED", case);
+            bad += 1;
+        }
+    }
+    if !was_active { crate::sched::disable(); }
+    if bad != 0 {
+        test_fail!(NAME, "{} of 8 cases; see the lines above", bad);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The same for the waits on dispatcher objects (`ke::wait`): a wait without a
+/// time limit ends when its object is signaled, one with a limit does not
+/// report `Timeout` before it.
+fn test_nt_waits_survive_stray_wakes() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use crate::ke::{event::set_event, wait_for_multiple_objects, wait_for_single_object, EventType,
+        WaitStatus, WaitType};
+    use crate::proc::{ThreadState, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "dispatcher object waits survive stray wake-ups";
+    const LIMIT: u64 = 30; // ticks
+    const CASES: [&str; 4] = ["single", "single, time limit", "any", "all"];
+    static CASE: AtomicU64 = AtomicU64::new(0);
+    static EVENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// What the wait returned, and after how many ticks.
+    static RESULT: spin::Mutex<Option<(WaitStatus, u64)>> = spin::Mutex::new(None);
+    test_header!(NAME);
+
+    fn worker() {
+        crate::hal::enable_interrupts();
+        let ev = [EVENTS[0].load(SeqCst), EVENTS[1].load(SeqCst)];
+        let start = crate::arch::x86_64::irq::get_ticks();
+        let status = match CASE.load(SeqCst) {
+            0 => wait_for_single_object(ev[1], None),
+            1 => wait_for_single_object(ev[0], Some(LIMIT)),
+            2 => wait_for_multiple_objects(&ev, WaitType::WaitAny, None),
+            _ => wait_for_multiple_objects(&ev, WaitType::WaitAll, None),
+        };
+        *RESULT.lock() = Some((status, crate::arch::x86_64::irq::get_ticks() - start));
+        crate::proc::exit_thread(0);
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut bad = 0;
+    for (case, name) in CASES.iter().enumerate() {
+        for e in &EVENTS { e.store(crate::ke::create_event(EventType::NotificationEvent), SeqCst); }
+        CASE.store(case as u64, SeqCst);
+        *RESULT.lock() = None;
+        let pid = crate::proc::create_kernel_process("nt_wait", worker as u64);
+        let tid = PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+        let waits = || THREAD_TABLE.lock().iter().any(|t| t.tid == tid && t.state == ThreadState::Blocked);
+        let mut strays = 0;
+        while strays < STRAY_WAKES && yield_until_ticks(100, || waits() || RESULT.lock().is_some())
+            && stray_wake(tid)
+        {
+            strays += 1;
+        }
+        yield_until_ticks(100, || waits() || RESULT.lock().is_some());
+        let early = case != 1 && RESULT.lock().is_some();
+        if case != 1 {
+            for e in EVENTS.iter().skip((case != 3) as usize) {
+                crate::ke::with_event(e.load(SeqCst), |ev| set_event(ev));
+            }
+        }
+        yield_until_ticks(300, || RESULT.lock().is_some());
+        let result = *RESULT.lock();
+        // The limit may come before the last stray wake-up on a stalled host.
+        let ok = (strays == STRAY_WAKES || (case == 1 && strays > 0)) && !early && match (case, result) {
+            (1, Some((status, ticks))) => status == WaitStatus::Timeout && ticks >= LIMIT,
+            (_, Some((status, _))) => status == WaitStatus::Satisfied((case == 2) as u32),
+            _ => false,
+        };
+        test_println!("  {}: stray wake-ups={} ended before its event={} (status, ticks)={:?} {}",
+            name, strays, early, result, if ok { "ok" } else { "FAILED" });
+        if !ok { bad += 1; }
+        if result.is_none() { crate::proc::test_mark_dead_by_other(tid); }
+        yield_until_ticks(100, || crate::proc::waitpid(0, pid as i64).is_some());
+        for e in &EVENTS { crate::ke::destroy_object(e.load(SeqCst)); }
+    }
+    if !was_active { crate::sched::disable(); }
+    if bad != 0 {
+        test_fail!(NAME, "{} of {} waits; see the lines above", bad, CASES.len());
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The two steps of a dispatcher object wait, on a synthetic thread.
+///
+/// The step that adds the WaitBlocks takes a signal that is already there: one
+/// that arrives just before finds no WaitBlock to mark, and the wait would last
+/// for good although the object is signaled.  The step that parks the thread ends
+/// the wait at a signal, at the deadline, and for a killed thread, and leaves no
+/// WaitBlock behind.
+fn test_nt_wait_begins_and_ends_right() -> bool {
+    use crate::ke::{dispatcher::{dispatcher_header_mut, DISPATCHER_REGISTRY}, event::set_event,
+        wait::{satisfy_or_enqueue, try_satisfy_multiple, try_satisfy_single, wait_end_or_park},
+        EventType::SynchronizationEvent, WaitStatus::{self, Failed, Satisfied, Timeout}, WaitType};
+    use crate::proc::{ThreadState::{self, Blocked, Dead, Ready}, THREAD_TABLE};
+    const NAME: &str = "dispatcher object waits begin and end right";
+    const PID: u64 = 0x5EED_1B01;
+    const TID: u64 = 0x5EED_1B77;
+    test_header!(NAME);
+    #[derive(Clone, Copy, PartialEq)]
+    enum When { Never, Before, Between }
+    // (name, any of two, signal, killed, deadline, result of the first step, of the second)
+    let cases: [(&str, bool, When, bool, Option<u64>, Option<WaitStatus>, Option<WaitStatus>); 7] = [
+        ("single, signaled just before", false, When::Before, false, None, Some(Satisfied(0)), None),
+        ("any, signaled just before", true, When::Before, false, None, Some(Satisfied(1)), None),
+        ("single, signaled before it parks", false, When::Between, false, None, None, Some(Satisfied(0))),
+        ("any, signaled before it parks", true, When::Between, false, Some(0), None, Some(Satisfied(1))),
+        ("not signaled", true, When::Never, false, None, None, None),
+        ("deadline", true, When::Never, false, Some(0), None, Some(Timeout)),
+        ("killed", true, When::Never, true, None, None, Some(Failed)),
+    ];
+    let mut bad = 0;
+    for (name, any, when, killed, deadline, want_begin, want_end) in cases {
+        let ev = [(); 2].map(|_| crate::ke::create_event(SynchronizationEvent));
+        let ids = if any { &ev[..] } else { &ev[1..] };
+        let start_state = if killed { Dead } else { Ready };
+        let (begin, end, state) = with_synthetic_thread(PID, TID, || {
+            let signal = || { crate::ke::with_event(ev[1], |e| set_event(e)); };
+            if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == TID) { t.state = start_state; }
+            if when == When::Before { signal(); }
+            let begin = satisfy_or_enqueue(ids, TID, false, |map, ids| if any {
+                try_satisfy_multiple(map, ids, WaitType::WaitAny)
+            } else {
+                try_satisfy_single(map, ids[0])
+            });
+            if when == When::Between { signal(); }
+            let end = if begin.is_none() { wait_end_or_park(ids, TID, deadline) } else { None };
+            let state = THREAD_TABLE.lock().iter().find(|t| t.tid == TID).map(|t| t.state);
+            (begin, end, state)
+        });
+        let blocks = DISPATCHER_REGISTRY.lock().as_mut().map_or(0, |map| ids.iter()
+            .map(|id| map.get_mut(id).map_or(0, |e| dispatcher_header_mut(e).wait_list.len())).sum::<usize>());
+        let left = crate::ke::read_signal_state(ev[1]);
+        for e in ev { crate::ke::destroy_object(e); }
+        let parked = want_begin.is_none() && want_end.is_none();
+        let want_state: ThreadState = if parked { Blocked } else { start_state };
+        let ok = begin == want_begin && end == want_end && state == Some(want_state)
+            && blocks == if parked { ids.len() } else { 0 } && left == Some(0);
+        test_println!("  {}: begin {:?}, then {:?}, thread {:?}, {} WaitBlock(s) left, signal left {:?} {}",
+            name, begin, end, state, blocks, left, if ok { "ok" } else { "FAILED" });
+        if !ok { bad += 1; }
+    }
+    if bad != 0 {
+        test_fail!(NAME, "{} of {} cases; see the lines above", bad, cases.len());
         return false;
     }
     test_pass!(NAME);
@@ -68276,7 +68686,7 @@ fn test_wake_tids_bell_boost_and_kick() -> bool {
         }
     }
     let mut wl = WaitList::new();
-    wl.enqueue_self_blocked(waiter_tid, u64::MAX);
+    wl.enqueue_self_blocked(waiter_tid, u64::MAX, crate::proc::WaitClass::Uninterruptible);
     if wl.len() != 1 {
         test_fail!(NAME, "enqueue_self_blocked did not register waiter (len={})", wl.len());
         return false;
@@ -69010,6 +69420,7 @@ fn test_268_exit_group_clears_sibling_cleartid() -> bool {
             // `u64::MAX - 2`: a sentinel that is neither the waitpid
             // sentinel (`MAX-1`) nor a plausible tick deadline.
             wake_tick: u64::MAX - 2,
+            wait_class: crate::proc::WaitClass::Uninterruptible,
             name: [0u8; 32],
             exit_code: 0,
             fpu_state: None,
@@ -69304,6 +69715,7 @@ fn test_269_sigkill_clears_sibling_cleartid() -> bool {
             kernel_stack_base: 0,
             kernel_stack_size: 0,
             wake_tick: u64::MAX - 2,
+            wait_class: crate::proc::WaitClass::Uninterruptible,
             name: [0u8; 32],
             exit_code: 0,
             fpu_state: None,

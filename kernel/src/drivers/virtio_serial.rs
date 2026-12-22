@@ -1210,7 +1210,7 @@ pub fn read_blocking(out: &mut [u8]) -> usize {
         let wake_tick = now.saturating_add(10);
         {
             let mut wl = RX_WAITERS.lock();
-            wl.enqueue_self_blocked(tid, wake_tick);
+            wl.enqueue_self_blocked(tid, wake_tick, crate::proc::WaitClass::Uninterruptible);
         }
         crate::sched::schedule();
         // Drop any stale entry — we may have been woken via the
