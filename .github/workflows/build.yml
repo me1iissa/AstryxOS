@@ -335,9 +335,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install build dependencies
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs
+          bash scripts/ci-apt-install.sh e2fsprogs
 
       - name: Cache cargo + target
         uses: actions/cache@v5
@@ -381,14 +381,14 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
           # musl-tools provides musl-gcc for build-tcc.sh only: the test programs
           # are linked with a musl built from the pinned source
           # (scripts/guest-libc.sh).  busybox-static is NOT installed: the Ubuntu
           # package may ship a PT_INTERP-bearing binary that fails in-kernel;
           # the Alpine-rootfs path (install-busybox-cli.sh) is authoritative.
-          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
+          bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           # Fail fast if mke2fs -d is not supported (requires e2fsprogs >= 1.43).
           mke2fs -V
           # Fix up OVMF paths — Ubuntu ships 4M variants under /usr/share/OVMF/
@@ -636,9 +636,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
+          bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
           if [ ! -e /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
             sudo install -d /usr/share/OVMF
@@ -814,9 +814,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
+          bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
           if [ ! -e /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
             sudo install -d /usr/share/OVMF
@@ -967,9 +967,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
+          bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
           if [ ! -e /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
             sudo install -d /usr/share/OVMF
@@ -1100,9 +1100,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
+          bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
           if [ ! -e /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
             sudo install -d /usr/share/OVMF
