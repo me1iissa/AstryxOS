@@ -211,7 +211,9 @@ AstryxOS/
 │   ├── qemu-harness.py     # Agentic QEMU session manager
 │   ├── create-data-disk.sh # Build build/data.img
 │   ├── build-musl.sh       # Build musl libc for the data disk
-│   ├── install-glibc.sh    # Install glibc dynamic linker + libs
+│   ├── guest-libc.sh       # Compile guest test programs against pinned C libraries
+│   ├── check-isa.py        # Is an ELF file baseline x86-64? (JSON)
+│   ├── install-glibc.sh    # Stage the pinned glibc dynamic linker + libs
 │   └── run-qemu.sh         # Manual QEMU launcher (interactive)
 ├── docs/
 │   ├── QUICKSTART.md

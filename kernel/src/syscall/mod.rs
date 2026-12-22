@@ -6880,7 +6880,9 @@ pub fn sys_open_test(path: &str, flags: u32) -> i64 {
 }
 
 /// Write `count` bytes from kernel buffer `buf` to file descriptor `fd_num`.
+#[cfg(feature = "test-mode")]
 pub fn sys_write_test(fd_num: usize, buf: *const u8, count: usize) -> i64 {
+    let _g = KernelDispatchGuard::new(); // `buf` is kernel-resident
     crate::subsys::linux::syscall::sys_write_linux(fd_num as u64, buf as u64, count as u64)
 }
 
@@ -6919,6 +6921,8 @@ pub fn sys_umount_test(target: &str) -> i64 {
 }
 
 /// Read `count` bytes from file descriptor `fd_num` into kernel buffer `buf`.
+#[cfg(feature = "test-mode")]
 pub fn sys_read_test(fd_num: usize, buf: *mut u8, count: usize) -> i64 {
+    let _g = KernelDispatchGuard::new(); // `buf` is kernel-resident
     crate::subsys::linux::syscall::sys_read_linux(fd_num as u64, buf as u64, count as u64)
 }

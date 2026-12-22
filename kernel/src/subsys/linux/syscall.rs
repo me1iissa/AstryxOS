@@ -1590,6 +1590,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let buf = arg2 as *mut u8;
             let count = arg3 as usize;
             let offset = arg4 as i64;
+            if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
             // Save, seek, read, restore
             let saved = crate::syscall::sys_lseek(fd, 0, 1 /*SEEK_CUR*/);
@@ -1608,6 +1609,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let buf = arg2 as *const u8;
             let count = arg3 as usize;
             let offset = arg4 as i64;
+            if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
             let saved = crate::syscall::sys_lseek(fd, 0, 1);
             let sk = crate::syscall::sys_lseek(fd, offset, 0);
@@ -6694,8 +6696,84 @@ fn preflight_mremap_dest(dest: u64, len: usize) -> bool {
         crate::mm::vmm::get_cr3(), dest, len) == len
 }
 
+/// Descriptors that a call serves from the terminal when they have no file
+/// behind them: standard input for read/readv ([`read_trusted`]), standard
+/// output and error for write/writev ([`write_trusted`]), none for the
+/// positioned calls.
+const TTY_READ_FDS: &[u64] = &[0];
+const TTY_WRITE_FDS: &[u64] = &[1, 2];
+const NO_TTY_FDS: &[u64] = &[];
+
+/// The error for a read/write call whose user range was refused: EBADF if
+/// `fd` is not open (it takes precedence over a bad buffer), else EFAULT.
+/// Descriptors in `tty_fds` are the terminal when no file is behind them, so
+/// they count as open.  Only reached on the refusal path; accepted calls pay no
+/// fd lookup.
+#[cold]
+fn bad_range_errno(fd: u64, tty_fds: &[u64]) -> i64 {
+    let pid = crate::proc::current_pid_lockless();
+    let open = tty_fds.contains(&fd) || crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get(fd as usize))
+        .map_or(false, |f| f.is_some());
+    if open { -14 } else { -9 }
+}
+
+/// Refuse a read/write data buffer that is not wholly in user space, before
+/// anything is transferred, waited for or consumed (POSIX.1-2017 read(),
+/// write(): EFAULT).  A zero-length transfer touches no memory, so its address
+/// is not examined.  `tty_fds`: see [`bad_range_errno`].
+#[inline]
+fn check_rw_buffer(fd: u64, tty_fds: &[u64], buf: u64, count: usize) -> Result<(), i64> {
+    if count == 0 || crate::syscall::validate_user_or_kdispatch_ptr(buf, count) {
+        Ok(())
+    } else {
+        Err(bad_range_errno(fd, tty_fds))
+    }
+}
+
+/// Import the iovec array of readv/writev/preadv/pwritev and check all of it
+/// before the caller transfers, seeks or consumes anything.
+///
+/// EINVAL: more than IOV_MAX entries, or an `iov_len` sum that does not fit in
+/// `ssize_t` (POSIX.1-2017 readv(), writev()).  EFAULT: the array, or any
+/// segment of non-zero length, is not wholly in user space.  POSIX would also
+/// allow a partial count for a bad later segment; refusing the whole call keeps
+/// the outcome independent of how much data happened to be ready.
+fn import_iovec(fd: u64, tty_fds: &[u64], iov_ptr: u64, iovcnt: u64)
+    -> Result<alloc::vec::Vec<[u64; 2]>, i64>
+{
+    if iovcnt > 1024 { return Err(-22); } // EINVAL: IOV_MAX
+    // struct iovec { void *iov_base; size_t iov_len; } = [u64; 2]
+    check_rw_buffer(fd, tty_fds, iov_ptr, iovcnt as usize * 16)?;
+    // SAFETY: range-checked above.  Copied into kernel memory under one SMAP
+    // bracket (Intel SDM Vol. 3A §4.6), so the entries checked below are the
+    // entries used.
+    let iovecs = unsafe {
+        let _g = crate::arch::x86_64::smap::UserGuard::new();
+        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
+    };
+    let mut total = 0u64;
+    for &[_, len] in &iovecs {
+        total = total.checked_add(len).filter(|&t| t <= i64::MAX as u64).ok_or(-22i64)?;
+    }
+    for &[base, len] in &iovecs {
+        check_rw_buffer(fd, tty_fds, base, len as usize)?;
+    }
+    Ok(iovecs)
+}
+
 /// Linux read(fd, buf, count) — same semantics as AstryxOS read.
 pub fn sys_read_linux(fd: u64, buf: u64, count: u64) -> i64 {
+    match check_rw_buffer(fd, TTY_READ_FDS, buf, count as usize) {
+        Ok(()) => read_trusted(fd, buf, count),
+        Err(e) => e,
+    }
+}
+
+/// read(2) into a buffer the caller vouches for: one already range-checked, or
+/// one owned by kernel code.  Never pass it an address taken from user space.
+pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
     let buf_ptr = buf as *mut u8;
     let count = count as usize;
     let pid = crate::proc::current_pid_lockless();
@@ -6704,6 +6782,9 @@ pub fn sys_read_linux(fd: u64, buf: u64, count: u64) -> i64 {
     // Must check these BEFORE the `fd == 0` stdin branch because kernel tests
     // and user processes may allocate eventfd/pipe/socket at fd 0.
     if crate::syscall::is_pipe_fd(pid, fd as usize) {
+        // POSIX.1-2017 read(): `nbyte` 0 returns 0.  Below, a transfer of 0
+        // bytes means "pipe empty, wait for data", so it must not get there.
+        if count == 0 { return 0; }
         let pipe_id = crate::syscall::get_pipe_id(pid, fd as usize);
         let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, count) };
         // Per `man 7 pipe` and `man 2 read`: a read on an empty pipe with the
@@ -7070,6 +7151,14 @@ fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Linux write(fd, buf, count) — same semantics as AstryxOS write.
 pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
+    match check_rw_buffer(fd, TTY_WRITE_FDS, buf, count as usize) {
+        Ok(()) => write_trusted(fd, buf, count),
+        Err(e) => e,
+    }
+}
+
+/// write(2) from a buffer the caller vouches for; see [`read_trusted`].
+pub(crate) fn write_trusted(fd: u64, buf: u64, count: u64) -> i64 {
     let buf_ptr = buf as *const u8;
     let count = count as usize;
 
@@ -7194,16 +7283,6 @@ pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
                     && crate::syscall::is_eventfd_fd(pid, fd as usize);
 
     if is_pipe || is_unix || is_inet || is_evfd {
-        // User-pointer check: required for real user-space callers to prevent
-        // ring-0 from writing kernel memory on behalf of a user process (CWE-823).
-        // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard),
-        // where the caller deliberately passes kernel-resident buffers — the
-        // test_runner pipe write/read path is the canonical example.
-        if !crate::syscall::user_ptr_check_bypassed()
-            && !crate::syscall::validate_user_ptr(buf as u64, count)
-        {
-            return -14; // EFAULT
-        }
         // Snapshot the entire buffer to kernel memory.  For user-mode callers,
         // the SMAP bracket (STAC/CLAC) prevents the copy from trapping on a
         // user page with CR4.SMAP set.  For kernel-dispatch callers the bracket
@@ -7264,13 +7343,6 @@ pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
     // the special-fd paths above: TTY's write() reads every byte of the slice
     // into the line buffer, holding the read past the UserGuard would risk a
     // mismatched bracket.  Snapshot first.
-    // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard):
-    // kernel-test callers legitimately pass kernel-resident buffers.
-    if !crate::syscall::user_ptr_check_bypassed()
-        && !crate::syscall::validate_user_ptr(buf as u64, count)
-    {
-        return -14; // EFAULT
-    }
     let tty_snap: alloc::vec::Vec<u8> = unsafe {
         let _g = crate::arch::x86_64::smap::UserGuard::new();
         core::slice::from_raw_parts(buf_ptr, count).to_vec()
@@ -8544,35 +8616,17 @@ fn mprotect_note_enomem(pid: u64, base: u64, end: u64, first_unmapped: u64) {
 
 /// writev(fd, iov, iovcnt) — Write from multiple buffers.
 pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
-    // struct iovec { void *iov_base; size_t iov_len; } = [u64; 2]
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX per POSIX writev(2)
-    // Range-validate iov_ptr is in user space and the entire array fits.
-    // CWE-823: Use of Out-of-range Pointer Offset. Without this a caller
-    // can pass a kernel address as iov_ptr and direct the kernel to read
-    // arbitrary kernel memory as the iov_base/iov_len descriptor.
-    //
-    // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard):
-    // kernel-test callers legitimately pass kernel-resident iovec arrays.
-    // Intel SDM Vol. 3A §4.6.1: STAC/CLAC guards cover user-mode pages only;
-    // kernel-VA accesses are always permitted in ring-0.
-    if !crate::syscall::user_ptr_check_bypassed()
-        && !crate::syscall::validate_user_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16))
-    {
-        return -14; // EFAULT
-    }
-    // SMAP-bracketed copy of the iovec array into kernel memory so the
-    // loop body below never re-derefs user storage.
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
+    let iovecs_owned = match import_iovec(fd, TTY_WRITE_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
         let len = iov[1] as usize;
         if len == 0 { continue; }
-        let result = sys_write_linux(fd, base, len as u64);
+        let result = write_trusted(fd, base, len as u64); // checked at import
         // POSIX writev(2): the return value is the number of bytes written,
         // which is always a CONTIGUOUS PREFIX of the gathered iovec sequence.
         // If a single buffer is short-written (e.g. a byte-stream socket whose
@@ -8598,25 +8652,16 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
 /// struct iovec { void *iov_base; size_t iov_len; } = [u64; 2] on x86_64.
 fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX per POSIX readv(2)
-    // CWE-823: range-validate iov_ptr (see sys_writev for full rationale).
-    // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard):
-    // kernel-test callers legitimately pass kernel-resident iovec arrays.
-    if !crate::syscall::user_ptr_check_bypassed()
-        && !crate::syscall::validate_user_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16))
-    {
-        return -14; // EFAULT
-    }
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
+    let iovecs_owned = match import_iovec(fd, TTY_READ_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
         let len = iov[1] as usize;
         if len == 0 { continue; }
-        let result = sys_read_linux(fd, base, len as u64);
+        let result = read_trusted(fd, base, len as u64); // checked at import
         if result < 0 { return if total > 0 { total } else { result }; }
         total += result;
         if (result as usize) < len { break; } // short read — stop
@@ -12571,24 +12616,16 @@ fn sys_getdents(fd: u64, buf: u64, count: u64) -> i64 {
 /// iovec array.  Per POSIX, the file offset is preserved after the call.
 fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX
-    // CWE-823: range-validate iov_ptr (see sys_writev for full rationale).
-    if !crate::syscall::validate_user_or_kdispatch_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16)) {
-        return -14; // EFAULT
-    }
+    // Before the seek, so a refused call leaves the file offset alone.
+    let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let pid = crate::proc::current_pid_lockless();
-    // Save, seek to offset, scatter-read, restore.
+    // Save, seek to offset, transfer, restore.
     let saved = crate::syscall::sys_lseek(fd as usize, 0, 1 /*SEEK_CUR*/);
     let sk = crate::syscall::sys_lseek(fd as usize, offset, 0 /*SEEK_SET*/);
     if sk < 0 { return sk; }
-    // SAFETY: iov_ptr range-validated above; iov_base/iov_len validated by
-    // the per-iov fd_read path (vfs handles short reads).  SMAP-bracketed
-    // copy into kernel Vec so the loop reads the descriptor table from
-    // kernel memory.
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
-    };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
@@ -12615,21 +12652,16 @@ fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
 /// preserved after the call (same contract as pread64).
 fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX
-    // CWE-823: range-validate iov_ptr (see sys_writev for full rationale).
-    if !crate::syscall::validate_user_or_kdispatch_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16)) {
-        return -14; // EFAULT
-    }
+    // Before the seek, so a refused call leaves the file offset alone.
+    let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let pid = crate::proc::current_pid_lockless();
+    // Save, seek to offset, transfer, restore.
     let saved = crate::syscall::sys_lseek(fd as usize, 0, 1 /*SEEK_CUR*/);
     let sk = crate::syscall::sys_lseek(fd as usize, offset, 0 /*SEEK_SET*/);
     if sk < 0 { return sk; }
-    // SAFETY: iov_ptr range-validated above; iov_base/iov_len reach fd_write
-    // via the vfs which handles short writes.  SMAP-bracketed copy.
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
-    };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];

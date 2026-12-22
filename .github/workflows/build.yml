@@ -20,26 +20,27 @@ on:
         type: choice
         options: ["1", "2"]
         default: "1"
+      newest_image:
+        description: "Also run the one-vCPU kernel smoke on the newest runner image (advisory)"
+        type: boolean
+        default: false
 
-# Runner image: every job is pinned to ubuntu-24.04, not ubuntu-latest.
+# Runner image: every job is pinned to ubuntu-24.04, not ubuntu-latest, except
+# the manual `kernel-smoke-newest-image` job.
 #
-# The test jobs compile the guest's user-mode test programs with the RUNNER's
-# own toolchain (musl-gcc, gcc + glibc) and boot them on an emulated CPU, so
-# the image decides which instructions those programs contain.  When
-# ubuntu-latest moved to 26.04 its packages became the amd64v3 variant
-# (x86-64-v3: AVX2, BMI1/2, FMA, MOVBE, LZCNT).  The emulated guest CPU does
-# not provide that level: it lacks BMI1/BMI2/MOVBE/LZCNT, and it lacks XSAVE,
-# so the kernel leaves AVX disabled.  Static musl programs died with #UD on a
-# BMI1 instruction and the glibc loader with #UD on an AVX one, and tests that
-# had been passing failed with no change to the kernel.
+# ubuntu-latest moved to 26.04, whose packages are the amd64v3 variant
+# (x86-64-v3: AVX2, BMI1/2, FMA, MOVBE, LZCNT).  The emulated guest CPU does not
+# provide that level, and the test programs linked with the runner's own C
+# library, and the glibc copied from it, died with #UD in the guest.  Both now
+# come from pinned sources and packages (scripts/guest-libc.sh), and
+# create-data-disk.sh refuses a file that needs more than baseline x86-64, so
+# the runner image no longer decides what they contain.  The pin stays until
+# `kernel-smoke-newest-image` has shown that on the newer image: dispatch this
+# workflow with newest_image checked.
 #
-# To move to a newer image: either build the guest test programs for the
-# baseline x86-64 level, or give the guest a CPU model that provides the
-# image's ISA level (including +xsave, so the kernel's existing XSAVE/AVX
-# enablement turns on); then change the
-# image name on every `runs-on:` below AND the `u2404` token in every cache
-# key, so host-side build artifacts from one image are never restored on
-# another.
+# To move to a newer image, change the image name on every `runs-on:` below AND
+# the `u2404` token in every cache key, so host-side build artifacts from one
+# image are never restored on another.
 #
 # Cancel in-flight runs on the same PR when a new push lands.  A manual
 # dispatch (e.g. a calibration run) gets a group of its own: otherwise a
@@ -382,9 +383,9 @@ jobs:
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
         run: |
           sudo apt-get update
-          # musl-tools provides musl-gcc for compiling the hello + mmap_test
-          # static ELF fixtures that test_musl_hello / test_sigchld / test_ascension
-          # read from /disk/bin/.  busybox-static is NOT installed: the Ubuntu
+          # musl-tools provides musl-gcc for build-tcc.sh only: the test programs
+          # are linked with a musl built from the pinned source
+          # (scripts/guest-libc.sh).  busybox-static is NOT installed: the Ubuntu
           # package may ship a PT_INTERP-bearing binary that fails in-kernel;
           # the Alpine-rootfs path (install-busybox-cli.sh) is authoritative.
           sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
@@ -464,6 +465,14 @@ jobs:
       - name: Build TCC fixture (non-fatal)
         run: |
           bash scripts/build-tcc.sh || echo "[ci] build-tcc.sh failed; tcc fixture absent (TCC compile is an expected skip)"
+
+      # Pinned downloads and the musl built from them; guest-libc.sh verifies
+      # what it reuses.
+      - name: Cache the guest C libraries
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/astryxos-guest-libc
+          key: guest-libc-${{ runner.os }}-u2404-${{ hashFiles('scripts/upstream.lock','scripts/guest-libc.sh','scripts/build-musl.sh') }}
 
       - name: Create data disk (ext2)
         run: ./scripts/create-data-disk.sh --force
@@ -591,6 +600,187 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # ── Manual, NON-BLOCKING: the required suite on the newest runner image ──────
+  # The same steps and gate as `kernel-smoke`, on ubuntu-latest and with caches of
+  # its own.  Shows that the test image does not depend on the machine that builds
+  # it (see "Runner image" at the top): it passes where the pinned job passes, or
+  # the image has taken something from the runner.  A pass only shows that if the
+  # runner's own packages are above the baseline: the step "Record what this
+  # runner's own packages need" says whether they are, in the job summary, and
+  # raises a warning if they are not.  Runs only when this workflow is
+  # dispatched with newest_image checked.  Keep the steps equal to kernel-smoke's.
+  kernel-smoke-newest-image:
+    name: kernel smoke on the newest runner image (manual, non-blocking)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.newest_image
+    continue-on-error: true
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Identify the image (part of every cache key)
+        id: image
+        run: |
+          . /etc/os-release
+          echo "id=newest-$VERSION_ID" >> "$GITHUB_OUTPUT"
+          gcc --version | head -1; ldd --version | head -1
+          if [ "$VERSION_ID" = 24.04 ]; then
+            echo "::warning::ubuntu-latest is the pinned image (24.04): this run says nothing about a newer one"
+          fi
+
+      - name: Install Rust nightly (matching rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-05-01
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-uefi, x86_64-unknown-none
+
+      - name: Install QEMU + OVMF + e2fsprogs + musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs musl-tools
+          mke2fs -V
+          if [ ! -e /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+            sudo install -d /usr/share/OVMF
+            for f in /usr/share/OVMF/OVMF_CODE.fd /usr/share/ovmf/OVMF.fd; do
+              if [ -e "$f" ]; then
+                sudo cp "$f" /usr/share/OVMF/OVMF_CODE_4M.fd
+                break
+              fi
+            done
+          fi
+          if [ ! -e /usr/share/OVMF/OVMF_VARS_4M.fd ]; then
+            for f in /usr/share/OVMF/OVMF_VARS.fd; do
+              if [ -e "$f" ]; then
+                sudo cp "$f" /usr/share/OVMF/OVMF_VARS_4M.fd
+                break
+              fi
+            done
+          fi
+          ls -l /usr/share/OVMF/
+
+      - name: Record what this runner's own packages need
+        run: |
+          musl-gcc -O2 -static -o "$RUNNER_TEMP/host-musl-hello" userspace/hello.c
+          # Status 3 is an expected answer here; the verdicts are read below.
+          python3 scripts/check-isa.py "$RUNNER_TEMP/host-musl-hello" \
+            > "$RUNNER_TEMP/host-musl.json" 2> "$RUNNER_TEMP/host.txt" || true
+          python3 scripts/check-isa.py --runtime /lib64/ld-linux-x86-64.so.2 \
+            > "$RUNNER_TEMP/host-glibc.json" 2>> "$RUNNER_TEMP/host.txt" || true
+          if grep -q '"verdict": "refused"' "$RUNNER_TEMP"/host-*.json; then
+            says="This runner's own C libraries need more than x86-64 baseline, so a pass shows that the test image does not take them"
+          else
+            says="This runner's own C libraries were not found to need more than x86-64 baseline, so a pass does not show that the test image is independent of them"
+            echo "::warning::$says"
+          fi
+          { echo "### $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "$says."; echo '```'
+            cat "$RUNNER_TEMP/host.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Cache cargo + target
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: kernel-build-${{ runner.os }}-${{ steps.image.outputs.id }}-${{ hashFiles('Cargo.lock','kernel/x86_64-astryx.json') }}
+          restore-keys: |
+            kernel-build-${{ runner.os }}-${{ steps.image.outputs.id }}-
+
+      - name: Build kernel (test-mode)
+        run: |
+          cargo build \
+            --package astryx-kernel \
+            --target kernel/x86_64-astryx.json \
+            --profile release \
+            --features test-mode \
+            -Zbuild-std=core,alloc \
+            -Zbuild-std-features=compiler-builtins-mem \
+            -Zjson-target-spec
+
+      - name: Build bootloader (UEFI)
+        run: cargo build --package astryx-boot --target x86_64-unknown-uefi --profile release
+
+      - name: Stage ESP for watch-test
+        run: |
+          mkdir -p build/esp/EFI/BOOT build/esp/EFI/astryx
+          cp target/x86_64-unknown-uefi/release/astryx-boot.efi build/esp/EFI/BOOT/BOOTX64.EFI
+          SYSROOT=$(rustc --print sysroot)
+          OBJCOPY=$(find "$SYSROOT" -name llvm-objcopy | head -1)
+          [ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
+          "$OBJCOPY" -O binary target/x86_64-astryx/release/astryx-kernel build/esp/EFI/astryx/kernel.bin
+          ls -lh build/esp/EFI/astryx/kernel.bin
+
+      - name: Build TCC fixture (non-fatal)
+        run: |
+          bash scripts/build-tcc.sh || echo "[ci] build-tcc.sh failed; tcc fixture absent (TCC compile is an expected skip)"
+
+      - name: Cache the guest C libraries
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/astryxos-guest-libc
+          key: guest-libc-${{ runner.os }}-${{ steps.image.outputs.id }}-${{ hashFiles('scripts/upstream.lock','scripts/guest-libc.sh','scripts/build-musl.sh') }}
+
+      - name: Create data disk (ext2)
+        run: ./scripts/create-data-disk.sh --force
+
+      - name: Render allow-fail regex from ci/allow-fail.json
+        id: allowlist
+        run: |
+          set -euo pipefail
+          REGEX=$(python3 scripts/qemu-harness.py allowlist regex)
+          if [ -z "$REGEX" ]; then
+            echo "[ci] FATAL: allowlist regex rendered empty — aborting." >&2
+            echo "[ci] Splicing an empty regex into '\\[FAIL\\] (REGEX)' would" >&2
+            echo "[ci] match every [FAIL] line and produce a silently green CI." >&2
+            exit 1
+          fi
+          {
+            echo "regex<<EOF"
+            echo "$REGEX"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          NUM=$(python3 -c 'import json,sys; print(len(json.load(open("ci/allow-fail.json"))["entries"]))')
+          echo "[ci] rendered allow-fail regex from $NUM entries"
+
+      - name: Run headless test suite (SMP=1, bounded retry)
+        id: smoke
+        env:
+          ASTRYX_SMP: "1"
+        run: |
+          bash scripts/ci-kernel-smoke.sh --attempts 3 \
+            --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
+            --expected-skip ci/expected-skip.json \
+            --expect-commit "$(git rev-parse HEAD)" --expect-feature test-mode \
+            --out-dir build/ci-smoke --label "kernel-smoke SMP=1, newest image"
+
+      - name: Allowlist drift check (informational, always runs)
+        if: always()
+        run: |
+          set -uo pipefail
+          for c in ~/.astryx-harness/*.serial.log build/test-serial.log; do
+            for f in $c; do
+              if [ -e "$f" ]; then
+                echo "[ci] drift check against $f"
+                python3 scripts/qemu-harness.py allowlist check --serial-log "$f" || true
+                exit 0
+              fi
+            done
+          done
+          echo "[ci] no serial log found — skipping drift check"
+
+      - name: Upload serial logs + verdicts (unless a first-try pass)
+        if: always() && steps.smoke.outputs.first_try_pass != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-smoke-newest-image-logs
+          path: |
+            build/test-serial.log
+            build/ci-smoke/
+            ~/.astryx-harness/*.serial.log
+          retention-days: 7
+          if-no-files-found: ignore
+
   # ── SMP=2 kernel smoke: gates pull requests like the SMP=1 job above ─────────
   # Until 2026-12 this job was advisory (push/dispatch only, continue-on-error)
   # because a content corruption (issue #714) crashed most SMP=2 boots.  Hosted
@@ -685,6 +875,14 @@ jobs:
       - name: Build TCC fixture (non-fatal)
         run: |
           bash scripts/build-tcc.sh || echo "[ci] build-tcc.sh failed; tcc fixture absent (TCC compile is an expected skip)"
+
+      # Pinned downloads and the musl built from them; guest-libc.sh verifies
+      # what it reuses.
+      - name: Cache the guest C libraries
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/astryxos-guest-libc
+          key: guest-libc-${{ runner.os }}-u2404-${{ hashFiles('scripts/upstream.lock','scripts/guest-libc.sh','scripts/build-musl.sh') }}
 
       - name: Create data disk (ext2)
         run: ./scripts/create-data-disk.sh --force
@@ -825,6 +1023,14 @@ jobs:
           [ -n "$OBJCOPY" ] || OBJCOPY=llvm-objcopy
           "$OBJCOPY" -O binary target/x86_64-astryx/release/astryx-kernel build/esp/EFI/astryx/kernel.bin
 
+      # Pinned downloads and the musl built from them; guest-libc.sh verifies
+      # what it reuses.
+      - name: Cache the guest C libraries
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/astryxos-guest-libc
+          key: guest-libc-${{ runner.os }}-u2404-${{ hashFiles('scripts/upstream.lock','scripts/guest-libc.sh','scripts/build-musl.sh') }}
+
       - name: Create data disk
         run: ./scripts/create-data-disk.sh --force
 
@@ -947,6 +1153,14 @@ jobs:
       - name: Build TCC fixture (non-fatal)
         run: |
           bash scripts/build-tcc.sh || echo "[ci] build-tcc.sh failed; tcc fixture absent (TCC compile is an expected skip)"
+
+      # Pinned downloads and the musl built from them; guest-libc.sh verifies
+      # what it reuses.
+      - name: Cache the guest C libraries
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/astryxos-guest-libc
+          key: guest-libc-${{ runner.os }}-u2404-${{ hashFiles('scripts/upstream.lock','scripts/guest-libc.sh','scripts/build-musl.sh') }}
 
       - name: Create data disk (ext2)
         run: ./scripts/create-data-disk.sh --force
