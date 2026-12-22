@@ -67,10 +67,6 @@ APK_STATIC="${CACHE_DIR}/apk-tools/sbin/apk.static"
 ROOTFS="${CACHE_DIR}/rootfs"
 ALPINE_KEYS="${ROOTFS}/etc/apk/keys"
 
-ALPINE_VERSION="v3.20"
-ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main"
-ALPINE_COMMUNITY="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/community"
-
 FORCE=false
 for arg in "$@"; do
     case "${arg}" in
@@ -91,18 +87,15 @@ fi
 
 # ── Step 1: install xeyes into the shared rootfs (skip if already there) ─────
 XEYES_BIN="${ROOTFS}/usr/bin/xeyes"
-if [ ! -x "${XEYES_BIN}" ] || [ "${FORCE}" = true ]; then
-    echo "[XEYES] Installing xeyes via apk into ${ROOTFS} ..."
-    "${APK_STATIC}" \
-        --repository "${ALPINE_MAIN}" \
-        --repository "${ALPINE_COMMUNITY}" \
-        --keys-dir "${ALPINE_KEYS}" \
-        --root "${ROOTFS}" \
-        --arch x86_64 \
-        --no-scripts \
-        --update-cache \
-        add xeyes 2>&1 | sed 's/^/[XEYES]   /'
-fi
+# Installs the locked package set (scripts/upstream.lock) from verified files;
+# does nothing when exactly those versions are already in the rootfs.
+# The rootfs is Firefox's: after a --latest build it is not locked either.
+LATEST=""
+case "${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}" in 1|true) LATEST="--latest" ;; esac
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
+    --set xeyes --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" --no-scripts \
+    $([ "${FORCE}" = true ] && echo --force --refresh) ${LATEST} \
+    xeyes 2>&1 | sed 's/^/[XEYES]   /'
 
 if [ ! -x "${XEYES_BIN}" ]; then
     echo "[XEYES] ERROR: xeyes binary still missing at ${XEYES_BIN} after apk add"
@@ -136,7 +129,7 @@ for entry in "${NEEDED[@]}"; do
     dst_dir="$(dirname "${dst}")"
     mkdir -p "${dst_dir}"
     if [ ! -f "${src}" ]; then
-        echo "[XEYES] WARNING: ${src} missing in rootfs (apk add may have skipped a dep)"
+        echo "[XEYES] WARNING: ${src} missing in rootfs (apk may have skipped a dep)"
         continue
     fi
     cp -fL "${src}" "${dst}"

@@ -1,0 +1,21 @@
+{
+  "_comment": "Scripts that still contain a raw download command (scripts/upstream-fetch.py lint). count is exact, so a listed script cannot gain another one; null only for test code that talks to a local server. Convert a script and delete its line; do not add new ones.",
+  "allow": {
+    "scripts/install-oracle.sh": {
+      "count": 1,
+      "reason": "downloads from a private URL the caller supplies in the environment; there is no public artefact to lock"
+    },
+    "scripts/perf-baseline-linux.py": {
+      "count": 4,
+      "reason": "prints (and only with --do-download runs) commands for a host-side reference guest; nothing it fetches enters an AstryxOS image"
+    },
+    "scripts/serial-web-smoke.py": {
+      "count": null,
+      "reason": "smoke test that queries its own loopback server"
+    },
+    "scripts/qemu-harness-smoke.py": {
+      "count": null,
+      "reason": "smoke test that queries its own loopback server"
+    }
+  }
+}
