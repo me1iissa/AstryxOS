@@ -362,6 +362,10 @@ jobs:
     name: kernel smoke (QEMU boot + test suite)
     runs-on: ubuntu-24.04
     needs: kernel-build
+    # Run even when kernel-build failed: this job builds the kernel itself and
+    # uses kernel-build only for its cache.  Without this it would be skipped,
+    # and a skipped job satisfies a required status check.
+    if: ${{ !cancelled() }}
     # Raised from 20 to cover the bounded retry below (up to 3 × 900s boots in
     # the worst all-flake case). The happy path is a single ~3–4 min attempt.
     timeout-minutes: 50
@@ -515,33 +519,20 @@ jobs:
           NUM=$(python3 -c 'import json,sys; print(len(json.load(open("ci/allow-fail.json"))["entries"]))')
           echo "[ci] rendered allow-fail regex from $NUM entries"
 
-      # ── INTERIM: required gate pinned to SMP=1 (single vCPU) ──────────────
-      # The default boot is SMP=2. A parked content-corruption race (W215
-      # class: a fire-and-forget cross-CPU in-place writer corrupts a live
-      # frame — a code page ends up holding string bytes, executing it faults)
-      # is SMP=2-specific in test-mode. It was AMPLIFIED by XSAVE+AVX (vector
-      # stores widen the race window), which turned an occasional flake into a
-      # ~90%-fail gate that blocked ALL merges (docs PRs included). The SMP=1
-      # test-mode suite is confirmed clean (0 kernel faults). Pinning the
-      # REQUIRED gate to one vCPU unblocks the merge queue while the root fix
-      # is being developed. SMP=2 coverage is preserved by the separate,
-      # non-blocking `kernel-smoke-smp2` job below.
+      # Two gating jobs, one per vCPU count: this one boots SMP=1, and
+      # `kernel-smoke-smp2` below boots SMP=2.  Each covers paths the other
+      # cannot reach, so both stay.  Everything but the vCPU count and the
+      # names must be the same in both; scripts/tests/test_workflow_smoke.py
+      # (tooling-smoke job) fails when they drift apart.
       #
-      # TODO(revert) #714: once the W215 root fix lands and SMP=2 test-mode
-      # boots clean, DROP the `ASTRYX_SMP: "1"` env here AND delete the
-      # `kernel-smoke-smp2` job. Tracked in issue #714 ("kernel-smoke SMP=2
-      # W215 content-corruption flake (AVX-amplified)"). This masks a KNOWN,
-      # actively-fixed bug — it is not a silent quality drop.
-      # Bounded retry (belt-and-suspenders on top of the SMP=1 pin). SMP=1
-      # is the primary lever, but the underlying W215 corruption is flaky by
-      # nature, so a small residual crash/hang rate can survive even at one
-      # vCPU. This retry is EXIT-CODE-PRECISE so it never masks a real
-      # regression: 0=pass, 1=real test failure, 2=hung, 3=hard-timeout,
-      # 4=crash, 6=incomplete (e.g. bugcheck exit). We fail FAST on 1 (a
-      # genuine test regression must gate) and retry ONLY the infra/kernel-
-      # fault classes (2/3/4/6) — i.e. exactly the W215-timeout/double-fault
-      # signature. First attempt passes in ~3–4 min on a clean runner, so the
-      # happy path is unchanged; retries only cost time on an actual flake.
+      # Bounded retry, EXIT-CODE-PRECISE so it never retries a named test
+      # failure in a suite that ran to the end: 0=pass, 1=real test failure,
+      # 2=hung, 3=hard-timeout, 4=crash, 5=build, 6=incomplete (e.g. bugcheck
+      # exit).  1 fails at once; 2-6 are retried while attempts remain, even
+      # if a test had already failed in that attempt (the failure stays in
+      # that attempt's log and verdict).  The parked content corruption
+      # (issue #714) can still end a run that way on rare occasions.  A
+      # first-try pass costs nothing extra.
       #
       # Retries are never silent: scripts/ci-kernel-smoke.sh records every
       # attempt (exit code, verdict, passed/total, reason) in the step
@@ -552,9 +543,10 @@ jobs:
       # --expect-commit / --expect-feature: the serial log must say it came
       # from THIS checkout built with test-mode, so a kernel left over in a
       # restored cache or staged from another build cannot decide the job.
+      # The script also requires ASTRYX_SMP CPUs to have come online.
       # `git rev-parse HEAD`, not the PR head sha: on pull_request events
       # actions/checkout checks out the merge commit.
-      - name: Run headless test suite (SMP=1, bounded retry on W215 flake)
+      - name: Run headless test suite (SMP=1, bounded retry)
         id: smoke
         env:
           ASTRYX_SMP: "1"
@@ -599,29 +591,28 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # ── INTERIM, NON-BLOCKING: SMP=2 kernel smoke (expected-red while W215 open) ──
-  # Preserves the SMP=2 (dual-vCPU) test-mode signal that the required
-  # `kernel-smoke` job gave up when it was pinned to SMP=1 (see the TODO(revert)
-  # in that job). This job is NOT a merge gate:
-  #   * `continue-on-error: true` — a failure is reported but never fails the run.
-  # It is expected to stay RED until the W215 content-corruption root fix lands;
-  # when it flips GREEN that is the signal the required job can be un-pinned and
-  # THIS job deleted (tracked in issue #714).
+  # ── SMP=2 kernel smoke: gates pull requests like the SMP=1 job above ─────────
+  # Until 2026-12 this job was advisory (push/dispatch only, continue-on-error)
+  # because a content corruption (issue #714) crashed most SMP=2 boots.  Hosted
+  # runners now pass it: 10/10 single-attempt calibration runs on master
+  # c5f3b7ef, 10/10 on each of the #792 and #793 branches, and every push to
+  # master since #786 (a448fdb3), all with only allow-listed failures.
+  # Failure mode this prevents: a change that breaks two-CPU operation every
+  # time (the second CPU does not start, a cross-CPU test fails, every boot
+  # hangs) merging with green checks.  An intermittent hang or crash can still
+  # pass on a retry, even if a test had already failed in that attempt; it
+  # then shows as a warning, a summary row per attempt and an uploaded
+  # artifact, not as a red check.
   #
-  # To avoid burning ~15+ min of TCG runner time on a known-red boot for every
-  # PR (including trivial docs PRs), this job runs only on pushes to master and
-  # on manual `workflow_dispatch`. A PR author verifying a candidate W215 fix
-  # can trigger it via workflow_dispatch, or (preferred) verify at SMP=2 locally
-  # through scripts/qemu-harness.py.
-  #
-  # TODO(revert) #714: DELETE this entire job once SMP=2 test-mode boots clean.
+  # #714 stays the reference for that corruption: its cause has not been
+  # identified.  If this job turns flaky, measure it with the calibration jobs
+  # below (calibrate_smp=2) before changing the gate.
   kernel-smoke-smp2:
-    name: kernel smoke SMP=2 (non-blocking, W215-expected-red)
+    name: kernel smoke SMP=2 (QEMU boot + test suite)
     runs-on: ubuntu-24.04
     needs: kernel-build
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    continue-on-error: true
-    timeout-minutes: 20
+    if: ${{ !cancelled() }}
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v6
 
@@ -705,6 +696,8 @@ jobs:
           REGEX=$(python3 scripts/qemu-harness.py allowlist regex)
           if [ -z "$REGEX" ]; then
             echo "[ci] FATAL: allowlist regex rendered empty — aborting." >&2
+            echo "[ci] Splicing an empty regex into '\\[FAIL\\] (REGEX)' would" >&2
+            echo "[ci] match every [FAIL] line and produce a silently green CI." >&2
             exit 1
           fi
           {
@@ -712,24 +705,38 @@ jobs:
             echo "$REGEX"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+          NUM=$(python3 -c 'import json,sys; print(len(json.load(open("ci/allow-fail.json"))["entries"]))')
+          echo "[ci] rendered allow-fail regex from $NUM entries"
 
-      # Same suite as the required job, but at SMP=2 (dual vCPU). This is the
-      # configuration that hits the parked W215 content-corruption race, so a
-      # failure here is expected and does NOT gate merges (continue-on-error).
-      # Single attempt (no retry: the point of this job is the raw SMP=2
-      # signal), recorded in the step summary like the required job.
-      - name: Run headless test suite (SMP=2)
+      # Same verdict, retry policy and accounting as the SMP=1 job; see the
+      # comments there.
+      - name: Run headless test suite (SMP=2, bounded retry)
         id: smoke
         env:
           ASTRYX_SMP: "2"
         run: |
-          bash scripts/ci-kernel-smoke.sh --attempts 1 \
+          bash scripts/ci-kernel-smoke.sh --attempts 3 \
             --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
             --expected-skip ci/expected-skip.json \
             --expect-commit "$(git rev-parse HEAD)" --expect-feature test-mode \
             --out-dir build/ci-smoke --label "kernel-smoke SMP=2"
 
-      - name: Upload serial logs + verdict (unless a first-try pass)
+      - name: Allowlist drift check (informational, always runs)
+        if: always()
+        run: |
+          set -uo pipefail
+          for c in ~/.astryx-harness/*.serial.log build/test-serial.log; do
+            for f in $c; do
+              if [ -e "$f" ]; then
+                echo "[ci] drift check against $f"
+                python3 scripts/qemu-harness.py allowlist check --serial-log "$f" || true
+                exit 0
+              fi
+            done
+          done
+          echo "[ci] no serial log found — skipping drift check"
+
+      - name: Upload serial logs + verdicts (unless a first-try pass)
         if: always() && steps.smoke.outputs.first_try_pass != 'true'
         uses: actions/upload-artifact@v7
         with:

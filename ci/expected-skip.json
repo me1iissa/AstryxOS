@@ -18,6 +18,11 @@
     "and its absence is normal, so no warning is printed for it. Never mark a",
     "skip optional to hide a kernel condition.",
     "",
+    "The one-vCPU and the two-vCPU suite jobs share this list. Set 'max_cpus'",
+    "to N for a skip caused by the CPU count: the entry applies only to runs",
+    "with at most N CPUs. With more, the test must run, and no warning is",
+    "printed because it did.",
+    "",
     "When you ADD an entry, say why the test cannot run in CI. When the",
     "fixture becomes available, REMOVE the entry so the test is required to",
     "run again; the change stays visible in 'git log -- ci/'.",
@@ -75,6 +80,7 @@
     {
       "name": "kernel-dispatch bypass and held mark follow their thread across CPUs",
       "reason": "CPU count: the CI guest has one vCPU and the test needs a second CPU to migrate a thread to; runs in --smp 2 boots",
+      "max_cpus": 1,
       "tracking": null
     },
     {
@@ -115,11 +121,13 @@
     {
       "name": "CR0.WP: kernel store into a copy-on-write page (AP)",
       "reason": "CPU count: the kernel-smoke guest has one vCPU, so there is no application processor to pin the probe to; the boot-CPU case runs as the positive control, and the AP case runs on any --smp 2 or larger boot",
+      "max_cpus": 1,
       "tracking": null
     },
     {
       "name": "Private file mapping: a kernel store stays out of the page cache (AP)",
       "reason": "CPU count: the kernel-smoke guest has one vCPU, so there is no application processor to pin the probe to; the boot-CPU case runs in CI",
+      "max_cpus": 1,
       "tracking": null
     },
     {
