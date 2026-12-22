@@ -1,35 +1,45 @@
 /* uaccess_test.c — system calls given bad user pointers must return EFAULT.
  *
- * Compiled by scripts/create-data-disk.sh:
- *   musl-gcc -static -no-pie -O2 -o build/uaccess_test userspace/uaccess_test.c
- * and run by the kernel test runner (Test 18g, "bad user pointers").
+ * Compiled by scripts/create-data-disk.sh (static, musl) and run by the kernel
+ * test runner (Test 18g, "bad user pointers").
  *
  * One table row per (system call, pointer argument).  Every row is tried with
  *   good      a writable page already in use
+ *   cow       a page shared with the parent since fork (results only): the
+ *             kernel's own store takes the copy-on-write fault, and must not
+ *             show in the parent
  *   fresh     a writable page nobody has touched: the kernel's own access takes
- *             the first fault, so it hangs if a lock the fault needs is held
+ *             the first fault
+ *             (cow and fresh hang if a lock the fault needs is held)
+ *   null      a null pointer; the rows where it means "not wanted" say so
  *   unmapped  an address with no mapping
  *   protnone  a PROT_NONE page
  *   readonly  a read-only private page (results only); its content must survive
  *   straddle  an object that starts on a good page and ends on an unmapped one
  *   kernel    the first address of the kernel half
  *   noncanon  an address that is not canonical
- * The first two must work and return sane values; they run last.  The others
+ * The first three must work and return sane values; they run last.  The others
  * must fail with EFAULT (POSIX.1-2017 XSH 2.3; the ERRORS section of each call's
  * man page), leave the process alive, and leave no side effect where the row has
  * a `state` function to look for one.
  *
- * To add a call, add a row; nothing else needs to change.
+ * To add a call, add a row; nothing else needs to change.  An object may have at
+ * most 2 pages, and an input at most OBJ_MAX bytes; bad_row() checks this before
+ * the first call is made.
  *
  * Containment.  The calls are made by a forked child, which is replaced after
- * any failure: a process the kernel kills, or a system call that never returns,
+ * any failure: a process the kernel kills, or a system call that blocks for ever,
  * costs one FAIL line and the run goes on.  (One child serves many cases to
  * keep the number of process IDs small: some kernel tests that run later need
- * theirs to be below 256.)  That cannot contain a kernel that stops the machine,
- * which is what an unprotected kernel-mode access to a bad user address does.
+ * theirs to be below 256.)  Two kernel defects are not contained:
+ *   - an unprotected kernel-mode access to a bad user address stops the machine;
+ *   - a user access that faults while the kernel holds its process-table lock
+ *     hangs the machine.  The test runner needs that lock too, so neither
+ *     PROBE_SECONDS nor the runner's own limit ends the test; only the time
+ *     limit on the whole guest does.
  * Hence:
  *   - the row's name is printed, and the test runner given time to log it,
- *     before the row starts, so the log names the call that did it;
+ *     before the row starts, so the last "row" line in the log names the call;
  *   - the kernel-half and non-canonical addresses are tried only if every other
  *     bad address of the row gave EFAULT: a call with no range check would
  *     write to kernel memory there, silently.
@@ -57,11 +67,14 @@
 #define REGION (4 * PAGE)
 #define FILL 0xA5
 #define PROBE_SECONDS 10
+#define OBJ_MAX 256u                    /* largest input structure */
 
 enum { OUT, IN };                       /* result the kernel writes / input it reads */
-enum { UNMAPPED, PROTNONE, READONLY, STRADDLE, KERNEL, NONCANON, GOOD, FRESH, NCASES };
+/* The bad addresses, then the good ones, from GOOD on. */
+enum { NULLPTR, UNMAPPED, PROTNONE, READONLY, STRADDLE, KERNEL, NONCANON, GOOD, COW, FRESH, NCASES };
 static const char *const case_name[NCASES] = {
-    "unmapped", "protnone", "readonly", "straddle", "kernel", "noncanon", "good", "fresh",
+    "null", "unmapped", "protnone", "readonly", "straddle", "kernel", "noncanon",
+    "good", "cow", "fresh",
 };
 
 struct row {
@@ -75,6 +88,7 @@ struct row {
     long (*state)(void);                /* must not change when the call fails */
     int may_be_short;                   /* a byte stream: straddle may return a
                                            count, but only of bytes delivered */
+    int null_ok;                        /* NULL means "not wanted": it succeeds */
 };
 
 /* ---- system calls ---------------------------------------------------- */
@@ -229,32 +243,35 @@ static const struct row rows[] = {
     { "prctl(PR_GET_PDEATHSIG)", "arg2", OUT, 4, c_pdeath, s_usr1 },
     { "prctl(PR_GET_CHILD_SUBREAPER)", "arg2", OUT, 4, c_reaper, s_u32_zero },
     { "sched_getaffinity", "mask", OUT, 128, c_affinity, s_affinity },
-    { "get_robust_list", "head_ptr", OUT, 8, c_rl_head, s_rl_head },
-    { "get_robust_list", "len_ptr", OUT, 8, c_rl_len, s_rl_len },
-    { "getcpu", "cpu", OUT, 4, c_cpu, s_small },
-    { "getcpu", "node", OUT, 4, c_node, s_small },
-    { "capget", "datap", OUT, 24, c_capget, s_caps },
+    /* null_ok for get_robust_list records what the kernel does, a known deviation:
+     * the ERRORS of get_robust_list(2) give NULL no special meaning. */
+    { "get_robust_list", "head_ptr", OUT, 8, c_rl_head, s_rl_head, .null_ok = 1 },
+    { "get_robust_list", "len_ptr", OUT, 8, c_rl_len, s_rl_len, .null_ok = 1 },
+    { "getcpu", "cpu", OUT, 4, c_cpu, s_small, .null_ok = 1 },
+    { "getcpu", "node", OUT, 4, c_node, s_small, .null_ok = 1 },
+    { "capget", "datap", OUT, 24, c_capget, s_caps, .null_ok = 1 },
+    /* Version 3 has a second 12-byte structure, which the kernel does not read. */
     { "capset", "datap", IN, 12, c_capset, s_zero, f_caps, st_caps },
     { "setrlimit", "rlim", IN, 16, c_setrlimit, s_zero, f_rlimit, st_nofile },
-    { "prlimit64", "new_limit", IN, 16, c_prlimit_new, s_zero, f_rlimit, st_nofile },
-    { "prlimit64", "old_limit", OUT, 16, c_prlimit_old, s_rlimit, NULL, st_nofile },
+    { "prlimit64", "new_limit", IN, 16, c_prlimit_new, s_zero, f_rlimit, st_nofile, .null_ok = 1 },
+    { "prlimit64", "old_limit", OUT, 16, c_prlimit_old, s_rlimit, NULL, st_nofile, .null_ok = 1 },
     { "getrlimit", "rlim", OUT, 16, c_getrlimit, s_rlimit },
     { "getrusage", "usage", OUT, 144, c_getrusage, s_rusage },
     { "sysinfo", "info", OUT, 112, c_sysinfo, s_sysinfo },
-    { "times", "buf", OUT, 32, c_times, s_times },
+    { "times", "buf", OUT, 32, c_times, s_times, .null_ok = 1 },
     { "getresuid", "ruid", OUT, 4, c_ruid, s_uid },
     { "getresuid", "euid", OUT, 4, c_euid, s_uid },
     { "getresuid", "suid", OUT, 4, c_suid, s_uid },
     { "getresgid", "rgid", OUT, 4, c_rgid, s_gid },
     { "getresgid", "egid", OUT, 4, c_egid, s_gid },
     { "getresgid", "sgid", OUT, 4, c_sgid, s_gid },
-    { "time", "tloc", OUT, 8, c_time, s_time },
+    { "time", "tloc", OUT, 8, c_time, s_time, .null_ok = 1 },
     { "nanosleep", "req", IN, 16, c_nanosleep, s_zero, f_nap },
     { "clock_nanosleep", "request", IN, 16, c_clock_nanosleep, s_zero, f_nap },
     { "clock_gettime", "tp", OUT, 16, c_clock_gettime, s_timespec },
-    { "gettimeofday", "tv", OUT, 16, c_gettimeofday, s_timeval },
+    { "gettimeofday", "tv", OUT, 16, c_gettimeofday, s_timeval, .null_ok = 1 },
     { "setitimer", "new_value", IN, 32, c_setitimer_new, s_zero, f_timer, st_timer },
-    { "setitimer", "old_value", OUT, 32, c_setitimer_old, s_itimer, NULL, st_timer },
+    { "setitimer", "old_value", OUT, 32, c_setitimer_old, s_itimer, NULL, st_timer, .null_ok = 1 },
     { "getitimer", "curr_value", OUT, 32, c_getitimer, s_itimer },
     { "pipe", "pipefd", OUT, 8, c_pipe, s_pipe, NULL, st_fds },
     { "pipe2", "pipefd", OUT, 8, c_pipe2, s_pipe, NULL, st_fds },
@@ -266,12 +283,31 @@ static const struct row rows[] = {
 
 /* ---- the probe -------------------------------------------------------- */
 
-static unsigned char *good, *unmapped, *protnone, *readonly, *edge;
+static unsigned char *good, *unmapped, *protnone, *readonly, *edge, *shared;
 static int failures;
 
-static unsigned char *region(int prot) {
-    void *p = mmap(NULL, REGION, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+static unsigned char *map(size_t len, int prot) {
+    void *p = mmap(NULL, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? NULL : p;
+}
+static unsigned char *region(int prot) { return map(REGION, prot); }
+
+/* The `cow` case: SLOT bytes for each row, which the parent fills before the
+ * first fork.  The child must not touch a slot before the system call does: its
+ * own store would take the fault that the kernel is meant to take. */
+#define SLOT (2 * PAGE)
+static unsigned char *slot(int row) { return shared + (size_t)row * SLOT; }
+
+static int all_fill(const unsigned char *p, size_t len) {
+    while (len > 0 && p[len - 1] == FILL) len--;
+    return len == 0;
+}
+
+/* Does the row break a limit of this program?  A larger object would start below
+ * the region that `straddle` prepares, or overrun its buffer. */
+static int bad_row(const struct row *r) {
+    return r->size < 2 || r->size > SLOT || !r->sane
+        || (r->dir == IN && (!r->fill || r->size > OBJ_MAX));
 }
 
 /* The unmapped addresses lie inside regions that stay mapped or reserved on
@@ -282,10 +318,12 @@ static int make_regions(void) {
     readonly = region(PROT_READ | PROT_WRITE);
     unmapped = region(PROT_NONE);
     edge = region(PROT_READ | PROT_WRITE);
-    if (!good || !unmapped || !protnone || !readonly || !edge) return -1;
+    shared = map(NROWS * SLOT, PROT_READ | PROT_WRITE);
+    if (!good || !unmapped || !protnone || !readonly || !edge || !shared) return -1;
     memset(good, FILL, REGION);
     memset(readonly, FILL, REGION);
     memset(edge, FILL, REGION);
+    memset(shared, FILL, NROWS * SLOT);
     /* Holes of 2 pages; a new REGION of 4 does not fit. */
     return mprotect(readonly, REGION, PROT_READ)
          | munmap(unmapped + PAGE, 2 * PAGE) | munmap(edge + PAGE, 2 * PAGE);
@@ -298,6 +336,7 @@ static unsigned straddle_head(const struct row *r) {
 
 static void *address(const struct row *r, int c) {
     switch (c) {
+    case NULLPTR:  return NULL;
     case UNMAPPED: return unmapped + PAGE;
     case PROTNONE: return protnone;
     case READONLY: return readonly;
@@ -305,6 +344,7 @@ static void *address(const struct row *r, int c) {
     case KERNEL:   return (void *)0xffff800000000000ul;
     case NONCANON: return (void *)0x0000900000000000ul;
     case GOOD:     return memset(good, FILL, REGION);
+    case COW:      return slot((int)(r - rows));    /* untouched, see slot() */
     default:       return region(PROT_READ | PROT_WRITE);
     }
 }
@@ -320,7 +360,7 @@ static struct outcome probe(const struct row *r, int c) {
 
     syscall(SYS_setitimer, ITIMER_REAL, &off, NULL);
     if (r->fill && (c == GOOD || c == STRADDLE)) {
-        unsigned char obj[256];
+        unsigned char obj[OBJ_MAX];
         r->fill(obj);
         memcpy(p, obj, c == GOOD ? r->size : straddle_head(r));
     }
@@ -330,12 +370,11 @@ static struct outcome probe(const struct row *r, int c) {
     o.err = o.ret == -1 ? errno : 0;
     if (c < GOOD) {
         o.sane = 1;
-        o.side_effect = r->state && r->state() != before;
+        o.side_effect = r->state && r->state() != before && !(c == NULLPTR && r->null_ok);
     } else {
         o.sane = r->sane(o.ret, p);
     }
-    o.intact = 1;
-    for (unsigned i = 0; i < REGION; i++) o.intact &= readonly[i] == FILL;
+    o.intact = all_fill(readonly, REGION);
     if (c == FRESH) munmap(p, REGION);
     return o;
 }
@@ -403,12 +442,16 @@ static int run_case(int row, int c) {
             snprintf(what, sizeof what, "process killed by signal %d (status %#x)",
                      WIFSIGNALED(status) ? WTERMSIG(status) : 0, status);
         } else {
-            snprintf(what, sizeof what, "ret=%ld errno=%d%s%s%s", o.ret, o.err,
+            int leaked = c == COW && !all_fill(slot(row), SLOT);
+            snprintf(what, sizeof what, "ret=%ld errno=%d%s%s%s%s", o.ret, o.err,
                      o.sane ? "" : " implausible result",
                      o.intact ? "" : " READ-ONLY PAGE WRITTEN",
-                     o.side_effect ? " side effect left behind" : "");
+                     o.side_effect ? " side effect left behind" : "",
+                     leaked ? " STORED IN THE PARENT'S PAGE" : "");
             if (c >= GOOD)
-                ok = o.sane;
+                ok = o.sane && !leaked;
+            else if (c == NULLPTR && r->null_ok)
+                ok = o.ret != -1;
             else if (c == STRADDLE && r->may_be_short && o.ret > 0)
                 ok = o.ret <= (long)straddle_head(r);
             else
@@ -433,6 +476,13 @@ int main(void) {
 
     signal(SIGPIPE, SIG_IGN);           /* a dead child is reported, not fatal */
     robust[0] = (uint64_t)(uintptr_t)robust;
+    for (int i = 0; i < NROWS; i++) {
+        if (!bad_row(&rows[i])) continue;
+        n = snprintf(line, sizeof line, "[UACCESS] FAIL set-up %s %s breaks a limit of the table\n",
+                     rows[i].call, rows[i].arg);
+        write(1, line, (size_t)n);
+        return 1;
+    }
     if (make_regions() != 0) {
         n = snprintf(line, sizeof line, "[UACCESS] FAIL set-up errno %d\n", errno);
         write(1, line, (size_t)n);
@@ -447,7 +497,7 @@ int main(void) {
         nanosleep(&pause, NULL);        /* let the runner log it; see Containment */
 
         for (int c = 0; c < NCASES; c++) {
-            if (c == READONLY && r->dir == IN) continue;
+            if ((c == READONLY || c == COW) && r->dir == IN) continue;
             if ((c == KERNEL || c == NONCANON) && !clean) {
                 n = snprintf(line, sizeof line, "[UACCESS] FAIL %s %s %s not tried: "
                              "an earlier case failed\n", r->call, r->arg, case_name[c]);

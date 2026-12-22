@@ -6498,7 +6498,7 @@ pub(crate) fn sys_sigreturn() -> i64 {
 /// bits forces the question to surface as an explicit ABI update.
 ///
 /// Implementation: the bytes are made a chunk at a time in a kernel buffer
-/// ([`fill_random`]) and copied out.  A fault part-way returns the number of
+/// ([`RandomSource`]) and copied out.  A fault part-way returns the number of
 /// bytes in the chunks already delivered, or EFAULT if there are none.  The
 /// chunk is 256 bytes because getrandom(2) promises that a request of up to 256
 /// bytes is never answered with a short count: such a request is one chunk, so
@@ -6529,11 +6529,11 @@ pub(crate) fn sys_getrandom(buf: u64, count: usize, flags: u32) -> i64 {
     crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Getrandom, buf as *const u8, count);
 
     let mut chunk = [0u8; 256];
-    let mut prng = None;
+    let mut random = RandomSource::new(buf);
     let mut done = 0;
     while done < count {
         let n = (count - done).min(chunk.len());
-        fill_random(&mut chunk[..n], &mut prng);
+        random.fill(&mut chunk[..n]);
         if let Err(e) = crate::mm::uaccess::copy_out_user(buf + done as u64, &chunk[..n]) {
             return if done > 0 { done as i64 } else { e.errno() };
         }
@@ -6542,7 +6542,7 @@ pub(crate) fn sys_getrandom(buf: u64, count: usize, flags: u32) -> i64 {
     count as i64
 }
 
-/// Fill `out` with random bytes for [`sys_getrandom`].
+/// Where one [`sys_getrandom`] request gets its bytes.
 ///
 /// Record/replay: use the deterministic kernel PRNG instead of RDRAND / the
 /// TSC-seeded xorshift.  This is the same chokepoint that ASLR and AT_RANDOM
@@ -6550,40 +6550,86 @@ pub(crate) fn sys_getrandom(buf: u64, count: usize, flags: u32) -> i64 {
 /// across runs with the same `astryx.rng_seed=` cmdline value.  See
 /// `crate::record_replay` for the protocol.
 #[cfg(feature = "record-replay")]
-fn fill_random(out: &mut [u8], _prng: &mut Option<u64>) {
-    for word in out.chunks_mut(8) {
-        let n = word.len();
-        word.copy_from_slice(&crate::security::rand::rand_u64().to_le_bytes()[..n]);
+pub(crate) struct RandomSource;
+
+#[cfg(feature = "record-replay")]
+impl RandomSource {
+    pub(crate) fn new(_user_buf: u64) -> Self { Self }
+
+    pub(crate) fn fill(&mut self, out: &mut [u8]) {
+        for word in out.chunks_mut(8) {
+            let n = word.len();
+            word.copy_from_slice(&crate::security::rand::rand_u64().to_le_bytes()[..n]);
+        }
     }
 }
 
-/// Fill `out` with random bytes for [`sys_getrandom`]: RDRAND with up to 10
-/// attempts per 8-byte word, or, once that is found absent or exhausted, a
-/// xorshift64 PRNG seeded from the TSC.  `prng` is that generator's state, kept
-/// by the caller for the rest of the request; `None` while RDRAND works.
+/// Where one [`sys_getrandom`] request gets its bytes: RDRAND, or, once that is
+/// found absent or exhausted, a xorshift64 PRNG for the rest of the request.
 #[cfg(not(feature = "record-replay"))]
-fn fill_random(out: &mut [u8], prng: &mut Option<u64>) {
-    if prng.is_none() {
-        // Detect RDRAND support via CPUID leaf 1, ECX bit 30.
-        let has_rdrand = unsafe {
-            let mut ecx: u32;
+pub(crate) struct RandomSource {
+    /// RDRAND exists and has not run dry.
+    pub(crate) rdrand: bool,
+    /// State of the PRNG; never 0.
+    pub(crate) state: u64,
+}
+
+#[cfg(not(feature = "record-replay"))]
+impl RandomSource {
+    /// One per request, not per chunk: CPUID always exits to the hypervisor
+    /// under hardware virtualisation (Intel SDM Vol. 3C, "Instructions That
+    /// Cause VM Exits Unconditionally").
+    ///
+    /// The PRNG seed is the TSC, XORed with the caller's own buffer address to
+    /// tell apart concurrent callers that read the same TSC value.  xorshift64
+    /// is linear, so the caller can compute the seed from a few bytes of
+    /// output: nothing it may not know, such as a kernel address, may go in.
+    pub(crate) fn new(user_buf: u64) -> Self {
+        // SAFETY: CPUID leaf 1 and RDTSC exist on every x86_64 CPU and only
+        // write the registers named (Intel SDM Vol. 2).
+        let (ecx, tsc) = unsafe {
+            let ecx: u32;
             // rbx is reserved by LLVM as the PIC base; save/restore manually.
             core::arch::asm!(
                 "push rbx",
                 "cpuid",
                 "pop rbx",
-                in("eax") 1u32,
+                inout("eax") 1u32 => _,
                 lateout("ecx") ecx,
                 out("edx") _,
             );
-            ecx & (1 << 30) != 0
+            (ecx, core::arch::x86_64::_rdtsc())
         };
-        // Intel recommends up to 10 retries; if all fail the hardware RNG is
-        // busy or absent.  Fall back rather than spin forever.
-        if has_rdrand && out.chunks_mut(8).all(|word| {
+        let state = match tsc ^ user_buf {
+            0 => 0xDEAD_BEEF_CAFE_BABE,
+            seed => seed,
+        };
+        // RDRAND support is CPUID leaf 1, ECX bit 30.
+        Self { rdrand: ecx & (1 << 30) != 0, state }
+    }
+
+    pub(crate) fn fill(&mut self, out: &mut [u8]) {
+        self.rdrand = self.rdrand && Self::fill_rdrand(out);
+        if self.rdrand {
+            return;
+        }
+        for byte in out.iter_mut() {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            *byte = self.state as u8;
+        }
+    }
+
+    /// Returns false if some word got no value.  Intel recommends up to 10
+    /// attempts; if all fail the hardware RNG is busy, and the caller falls back
+    /// rather than spin forever.
+    fn fill_rdrand(out: &mut [u8]) -> bool {
+        out.chunks_mut(8).all(|word| {
             for _ in 0..10 {
                 let val: u64;
                 let ok: u8;
+                // SAFETY: `new` found RDRAND in CPUID.
                 unsafe {
                     core::arch::asm!(
                         "rdrand {val}",
@@ -6599,32 +6645,8 @@ fn fill_random(out: &mut [u8], prng: &mut Option<u64>) {
                 }
             }
             false
-        }) {
-            return;
-        }
+        })
     }
-
-    let mut state = prng.unwrap_or_else(|| {
-        let tsc: u64 = unsafe {
-            let lo: u32;
-            let hi: u32;
-            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi);
-            ((hi as u64) << 32) | lo as u64
-        };
-        // XOR with the buffer address to differentiate concurrent callers
-        // that happen to read the TSC at the same tick.
-        match tsc ^ out.as_ptr() as u64 {
-            0 => 0xDEAD_BEEF_CAFE_BABE,
-            seed => seed,
-        }
-    });
-    for byte in out.iter_mut() {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        *byte = state as u8;
-    }
-    *prng = Some(state);
 }
 
 // ===== Linux Syscall ABI Compatibility Layer ================================

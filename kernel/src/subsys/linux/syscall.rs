@@ -4121,24 +4121,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         204 => {
             const KERNEL_CPUMASK_BYTES: usize = 128;
             let written = (arg2 as usize).min(KERNEL_CPUMASK_BYTES);
-            if arg3 == 0 || written == 0 {
-                // Nothing to write — preserve permissive 0 return for NULL/zero.
-                0
-            } else {
-                in_own_frame(move || {
-                    // One bit per online CPU, 0..ncpus (little-endian).
-                    let ncpus = (crate::arch::x86_64::apic::cpu_count() as usize).max(1);
-                    let mut mask = [0u8; KERNEL_CPUMASK_BYTES];
-                    for cpu in 0..ncpus.min(KERNEL_CPUMASK_BYTES * 8) {
-                        mask[cpu / 8] |= 1u8 << (cpu % 8);
-                    }
-                    match copy_out_user(arg3, &mask[..written]) {
-                        // Bytes copied: min(cpusetsize, sizeof(cpumask_t)).
-                        Ok(()) => written as i64,
-                        Err(e) => e.errno(),
-                    }
-                })
-            }
+            in_own_frame(move || {
+                // One bit per online CPU, 0..ncpus (little-endian).
+                let ncpus = (crate::arch::x86_64::apic::cpu_count() as usize).max(1);
+                let mut mask = [0u8; KERNEL_CPUMASK_BYTES];
+                for cpu in 0..ncpus.min(KERNEL_CPUMASK_BYTES * 8) {
+                    mask[cpu / 8] |= 1u8 << (cpu % 8);
+                }
+                match copy_out_user(arg3, &mask[..written]) {
+                    // Bytes copied: min(cpusetsize, sizeof(cpumask_t)).  Known
+                    // deviation: a cpusetsize too small for the mask, 0
+                    // included, is EINVAL in sched_getaffinity(2), and here a
+                    // short count.
+                    Ok(()) => written as i64,
+                    Err(e) => e.errno(),
+                }
+            })
         }
         // 209: io_setup stub
         209 => -38,
@@ -4326,9 +4324,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 126: capset(_capuser_header_t hdrp, const capuser_data_t datap)
         126 => {
             // Accept capability drops; update effective/permitted in PCB.
-            // One struct (effective, permitted, inheritable) is what every
-            // header version supplies; the upper halves of version 3 are not
-            // kept.  Only capget has a use for a NULL datap (capget(2)).
+            // Only capget has a use for a NULL datap (capget(2)).
+            //
+            // Known deviation: the header is not read, so its version is not
+            // known, and only the first struct (effective, permitted,
+            // inheritable), which every version supplies, is copied in.
+            // Versions 2 and 3 supply two; the second, capabilities 32 and up,
+            // is neither kept nor checked for a bad address.
             let mut data = [0u8; 12];
             if let Err(e) = copy_in_user(&mut data, arg2) { return e.errno(); }
             let word = |i: usize| u32::from_ne_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);

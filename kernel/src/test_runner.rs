@@ -35281,6 +35281,32 @@ fn test_getrandom_fills_buffer() -> bool {
     }
 
     test_println!("  buf[0..4] = {:02X} {:02X} {:02X} {:02X} (non-zero ✓)", buf[0], buf[1], buf[2], buf[3]);
+    // The fallback PRNG's seed can be computed from its output, so it may hold
+    // only what the caller knows: the TSC and its own buffer address.  Two
+    // sources in the same state must also agree whatever kernel buffer they fill.
+    #[cfg(not(feature = "record-replay"))]
+    {
+        use crate::syscall::RandomSource;
+        const USER_BUF: u64 = 0x0000_1234_5678_9000;
+        // SAFETY: RDTSC has no side effects.
+        let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+        let before = tsc();
+        let state = RandomSource::new(USER_BUF).state;
+        let after = tsc();
+        if !(before..=after).contains(&(state ^ USER_BUF)) {
+            test_fail!("getrandom_fills_buffer", "fallback seed is not TSC ^ user address");
+            return false;
+        }
+        let mut out = [[0u8; 16]; 2];
+        for o in out.iter_mut() {
+            RandomSource { rdrand: false, state }.fill(o);
+        }
+        if out[0] != out[1] || out[0] == [0u8; 16] {
+            test_fail!("getrandom_fills_buffer", "fallback bytes depend on the kernel buffer's address");
+            return false;
+        }
+    }
+
     test_pass!("getrandom: 64 bytes, non-zero ✓");
     true
 }
@@ -35751,12 +35777,12 @@ fn test_sched_getaffinity_shows_all_cpus() -> bool {
         return false;
     }
 
-    // ── Sub-test 3: NULL buffer — preserve existing permissive behavior (0) ─
+    // ── Sub-test 3: NULL buffer → EFAULT (sched_getaffinity(2) ERRORS) ───────
     let r3 = crate::syscall::dispatch_linux_kernel(204, 0, 128, 0, 0, 0, 0);
     test_println!("  sched_getaffinity(NULL) = {}", r3);
-    if r3 != 0 {
+    if r3 != -14 {
         test_fail!("sched_getaffinity_shows_all_cpus",
-            "NULL buf returned {} (expected 0 — permissive)", r3);
+            "NULL buf returned {} (expected -14, EFAULT)", r3);
         return false;
     }
 
