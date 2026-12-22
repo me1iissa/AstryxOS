@@ -608,6 +608,17 @@ pub fn run() -> ! {
         if test_pipe_console_drain_on_park() { passed += 1; }
     }
 
+    // ── Terminal output drain: one step, then the real thread, at EOF ────
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_terminal_drain_step() { passed += 1; }
+        total += 1;
+        if test_terminal_drain_thread_idles_at_eof() { passed += 1; }
+        total += 1;
+        if test_terminal_reap_keeps_output() { passed += 1; }
+    }
+
     // ── Test 0b: eventfd wake hook (Stream A) ────────────────────────────
     total += 1;
     if test_eventfd_wake_hook() { passed += 1; }
@@ -46787,6 +46798,257 @@ fn test_pipe_console_drain_on_park() -> bool {
     crate::syscall::dispatch_linux_kernel(3, wfd, 0, 0, 0, 0, 0);
 
     test_pass!("inline console-drain-on-park — frees full pipe / blocking write proceeds");
+    true
+}
+
+// ── Tests: the terminal output drain gives up the CPU at end-of-file ─────────
+//
+// A read of an empty pipe with no writers returns 0 at once (POSIX.1-2017
+// read(); pipe(7)), and `wait_readable` reports that state as Ready.  The drain
+// thread used to retry on Ready, so it looped without a schedule point from the
+// child's last close until the reactor reaped the child, and for ever if the
+// reactor needed the same CPU.
+
+/// One `drain_step` against pipes this test builds, in each pipe state.
+#[cfg(feature = "test-mode")]
+fn test_terminal_drain_step() -> bool {
+    test_header!("terminal drain step: data / open and empty / end-of-file / tail before end-of-file");
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let result = terminal_drain_step_cases();
+    if !was_active { crate::sched::disable(); }
+    match result {
+        Ok(()) => { test_pass!("terminal drain step"); true }
+        Err(why) => { test_fail!("terminal_drain_step", "{}", why); false }
+    }
+}
+
+#[cfg(feature = "test-mode")]
+fn terminal_drain_step_cases() -> Result<(), alloc::string::String> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use alloc::format;
+    use crate::arch::x86_64::irq::get_ticks;
+    use crate::gui::terminal::{drain_probe, drain_step, DrainStep, DRAIN_EOF_IDLE_TICKS};
+    use crate::ipc::pipe;
+
+    let mut raw = [0u8; 64];
+
+    // (a) Data: the step takes it.  The buffer is smaller than the data, so
+    // two steps are needed and the order is visible.
+    let p = pipe::create_pipe();
+    let data: [u8; 100] = core::array::from_fn(|i| b'A' + (i % 26) as u8);
+    let _ = pipe::pipe_write(p, &data);
+    let first = drain_step(p, &mut raw);
+    let first_ok = raw[..] == data[..64];
+    let second = drain_step(p, &mut raw);
+    if first != DrainStep::Drained(64) || !first_ok
+        || second != DrainStep::Drained(36) || raw[..36] != data[64..]
+    {
+        return Err(format!("(a) 100 buffered bytes drained as {:?}, {:?}", first, second));
+    }
+
+    // (b) Empty with a writer open: the step parks, and the write ends the
+    // park, not the 100-tick resync.
+    static WRITER_PIPE: AtomicU64 = AtomicU64::new(0);
+    static WROTE_AT: AtomicU64 = AtomicU64::new(0);
+    fn writer_entry() {
+        crate::hal::enable_interrupts();
+        let p = WRITER_PIPE.load(Ordering::SeqCst);
+        if tick_wait(300, || pipe::debug_reader_waiter_count(p) == 1).met() {
+            WROTE_AT.store(get_ticks(), Ordering::SeqCst);
+            let _ = pipe::pipe_write(p, b"wake");
+            pipe::wake_readers_all(p);
+        }
+        crate::proc::exit_thread(0);
+    }
+    WRITER_PIPE.store(p, Ordering::SeqCst);
+    WROTE_AT.store(0, Ordering::SeqCst);
+    crate::proc::create_kernel_process("drain_step_writer", writer_entry as *const () as u64);
+    // The writer may need more than one resync period to get to run.
+    let mut parked = DrainStep::DataArrived;
+    for _ in 0..5 {
+        parked = drain_step(p, &mut raw);
+        if parked != DrainStep::Parked || pipe::pipe_has_data(p) { break; }
+    }
+    let woke_after = get_ticks().saturating_sub(WROTE_AT.load(Ordering::SeqCst));
+    let after = drain_step(p, &mut raw);
+    if parked != DrainStep::Parked || after != DrainStep::Drained(4) || raw[..4] != *b"wake" {
+        return Err(format!("(b) empty pipe with a writer: {:?}, then {:?}", parked, after));
+    }
+    if woke_after >= 90 {
+        return Err(format!("(b) the step returned {} ticks after the write", woke_after));
+    }
+
+    // (d) Written, then the last writer closes: the bytes come out first.
+    let _ = pipe::pipe_write(p, b"tail");
+    pipe::pipe_close_writer(p);
+    let tail = drain_step(p, &mut raw);
+    if tail != DrainStep::Drained(4) || raw[..4] != *b"tail" {
+        return Err(format!("(d) output written before the last close: {:?}", tail));
+    }
+
+    // (c) Now empty with no writer: one read, then a real block.  Same for a
+    // pipe that no longer exists.
+    for (what, id) in [("no writer", p), ("pipe gone", u64::MAX)] {
+        drain_probe::reset();
+        let start = get_ticks();
+        let steps = [drain_step(id, &mut raw), drain_step(id, &mut raw)];
+        let slept = get_ticks() - start;
+        let (reads, streak) = drain_probe::counts();
+        test_println!("  {}: {:?}, {} ticks, {} zero-byte reads, longest run without a block {}",
+            what, steps, slept, reads, streak);
+        if steps != [DrainStep::EndOfFile; 2] || streak != 1 || slept < 2 * DRAIN_EOF_IDLE_TICKS {
+            return Err(format!("(c) {}: two steps returned {:?} after {} ticks (expected at least \
+                {}), {} zero-byte reads without a block (expected 1)",
+                what, steps, slept, 2 * DRAIN_EOF_IDLE_TICKS, streak));
+        }
+    }
+    pipe::pipe_close_reader(p);
+    Ok(())
+}
+
+/// The real drain thread, attached to a pipe whose writers are all closed as
+/// it is between a child's last close and its reap.  Without the end-of-file
+/// idle this is a hang; `drain_probe` cuts the spin short in test builds so it
+/// is reported as a failure instead.
+#[cfg(feature = "test-mode")]
+fn test_terminal_drain_thread_idles_at_eof() -> bool {
+    use crate::gui::terminal::{console_drain_pipe_id, drain_probe, drain_thread_owns_pipe};
+    use crate::ipc::pipe;
+
+    test_header!("terminal drain thread idles at end-of-file and follows the next pipe");
+    if drain_thread_owns_pipe() || console_drain_pipe_id() != 0 {
+        test_fail!("terminal_drain_eof", "the drain thread or a console pipe is already in use");
+        return false;
+    }
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let (ended, next) = (pipe::create_pipe(), pipe::create_pipe());
+    let result = terminal_drain_thread_at_eof(ended, next);
+
+    // Whatever happened, detach the thread and wait for it to be gone before
+    // the pipes are.
+    drain_probe::request_stop();
+    pipe::wake_readers_all(next);
+    let stopped = tick_wait(500, || !drain_thread_owns_pipe());
+    pipe::pipe_close_reader(ended);
+    pipe::pipe_close_writer(next);
+    pipe::pipe_close_reader(next);
+    if !was_active { crate::sched::disable(); }
+
+    if let Err(why) = result {
+        test_fail!("terminal_drain_eof", "{}", why);
+        return false;
+    }
+    if !stopped.met() {
+        test_fail!("terminal_drain_eof", "the drain thread did not stop: {}", stopped.why());
+        return false;
+    }
+    test_pass!("terminal drain thread idles at end-of-file");
+    true
+}
+
+#[cfg(feature = "test-mode")]
+fn terminal_drain_thread_at_eof(ended: u64, next: u64) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    use crate::gui::terminal::{drain_probe, DRAIN_EOF_IDLE_TICKS};
+    use crate::ipc::pipe;
+
+    const WINDOW: u64 = 100;
+    let _ = pipe::pipe_write(ended, b"last words");
+    pipe::pipe_close_writer(ended);
+    drain_probe::reset();
+    let start = crate::arch::x86_64::irq::get_ticks();
+    drain_probe::attach_thread(ended);
+    let drained = tick_wait(300, || !pipe::pipe_has_data(ended));
+    if !drained.met() {
+        return Err(format!("output written before the last close not drained: {}", drained.why()));
+    }
+
+    // Stand in for the reactor: only yield, and count how often we run again.
+    let mut turns = 0u64;
+    tick_wait(WINDOW, || { turns += 1; false });
+    let elapsed = crate::arch::x86_64::irq::get_ticks() - start;
+    let (reads, streak) = drain_probe::counts();
+    test_println!("  {} ticks at end-of-file: {} zero-byte reads, longest run without a block {}, \
+                   test thread ran {} times", elapsed, reads, streak, turns);
+    if streak > 1 {
+        return Err(format!("the drain thread read an ended pipe {} times in a row without \
+                            blocking ({} zero-byte reads in {} ticks)", streak, reads, elapsed));
+    }
+    // One read at once, one per sleep, and one if a tick lands between the
+    // `elapsed` and `counts` samples above.
+    let bound = elapsed / DRAIN_EOF_IDLE_TICKS + 2;
+    if reads == 0 || reads > bound || turns < WINDOW / DRAIN_EOF_IDLE_TICKS {
+        return Err(format!("{} zero-byte reads in {} ticks (expected 1 to {}); the test thread \
+                            ran {} times", reads, elapsed, bound, turns));
+    }
+
+    // Still alive, and still following the published pipe.
+    let _ = pipe::pipe_write(next, b"next child");
+    drain_probe::attach_thread(next);
+    let followed = tick_wait(300, || pipe::debug_reader_waiter_count(next) == 1);
+    if !followed.met() || pipe::pipe_has_data(next) {
+        return Err(format!("the drain thread did not move on to the next pipe (data left: {}): {}",
+            pipe::pipe_has_data(next), followed.why()));
+    }
+    Ok(())
+}
+
+/// A child that wrote more than one read's worth and was reaped before the
+/// drain thread woke: `poll_output()` must take all of it before it closes the
+/// pipe.  A second read end held here keeps the pipe, so what was left shows.
+#[cfg(feature = "test-mode")]
+fn test_terminal_reap_keeps_output() -> bool {
+    use crate::gui::terminal::{self, console_drain_pipe_id, drain_probe, drain_thread_owns_pipe};
+    use crate::ipc::pipe;
+
+    test_header!("terminal reap drains everything the child left in the pipe");
+    if drain_thread_owns_pipe() || console_drain_pipe_id() != 0 {
+        test_fail!("terminal_reap_output", "the drain thread or a console pipe is already in use");
+        return false;
+    }
+    fn child_entry() { crate::proc::exit_thread(0); }
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    const OUTPUT: usize = 20 * 1024;
+    let p = pipe::create_pipe();
+    pipe::pipe_add_reader(p);
+    let line = [b'.'; 1024];
+    let wrote: usize = (0..OUTPUT / line.len())
+        .map(|_| pipe::pipe_write(p, &line).unwrap_or(0)).sum();
+    pipe::pipe_close_writer(p);
+
+    let pid = crate::proc::create_kernel_process("drain_reap_child", child_entry as *const () as u64);
+    let exited = tick_wait(500, || crate::proc::THREAD_TABLE.lock().iter()
+        .filter(|t| t.pid == pid).all(|t| t.state == crate::proc::ThreadState::Dead));
+
+    drain_probe::set_owned_by_sleeper(true);
+    terminal::test_set_exec_pid(pid);
+    terminal::test_set_console_drain_pipe(p);
+    terminal::poll_output();
+    let reaped = console_drain_pipe_id() == 0;
+    drain_probe::set_owned_by_sleeper(false);
+
+    let mut left = 0;
+    let mut raw = [0u8; 1024];
+    while let Some(n @ 1..) = pipe::pipe_read(p, &mut raw) { left += n; }
+    // `poll_output()` closed one read end; close the other, and that one too
+    // if it never got there.
+    pipe::pipe_close_reader(p);
+    if !reaped { terminal::reset_exec_tracking(); }
+    if !was_active { crate::sched::disable(); }
+
+    test_println!("  wrote {} bytes, child reaped: {}, {} bytes left behind", wrote, reaped, left);
+    if wrote != OUTPUT || !reaped || left != 0 {
+        test_fail!("terminal_reap_output", "wrote {} of {} bytes, reaped {} (child exited: {}), {} \
+            bytes left undrained when the read end was closed", wrote, OUTPUT, reaped, exited.met(), left);
+        return false;
+    }
+    terminal::reset_exec_tracking();
+    test_pass!("terminal reap drains everything the child left in the pipe");
     true
 }
 
