@@ -5474,7 +5474,7 @@ pub fn clear_sighand(pid: Pid) -> bool {
                 // SIG_IGN preserved across CLONE_CLEAR_SIGHAND.
             }
             _ => {
-                ss.actions[sig] = crate::signal::SigAction::Default;
+                ss.set_action_for_pid(sig as u8, crate::signal::SigAction::Default, pid);
                 ss.action_flags[sig] = 0;
                 ss.action_mask[sig]  = 0;
             }

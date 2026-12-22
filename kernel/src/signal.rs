@@ -30,6 +30,9 @@ pub const SIGCHLD: u8 = 17;
 pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
 pub const SIGTSTP: u8 = 20;
+pub const SIGTTIN: u8 = 21;
+pub const SIGTTOU: u8 = 22;
+pub const SIGURG: u8 = 23;
 pub const SIGWINCH: u8 = 28;
 // Per signal(7) on x86_64 Linux, _NSIG = 64 (32 standard + 32 real-time).
 // glibc uses signal numbers 32 (SIGCANCEL) and 33 (SIGSETXID) for its internal
@@ -344,7 +347,11 @@ pub enum SigAction {
 
 /// Per-process signal state.
 pub struct SignalState {
-    /// Set of pending signals (see [`sigbit`]).
+    /// Set of pending signals (see [`sigbit`]).  Never holds a signal that is
+    /// both unblocked and ignored, so `pending & !blocked` means "something is
+    /// going to happen to this process" and a blocking call may return EINTR
+    /// for it.  `send`, `set_blocked` and `set_action_for_pid` keep that true;
+    /// change `pending`, `blocked` or `actions` through them.
     pub pending: u64,
     /// Set of blocked signals (see [`sigbit`]).  Assign it through
     /// [`SignalState::set_blocked`], which keeps SIGKILL and SIGSTOP out.
@@ -376,19 +383,51 @@ impl SignalState {
         }
     }
 
-    /// Queue a signal (set its pending bit).
-    pub fn send(&mut self, sig: u8) {
-        if sig > 0 && sig < MAX_SIGNAL {
-            self.pending |= sigbit(sig);
+    /// Is the action for `sig` to ignore it: SIG_IGN, or SIG_DFL for a signal
+    /// ignored by default?  Never true of SIGKILL and SIGSTOP (sigaction(2)).
+    fn is_ignored(&self, sig: u8) -> bool {
+        if sigbit(sig) & UNBLOCKABLE_SIGNALS != 0 {
+            return false;
+        }
+        match self.actions[sig as usize] {
+            SigAction::Ignore => true,
+            SigAction::Default => Self::default_action(sig) == SigDefault::Ignore,
+            SigAction::Handler { .. } => false,
         }
     }
 
-    /// Queue a signal and update the fast-path hint for `pid`.
-    pub fn send_for_pid(&mut self, sig: u8, pid: u64) {
-        if sig > 0 && sig < MAX_SIGNAL {
-            self.pending |= sigbit(sig);
-            crate::proc::signal_pending_hint_set(pid, self.pending);
+    /// Generate a signal.  Every posting path ends here.
+    ///
+    /// An ignored signal is discarded on the spot unless it is blocked
+    /// (POSIX.1-2017 XSH 2.4.1).  POSIX leaves the blocked case open; it is
+    /// kept pending because sigpending(2), sigwaitinfo(2) and signalfd(2) are
+    /// defined on blocked pending signals, and a program that takes SIGCHLD
+    /// from a signalfd need never install a handler for it.
+    pub fn send(&mut self, sig: u8) {
+        if sig == 0 || sig >= MAX_SIGNAL {
+            return;
         }
+        if self.blocked & sigbit(sig) == 0 && self.is_ignored(sig) {
+            return;
+        }
+        self.pending |= sigbit(sig);
+    }
+
+    /// Generate a signal and update the fast-path hint for `pid`.
+    pub fn send_for_pid(&mut self, sig: u8, pid: u64) {
+        self.send(sig);
+        crate::proc::signal_pending_hint_set(pid, self.pending);
+    }
+
+    /// Install the action for `sig` and update the fast-path hint for `pid`.
+    /// If the new action is to ignore the signal, a pending instance is
+    /// discarded, blocked or not (XSH 2.4.3, sigaction()).
+    pub fn set_action_for_pid(&mut self, sig: u8, action: SigAction, pid: u64) {
+        self.actions[sig as usize] = action;
+        if self.is_ignored(sig) {
+            self.pending &= !sigbit(sig);
+        }
+        crate::proc::signal_pending_hint_set(pid, self.pending);
     }
 
     /// Dequeue the highest-priority deliverable signal.
@@ -408,9 +447,24 @@ impl SignalState {
     }
 
     /// Replace the blocked set.  SIGKILL and SIGSTOP are silently left out
-    /// (sigprocmask(2)).
+    /// (sigprocmask(2)).  A pending signal this unblocks is discarded here if
+    /// its action is to ignore it: it would be dropped at delivery anyway, and
+    /// until then it would make a blocking call return EINTR.
     pub fn set_blocked(&mut self, set: u64) {
         self.blocked = set & !UNBLOCKABLE_SIGNALS;
+        let mut deliverable = self.pending & !self.blocked;
+        while let Some(sig) = lowest_signal(deliverable) {
+            deliverable &= !sigbit(sig);
+            if self.is_ignored(sig) {
+                self.pending &= !sigbit(sig);
+            }
+        }
+    }
+
+    /// [`SignalState::set_blocked`], updating the fast-path hint for `pid`.
+    pub fn set_blocked_for_pid(&mut self, set: u64, pid: u64) {
+        self.set_blocked(set);
+        crate::proc::signal_pending_hint_set(pid, self.pending);
     }
 
     /// Block what must stay blocked while the handler for `sig` runs: `sig`
@@ -427,11 +481,14 @@ impl SignalState {
         (self.pending & !self.blocked) != 0
     }
 
-    /// Get the default action for a signal.
+    /// Get the default action for a signal (signal(7), POSIX.1-2017
+    /// `<signal.h>`).  Job control is not implemented: `Stop` only records
+    /// [`crate::proc::ProcessState::Waiting`] and suspends no thread, so it
+    /// cannot leave a process stopped with nothing able to continue it.
     pub fn default_action(sig: u8) -> SigDefault {
         match sig {
-            SIGCHLD | SIGWINCH | SIGCONT => SigDefault::Ignore,
-            SIGSTOP | SIGTSTP => SigDefault::Stop,
+            SIGCHLD | SIGWINCH | SIGCONT | SIGURG => SigDefault::Ignore,
+            SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => SigDefault::Stop,
             SIGQUIT | SIGILL | SIGABRT | SIGFPE | SIGBUS | SIGSEGV | SIGTRAP => SigDefault::CoreDump,
             _ => SigDefault::Terminate,
         }
