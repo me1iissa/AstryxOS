@@ -549,8 +549,9 @@ fn put_longs(dst: u64, fields: &[i64]) -> i64 {
 
 /// The last step of readlink(2) and readlinkat(2): store the target of a link,
 /// cut off at `bufsiz` bytes and with no NUL.  Returns the number of bytes stored,
-/// or `-EFAULT`.  With `bufsiz` 0 nothing is stored and `buf` is not looked at.
+/// or `-EFAULT`; a `bufsiz` of 0 is EINVAL (readlink(2): "bufsiz is not positive").
 fn put_link_target(buf: u64, bufsiz: u64, target: &str) -> i64 {
+    if bufsiz == 0 { return -22; } // EINVAL
     let out = &target.as_bytes()[..target.len().min(bufsiz as usize)];
     match copy_out_user(buf, out) {
         Ok(()) => out.len() as i64,
@@ -6331,13 +6332,17 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
     // checked before anything is mapped, unmapped or copied: the move path
     // below copies from old_address, so a kernel-half source would otherwise
     // be read into the new user mapping.
-    if crate::syscall::user_page_range(old_addr, old_size).is_err() {
-        return -14; // EFAULT
-    }
-    if flags & MREMAP_FIXED != 0
-        && crate::syscall::user_page_range(new_addr, new_size).is_err()
-    {
-        return -22; // EINVAL
+    let old = match crate::syscall::user_page_range(old_addr, old_size) {
+        Ok(range) => range,
+        Err(_) => return -14, // EFAULT
+    };
+    // A destination that overlaps the source is EINVAL too: mapping it would
+    // replace source pages before they are copied.
+    if flags & MREMAP_FIXED != 0 {
+        match crate::syscall::user_page_range(new_addr, new_size) {
+            Ok(new) if new.1 <= old.0 || old.1 <= new.0 => {}
+            _ => return -22, // EINVAL
+        }
     }
     // MAP_FIXED_NOREPLACE (Linux 4.17+) — non-destructive fixed placement:
     // sys_mmap returns EEXIST (-17) instead of clobbering an existing VMA.
@@ -8924,17 +8929,20 @@ fn sys_gettimeofday(tv: u64, _tz: u64) -> i64 {
 
 /// The caller's buffer of a getdents64(2) or getdents(2) call, filled one whole
 /// record at a time.
-struct DirentBuf { addr: u64, room: u64, used: u64, fault: bool }
+struct DirentBuf { addr: u64, room: u64, used: u64, stop: i64 }
 
 impl DirentBuf {
-    fn new(addr: u64, room: u64) -> Self { DirentBuf { addr, room, used: 0, fault: false } }
+    fn new(addr: u64, room: u64) -> Self { DirentBuf { addr, room, used: 0, stop: 0 } }
 
     /// Append one record of `len` bytes, which `fill` writes into a zeroed kernel
     /// buffer.  Returns whether the caller now has it; if not, no later record may
     /// be tried, and the directory position must stay at this one.
     #[inline(never)] // keeps its buffer out of the frame the file-system call runs in
     fn push(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> bool {
-        if self.used + len as u64 > self.room { return false; }
+        if self.used + len as u64 > self.room {
+            self.stop = -22; // EINVAL
+            return false;
+        }
         // Enough for a name of 255 bytes, the usual limit; the in-memory file
         // systems have none, so a longer one is not cut but built on the heap.
         let mut small = [0u8; 280];
@@ -8944,16 +8952,20 @@ impl DirentBuf {
             &mut large[..]
         };
         fill(rec);
-        self.fault = copy_out_user(self.addr.wrapping_add(self.used), rec).is_err();
-        if !self.fault { self.used += len as u64; }
-        !self.fault
+        if let Err(e) = copy_out_user(self.addr.wrapping_add(self.used), rec) {
+            self.stop = e.errno();
+            return false;
+        }
+        self.used += len as u64;
+        true
     }
 
-    /// The call's result: the bytes of the records delivered, or EFAULT if the
-    /// first of them could not be.  A fault further on is reported by the next
-    /// call, which starts with the record that did not get through.
+    /// The call's result: the bytes of the records delivered.  If there are none,
+    /// why the first could not be: EFAULT, or EINVAL for a buffer too small for it
+    /// (getdents64(2)); 0 is the end of the directory.  A fault further on is
+    /// reported by the next call, which starts with the record not delivered.
     fn result(&self) -> i64 {
-        if self.fault && self.used == 0 { -14 } else { self.used as i64 }
+        if self.used == 0 { self.stop } else { self.used as i64 }
     }
 
     /// Append a `struct linux_dirent64`: d_ino (8), d_off (8), d_reclen (2),
@@ -12164,9 +12176,6 @@ fn sys_getdents(fd: u64, buf: u64, count: u64) -> i64 {
         None => return -9,
     };
 
-    if count == 0 {
-        return -22; // EINVAL: getdents(2), "Result buffer is too small"
-    }
     let mut out = DirentBuf::new(buf, count);
     let mut entry_idx = offset as usize;
     while entry_idx < entries.len() {

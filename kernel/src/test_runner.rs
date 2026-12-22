@@ -29111,16 +29111,17 @@ fn test_sysv_shm() -> bool {
 
     // shmget with same key should return same id (key != IPC_PRIVATE)
     let key: i32 = 0x4142_4344;
-    let id2 = crate::ipc::sysv_shm::shmget(key, 8192, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
+    const SIZE: u64 = 5000; // not whole pages: IPC_STAT must report it unrounded
+    let id2 = crate::ipc::sysv_shm::shmget(key, SIZE, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
     if id2 < 0 {
         test_fail!("sysv_shm", "shmget(keyed) returned {}", id2);
         ok = false;
     } else {
-        test_println!("  shmget(key={:#x}, 8192) → id={} ✓", key, id2);
+        test_println!("  shmget(key={:#x}, {}) → id={} ✓", key, SIZE, id2);
     }
 
     // shmget same key without IPC_CREAT should return same id
-    let id3 = crate::ipc::sysv_shm::shmget(key, 8192, 0);
+    let id3 = crate::ipc::sysv_shm::shmget(key, SIZE, 0);
     if id3 != id2 {
         test_fail!("sysv_shm", "shmget(key, no-creat) returned {} != {}", id3, id2);
         ok = false;
@@ -29136,7 +29137,7 @@ fn test_sysv_shm() -> bool {
     };
     let mut want = [0u8; 120];
     want[0..4].copy_from_slice(&key.to_le_bytes());
-    want[48..56].copy_from_slice(&8192u64.to_le_bytes());
+    want[48..56].copy_from_slice(&SIZE.to_le_bytes());
     want[112..].fill(0xA5);
     if stat_res != 0 || ds != want {
         test_fail!("sysv_shm", "shmctl IPC_STAT returned {}: {:x?}", stat_res, ds);
@@ -29153,6 +29154,13 @@ fn test_sysv_shm() -> bool {
         ok = false;
     } else {
         test_println!("  shmctl(IPC_RMID) × 2 → 0 ✓");
+    }
+
+    // The segment is gone, so its identifier is not valid: EINVAL, shmctl(2).
+    let gone = crate::ipc::sysv_shm::shmctl(id2 as u32, crate::ipc::sysv_shm::IPC_STAT, 0);
+    if gone != -22 {
+        test_fail!("sysv_shm", "shmctl IPC_STAT of a removed segment returned {}, want -22", gone);
+        ok = false;
     }
 
     if ok { test_pass!("SysV SHM — shmget / shmat / shmdt / shmctl"); }

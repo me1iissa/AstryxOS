@@ -166,7 +166,7 @@ CALL(c_random_long, SYS_getrandom, p, 2 * PAGE, 0)
 #define DIR "/tmp/uaccess.d"
 #define DATA "hello"                    /* contents of the file "held" */
 #define SHM_KEY 0x75616363
-#define SHM_SIZE (3 * PAGE)
+#define SHM_SIZE (2 * PAGE + 100)       /* not whole pages: IPC_STAT must not round it */
 #define LISTING 2048u                   /* room for any of the directory listings */
 #define MAPPED (96 * PAGE)              /* what mincore is asked about */
 #define NENTRIES 8
@@ -175,9 +175,21 @@ static unsigned char *shared, *target;
 
 struct how { uint64_t flags, mode, resolve; };  /* struct open_how, openat2(2) */
 
-CALL(c_shmctl, SYS_shmctl, shm_id, IPC_STAT, p)
-CALL(c_readlink, SYS_readlink, "/proc/self/cwd", p, 64)
-CALL(c_readlinkat, SYS_readlinkat, AT_FDCWD, "/proc/self/cwd", p, 8)
+/* EINVAL, whatever `p` is, for what is no segment (shmctl(2)) and for a buffer
+ * size of 0 (readlink(2)); then the call under test. */
+static int invalid(long ret) { return ret == -1 && errno == EINVAL; }
+static long c_shmctl(void *p) {
+    if (!invalid(syscall(SYS_shmctl, -1, IPC_STAT, p))) return -2;
+    return syscall(SYS_shmctl, shm_id, IPC_STAT, p);
+}
+static long c_readlink(void *p) {
+    if (!invalid(syscall(SYS_readlink, "/proc/self/cwd", p, 0))) return -2;
+    return syscall(SYS_readlink, "/proc/self/cwd", p, 64);
+}
+static long c_readlinkat(void *p) {
+    if (!invalid(syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/cwd", p, 0))) return -2;
+    return syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/cwd", p, 8);
+}
 CALL(c_statx, SYS_statx, AT_FDCWD, DIR "/held", 0, 0x7ff, p)
 CALL(c_stat, SYS_stat, DIR "/held", p)
 CALL(c_lstat, SYS_lstat, DIR "/held", p)
@@ -219,13 +231,17 @@ static long c_openat2_long(void *p) {
 
 /* List a directory with the first buffer at `p`.  Returns what that first call
  * returned, or -2 if the calls after it do not deliver exactly the rest: an
- * entry was lost, repeated or torn. */
+ * entry was lost, repeated or torn.  A buffer too small for the next record is
+ * EINVAL (getdents64(2)): the result 0 would mean the end of the directory. */
 static long list(long nr, int fd, void *p) {
     static unsigned char whole[LISTING], rest[LISTING];
     long first, r, n = 0;
     lseek(fd, 0, SEEK_SET);
     first = syscall(nr, fd, p, LISTING);
     if (first == -1) return first;
+    lseek(fd, 0, SEEK_SET);
+    if (!invalid(syscall(nr, fd, rest, 0)) || !invalid(syscall(nr, fd, rest, 8))) return -3;
+    first = syscall(nr, fd, p, LISTING);
     while ((r = syscall(nr, fd, rest + n, sizeof rest - (size_t)n)) > 0) n += r;
     lseek(fd, 0, SEEK_SET);
     r = syscall(nr, fd, whole, sizeof whole);
@@ -239,7 +255,22 @@ static long c_getdents(void *p) { return list(SYS_getdents, dir_fd, p); }
 
 /* Grow the two pages at `p` to four.  Pages three and four are in use, so the
  * mapping has to move: to a place the kernel picks, or to `target`. */
-static int moving;                      /* `p` holds a pattern, see f_move */
+static int filled;                      /* `p` holds what f_move or f_range built */
+/* Did the failed call leave one of the pages it had mapped at `target`? */
+static int target_in_use(void) {
+    for (unsigned i = 0; i < 4; i++)
+        if (syscall(SYS_getrandom, target + i * PAGE, 1, 0) == 1) return 1;
+    return 0;
+}
+/* mremap(2): EINVAL if the new range overlaps the old one, from below or from
+ * above, but not if the two only touch (then EFAULT, as `target` is PROT_NONE). */
+static int overlap_refused(void) {
+    const int flags = MREMAP_MAYMOVE | MREMAP_FIXED;
+    return invalid(syscall(SYS_mremap, target + PAGE, PAGE, 2 * PAGE, flags, target))
+        && invalid(syscall(SYS_mremap, target, 2 * PAGE, 3 * PAGE, flags, target + PAGE))
+        && syscall(SYS_mremap, target, PAGE, 2 * PAGE, flags, target + PAGE) == -1
+        && errno == EFAULT;
+}
 static long move(void *p, int fixed) {
     unsigned char *q = (unsigned char *)((uintptr_t)p & ~(uintptr_t)(PAGE - 1));
     void *stop = MAP_FAILED;
@@ -256,9 +287,14 @@ static long move(void *p, int fixed) {
         memcpy(q, (void *)r, 2 * PAGE);
         munmap((void *)r, 4 * PAGE);
         r = 0;
+    } else if (fixed && target_in_use()) {
+        r = -3;
     }
-    if (fixed)                          /* gone even if the call failed, mremap(2) */
+    if (fixed) {                        /* gone even if the call failed, mremap(2) */
         mmap(target, 4 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (r == 0 && !overlap_refused()) r = -4;
+        mmap(target, 4 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
     if (stop != MAP_FAILED) munmap(stop, PAGE);
     errno = err;
     return r;
@@ -286,7 +322,9 @@ static void f_lock(void *p) {
     struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
     memcpy(p, &l, sizeof l);
 }
-static void f_move(void *p)   { memset(p, 0x3C, OBJ_MAX); moving = 1; }
+/* struct flock as four words: type and whence, l_start, l_len, l_pid. */
+static void f_range(void *p)  { uint64_t l[4] = { F_WRLCK, 3, 2, 7 }; memcpy(p, l, 32); filled = 1; }
+static void f_move(void *p)   { memset(p, 0x3C, OBJ_MAX); filled = 1; }
 
 /* ---- believable results ---------------------------------------------- */
 
@@ -337,14 +375,25 @@ static int s_mincore(long ret, const void *p) {
     for (unsigned i = 0; i < MAPPED / PAGE; i++) if (v[i] & 0xFE) return 0;
     return ret == 0;
 }
-SANE(s_held, ret == 0 && (int16_t)w[0] == F_WRLCK && w[6] == (uint32_t)getppid())
-SANE(s_free, ret == 0 && (int16_t)w[0] == F_UNLCK)
+/* The lock the parent took on "held": bytes 3 and 4, see make_files(). */
+SANE(s_held, ret == 0 && (int16_t)w[0] == F_WRLCK && q[1] == 3 && q[2] == 2
+     && w[6] == (uint32_t)getppid())
+/* fcntl(2): with no conflicting lock, F_GETLK changes l_type and nothing else. */
+static int s_free(long ret, const void *p) {
+    const int16_t unlocked = F_UNLCK;
+    unsigned char want[32];
+    memset(want, ((const unsigned char *)p)[31], sizeof want);   /* cow, fresh */
+    if (filled) f_range(want);
+    filled = 0;
+    memcpy(want, &unlocked, sizeof unlocked);
+    return ret == 0 && !memcmp(p, want, sizeof want);
+}
 SANE(s_dir, ret > 0 && memmem(p, (size_t)ret, "entry7", 7))
 SANE(s_fds, ret > 0 && memmem(p, (size_t)ret, "..", 3))
 static int s_moved(long ret, const void *p) {
     const unsigned char *b = p;
-    int was = moving;
-    moving = 0;
+    int was = filled;
+    filled = 0;
     return ret == 0 && b[0] == (was ? 0x3C : 0) && b[OBJ_MAX - 1] == b[0]
         && b[2 * PAGE - 1] == (was ? FILL : 0);
 }
@@ -466,7 +515,7 @@ static const struct row rows[] = {
     /* The kernel both reads and writes this one.  For `readonly` and `cow` it reads
      * a structure of FILL bytes; it does not check l_type of an F_GETLK. */
     { "fcntl(F_GETLK), held", "lock", OUT, 32, c_getlk_held, s_held, f_lock },
-    { "fcntl(F_GETLK), free", "lock", OUT, 32, c_getlk_free, s_free, f_lock },
+    { "fcntl(F_GETLK), free", "lock", OUT, 32, c_getlk_free, s_free, f_range },
     { "fcntl(F_SETLK)", "lock", IN, 32, c_setlk, s_zero, f_lock, .seen = seen_lock },
     { "fcntl(F_SETLKW)", "lock", IN, 32, c_setlkw, s_zero, f_lock, .seen = seen_lock },
     { "getdents64", "dirp", OUT, 256, c_getdents64, s_dir, NULL, st_dirpos, .may_be_short = 1 },
@@ -545,6 +594,8 @@ static const char *make_files(void) {   /* returns the step that failed */
     NEED((proc_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY)) >= 0);
     NEED(write(held_fd, DATA, strlen(DATA)) == (ssize_t)strlen(DATA));
     f_lock(&l);
+    l.l_start = 3;
+    l.l_len = 2;
     NEED(fcntl(held_fd, F_SETLK, &l) == 0);
     NEED((shm_id = shmget(SHM_KEY, SHM_SIZE, IPC_CREAT | 0600)) >= 0);
     return NULL;
