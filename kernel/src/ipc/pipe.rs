@@ -334,6 +334,12 @@ pub fn pipe_reader_closed(pipe_id: u64) -> bool {
         .unwrap_or(true)
 }
 
+/// Number of pipes that exist, for the test that a failed call leaves none.
+#[cfg(feature = "test-mode")]
+pub fn pipe_count() -> usize {
+    PIPE_TABLE.lock().len()
+}
+
 /// Free space (bytes) remaining in `pipe_id`'s ring buffer, or 0 if the pipe
 /// no longer exists.  Used by the blocking-write atomicity check.
 pub fn pipe_space(pipe_id: u64) -> usize {

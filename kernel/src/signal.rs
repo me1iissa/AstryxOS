@@ -285,6 +285,12 @@ const _SIGNAL_FRAME_SIZE_CHECK: () = {
 pub(crate) fn is_user_writable_range(cr3: u64, base: u64, len: u64) -> bool {
     use crate::mm::vmm::{lookup_pte_in, virt_to_phys_in,
                           PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER};
+    // A frame is only ever built below the user limit.  The page walk alone
+    // cannot decide this: it accepts a large-page leaf without its U/S bit, and
+    // the kernel half, mapped in every address space, contains such leaves.
+    if !crate::syscall::validate_user_ptr(base, len as usize) {
+        return false;
+    }
     // Iterate every page covered by [base, base+len).  Loop bound is
     // ceil((base & 0xfff) + len, 4096) — at most 2 pages for the 712-
     // byte SA_SIGINFO frame, but we keep the loop general so the same

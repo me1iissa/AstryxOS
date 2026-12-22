@@ -71,9 +71,11 @@ impl UserAccessError {
     }
 }
 
-/// The range rule of `validate_user_ptr` (with its test-only bypass).
+/// The range rule of `validate_user_ptr` (with its test-only bypass).  NULL is
+/// refused under the bypass too: it is never a caller's kernel buffer, and the
+/// boot identity map would let the access through.
 fn check(ptr: u64, len: usize) -> Result<(), UserAccessError> {
-    if crate::syscall::validate_user_or_kdispatch_ptr(ptr, len) {
+    if ptr != 0 && crate::syscall::validate_user_or_kdispatch_ptr(ptr, len) {
         Ok(())
     } else {
         raw::RANGE_REJECTS.fetch_add(1, Relaxed);
