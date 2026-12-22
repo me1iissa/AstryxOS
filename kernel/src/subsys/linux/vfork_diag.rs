@@ -115,6 +115,15 @@ pub fn exit_vfork_window() {
     );
 }
 
+/// Close the window and disarm the canary watch if they belong to a parent in
+/// process `pid`, which is ending: a killed parent does not return to do it.
+pub fn close_window_of(pid: u64) {
+    if VFORK_ACTIVE_PACKED.load(Ordering::Acquire) >> 32 == pid {
+        disarm_master_canary_watch();
+        exit_vfork_window();
+    }
+}
+
 /// Sibling-syscall tagger.  Called once per syscall entry from the Linux
 /// dispatcher.  Off-path cost is a single relaxed atomic load + branch.
 ///

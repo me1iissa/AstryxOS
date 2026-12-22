@@ -2779,17 +2779,6 @@ pub fn exit_thread(exit_code: i64) -> ! {
     // owns that (this thread was killed on its way here).  Checked again below.
     let mut ends_process = all_dead && claim_exit(pid, exit_code, 0);
 
-    // ALWAYS switch to kernel CR3 before any cleanup or schedule().
-    // This ensures the CPU never holds a stale user CR3 when entering
-    // schedule() — the NT model (unconditional CR3 load) handles the
-    // incoming thread's CR3, but the outgoing thread must not leave
-    // a user CR3 that could be freed underneath it.
-    leave_user_address_space();
-    #[cfg(feature = "test-mode")]
-    if !ends_process {
-        exit_test_hook::hold(pid);
-    }
-
     // If this thread is a vfork child that ends without execve(2), give back
     // the ranges mapped for it in the address space it borrows.  Before
     // `free_process_memory`, which ends the borrowing: from then on the owner
@@ -2797,26 +2786,12 @@ pub fn exit_thread(exit_code: i64) -> ! {
     // must not resume, and perhaps reuse the addresses, with the unmap pending.
     release_vfork_ranges(tid);
 
-    // Release the address space before the process becomes a Zombie, so that a
-    // parent that has collected the status finds the memory free.  No locks held.
-    if ends_process {
-        free_process_memory(pid);
-    }
-
-    // Everything is released: let a wait see the process.  Must precede every
-    // wake of the parent below.
-    if ends_process {
-        parent_pid = publish_zombie(pid);
-    }
-
-    // vfork completion: if this is a vfork child exiting without exec, wake parent.
-    // Per POSIX vfork(2): the parent resumes only after the child terminates
-    // or has called one of the exec(3) family.
-    crate::syscall::wake_vfork_parent();
-
     // CLONE_CHILD_CLEARTID: write 0 to the child_tid address and futex-wake it.
     // This is how glibc's pthread_join knows the thread has exited — it does
     // futex_wait on the tid field in the TCB until this wake arrives.
+    // It walks the process's page tables, which a group exit on another CPU frees
+    // as soon as no CPU has them loaded: so, like the unmapping above, it is done
+    // before this CPU leaves them.
     {
         let clear_addr = {
             let threads = THREAD_TABLE.lock();
@@ -2838,12 +2813,40 @@ pub fn exit_thread(exit_code: i64) -> ! {
             #[cfg(feature = "firefox-test-trace")]
             crate::serial_println!("[CLEARTID] tid={} cr3={:#x}", tid, cr3);
             if cr3 != 0 {
+                #[cfg(feature = "test-mode")]
+                exit_test_hook::before_cleartid(pid, cr3);
                 crate::syscall::write_u32_to_user_pub(cr3, clear_addr, 0);
             }
             // Futex-wake any thread waiting on this address.
             crate::syscall::futex_wake_for_exit(pid, clear_addr, 1);
         }
     }
+
+    // Switch to the kernel page tables before the user ones can be freed, by this
+    // thread below or by another one that waits for this CPU to leave them.
+    // Nothing after this point may use them.
+    leave_user_address_space();
+    #[cfg(feature = "test-mode")]
+    if !ends_process {
+        exit_test_hook::hold(pid);
+    }
+
+    // Release the address space before the process becomes a Zombie, so that a
+    // parent that has collected the status finds the memory free.  No locks held.
+    if ends_process {
+        free_process_memory(pid);
+    }
+
+    // Everything is released: let a wait see the process.  Must precede every
+    // wake of the parent below.
+    if ends_process {
+        parent_pid = publish_zombie(pid);
+    }
+
+    // vfork completion: if this is a vfork child exiting without exec, wake parent.
+    // Per POSIX vfork(2): the parent resumes only after the child terminates
+    // or has called one of the exec(3) family.
+    crate::syscall::wake_vfork_parent();
 
     // A sibling whose own exit(2) overlapped this one was not Dead yet at the
     // check above, and neither was this thread at the sibling's.  Decide again,
@@ -3006,9 +3009,15 @@ pub fn leave_user_address_space() {
 /// * in `schedule()`, for a killed thread: when another thread is picked, or,
 ///   if there is none, before the CPU waits for one;
 /// * in `park_if_killed`, for a killed thread about to return to user mode.
-/// A thread that has left never runs on in the system call it was in, where it
-/// could use a user address: on the kernel's page tables the low half of the
-/// address space maps physical memory.
+/// A killed thread that has left never runs on in the system call it was in, where
+/// it could use a user address: on the kernel's page tables the low half of the
+/// address space maps physical memory.  A thread in `exit_thread` leaves only
+/// when it has done its last walk of the process's page tables.
+///
+/// The wait sees only CPUs that have the page tables loaded.  Two users of them
+/// are not covered: the debugger (`kdb`) walks a process's page tables from a CPU
+/// that is not on them, so it can read freed ones; and execve(2) frees the old
+/// address space without waiting for other threads of the process.
 ///
 /// This function keeps a CPU from arriving late: the address is read and this
 /// CPU recorded in one PROCESS_TABLE hold, and `free_process_memory` withdraws
@@ -3091,8 +3100,9 @@ pub mod exit_test_hook {
     /// Waits for other CPUs to leave a dying address space that reached their
     /// bound (one `[PROC] WARN free_process_memory` line each).
     pub static DRAIN_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
-    /// Address spaces about to be freed while another CPU was recorded as
-    /// having their page tables loaded.
+    /// Address spaces about to be freed, by an exit or an execve(2), while
+    /// another CPU was recorded as having their page tables loaded, or while a
+    /// thread held in `before_cleartid` was using them.
     pub static FREED_LOADED: AtomicU32 = AtomicU32::new(0);
     /// (`DRAIN_TIMEOUTS`, `FREED_LOADED`), for a test to compare over its run.
     pub fn drain_counts() -> (u32, u32) {
@@ -3108,6 +3118,10 @@ pub mod exit_test_hook {
     pub const AT_INT2E_END: u64 = 4;
     pub const AT_CLONE_VM_READY: u64 = 5;
     pub const AT_CLOSE: u64 = 6;
+    pub const AT_VFORK_ROUND: u64 = 7;
+    /// Points of `die_with_scheduler_off` and `before_cleartid`.
+    pub const AT_VFORK_SCHEDULE: u64 = 8;
+    pub const AT_CLEARTID: u64 = 9;
     /// (point << 8 | exit status) of the one group exit to run, 0 = none.
     static GROUP_EXIT_AT: AtomicU64 = AtomicU64::new(0);
     /// Threads left able to run in a process that had begun to terminate.
@@ -3148,13 +3162,66 @@ pub mod exit_test_hook {
     /// exit of the calling process here, as a sibling on another CPU could
     /// while the caller is at this point of its system call.
     pub fn group_exit_at(point: u64) {
-        let armed = GROUP_EXIT_AT.load(Ordering::SeqCst);
-        if armed >> 8 == point
-            && GROUP_EXIT_AT.compare_exchange(armed, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-        {
+        if let Some(status) = take_armed(point) {
             super::leave_user_address_space();
-            super::exit_group_pid(super::current_pid_lockless(), (armed & 0xff) as i64);
+            super::exit_group_pid(super::current_pid_lockless(), status as i64);
         }
+    }
+
+    /// The status armed for `point`, once.
+    fn take_armed(point: u64) -> Option<u8> {
+        let armed = GROUP_EXIT_AT.load(Ordering::SeqCst);
+        (armed >> 8 == point
+            && GROUP_EXIT_AT.compare_exchange(armed, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok())
+            .then_some(armed as u8)
+    }
+
+    /// Killed threads that ran on in the kernel where they must not: back from
+    /// `schedule()` on a user address space, or into the vfork diagnostics,
+    /// which read user memory.
+    pub static RAN_ON: AtomicU32 = AtomicU32::new(0);
+    pub fn killed_thread_must_not_get_here(what: &str) {
+        if super::current_is_dead(super::current_tid()) {
+            RAN_ON.fetch_add(1, Ordering::SeqCst);
+            crate::serial_println!("[EXIT_RELEASE] killed tid {} ran on: {}", super::current_tid(), what);
+        }
+    }
+
+    /// If armed for `point`, the caller finds itself killed, still on its
+    /// address space, with the scheduler disabled for a few ticks.
+    pub(super) fn die_with_scheduler_off(point: u64) -> bool {
+        let fires = take_armed(point).is_some();
+        if fires {
+            super::test_mark_dead_by_other(super::current_tid());
+            crate::sched::test_disable_for_ticks(3);
+        }
+        fires
+    }
+
+    /// Set while a thread waits in `before_cleartid`.
+    pub static IN_CLEARTID: AtomicBool = AtomicBool::new(false);
+    /// Called between the lookup of `pid`'s page tables `cr3` and the store to
+    /// its memory through them.  If armed, stays there until another CPU has
+    /// killed the thread (5 s at most) and had 5 ticks to go on; if the page
+    /// tables were withdrawn by then, counts them in `FREED_LOADED`.
+    pub(super) fn before_cleartid(pid: super::Pid, cr3: u64) {
+        if take_armed(AT_CLEARTID).is_none() {
+            return;
+        }
+        let spin_until = |ticks: u64, done: &dyn Fn() -> bool| {
+            let start = crate::arch::x86_64::irq::get_ticks();
+            while crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) < ticks && !done() {
+                for _ in 0..1000 { core::hint::spin_loop(); }
+            }
+        };
+        let tid = super::current_tid();
+        IN_CLEARTID.store(true, Ordering::SeqCst);
+        spin_until(500, &|| super::current_is_dead(tid));
+        spin_until(5, &|| false);
+        if !super::PROCESS_TABLE.lock().iter().any(|p| p.pid == pid && p.cr3 == cr3) {
+            FREED_LOADED.fetch_add(1, Ordering::SeqCst);
+        }
+        IN_CLEARTID.store(false, Ordering::SeqCst);
     }
 
     /// clone(CLONE_THREAD) finished creating `tid`: count it if the process's
@@ -3192,10 +3259,17 @@ pub mod exit_test_hook {
         }
     }
 
+    /// The page tables `cr3` (not the kernel's) are about to be freed.
+    pub(super) fn note_if_loaded(cr3: u64) {
+        if crate::mm::tlb::cr3_active_on_other_cpu(cr3) {
+            FREED_LOADED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     /// `pid`'s page tables `cr3` are about to be freed; no lock held.
     pub(super) fn freeing(pid: super::Pid, cr3: u64) {
-        if cr3 != crate::mm::vmm::get_kernel_cr3() && crate::mm::tlb::cr3_active_on_other_cpu(cr3) {
-            FREED_LOADED.fetch_add(1, Ordering::SeqCst);
+        if cr3 != crate::mm::vmm::get_kernel_cr3() {
+            note_if_loaded(cr3);
         }
         let user = super::PROCESS_TABLE.lock().iter()
             .find(|p| p.pid != pid && p.cr3 == cr3 && p.state != super::ProcessState::Zombie)
@@ -3444,6 +3518,8 @@ pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline:
 /// is never silent.  (A child that completed and was reaped just before the
 /// deadline can be logged this way too; the parent resumes in either case.)
 pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::group_exit_at(exit_test_hook::AT_VFORK_ROUND);
     let now = crate::arch::x86_64::irq::get_ticks();
     let mut threads = THREAD_TABLE.lock();
     let late = now >= deadline;
@@ -3490,7 +3566,11 @@ pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> Vfork
 /// `Parked`.  Call with no lock held.
 pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
     loop {
+        #[cfg(feature = "test-mode")]
+        let died = exit_test_hook::die_with_scheduler_off(exit_test_hook::AT_VFORK_SCHEDULE);
         crate::sched::schedule();
+        #[cfg(feature = "test-mode")]
+        if died { exit_test_hook::killed_thread_must_not_get_here("returned from schedule()"); }
         match vfork_wait_round(parent_tid, child_tid, deadline) {
             VforkWait::Parked => {}
             done => return done,
@@ -3894,6 +3974,8 @@ pub fn free_vm_space(vm_space: crate::mm::vma::VmSpace) {
     if cr3 == 0 || cr3 == kernel_cr3 {
         return;
     }
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::note_if_loaded(cr3);
 
     // W216 mm_sem write-lock: see matching commentary in
     // `free_process_memory`.  The exec teardown path is at lower risk than
@@ -4230,6 +4312,10 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
             }
         }
     }
+
+    // A vfork parent among them never gets to close its diagnostic window.
+    #[cfg(feature = "vfork-canary-diag")]
+    crate::subsys::linux::vfork_diag::close_window_of(pid);
 
     // Drain the futex wait queue of any entries owned by this process.  The
     // sibling threads we just marked Dead may have been parked on FUTEX_WAIT

@@ -462,9 +462,10 @@ static void case_killed_in_close(const char *name, int use_eventfd) {
     if (!use_eventfd) close(fd[1]);
 }
 
-/* argv[1] "borrow-exit" or "borrow-exec", for the kernel test of the ranges the
- * kernel maps for a vfork child: the child announces itself on fd 1, waits on a
- * pipe that the kernel test finds and writes to, then exits or execs. */
+/* argv[1] "borrow-exit", "borrow-exec" or "borrow-clone3" (which creates the
+ * child with clone3(2) and exits), for the kernel tests that end a vfork parent
+ * or child: the child announces itself on fd 1, waits on a pipe that the kernel
+ * test finds and writes to, then exits or execs. */
 static int parked_child(void *arg) {
     char c;
     syscall(SYS_write, 1, "x", 1);
@@ -477,10 +478,23 @@ static int parked_child(void *arg) {
     return 0;
 }
 
-static void borrow_and_block(int exec) {
+static void borrow_and_block(const char *how) {
     static char stack[16384] __attribute__((aligned(16)));
     CLONE_HEADROOM();
+    int exec = strcmp(how, "exec") == 0;
     if (make_pipe(go)) _exit(124);
+    if (strcmp(how, "clone3") == 0) {
+        /* struct clone_args: flags, pidfd, child_tid, parent_tid, exit_signal,
+         * stack, stack_size, tls.  The kernel hands rdx and r8 to the child. */
+        unsigned long args[8] = { CLONE_VM | CLONE_VFORK, 0, 0, 0, SIGCHLD,
+                                  (unsigned long)stack, sizeof stack, 0 };
+        long ret = SYS_clone3;
+        register void *arg __asm__("r8") = NULL;
+        __asm__ volatile("syscall; test %%rax, %%rax; jnz 1f; mov %%r8, %%rdi; call *%%rdx; 1:"
+                         : "+a"(ret) : "D"(args), "S"(sizeof args), "d"(parked_child), "r"(arg)
+                         : "rcx", "r11", "memory");
+        _exit(125);
+    }
     clone(parked_child, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD,
           exec ? stack : NULL);
     _exit(125);
@@ -496,32 +510,37 @@ static void body_orphan(void) {
 
 /* argv[1] "hold-read", "hold-spin" or "hold-fork", for the kernel test that ends
  * a process while another CPU is on its page tables.  The first thread waits in
- * read(2) for good.  A second one, or a forked child, announces itself on fd 1,
- * then waits in read(2) too or runs in user mode without system calls. */
-static void *hold_cpu(void *spin) {
+ * read(2).  A second one, or a forked child, announces itself on fd 1, then waits
+ * in read(2) too or runs in user mode without system calls.  A thread whose read
+ * returns a byte ends itself, and only itself, with exit(2). */
+static void read_then_exit(void) {
     char c;
+    while (syscall(SYS_read, go[0], &c, 1) != 1) {}
+    for (;;) syscall(SYS_exit, 0);
+}
+
+static void *hold_cpu(void *spin) {
     syscall(SYS_write, 1, "x", 1);
     while (spin) __asm__ volatile("pause");
-    for (;;) syscall(SYS_read, go[0], &c, 1);
+    read_then_exit();
     return NULL;
 }
 
 static void hold(const char *how) {
     pthread_t t;
-    char c;
     if (make_pipe(go)) _exit(124);
     if (strcmp(how, "fork") == 0) {
         if (fork() == 0) hold_cpu(go);
     } else if (pthread_create(&t, NULL, hold_cpu, strcmp(how, "spin") ? NULL : go) != 0) {
         _exit(121);
     }
-    for (;;) syscall(SYS_read, go[0], &c, 1);
+    read_then_exit();
 }
 
 int main(int argc, char **argv) {
     if (argc > 1 && strncmp(argv[1], "hold-", 5) == 0) hold(argv[1] + 5);
     if (argc > 1 && strncmp(argv[1], "borrow-", 7) == 0)
-        borrow_and_block(strcmp(argv[1], "borrow-exec") == 0);
+        borrow_and_block(argv[1] + 7);
     if (argc > 1) _exit(123);        /* the image BY_EXIT_IN_EXEC must not reach */
     setvbuf(stdout, NULL, _IONBF, 0);
     poll_case("exit_group, polled", BY_EXIT_GROUP, 40, 0);

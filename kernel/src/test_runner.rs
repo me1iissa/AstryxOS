@@ -1191,6 +1191,8 @@ pub fn run() -> ! {
     total += 1;
     if test_cpus_leave_dying_address_space() { passed += 1; }
     total += 1;
+    if test_killed_vfork_parent_stops() { passed += 1; }
+    total += 1;
     if test_exit_release_before_wait() { passed += 1; }
 
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
@@ -16565,9 +16567,15 @@ fn test_exit_release_before_wait() -> bool {
              {} freed under one", kept, KEPT, in_use);
         return false;
     }
+    // Not deterministic, unlike the test before this one: the bound is wall-clock
+    // time (~300 ms), so a killed sibling in one long stretch of kernel code, or
+    // a virtual CPU the host does not run for that long, also ends up here, with
+    // two CPUs or more.  The lines named below tell which it was.
     if hook::drain_counts() != drains {
         test_fail!(NAME, "page tables freed with a CPU on them: (waits at their bound, freed while \
-            loaded) {:?} -> {:?}", drains, hook::drain_counts());
+            loaded) {:?} -> {:?}; the '[PROC]   cpu=N still on CR3' lines above name the thread: a \
+            defect if it was waiting or in user mode, a slow run if it was busy in the kernel",
+            drains, hook::drain_counts());
         return false;
     }
     if late != 0 {
@@ -16787,8 +16795,11 @@ fn test_vfork_ranges_after_parent_death() -> bool {
 /// Each case first gets the other CPU onto the page tables of the process that
 /// is going to be ended, and ends it from this one only when it is recorded
 /// there: a thread waiting in read(2) with nothing else to run on its CPU, a
-/// thread running user code, and a forked child doing so; the first two also
-/// with the scheduler disabled, when a killed thread gets no help from it.
+/// thread running user code, a forked child doing so, and a vfork parent waiting
+/// for its child, which has died without waking it; all but the third also with
+/// the scheduler disabled, when a killed thread gets no help from it.  In the
+/// last case one of two threads is in the middle of its own exit(2), about to
+/// clear its thread id in user memory (clone(2), CLONE_CHILD_CLEARTID).
 /// Then the wait before the free must not have reached its bound, the space
 /// must not have been freed with a CPU recorded on it, and the other CPU, if a
 /// thread of the ended process is still current there, must be on the kernel's
@@ -16796,6 +16807,7 @@ fn test_vfork_ranges_after_parent_death() -> bool {
 fn test_cpus_leave_dying_address_space() -> bool {
     use crate::mm::{tlb::active_cpu_mask, vmm::get_kernel_cr3};
     use crate::proc::{self, exit_test_hook as hook, PROCESS_TABLE, THREAD_TABLE};
+    use core::sync::atomic::Ordering;
     const NAME: &str = "every CPU leaves a dying address space before it is freed";
     test_header!(NAME);
     let elf = match crate::vfs::read_file("/disk/bin/exit_release_test") {
@@ -16809,7 +16821,7 @@ fn test_cpus_leave_dying_address_space() -> bool {
         THREAD_TABLE.lock().iter().filter(|t| t.pid == pid).map(|t| t.tid).collect()
     };
 
-    let run = |arg: &str, sched_off: bool| -> Option<bool> {
+    let run = |arg: &str, sched_off: bool, in_exit: bool| -> Option<bool> {
         crate::sched::enable();
         let out = crate::ipc::pipe::create_pipe();
         let owner = blocked_user_process("dying_space", &elf, &["exit_release_test", arg])?;
@@ -16817,15 +16829,20 @@ fn test_cpus_leave_dying_address_space() -> bool {
         proc::unblock_process(owner);
         let mut b = [0u8; 1];
         let up = yield_until_ticks(3_000, || crate::ipc::pipe::pipe_read(out, &mut b) == Some(1));
-        // The process to end: the forked child, if there is one.
-        let (pid, cr3) = {
+        let vfork = arg == "borrow-exit";
+        // The process to end: the forked child, if there is one, but the parent
+        // of a vfork child.
+        let (pid, cr3, child, go) = {
             let procs = PROCESS_TABLE.lock();
-            let p = procs.iter().find(|p| p.parent_pid == owner)
-                .or_else(|| procs.iter().find(|p| p.pid == owner))?;
-            (p.pid, p.cr3)
+            let child = procs.iter().find(|p| p.parent_pid == owner);
+            let p = child.filter(|_| !vfork).or_else(|| procs.iter().find(|p| p.pid == owner))?;
+            // The pipe the program made is its lowest one above stdio.
+            let go = p.file_descriptors.iter().skip(3).flatten()
+                .find(|f| f.file_type == crate::vfs::FileType::Pipe)?.inode;
+            (p.pid, p.cr3, child.map(|c| c.pid), go)
         };
         // Bring its threads to the other CPU, and wait until it is there.
-        let spins = arg != "hold-read";
+        let spins = arg == "hold-spin" || arg == "hold-fork";
         let mut there = other.is_none();
         if let Some(cpu) = other {
             for t in THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) {
@@ -16846,16 +16863,25 @@ fn test_cpus_leave_dying_address_space() -> bool {
                         .filter(|t| t.pid == pid && t.state != proc::ThreadState::Blocked)
                         .all(|t| t.tid == current)
                 } else {
-                    hook::asleep(pid)
+                    hook::asleep(pid) && tids_of(pid).contains(&current)
                 }
             });
+            if in_exit {
+                hook::arm_group_exit(hook::AT_CLEARTID, 0);
+                crate::ipc::pipe::pipe_write_atomic(go, b"x");
+                crate::ipc::pipe::wake_readers_all(go);
+                there &= yield_until_ticks(300, || hook::IN_CLEARTID.load(Ordering::SeqCst));
+            }
         }
+        if vfork { proc::exit_group_pid(child?, 0); }
         if sched_off { crate::sched::disable(); }
         let before = hook::drain_counts();
         let start = crate::arch::x86_64::irq::get_ticks();
         let tids = tids_of(pid);
         proc::exit_group_pid(pid, 0);
         let waited = crate::arch::x86_64::irq::get_ticks() - start;
+        // The thread in exit(2) counts page tables taken from it when it goes on.
+        there &= yield_until_ticks(100, || !hook::IN_CLEARTID.load(Ordering::SeqCst));
         let after = hook::drain_counts();
         let released = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
             .map(|p| p.vm_space.is_none());
@@ -16869,20 +16895,99 @@ fn test_cpus_leave_dying_address_space() -> bool {
         }
         let _ = proc::waitpid(0, owner as i64);
         crate::ipc::pipe::pipe_close_reader(out);
-        test_println!("  {} (scheduler {}): started={} other CPU on it={} threads={} | released={:?} \
+        test_println!("  {}{} (scheduler {}): started={} other CPU on it={} threads={} | released={:?} \
             after {} ticks, (waits at their bound, freed while loaded) {:?} -> {:?}, other CPU left={}",
-            arg, if sched_off { "off" } else { "on" }, up, there, tids.len(), released, waited,
+            arg, if in_exit { ", one thread in exit(2)" } else { "" },
+            if sched_off { "off" } else { "on" }, up, there, tids.len(), released, waited,
             before, after, left);
         Some(up && there && released == Some(true) && before == after && left)
     };
     let mut bad = 0;
-    for (arg, sched_off) in [("hold-read", false), ("hold-spin", false), ("hold-fork", false),
-                             ("hold-read", true), ("hold-spin", true)] {
-        if run(arg, sched_off) != Some(true) { bad += 1; }
+    for (arg, sched_off, in_exit) in [
+        ("hold-read", false, false), ("hold-spin", false, false), ("hold-fork", false, false),
+        ("borrow-exit", false, false), ("hold-read", true, false), ("hold-spin", true, false),
+        ("borrow-exit", true, false), ("hold-read", false, true),
+    ] {
+        if run(arg, sched_off, in_exit) != Some(true) { bad += 1; }
     }
     if !was_active { crate::sched::disable(); }
     if bad != 0 {
-        test_fail!(NAME, "{} of 5 cases; see the lines above", bad);
+        test_fail!(NAME, "{} of 8 cases; see the lines above", bad);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A vfork(2) parent that has been killed does not run on in its clone(2) or
+/// clone3(2), whose diagnostics read user memory (POSIX.1-2017 _exit(): all
+/// threads of the process are terminated).  It is killed at its first look at
+/// the child, at the next one (after a wake-up), and, with the scheduler
+/// disabled, just before it calls schedule(), which must not return to it.
+fn test_killed_vfork_parent_stops() -> bool {
+    use crate::proc::{self, exit_test_hook as hook, ProcessState, PROCESS_TABLE, THREAD_TABLE};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "a killed vfork parent does not run on";
+    test_header!(NAME);
+    let elf = match crate::vfs::read_file("/disk/bin/exit_release_test") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "exit_release_test: {:?} — rebuild data.img", e); return false; }
+    };
+    let was_active = crate::sched::is_active();
+    let run = |arg: &str, point: u64, woken: bool| -> Option<bool> {
+        crate::sched::enable();
+        let ran_on = hook::RAN_ON.load(Ordering::SeqCst);
+        let out = crate::ipc::pipe::create_pipe();
+        let parent = blocked_user_process("dying_vfork", &elf, &["exit_release_test", arg])?;
+        let tid = THREAD_TABLE.lock().iter().find(|t| t.pid == parent).map(|t| t.tid)?;
+        let cr3 = PROCESS_TABLE.lock().iter().find(|p| p.pid == parent).map(|p| p.cr3)?;
+        proc::attach_stdout_pipe(parent, out);
+        if !woken { hook::arm_group_exit(point, 7); }
+        proc::unblock_process(parent);
+        let mut b = [0u8; 1];
+        let mut up = yield_until_ticks(3_000, || crate::ipc::pipe::pipe_read(out, &mut b) == Some(1));
+        if woken {
+            up &= yield_until_ticks(300, || hook::asleep(parent));
+            hook::arm_group_exit(point, 7);
+            crate::ipc::waitlist::wake_tids(&[tid]);
+        }
+        let killed = yield_until_ticks(300, || !THREAD_TABLE.lock().iter()
+            .any(|t| t.tid == tid && t.state != proc::ThreadState::Dead));
+        // Time to run on, also once the scheduler is enabled again.
+        yield_until_ticks(10, || false);
+        hook::arm_group_exit(0, 0);
+        let ran_on = hook::RAN_ON.load(Ordering::SeqCst) - ran_on;
+        let (end, child) = {
+            let procs = PROCESS_TABLE.lock();
+            (procs.iter().find(|p| p.pid == parent).map(|p| (p.state, p.exit_code)),
+             procs.iter().find(|p| p.pid != parent && p.cr3 == cr3).map(|p| p.pid))
+        };
+        // At AT_VFORK_SCHEDULE only the thread was killed, not the process.
+        let want = if point == hook::AT_VFORK_ROUND { (ProcessState::Zombie, 7) }
+            else { (ProcessState::Active, 0) };
+        test_println!("  {}, killed at {}: started={} killed={} parent {:?} (want {:?}) ran on {} times",
+            arg, if point == hook::AT_VFORK_SCHEDULE { "schedule(), scheduler off" }
+                else if woken { "its second look" } else { "its first look" },
+            up, killed, end, want, ran_on);
+        if let Some(c) = child {
+            proc::exit_group_pid(c, 0);
+            let _ = proc::waitpid(parent, c as i64).or_else(|| proc::waitpid(1, c as i64));
+        }
+        proc::exit_group_pid(parent, 0);
+        let _ = proc::waitpid(0, parent as i64);
+        crate::ipc::pipe::pipe_close_reader(out);
+        Some(up && killed && child.is_some() && end == Some(want) && ran_on == 0)
+    };
+    let mut bad = 0;
+    for arg in ["borrow-exit", "borrow-clone3"] {
+        for (point, woken) in [(hook::AT_VFORK_ROUND, false), (hook::AT_VFORK_ROUND, true),
+                               (hook::AT_VFORK_SCHEDULE, false)] {
+            if run(arg, point, woken) != Some(true) { bad += 1; }
+        }
+    }
+    if !was_active { crate::sched::disable(); }
+    if bad != 0 {
+        test_fail!(NAME, "{} of 6 cases; see the lines above", bad);
         return false;
     }
     test_pass!(NAME);
