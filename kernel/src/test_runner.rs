@@ -18383,15 +18383,17 @@ fn test_mprotect_cow_userspace() -> bool {
 // interrupt or exception gate leaves RFLAGS.DF as the interrupted code had it
 // (Intel SDM Vol. 3A, "Flag Usage By Exception- or Interrupt-Handler
 // Procedure"), and with DF=1 every REP MOVS/STOS in the kernel runs backwards.
-// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E, a
-// fault handed to a signal handler, a first-touch fault, a copy-on-write
-// fault, timer ticks with a competing process) and checks its own data and
-// that it gets DF=1 back.  Here, no handler may have begun with DF set: not
-// during a case, and not since boot (the kernel's own backwards memmove runs
-// with DF=1 and can be interrupted too).  A vector that was never entered with
-// DF=1 would satisfy that too, so a case that depends on a fault or a timer
-// tick must also show that its vector interrupted ring 3 with DF=1.  (The two
-// INT cases need no such proof: the instruction after STD is the entry.)
+// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E,
+// faults and system calls that raise a signal, a first-touch fault, a
+// copy-on-write fault, timer ticks with a competing process) and checks its
+// own data and that it gets DF=1 back; the signal case also requires DF=0 at
+// the first instruction of every handler (psABI section 3.2.1).  Here, no
+// handler may have begun with DF set: not during a case, and not since boot
+// (the kernel's own backwards memmove runs with DF=1 and can be interrupted
+// too).  A vector that was never entered with DF=1 would satisfy that too, so a
+// case that depends on a fault or a timer tick must also show that its vector
+// interrupted ring 3 with DF=1.  (The two INT cases need no such proof: the
+// instruction after STD is the entry.)
 
 fn test_entry_direction_flag_userspace() -> bool {
     use crate::arch::x86_64::apic::TIMER_VECTOR;
@@ -18462,7 +18464,7 @@ fn test_entry_direction_flag_userspace() -> bool {
             crate::hal::enable_interrupts();
             for _ in 0..5000 { core::hint::spin_loop(); }
         }
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 1024];
         while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
             if n == 0 { break; }
             for l in core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>").lines() {
