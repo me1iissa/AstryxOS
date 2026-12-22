@@ -32,13 +32,8 @@
 #   4. /usr/bin/tmux                  (~750 KiB)
 #   5. /usr/lib/libncursesw.so.6      (ncurses 6.4 wide-char build)
 #   6. /usr/lib/libevent_core-2.1.so.7 (libevent core, tmux only)
-#   7. Transitive closure of the above (walker reuses install-pivot-e.sh
-#      pattern — BFS over readelf -d NEEDED; scoped to the musl runtime
-#      tree at /usr/lib and /lib).
-#
-# Terminfo is already staged by install-pivot-e.sh (PR #450 added the
-# ncurses-terminfo-base subset under /etc/terminfo/).  ncurses honours
-# TERM=xterm + /etc/terminfo/x/xterm by default.
+#   7. Transitive closure of the above (scripts/musl-closure.sh)
+#   8. /usr/share/terminfo/           (the entries of ncurses-terminfo-base)
 #
 # Idempotent.  Pass --force to refresh the rootfs (apk add --upgrade) +
 # restage.
@@ -144,79 +139,8 @@ stage_bin htop "${ROOTFS}/usr/bin/htop"
 stage_bin tmux "${ROOTFS}/usr/bin/tmux"
 
 # ── Step 3: walk DT_NEEDED transitive closure for each Tier C binary ─────────
-# Pattern mirrors install-pivot-e.sh's walker (PR #441 origin), scoped to
-# the musl runtime tree.  Library names are resolved by:
-#   1. ${ROOTFS}/usr/lib/${soname}
-#   2. ${ROOTFS}/lib/${soname}
-declare -A STAGED_SOS
-MUSL_LIBC="libc.musl-x86_64.so.1"
-SKIP_BASE_SET="${MUSL_LIBC} ld-musl-x86_64.so.1"
-
-resolve_in_rootfs() {
-    local soname="$1"
-    for d in usr/lib lib; do
-        if [ -e "${ROOTFS}/${d}/${soname}" ]; then
-            echo "${ROOTFS}/${d}/${soname}"
-            return 0
-        fi
-    done
-    return 1
-}
-
-stage_one_so() {
-    local soname="$1" src_path="$2"
-    local real_path real_name dest_dir
-    real_path="$(readlink -f "${src_path}")"
-    real_name="$(basename "${real_path}")"
-    case "${src_path}" in
-        "${ROOTFS}/usr/lib/"*) dest_dir="${DISK_USR_LIB}" ;;
-        "${ROOTFS}/lib/"*)     dest_dir="${DISK_LIB}" ;;
-        *)                     dest_dir="${DISK_USR_LIB}" ;;
-    esac
-    cp -fL "${real_path}" "${dest_dir}/${soname}"
-    if [ "${soname}" != "${real_name}" ]; then
-        cp -fL "${real_path}" "${dest_dir}/${real_name}"
-    fi
-    STAGED_SOS["${soname}"]=1
-    STAGED_SOS["${real_name}"]=1
-    local size; size="$(stat -c%s "${dest_dir}/${soname}")"
-    echo "[PIVOT-E-TUI]   staged ${dest_dir#${DISK_DIR}}/${soname}$([ "${soname}" != "${real_name}" ] && echo " (+${real_name})") (${size} bytes)"
-}
-
-walk_dt_needed_closure() {
-    local label="$1"; shift
-    local -a queue=("$@")
-    local -A visited
-    for r in "${queue[@]}"; do visited["$(readlink -f "${r}")"]=1; done
-    local total=0 skipped=0 missing=0
-    while [ ${#queue[@]} -gt 0 ]; do
-        local cur="${queue[0]}"
-        queue=("${queue[@]:1}")
-        while IFS= read -r dep; do
-            [ -z "${dep}" ] && continue
-            if printf '%s' "${SKIP_BASE_SET}" | tr ' ' '\n' | grep -qFx "${dep}"; then
-                skipped=$((skipped + 1)); continue
-            fi
-            [ -n "${STAGED_SOS[${dep}]:-}" ] && continue
-            local resolved
-            if ! resolved="$(resolve_in_rootfs "${dep}")"; then
-                echo "[PIVOT-E-TUI]   MISSING dep: ${dep} (no copy in rootfs)"
-                missing=$((missing + 1))
-                STAGED_SOS["${dep}"]=1
-                continue
-            fi
-            local real_resolved
-            real_resolved="$(readlink -f "${resolved}")"
-            if [ -n "${visited[${real_resolved}]:-}" ]; then continue; fi
-            visited["${real_resolved}"]=1
-            stage_one_so "${dep}" "${resolved}"
-            queue+=("${real_resolved}")
-            total=$((total + 1))
-        done < <(readelf -d "${cur}" 2>/dev/null \
-                 | awk -F'[][]' '/NEEDED/ {print $2}')
-    done
-    echo "[PIVOT-E-TUI] [${label}] closure: ${total} staged, ${skipped} skipped (base musl), ${missing} missing"
-}
+LOG_TAG=PIVOT-E-TUI
+. "${ROOT_DIR}/scripts/musl-closure.sh"
 
 echo "[PIVOT-E-TUI] Walking DT_NEEDED transitive closure for Tier C binaries ..."
 walk_dt_needed_closure "nano" "${ROOTFS}/usr/bin/nano"
@@ -224,13 +148,20 @@ walk_dt_needed_closure "vim"  "${ROOTFS}/usr/bin/vim"
 walk_dt_needed_closure "htop" "${ROOTFS}/usr/bin/htop"
 walk_dt_needed_closure "tmux" "${ROOTFS}/usr/bin/tmux"
 
-# ── Step 4: terminfo — already staged by create-data-disk.sh PR #450 ─────────
-# /usr/share/terminfo/ is populated by create-data-disk.sh with the
-# high-impact entries (xterm, xterm-256color, vt100, vt220, linux, screen,
-# dumb, ansi, tmux, tmux-256color).  Alpine ncurses searches /etc/terminfo
-# THEN /usr/share/terminfo so the existing PR #450 staging covers our Tier C
-# utilities (htop/tmux/nano/vim are explicitly named in PR #450's intent
-# comment at create-data-disk.sh L938).  No additional staging needed.
+# ── Step 4: terminfo ─────────────────────────────────────────────────────────
+# Without the entry for $TERM a program stops with "Error opening terminal".  The
+# package has the entries in /etc/terminfo; ncurses searches that and then
+# /usr/share/terminfo.  They go to the second, because the guest's /etc is made by
+# the kernel and does not show the image's.  Ref: terminfo(5).
+mkdir -p "${DISK_DIR}/usr/share/terminfo"
+cp -a "${ROOTFS}/etc/terminfo/." "${DISK_DIR}/usr/share/terminfo/"
+for t in linux vt100 xterm xterm-256color screen screen-256color tmux tmux-256color; do
+    if [ ! -s "${DISK_DIR}/usr/share/terminfo/${t:0:1}/${t}" ]; then
+        echo "[PIVOT-E-TUI] ERROR: the ncurses-terminfo-base package has no entry for ${t}"
+        exit 1
+    fi
+done
+echo "[PIVOT-E-TUI] Staged /usr/share/terminfo/ ($(find "${DISK_DIR}/usr/share/terminfo" -type f | wc -l) entries)"
 
 # ── Step 5: stage minimal nano syntax-files dir so nano doesn't warn ─────────
 # nano warns on stderr if /usr/share/nano/* is missing.  We stage the
@@ -253,7 +184,7 @@ echo "[PIVOT-E-TUI]   - /usr/bin/htop   ($(stat -c%s "${DISK_USR_BIN}/htop") byt
 echo "[PIVOT-E-TUI]   - /usr/bin/tmux   ($(stat -c%s "${DISK_USR_BIN}/tmux") bytes)"
 echo "[PIVOT-E-TUI]   - /usr/lib/libncursesw.so.6 + closure"
 echo "[PIVOT-E-TUI]   - /usr/lib/libevent_core-2.1.so.7 (tmux)"
-echo "[PIVOT-E-TUI]   - /usr/share/terminfo/ — staged by create-data-disk.sh (PR #450)"
+echo "[PIVOT-E-TUI]   - /usr/share/terminfo/"
 echo "[PIVOT-E-TUI]"
 echo "[PIVOT-E-TUI] Note: musl libc + ld-musl come from install-firefox-musl.sh."
 echo "[PIVOT-E-TUI] Re-run scripts/create-data-disk.sh --pivot-e-tui --force to refresh data.img."

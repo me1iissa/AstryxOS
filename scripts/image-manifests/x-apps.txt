@@ -1,0 +1,58 @@
+# x-apps: what an image built with create-data-disk.sh --x-apps must hold.
+# Format and check: scripts/image-check.py.  Staged by install-program-set.sh, after the musl browser.
+
+# X clients, window manager and terminal emulator
+prog /usr/bin/xterm interp=/lib/ld-musl-x86_64.so.1 needs=libXft.so.2,libfontconfig.so.1,libfreetype.so.6,libXext.so.6,libXaw.so.7,libXmu.so.6,libXpm.so.4,libXt.so.6,libX11.so.6,libICE.so.6,libncursesw.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/resize interp=/lib/ld-musl-x86_64.so.1 needs=libncursesw.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/twm interp=/lib/ld-musl-x86_64.so.1 needs=libXext.so.6,libXmu.so.6,libXt.so.6,libX11.so.6,libICE.so.6,libSM.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/xclock interp=/lib/ld-musl-x86_64.so.1 needs=libXaw.so.7,libXmu.so.6,libXt.so.6,libX11.so.6,libXrender.so.1,libXft.so.2,libxkbfile.so.1,libc.musl-x86_64.so.1
+prog /usr/bin/xev interp=/lib/ld-musl-x86_64.so.1 needs=libXrandr.so.2,libX11.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/xdpyinfo interp=/lib/ld-musl-x86_64.so.1 needs=libXext.so.6,libXtst.so.6,libX11-xcb.so.1,libX11.so.6,libxcb.so.1,libXi.so.6,libc.musl-x86_64.so.1
+prog /usr/bin/xsetroot interp=/lib/ld-musl-x86_64.so.1 needs=libXmuu.so.1,libX11.so.6,libXcursor.so.1,libc.musl-x86_64.so.1
+prog /usr/bin/xmessage interp=/lib/ld-musl-x86_64.so.1 needs=libXaw.so.7,libXt.so.6,libX11.so.6,libc.musl-x86_64.so.1
+
+# GTK 3 demo programs
+prog /usr/bin/gtk3-demo interp=/lib/ld-musl-x86_64.so.1 needs=libgtk-3.so.0,libgdk-3.so.0,libglib-2.0.so.0,libintl.so.8,libgobject-2.0.so.0,libgio-2.0.so.0,libpangocairo-1.0.so.0,libpango-1.0.so.0,libharfbuzz.so.0,libcairo.so.2,libgdk_pixbuf-2.0.so.0,libepoxy.so.0,libc.musl-x86_64.so.1
+prog /usr/bin/gtk3-demo-application interp=/lib/ld-musl-x86_64.so.1 needs=libgtk-3.so.0,libglib-2.0.so.0,libgobject-2.0.so.0,libgio-2.0.so.0,libc.musl-x86_64.so.1
+prog /usr/bin/gtk3-icon-browser interp=/lib/ld-musl-x86_64.so.1 needs=libgtk-3.so.0,libgdk-3.so.0,libglib-2.0.so.0,libgobject-2.0.so.0,libgio-2.0.so.0,libc.musl-x86_64.so.1
+prog /usr/bin/gtk3-widget-factory interp=/lib/ld-musl-x86_64.so.1 needs=libgtk-3.so.0,libgdk-3.so.0,libglib-2.0.so.0,libintl.so.8,libgobject-2.0.so.0,libgio-2.0.so.0,libcairo.so.2,libgdk_pixbuf-2.0.so.0,libatk-1.0.so.0,libc.musl-x86_64.so.1
+
+# Application defaults, window manager menu, keyboard and locale tables
+file /usr/lib/X11/app-defaults/XTerm
+file /usr/share/X11/app-defaults/XClock
+file /usr/share/X11/app-defaults/Xmessage
+file /usr/share/X11/twm/system.twmrc
+file /usr/share/X11/locale/locale.dir
+file /usr/share/X11/xkb/rules/evdev
+
+# Core fonts: "fixed" is 6x13-ISO8859-1 through fonts.alias and fonts.dir
+file /usr/share/fonts/misc/fonts.dir
+file /usr/share/fonts/misc/fonts.alias
+file /usr/share/fonts/misc/6x13-ISO8859-1.pcf.gz
+file /usr/share/fonts/misc/6x13.pcf.gz
+file /usr/share/fonts/misc/cursor.pcf.gz
+file /usr/share/fonts/encodings/encodings.dir
+
+# Scalable monospace font, fontconfig
+file /usr/share/fonts/dejavu/DejaVuSansMono.ttf
+file /usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf
+file /etc/fonts/fonts.conf
+file /etc/fonts/conf.d/45-dejavu.conf
+
+# GTK: icon theme, SVG loader and the three indexes it reads at start
+file /usr/share/icons/Adwaita/index.theme
+file /usr/share/icons/hicolor/index.theme
+dir /usr/share/icons/Adwaita/symbolic
+lib /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-svg.so interp=/lib/ld-musl-x86_64.so.1 needs=librsvg-2.so.2,libgdk_pixbuf-2.0.so.0,libgobject-2.0.so.0,libglib-2.0.so.0
+file /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
+file /usr/share/glib-2.0/schemas/gschemas.compiled
+file /usr/share/mime/mime.cache
+
+# Configuration
+file /etc/passwd
+file /etc/group
+file /etc/hosts
+file /etc/resolv.conf
+file /etc/nsswitch.conf
+file /etc/shells
+file /etc/machine-id

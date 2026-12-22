@@ -210,7 +210,8 @@ fi
 # helper the kernel-side wget-test path falls back to "wget: SSL not
 # supported, install libssl".
 if [ -x "${ROOTFS}/usr/bin/ssl_client" ]; then
-    cp -fL "${ROOTFS}/usr/bin/ssl_client" "${DISK_USR_BIN}/ssl_client"
+    # The name may be a busybox applet link: replace the link, not what it names.
+    cp -L --remove-destination "${ROOTFS}/usr/bin/ssl_client" "${DISK_USR_BIN}/ssl_client"
     chmod +x "${DISK_USR_BIN}/ssl_client"
     echo "[TLS-STACK] Staged /usr/bin/ssl_client ($(stat -c%s "${DISK_USR_BIN}/ssl_client") bytes)"
 fi

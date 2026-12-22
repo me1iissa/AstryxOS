@@ -181,6 +181,17 @@ PIVOT_E_TUI="${ASTRYXOS_PIVOT_E_TUI:-0}"
 # scripts/install-pivot-e-git.sh and docs/PIVOT_E_TIER_D_2026-05-24.md.
 PIVOT_E_GIT="${ASTRYXOS_PIVOT_E_GIT:-0}"
 
+# Program sets (env or flag), each with a manifest in scripts/image-manifests/ that
+# the finished image is checked against before it replaces the old one:
+#   --terminal / ASTRYXOS_TERMINAL=1  bash and less on top of --pivot-e-tui (nano,
+#                 vim, htop, tmux, terminfo; which brings busybox, curl, TLS)
+#   --x-apps / ASTRYXOS_X_APPS=1      xterm, twm, small X clients, the GTK 3 demos,
+#                 fonts and icons.  Selects the musl browser variant: both use the
+#                 same libraries and the same schema, MIME, pixbuf and font files.
+# See scripts/install-program-set.sh.
+TERMINAL="${ASTRYXOS_TERMINAL:-0}"
+X_APPS="${ASTRYXOS_X_APPS:-0}"
+
 # Firefox package selector (musl variant only).  Picks which Alpine package
 # install-firefox-musl.sh + install-firefox-musl-debug.sh pull:
 #
@@ -253,9 +264,28 @@ for arg in "$@"; do
         --pivot-e) PIVOT_E=1; FORCE=true ;;
         --pivot-e-tui) PIVOT_E_TUI=1; PIVOT_E=1; FORCE=true ;;
         --pivot-e-git) PIVOT_E_GIT=1; PIVOT_E=1; FORCE=true ;;
+        --terminal) TERMINAL=1; FORCE=true ;;
+        --x-apps) X_APPS=1; FORCE=true ;;
         [0-9]*) SIZE_MB="$arg" ;;
     esac
 done
+PROGRAM_SETS=()
+case "${TERMINAL}" in 1|true) PROGRAM_SETS+=(terminal); PIVOT_E_TUI=1; PIVOT_E=1 ;; esac
+case "${X_APPS}" in 1|true)
+    PROGRAM_SETS+=(x-apps)
+    if [ "${ALLOW_LATEST}" = 1 ] || [ "${ALLOW_LATEST}" = true ] || \
+       { [ "${FIREFOX_VARIANT_EXPLICIT}" = true ] && [ "${FIREFOX_VARIANT}" != musl ]; }; then
+        echo "[DATA-DISK] ERROR: --x-apps needs the musl browser variant at its locked versions (no --latest)" >&2
+        exit 1
+    fi
+    FIREFOX_VARIANT=musl FIREFOX_VARIANT_EXPLICIT=true ;;
+esac
+# The musl, busybox, TLS and pivot-e steps stage into build/disk whatever --build-dir says.
+if [ "${#PROGRAM_SETS[@]}" -gt 0 ] && \
+   [ "$(readlink -m -- "${BUILD_DIR}")" != "$(readlink -m -- "${ROOT_DIR}/build")" ]; then
+    echo "[DATA-DISK] ERROR: --terminal and --x-apps cannot be combined with --build-dir; use --output" >&2
+    exit 1
+fi
 # The debug, xeyes, busybox and sshd steps share the Firefox rootfs, so they have
 # to make the same choice: a locked set would empty a --latest rootfs and stage
 # files that do not belong to the browser's libraries.
@@ -607,6 +637,20 @@ VARIANT_SENTINEL_FILE="${BUILD_DIR}/disk/.astryxos-variant"
 PRIOR_VARIANT=""
 if [ -f "${VARIANT_SENTINEL_FILE}" ]; then
     PRIOR_VARIANT="$(grep -m1 '^variant=' "${VARIANT_SENTINEL_FILE}" 2>/dev/null | cut -d= -f2 || true)"
+fi
+# Nothing removes a program set from the staging tree (install-program-set.sh records
+# it there), but the shared paths below are cleared: without its option, part of the
+# set stays in the image.
+LEFT_SETS=""
+if [ -f "${BUILD_DIR}/disk/.astryxos-program-sets" ]; then
+    while read -r set; do
+        case " ${PROGRAM_SETS[*]} " in *" ${set} "*) ;; *) LEFT_SETS+=" ${set}" ;; esac
+    done < "${BUILD_DIR}/disk/.astryxos-program-sets"
+fi
+if [ -n "${LEFT_SETS}" ]; then
+    echo "[DATA-DISK] WARNING: build/disk still holds the program set(s)${LEFT_SETS} of an earlier build;" >&2
+    echo "[DATA-DISK]          this run did not ask for them, and the image will hold parts of them." >&2
+    echo "[DATA-DISK]          For an image without them, remove ${BUILD_DIR}/disk and build again." >&2
 fi
 if [ -n "${PRIOR_VARIANT}" ] && [ "${PRIOR_VARIANT}" != "${FIREFOX_VARIANT}" ] && [ "${FIREFOX_VARIANT_EXPLICIT}" = false ]; then
     echo "[DATA-DISK] ERROR: ${BUILD_DIR}/disk was last staged for FIREFOX_VARIANT=${PRIOR_VARIANT}," >&2
@@ -1091,6 +1135,18 @@ if [ "${PIVOT_E_GIT}" = "1" ] || [ "${PIVOT_E_GIT}" = "true" ]; then
     fi
 fi
 
+# ── Program sets (--terminal, --x-apps) ──────────────────────────────────────
+for set in "${PROGRAM_SETS[@]}"; do
+    SET_FLAGS=""
+    [ "${FORCE}" = true ] && SET_FLAGS="--force"
+    bash "${ROOT_DIR}/scripts/install-program-set.sh" ${SET_FLAGS} "${set}" 2>&1 | sed 's/^/[DATA-DISK] /' || \
+        step_fatal $? "install-program-set.sh ${set}"
+    # patch-gui-caches.sh below indexes the pixbuf loaders of this rootfs: the
+    # browser's own do not include the SVG one.
+    [ "${set}" != x-apps ] || \
+        export ASTRYXOS_FIREFOX_ROOTFS="${HOME}/.cache/astryxos-programs/x-apps/rootfs"
+done
+
 # NOTE: host busybox-static fallback removed (PR #467 follow-up).
 # The Ubuntu 24.04 busybox-static package may ship a PT_INTERP-bearing binary
 # that the DT_NEEDED readelf check cannot detect; staging it causes a glibc
@@ -1429,6 +1485,18 @@ else
         "${IMG_TMP}" 2>&1 | grep -v "^$" || true
     echo "[DATA-DISK] ext2 image formatted empty (staging tree absent — missing binaries OK)"
 fi
+
+# An image without what its options promise does not replace the old one.
+for set in "${PROGRAM_SETS[@]}"; do
+    python3 "${ROOT_DIR}/scripts/image-check.py" "${IMG_TMP}" \
+        --manifest "${ROOT_DIR}/scripts/image-manifests/${set}.txt" \
+        > "${BUILD_DIR}/image-check-${set}.json" || {
+        echo "[DATA-DISK] FATAL: the image does not hold what scripts/image-manifests/${set}.txt lists:" >&2
+        cat "${BUILD_DIR}/image-check-${set}.json" >&2
+        exit 1
+    }
+    echo "[DATA-DISK] image-check: ${set}: complete"
+done
 
 # mktemp created the temp 0600; match the conventional 0644 the old direct-dd
 # path produced so downstream tooling sees the usual mode, then atomically
