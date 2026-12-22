@@ -60,6 +60,15 @@ pub const fn lowest_signal(set: u64) -> Option<u8> {
     if set == 0 { None } else { Some(set.trailing_zeros() as u8 + 1) }
 }
 
+/// The signal number in a system-call argument register, or `None` if it is not
+/// one.  The argument is a C `int` (kill(2)), so only the low 32 bits count, but
+/// all of them do: narrowing straight to `u8` would turn 266 into SIGUSR1.
+/// 0 is returned as is; it means "no signal" to kill(2).
+pub const fn signal_arg(arg: u64) -> Option<u8> {
+    let sig = arg as u32;
+    if sig > 64 { None } else { Some(sig as u8) }
+}
+
 /// Signals that can be neither blocked nor taken through a signalfd
 /// (sigprocmask(2), signalfd(2)).
 pub const UNBLOCKABLE_SIGNALS: u64 = sigbit(SIGKILL) | sigbit(SIGSTOP);
@@ -518,6 +527,15 @@ pub fn map_trampoline(cr3: u64) {
 pub fn init() {
     init_trampoline();
     crate::serial_println!("[SIGNAL] Signal subsystem initialized");
+}
+
+/// [`kill`] for a signal number taken unchecked from a system-call argument:
+/// EINVAL if it is out of range (kill(2)).
+pub fn kill_arg(target_pid: u64, sig: u64) -> i64 {
+    match signal_arg(sig) {
+        Some(sig) => kill(target_pid, sig),
+        None => -22, // EINVAL
+    }
 }
 
 /// Send a signal to a process by PID.

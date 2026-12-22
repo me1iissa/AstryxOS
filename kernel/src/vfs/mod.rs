@@ -2789,7 +2789,10 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
         FileType::SignalFd => {
             match crate::ipc::signalfd::read(inode, buf, count) {
                 Ok(n) => Ok(n),
-                Err(e) => Err(if e == -11 { VfsError::WouldBlock } else { VfsError::BadFd }),
+                Err(-11) => Err(VfsError::WouldBlock),
+                Err(-14) => Err(VfsError::Fault),
+                Err(-22) => Err(VfsError::InvalidArg),
+                Err(_) => Err(VfsError::BadFd),
             }
         }
         FileType::InotifyFd => {

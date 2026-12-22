@@ -108,9 +108,11 @@ pub fn is_readable(id: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// Read up to `count / 128` signalfd_siginfo records.
-/// Dequeues matching pending signals from the process.
-/// Returns bytes written or Err(-11) (EAGAIN) if no signals pending.
+/// Read up to `count / 128` signalfd_siginfo records into the user buffer
+/// `buf`.  Dequeues matching pending signals from the process.
+/// Returns bytes written, Err(-11) (EAGAIN) if no signals are pending, or
+/// Err(-14) (EFAULT) if not even the first record could be stored; the signal
+/// taken for the record that failed is consumed.
 pub fn read(id: u64, buf: *mut u8, count: usize) -> Result<usize, i64> {
     if count < 128 { return Err(-22); } // EINVAL
 
@@ -152,9 +154,6 @@ pub fn read(id: u64, buf: *mut u8, count: usize) -> Result<usize, i64> {
         info.ssi_signo = signum;
         info.ssi_code  = SI_KERNEL;
 
-        let dst = unsafe {
-            core::slice::from_raw_parts_mut(buf.add(written), 128)
-        };
         // SAFETY: SfdSiginfo is repr(C), 128 bytes, no padding ambiguity.
         let src = unsafe {
             core::slice::from_raw_parts(
@@ -162,7 +161,9 @@ pub fn read(id: u64, buf: *mut u8, count: usize) -> Result<usize, i64> {
                 128,
             )
         };
-        dst.copy_from_slice(src);
+        if !crate::syscall::copy_to_user((buf as u64).wrapping_add(written as u64), src) {
+            return if written == 0 { Err(-14) } else { Ok(written) };
+        }
         written += 128;
     }
 

@@ -9,7 +9,8 @@
  * a signal together with signals next to it.  Covers sigprocmask(2),
  * sigpending(2), sigaction(2) sa_mask, signalfd(2), the ucontext uc_sigmask,
  * a handler entered from a hardware fault, and the Sig* lines of
- * proc_pid_status(5).
+ * proc_pid_status(5).  Also checks that no route to the mask can block SIGKILL
+ * or SIGSTOP, and that out-of-range signal numbers are refused (kill(2)).
  *
  * Single-threaded; every signal is sent to self, so ordering follows from
  * kill(2): an unblocked signal sent to the only thread is delivered before
@@ -26,12 +27,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 #define BIT(sig) (1ULL << ((sig) - 1))
+#define FULL (~(BIT(SIGKILL) | BIT(SIGSTOP)))   /* the most that can be blocked */
 
 static int failures;
 static volatile sig_atomic_t count[65];
@@ -123,7 +126,7 @@ static void case_full_mask(void) {
     reset();
     change_mask(SIG_SETMASK, ~0ULL);
     uint64_t got = current_mask();
-    uint64_t want = ~(BIT(SIGKILL) | BIT(SIGSTOP));
+    uint64_t want = FULL;
     reset();
     snprintf(d, sizeof d, "mask read back %#llx, want %#llx",
              (unsigned long long)got, (unsigned long long)want);
@@ -161,6 +164,19 @@ static void case_signalfd(void) {
     if (r2 && read(f2, &si, sizeof si) == (ssize_t)sizeof si) signo = (int)si.ssi_signo;
     snprintf(d, sizeof d, "readable=%d ssi_signo=%d", r2, signo);
     report("signalfd mask update", r2 && signo == SIGUSR1, d);
+
+    /* A buffer the caller cannot write: an error, not a crash (read(2)). */
+    void *ro = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    kill(getpid(), SIGUSR1);
+    errno = 0;
+    ssize_t n = read(f2, ro, sizeof si);
+    int read_errno = errno;
+    errno = 0;
+    int bad = signalfd(-1, (const sigset_t *)-4096L, 0);
+    snprintf(d, sizeof d, "map=%p read=%zd errno=%d (want -1, %d), signalfd with a "
+             "bad mask=%d errno=%d", ro, n, read_errno, EFAULT, bad, errno);
+    report("signalfd reports EFAULT for bad buffers", ro != MAP_FAILED && n == -1 &&
+           read_errno == EFAULT && bad == -1 && errno == EFAULT, d);
     close(f1);
     close(f2);
 }
@@ -236,6 +252,80 @@ static void case_ucontext(void) {
     check_info("uc_sigmask and handler mask, hardware fault", SIGSEGV);
 }
 
+/* struct sigaction as rt_sigaction(2) takes it; the C library would drop its
+ * reserved signals from sa_mask. */
+struct raw_sigaction { void *handler; uint64_t flags; void *restorer; uint64_t mask; };
+
+static long raw_sigaction(int sig, void *handler, uint64_t flags, uint64_t mask) {
+    struct raw_sigaction sa = { handler, flags, NULL, mask };
+    return syscall(SYS_rt_sigaction, sig, &sa, NULL, sizeof mask);
+}
+
+/* Asks sigreturn to restore a full mask.  The mask is taken from the frame the
+ * handler returns through: return address, signal number, saved mask.  It is
+ * also set in the ucontext, so the case holds whichever copy is restored. */
+static void on_info_fill_saved_mask(int sig, siginfo_t *si, void *uc) {
+    volatile uint64_t *frame = (volatile uint64_t *)__builtin_frame_address(0) + 1;
+    uint64_t all = ~0ULL;
+    (void)si;
+    mask_in_handler = current_mask();
+    if (frame[1] == (uint64_t)sig) frame[2] = all;
+    memcpy(&((ucontext_t *)uc)->uc_sigmask, &all, sizeof all);
+    count[sig]++;
+}
+
+static void case_unblockable(void) {
+    char d[200];
+    reset();
+    long r = raw_sigaction(SIGUSR1, on_info_fill_saved_mask, SA_SIGINFO, ~0ULL);
+    kill(getpid(), SIGUSR1);
+    uint64_t inside = mask_in_handler, after = current_mask();
+    int ran = count[SIGUSR1];
+    reset();
+    snprintf(d, sizeof d, "sigaction=%ld ran %d times, mask inside=%#llx (want %#llx)",
+             r, ran, (unsigned long long)inside, FULL);
+    report("full sa_mask omits exactly SIGKILL and SIGSTOP",
+           r == 0 && ran == 1 && inside == FULL, d);
+    snprintf(d, sizeof d, "ran %d times, mask after=%#llx (want %#llx)",
+             ran, (unsigned long long)after, FULL);
+    report("full mask restored by sigreturn omits exactly SIGKILL and SIGSTOP",
+           ran == 1 && after == FULL, d);
+}
+
+/* 256 + n must not be taken for n. */
+static void case_out_of_range(void) {
+    static const int numbers[] = { 256 + SIGUSR1, 256, 65, -1 };
+    char d[200];
+    siginfo_t si;
+    reset();
+    memset(&si, 0, sizeof si);
+    si.si_code = SI_QUEUE;
+    int pid = getpid(), tid = (int)syscall(SYS_gettid);
+    for (int i = 0; i < 4; i++) {
+        int sig = numbers[i], ok = 1;
+        long r[5];
+        for (int c = 0; c < 5; c++) {
+            errno = 0;
+            r[c] = c == 0 ? syscall(SYS_kill, pid, sig)
+                 : c == 1 ? syscall(SYS_tkill, tid, sig)
+                 : c == 2 ? syscall(SYS_tgkill, pid, tid, sig)
+                 : c == 3 ? syscall(SYS_rt_tgsigqueueinfo, pid, tid, sig, &si)
+                 : raw_sigaction(sig, (void *)SIG_IGN, 0, 0);
+            if (r[c] == -1) r[c] = -errno;
+            if (r[c] != -EINVAL) ok = 0;
+        }
+        kill(pid, SIGUSR1);   /* still caught, and by nothing before this */
+        int caught = count[SIGUSR1];
+        count[SIGUSR1] = 0;
+        char name[64];
+        snprintf(name, sizeof name, "signal number %d refused", sig);
+        snprintf(d, sizeof d, "kill=%ld tkill=%ld tgkill=%ld rt_tgsigqueueinfo=%ld "
+                 "rt_sigaction=%ld (want %d), SIGUSR1 caught %d times (want 1)",
+                 r[0], r[1], r[2], r[3], r[4], -EINVAL, caught);
+        report(name, ok && caught == 1, d);
+    }
+}
+
 static uint64_t status_field(const char *text, const char *key) {
     const char *p = strstr(text, key);
     return p ? strtoull(p + strlen(key), NULL, 16) : ~0ULL;
@@ -280,6 +370,8 @@ int main(void) {
     case_signalfd();
     case_sa_mask();
     case_ucontext();
+    case_unblockable();
+    case_out_of_range();
     case_proc_status();
     int n = snprintf(buf, sizeof buf, "[SIGABI] done failures=%d\n", failures);
     write(1, buf, (size_t)n);

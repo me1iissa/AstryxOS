@@ -11121,24 +11121,25 @@ fn test_signal_set_abi_userspace() -> bool {
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
 
-    // The whole report is under 4 KiB, so it fits in the pipe: read it once
-    // the program has finished (or the deadline has passed).
+    // Keep the pipe drained: a report full of failures is longer than a pipe.
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut buf = [0u8; 512];
+    let mut drain = || while let Some(n) = crate::ipc::pipe::pipe_read_and_wake(pipe_id, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    };
     let deadline = crate::arch::x86_64::irq::get_ticks() + 60 * crate::arch::x86_64::irq::TICK_HZ;
     let mut outcome = None;
     while crate::arch::x86_64::irq::get_ticks() < deadline {
         crate::sched::yield_cpu();
+        drain();
         outcome = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
             .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
         if !matches!(outcome, Some((st, ..)) if st != crate::proc::ProcessState::Zombie) { break; }
         crate::hal::enable_interrupts();
         for _ in 0..5000 { core::hint::spin_loop(); }
     }
-    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    let mut buf = [0u8; 512];
-    while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
-        if n == 0 { break; }
-        out.extend_from_slice(&buf[..n]);
-    }
+    drain();
     let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
     for line in text.lines() { test_println!("  {}", line); }
 
@@ -11199,6 +11200,10 @@ fn test_signal_set_numbering() -> bool {
         want!("lowest_signal(sigbit(n))", lowest_signal(sigbit(sig)), Some(sig));
     }
     want!("lowest_signal(empty)", lowest_signal(0), None);
+    for (arg, sig) in [(0u64, Some(0u8)), (64, Some(64)), (65, None), (256, None), (266, None),
+                       (0xffff_ffff, None), (!0, None), (0xdead_0000_000a, Some(10))] {
+        want!(alloc::format!("signal_arg({:#x})", arg), crate::signal::signal_arg(arg), sig);
+    }
 
     // Posting: signal N sets bit N-1; 0 and out-of-range numbers set nothing.
     let mut ss = SignalState::new();
@@ -11233,13 +11238,24 @@ fn test_signal_set_numbering() -> bool {
     want!("kill(self, SIGUSR1)", crate::signal::kill(pid, SIGUSR1), 0);
     want!("pending hint", crate::proc::signal_pending_hint_get(pid), 0x200);
     want!("kill(self, 65)", crate::signal::kill(pid, 65), -22);
+    // Native calls: 268 and 266 are SIGUSR2 and SIGUSR1 modulo 256.
+    use astryx_shared::syscall::{SYS_KILL, SYS_SIGACTION};
+    let native = |nr, a, b| crate::syscall::dispatch_aether(nr, a, b, 0, 0, 0, 0);
+    want!("native kill(self, 268)", native(SYS_KILL, pid, 268), -22);
+    want!("native sigaction(266)", native(SYS_SIGACTION, 266, 1), -22);
+    want!("pending after rejected kills", crate::proc::signal_pending_hint_get(pid), 0x200);
     // A signalfd never reports SIGKILL or SIGSTOP, however its mask is set.
     want!("kill(self, SIGKILL)", crate::signal::kill(pid, SIGKILL), 0);
     let id = crate::ipc::signalfd::create(pid, 0x4_0100);
     want!("signalfd {SIGKILL,SIGSTOP} readable", crate::ipc::signalfd::is_readable(id), false);
     crate::ipc::signalfd::update_mask(id, 0x4_0300);
     let mut info = [0u8; 256];
-    want!("signalfd bytes read", crate::ipc::signalfd::read(id, info.as_mut_ptr(), 256), Ok(128));
+    let got = {
+        // `read` stores to user memory; `info` is a trusted kernel buffer.
+        let _kdg = crate::syscall::KernelDispatchGuard::new();
+        crate::ipc::signalfd::read(id, info.as_mut_ptr(), 256)
+    };
+    want!("signalfd bytes read", got, Ok(128));
     want!("ssi_signo", info[0], SIGUSR1);
     crate::ipc::signalfd::close(id);
     swap_state(saved);
@@ -27180,7 +27196,12 @@ fn test_signalfd() -> bool {
 
     // 6. Read one siginfo record.
     let mut buf = [0u8; 128];
-    match crate::ipc::signalfd::read(id, buf.as_mut_ptr(), 128) {
+    let got = {
+        // `read` stores to user memory; `buf` is a trusted kernel buffer.
+        let _kdg = crate::syscall::KernelDispatchGuard::new();
+        crate::ipc::signalfd::read(id, buf.as_mut_ptr(), 128)
+    };
+    match got {
         Ok(n) if n == 128 => {
             let signo = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
             if signo != 10 {
@@ -53034,6 +53055,8 @@ fn test_222_syscall_arg_validation_matrix() -> bool {
                 build_args: |p| [0, 0, p, 8, 0, 0], discipline: Validated },
         Entry { nr: 127, name: "rt_sigpending-set", ptr_label: "set",
                 build_args: |p| [p, 8, 0, 0, 0, 0], discipline: Validated },
+        Entry { nr: 289, name: "signalfd4-mask", ptr_label: "mask",
+                build_args: |p| [u64::MAX, p, 8, 0, 0, 0], discipline: Validated },
 
         // (futex timespec validation also lives in PR #242; testing it via
         // the dispatch matrix is unsafe because a `null timeout` is the
