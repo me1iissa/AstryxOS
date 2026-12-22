@@ -10663,7 +10663,10 @@ fn test_vfs_path_cache_storm() -> bool {
             test_fail!("VFS-PATHCACHE-STORM", "ext2 setup create failed");
             return false;
         }
-        ok &= path_cache_storm_leg("ext2", "/disk/pc_storm/cert9.db-wal", 100, 10);
+        // Median warm/cold was 0-6% with the negative cache working and 91% or
+        // more with it bypassed (emulated and KVM).  30% leaves room on both
+        // sides, so a moderate slowdown of the whole warm loop still passes.
+        ok &= path_cache_storm_leg("ext2", "/disk/pc_storm/cert9.db-wal", 100, 30);
     } else {
         test_println!("  ext2 leg skipped: /disk not mounted in this configuration");
     }
