@@ -864,8 +864,12 @@ enum RstAction { Close, Challenge, Drop }
 ///     (SND.UNA < SEG.ACK =< SND.NXT) — RFC 9293 §3.10.7.3.
 ///   * Every other state: SEG.SEQ == RCV.NXT closes; elsewhere in the receive
 ///     window draws a challenge ACK, which a peer that really has no such
-///     connection answers with a reset we do accept; outside the window is
-///     dropped silently — RFC 9293 §3.10.7.4, RFC 5961 §3.2.
+///     connection answers with a reset we do accept (`handle_tcp` does the
+///     same when we are that peer); outside the window is dropped silently —
+///     RFC 9293 §3.10.7.4, RFC 5961 §3.2.
+///   * Once the peer's FIN is consumed, a reset at the FIN's own number also
+///     closes.  A sender that does not count its FIN sends exactly that, and
+///     it is not stale: the peer sent it after everything we have received.
 fn check_rst(conn: &TcpConnection, hdr: &TcpHeader) -> RstAction {
     if conn.state == TcpState::SynSent {
         let acks_our_syn = hdr.flags & ACK != 0
@@ -877,6 +881,8 @@ fn check_rst(conn: &TcpConnection, hdr: &TcpHeader) -> RstAction {
     match hdr.seq_num.wrapping_sub(conn.recv_next) {
         0          => RstAction::Close,
         1..=65534  => RstAction::Challenge,
+        u32::MAX if matches!(conn.state, TcpState::CloseWait | TcpState::LastAck)
+                   => RstAction::Close,
         _          => RstAction::Drop,
     }
 }
@@ -904,13 +910,14 @@ pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
     // to TimeWait via a graceful close: a late RST for that 4-tuple
     // should be silently dropped per RFC 9293 §3.10.7.4 (TIME-WAIT state
     // ignores anything that does not advance recv_next).
+    // LISTEN ignores resets altogether (§3.10.7.2).
     if hdr.flags & RST != 0 {
         let mut conns = TCP_CONNECTIONS.lock();
         if let Some(c) = conns.iter_mut().find(|c|
             c.local_port == hdr.dst_port &&
             c.remote_ip  == src_ip &&
             c.remote_port == hdr.src_port
-            && !matches!(c.state, TcpState::Closed | TcpState::TimeWait)
+            && !matches!(c.state, TcpState::Listen | TcpState::Closed | TcpState::TimeWait)
         ) {
             match check_rst(c, &hdr) {
                 RstAction::Close => {
@@ -967,6 +974,21 @@ pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
         }
         for o in out {
             super::ipv4::send_ipv4(o.remote_ip, super::ipv4::PROTO_TCP, &o.seg);
+        }
+        return;
+    }
+
+    // An acknowledgment for a connection we do not have: tell the sender, or
+    // it keeps its end open for ever (RFC 9293 §3.10.7.1; §3.10.7.2 says the
+    // same when a listener holds the port).  The reset takes its sequence
+    // number from SEG.ACK, so it is exactly the one the sender expects.  RFC
+    // 1122 §4.2.3.10: never answer a broadcast.  An entry still in its Closed
+    // grace period was matched above and stays silent.
+    if hdr.flags & ACK != 0 {
+        drop(conns);
+        if dst_ip != [255, 255, 255, 255] {
+            send_flags(dst_ip, hdr.dst_port, src_ip, hdr.src_port,
+                       hdr.ack_num, 0, RST);
         }
         return;
     }
@@ -1762,9 +1784,8 @@ fn drain_recv(conn: &mut TcpConnection, max_len: usize) -> Vec<u8> {
 /// windows are sane defaults.  Only the receive buffer is pre-populated
 /// from `recv_data`.
 ///
-/// Returns `Err` on duplicate 4-tuple.  Gated on `kdb` because that is
-/// the only build profile that pulls in the test runner that needs it.
-#[cfg(feature = "kdb")]
+/// Returns `Err` on duplicate 4-tuple.  Only the test runner needs it.
+#[cfg(any(feature = "kdb", feature = "test-mode"))]
 pub fn test_inject_established(local_port: u16, remote_ip: Ipv4Address,
                                 remote_port: u16, recv_data: &[u8])
     -> Result<(), &'static str>

@@ -40835,14 +40835,26 @@ fn test_shebang_resolve() -> bool {
 
 #[cfg(feature = "kdb")]
 fn test_tcp_inbound_3whs() -> bool {
+    const LOCAL_PORT: u16 = 47017;
+    tcp_test_teardown(LOCAL_PORT);
+    let ok = tcp_inbound_3whs_on(LOCAL_PORT);
+    tcp_test_teardown(LOCAL_PORT);
+    ok
+}
+
+#[cfg(feature = "kdb")]
+#[allow(non_snake_case)]
+fn tcp_inbound_3whs_on(LOCAL_PORT: u16) -> bool {
     test_header!("TCP inbound 3WHS — synthetic end-to-end handshake");
 
     use crate::net::tcp;
 
-    const LOCAL_PORT: u16 = 47017;
-    let client_ip: [u8;4] = [10, 0, 2, 2];
+    // On the wire, whatever host owned this address would reset the SYN-ACK
+    // of a handshake it never started; see `tcp_test_absorb`.
+    let client_ip: [u8;4] = [127, 0, 0, 10];
     let client_port: u16  = 54321;
     let our_ip = crate::net::our_ip();
+    tcp_test_absorb(client_ip, client_port, LOCAL_PORT);
 
     // Step 1 — listener exists.
     if let Err(e) = tcp::listen(LOCAL_PORT) {
@@ -40868,6 +40880,7 @@ fn test_tcp_inbound_3whs() -> bool {
     // Locate the new child TCB — tests usually query by local_port but
     // with a listener sharing that port we need to find the one whose
     // remote_port matches our synthetic client.
+    let snd_nxt;
     {
         let snap = tcp::snapshot_connections();
         let child = snap.iter().find(|c|
@@ -40876,8 +40889,10 @@ fn test_tcp_inbound_3whs() -> bool {
             && c.remote_port == client_port
         );
         match child {
-            Some(c) if c.state == tcp::TcpState::SynReceived =>
-                test_println!("  SYN → SynReceived ✓"),
+            Some(c) if c.state == tcp::TcpState::SynReceived => {
+                snd_nxt = c.send_next;
+                test_println!("  SYN → SynReceived ✓");
+            }
             Some(c) => {
                 test_fail!("tcp_inbound_3whs", "child state {:?} after SYN", c.state);
                 return false;
@@ -40889,11 +40904,10 @@ fn test_tcp_inbound_3whs() -> bool {
         }
     }
 
-    // Step 3 — peer sends 3rd-segment ACK (ack=client_isn+1 is irrelevant
-    // — our state machine only gates on ACK flag).  Expectation: child
-    // moves to Established.
+    // Step 3 — peer acknowledges our SYN (SEG.ACK = SND.NXT, RFC 9293 §3.5).
+    // Expectation: child moves to Established.
     let ack = make_tcp_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
-                            0, tcp::ACK);
+                            snd_nxt, tcp::ACK);
     tcp::handle_tcp(client_ip, our_ip, &ack);
 
     // Now the listener's general get_state returns the first entry for
@@ -40922,7 +40936,7 @@ fn test_tcp_inbound_3whs() -> bool {
     // Step 4 — peer sends PSH|ACK with data; we should buffer it.
     const PAYLOAD: &[u8] = b"{\"op\":\"ping\"}\n";
     let data_seg = make_tcp_seg_with_payload(client_port, LOCAL_PORT,
-        client_isn.wrapping_add(1), 0, tcp::PSH | tcp::ACK, PAYLOAD);
+        client_isn.wrapping_add(1), snd_nxt, tcp::PSH | tcp::ACK, PAYLOAD);
     tcp::handle_tcp(client_ip, our_ip, &data_seg);
 
     let got = tcp::read(LOCAL_PORT, usize::MAX);
@@ -42265,10 +42279,6 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     use crate::ipc::waitlist::{BELL_RINGS_BY_SOURCE, PollBellSource};
 
     const LOCAL_PORT: u16 = 47030; // used by no other test
-    // The peer is synthetic but the replies to it are real packets.  Give it a
-    // loopback address so they stay inside the machine: on the wire, whatever
-    // host answers for that address has no such connection and correctly
-    // resets it (RFC 9293 §3.10.7.1) while the test is still running.
     let client_ip: [u8; 4] = [127, 0, 0, 9];
     let client_port: u16   = 54399;
     let our_ip = crate::net::our_ip();
@@ -42281,6 +42291,17 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     tcp_test_teardown(LOCAL_PORT);
     if let Err(e) = tcp::listen(LOCAL_PORT) {
         test_fail!("test_522_tcp_rx_poll_bell", "listen({}) failed: {}", LOCAL_PORT, e);
+        return false;
+    }
+    tcp_test_absorb(client_ip, client_port, LOCAL_PORT);
+
+    // A sibling on the same listener that differs only in its address, and
+    // sits earlier in the table: a lookup that ignores the peer's address
+    // would hand it the client's segments.
+    const SIBLING_IP: [u8; 4] = [127, 0, 0, 10];
+    if tcp_test_handshake(SIBLING_IP, client_port, LOCAL_PORT, 0x1000).is_none() {
+        test_fail!("test_522_tcp_rx_poll_bell", "sibling connection not Established");
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
 
@@ -42335,6 +42356,13 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     seg.extend_from_slice(PAYLOAD);
     tcp::handle_tcp(client_ip, our_ip, &seg);
     let after_data = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
+    let stray = tcp::read_from(LOCAL_PORT, SIBLING_IP, client_port, usize::MAX);
+    if !stray.is_empty() {
+        test_fail!("test_522_tcp_rx_poll_bell",
+            "{} bytes delivered to the sibling connection", stray.len());
+        tcp_test_teardown(LOCAL_PORT);
+        return false;
+    }
     let got = tcp::read_from(LOCAL_PORT, client_ip, client_port, usize::MAX);
     if got != PAYLOAD {
         test_fail!("test_522_tcp_rx_poll_bell",
@@ -42358,118 +42386,206 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     true
 }
 
-/// Drop the listener on `port` and reset the connection accepted from it, so a
-/// synthetic-segment test leaves no TCP state behind.
+// ── Synthetic TCP peers ─────────────────────────────────────────────────────
+//
+// These tests hand segments straight to `tcp::handle_tcp`, but the replies are
+// real packets to a peer that does not exist.  Whoever receives one correctly
+// resets the connection (RFC 9293 §3.10.7.1), possibly while the test is still
+// running.  So the peer gets a loopback address, which keeps replies off the
+// wire, and a connection block of its own, which swallows them.
+
+/// Swallow everything sent to the synthetic peer `peer_ip:peer_port` from
+/// `port`.  `peer_ip` must be a loopback address.
+fn tcp_test_absorb(peer_ip: [u8; 4], peer_port: u16, port: u16) {
+    let _ = crate::net::tcp::test_inject_established(peer_port, peer_ip, port, &[]);
+}
+
+/// Deliver one segment from the synthetic peer to `port`.
+fn tcp_test_feed(peer_ip: [u8; 4], peer_port: u16, port: u16,
+                 seq: u32, ack: u32, flags: u8, data: &[u8]) {
+    let mut seg = make_tcp_seg(peer_port, port, seq, ack, flags);
+    seg.extend_from_slice(data);
+    crate::net::tcp::handle_tcp(peer_ip, crate::net::our_ip(), &seg);
+}
+
+fn tcp_test_conn(port: u16, peer_ip: [u8; 4], peer_port: u16)
+    -> Option<crate::net::tcp::ConnSnap>
+{
+    crate::net::tcp::snapshot_connections().into_iter().find(|c|
+        c.local_port == port && c.remote_ip == peer_ip && c.remote_port == peer_port)
+}
+
+/// Complete a handshake from a synthetic peer with the listener on `port`.
+/// Returns the accepted connection, or `None` if it is not Established.
+fn tcp_test_handshake(peer_ip: [u8; 4], peer_port: u16, port: u16, isn: u32)
+    -> Option<crate::net::tcp::ConnSnap>
+{
+    use crate::net::tcp;
+    tcp_test_absorb(peer_ip, peer_port, port);
+    tcp_test_feed(peer_ip, peer_port, port, isn, 0, tcp::SYN, &[]);
+    let snd_nxt = tcp_test_conn(port, peer_ip, peer_port)?.send_next;
+    tcp_test_feed(peer_ip, peer_port, port, isn.wrapping_add(1), snd_nxt, tcp::ACK, &[]);
+    tcp_test_conn(port, peer_ip, peer_port).filter(|c| c.state == tcp::TcpState::Established)
+}
+
+/// Close `c` with a reset it must accept, without sending anything.
+fn tcp_test_reset(c: &crate::net::tcp::ConnSnap) {
+    use crate::net::tcp;
+    tcp_test_feed(c.remote_ip, c.remote_port, c.local_port,
+                  c.recv_next, c.send_next, tcp::RST | tcp::ACK, &[]);
+}
+
+/// Drop the listener on `port` and close both ends of every synthetic
+/// connection to it, so a test leaves no TCP state behind.
 fn tcp_test_teardown(port: u16) {
-    crate::net::tcp::close_listener(port);
-    let _ = crate::net::tcp::abort(port);
+    use crate::net::{tcp, loopback};
+    tcp::close_listener(port);
+    for c in tcp::snapshot_connections().iter()
+        .filter(|c| c.local_port == port || c.remote_port == port)
+    {
+        tcp_test_reset(c);
+    }
+    loopback::poll(); // discard replies still queued for the synthetic peers
 }
 
 /// Test 530: a RST is obeyed only when its sequence number proves it belongs
 /// to the connection (RFC 9293 §3.10.7.4, RFC 5961 §3.2; SYN-SENT: RFC 9293
-/// §3.10.7.3).
+/// §3.10.7.3), and a refused one from a peer that really is gone still ends
+/// the connection.
 ///
 /// Data the peer sent before a stale reset must stay readable: honouring the
-/// reset would close the connection and strand the bytes.  Loopback peer, so
-/// the challenge ACK is counted in the loopback transmit statistics.
+/// reset would close the connection and strand the bytes.
 fn test_530_tcp_rst_sequence_check() -> bool {
-    test_header!("TCP RST obeyed only at the expected sequence number");
-
-    use crate::net::{tcp, loopback};
-    use crate::net::tcp::TcpState;
-
-    const NAME: &str = "test_530_tcp_rst_sequence_check";
     const LOCAL_PORT: u16 = 47031;
-    const REFUSED_PORT: u16 = 47032;
-    const PEER_ISN: u32 = 0xFFFF_FFF0; // window straddles the 2^32 wrap
+    const REFUSED_PORT: u16 = 47032; // nothing listens here
+    test_header!("TCP RST obeyed only at the expected sequence number");
+    tcp_test_teardown(LOCAL_PORT);
+    let result = tcp_rst_received_states(LOCAL_PORT)
+        .and_then(|_| tcp_rst_syn_sent(REFUSED_PORT));
+    tcp_test_teardown(LOCAL_PORT);
+    tcp_test_teardown(REFUSED_PORT);
+    match result {
+        Ok(()) => {
+            test_pass!("TCP RST obeyed only at the expected sequence number");
+            true
+        }
+        Err(e) => {
+            test_fail!("test_530_tcp_rst_sequence_check", "{}", e);
+            false
+        }
+    }
+}
+
+fn tcp_rst_received_states(port: u16) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    use crate::net::{tcp, loopback};
+    use crate::net::tcp::TcpState::{self, *};
+
+    const PEER: [u8; 4] = [127, 0, 0, 9];
+    const ISN: u32 = 0xFFFF_FFF0; // the window straddles the 2^32 wrap
     const PAYLOAD: &[u8] = b"sent before the reset";
-    let peer_ip: [u8; 4] = [127, 0, 0, 9];
-    let peer_port: u16 = 54400;
-    let our_ip = crate::net::our_ip();
-    let child = || tcp::snapshot_connections().into_iter().find(|c|
-        c.local_port == LOCAL_PORT && c.remote_port == peer_port);
 
-    tcp_test_teardown(LOCAL_PORT);
-    if let Err(e) = tcp::listen(LOCAL_PORT) {
-        test_fail!(NAME, "listen failed: {}", e);
-        return false;
-    }
-    let feed = |seq: u32, ack: u32, flags: u8, data: &[u8]| {
-        let mut seg = make_tcp_seg(peer_port, LOCAL_PORT, seq, ack, flags);
-        seg.extend_from_slice(data);
-        tcp::handle_tcp(peer_ip, our_ip, &seg);
-    };
-    feed(PEER_ISN, 0, tcp::SYN, &[]);
-    let snd_nxt = child().map_or(0, |c| c.send_next);
-    let seq = PEER_ISN.wrapping_add(1);
-    feed(seq, snd_nxt, tcp::ACK, &[]);
-    feed(seq, snd_nxt, tcp::PSH | tcp::ACK, PAYLOAD);
-    let rcv_nxt = seq.wrapping_add(PAYLOAD.len() as u32);
-    if !child().map_or(false, |c| c.state == TcpState::Established
-                       && c.recv_next == rcv_nxt && c.recv_len == PAYLOAD.len()) {
-        test_fail!(NAME, "setup: connection not Established with the data queued");
-        tcp_test_teardown(LOCAL_PORT);
-        return false;
-    }
-
-    // (what, sequence number, state afterwards, segments sent in reply)
-    let cases = [
-        ("below the window",     seq,                         TcpState::Established, 0),
-        ("beyond the window",    rcv_nxt.wrapping_add(65535), TcpState::Established, 0),
-        ("in window, not exact", rcv_nxt.wrapping_add(1),     TcpState::Established, 1),
-        ("exactly RCV.NXT",      rcv_nxt,                     TcpState::Closed,      0),
-    ];
-    for &(what, rst_seq, want_state, want_replies) in cases.iter() {
-        if want_state == TcpState::Closed {
-            // Every refused reset is behind us: the data must still be there.
-            let got = tcp::read_from(LOCAL_PORT, peer_ip, peer_port, usize::MAX);
-            if got != PAYLOAD {
-                test_fail!(NAME, "refused resets lost data: read {} of {} bytes",
-                    got.len(), PAYLOAD.len());
-                tcp_test_teardown(LOCAL_PORT);
-                return false;
-            }
-        }
+    tcp::listen(port)?;
+    let state = |peer_port| tcp_test_conn(port, PEER, peer_port).map(|c| c.state);
+    // Feed a reset; check the state afterwards and the segments sent in reply.
+    let check = |what: &str, peer_port: u16, seq: u32, want: TcpState, want_replies: u64| {
         let sent_before = loopback::stats().1;
-        feed(rst_seq, 0, tcp::RST, &[]);
+        tcp_test_feed(PEER, peer_port, port, seq, 0, tcp::RST, &[]);
         let replies = loopback::stats().1 - sent_before;
-        let state = child().map(|c| c.state);
-        if state != Some(want_state) || replies != want_replies {
-            test_fail!(NAME, "RST {}: state {:?} with {} replies, expected {:?} with {}",
-                what, state, replies, want_state, want_replies);
-            tcp_test_teardown(LOCAL_PORT);
-            return false;
+        let got = state(peer_port);
+        if got != Some(want) || replies != want_replies {
+            return Err(format!("RST {}: state {:?} with {} replies, expected {:?} with {}",
+                what, got, replies, want, want_replies));
         }
-        test_println!("  RST {} → {:?}, {} replies ✓", what, want_state, replies);
-    }
-    tcp_test_teardown(LOCAL_PORT);
-
-    // SYN-SENT has no RCV.NXT yet: a reset counts only if it acknowledges our
-    // SYN, which is what a refusing peer sends (RFC 9293 §3.10.7.1).
-    let port = match tcp::connect(peer_ip, REFUSED_PORT) {
-        Ok(p) => p,
-        Err(e) => { test_fail!(NAME, "connect failed: {}", e); return false; }
+        test_println!("  RST {} → {:?}, {} replies ✓", what, want, replies);
+        Ok(())
     };
-    let snd_nxt = tcp::get_send_next(port);
-    let cases = [
-        ("without ACK",         0,                       tcp::RST,            TcpState::SynSent),
-        ("acknowledging ISS",   snd_nxt.wrapping_sub(1), tcp::RST | tcp::ACK, TcpState::SynSent),
-        ("acknowledging a SYN", snd_nxt,                 tcp::RST | tcp::ACK, TcpState::Closed),
-    ];
-    for &(what, ack, flags, want_state) in cases.iter() {
-        tcp::handle_tcp(peer_ip, our_ip, &make_tcp_seg(REFUSED_PORT, port, 0, ack, flags));
-        let state = tcp::get_state(port);
-        if state != Some(want_state) {
-            test_fail!(NAME, "SYN-SENT, RST {}: state {:?}, expected {:?}",
-                what, state, want_state);
-            let _ = tcp::abort(port);
-            return false;
-        }
-        test_println!("  SYN-SENT, RST {} → {:?} ✓", what, want_state);
+
+    // A listener has no peer, so no reset can be for it (RFC 9293 §3.10.7.2),
+    // not even one whose zero source matches the listener's unset peer.
+    tcp_test_feed([0; 4], 0, port, 0, 0, tcp::RST, &[]);
+    if !tcp::is_listening(port) {
+        return Err("a RST closed the listener".into());
     }
 
-    test_pass!("TCP RST obeyed only at the expected sequence number");
-    true
+    // ESTABLISHED, with data queued.
+    let c = tcp_test_handshake(PEER, 54400, port, ISN).ok_or("setup: not Established")?;
+    tcp_test_feed(PEER, 54400, port, c.recv_next, c.send_next, tcp::PSH | tcp::ACK, PAYLOAD);
+    let nxt = c.recv_next.wrapping_add(PAYLOAD.len() as u32);
+    check("at an already received byte", 54400, c.recv_next,             Established, 0)?;
+    check("just below the window",       54400, nxt.wrapping_sub(1),     Established, 0)?;
+    check("beyond the window",           54400, nxt.wrapping_add(65535), Established, 0)?;
+    check("in window, not exact",        54400, nxt.wrapping_add(1),     Established, 1)?;
+    let got = tcp::read_from(port, PEER, 54400, usize::MAX);
+    if got != PAYLOAD {
+        return Err(format!("refused resets lost data: read {} of {} bytes",
+            got.len(), PAYLOAD.len()));
+    }
+    check("exactly RCV.NXT", 54400, nxt, Closed, 0)?;
+
+    // After the peer's FIN, a reset may carry the FIN's own number.
+    for (peer_port, we_close) in [(54401, false), (54402, true)] {
+        let c = tcp_test_handshake(PEER, peer_port, port, ISN).ok_or("setup: not Established")?;
+        tcp_test_feed(PEER, peer_port, port, c.recv_next, c.send_next, tcp::FIN | tcp::ACK, &[]);
+        if we_close { tcp::close_connection(port, PEER, peer_port)?; }
+        let want = if we_close { LastAck } else { CloseWait };
+        check("below the peer's FIN", peer_port, c.recv_next.wrapping_sub(1), want, 0)?;
+        check("at the peer's FIN",    peer_port, c.recv_next, Closed, 0)?;
+    }
+
+    // The peer resets inexactly and has forgotten the connection: it must
+    // answer the challenge ACK with an exact reset (RFC 9293 §3.10.7.1).
+    let c = tcp_test_handshake(PEER, 54403, port, ISN).ok_or("setup: not Established")?;
+    loopback::poll(); // let the peer swallow the SYN-ACK first
+    tcp_test_reset(&tcp_test_conn(54403, PEER, port).ok_or("setup: no peer")?);
+    let start = crate::arch::x86_64::irq::get_ticks();
+    while crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) < 60 {
+        core::hint::spin_loop(); // outlast the grace period of a Closed entry
+    }
+    tcp::tcp_timer_tick();
+    if tcp_test_conn(54403, PEER, port).is_some() || state(54403) != Some(Established) {
+        return Err("setup: peer not forgotten, or connection lost with it".into());
+    }
+    tcp_test_feed(PEER, 54403, port, c.recv_next.wrapping_add(1), 0, tcp::RST, &[]);
+    loopback::poll(); // challenge ACK → peer
+    loopback::poll(); // peer's reset → us
+    if state(54403) != Some(Closed) {
+        return Err(format!("challenge ACK to a vanished peer: state {:?}, expected Closed",
+            state(54403)));
+    }
+    test_println!("  challenge ACK to a vanished peer → reset, Closed ✓");
+    Ok(())
+}
+
+/// SYN-SENT has no RCV.NXT yet: a reset counts only if it acknowledges our
+/// SYN, which is what a refusing peer sends (RFC 9293 §3.10.7.1).
+fn tcp_rst_syn_sent(port: u16) -> Result<(), alloc::string::String> {
+    use crate::net::tcp;
+    use crate::net::tcp::TcpState::{Closed, SynSent};
+
+    let peer = [127, 0, 0, 9];
+    // The SYN is now queued on loopback and nothing listens on `port`, so once
+    // delivered the kernel itself refuses it.  Take every sample before
+    // printing anything: another thread may be polling the network.
+    let lp = tcp::connect(peer, port)?;
+    let snd_nxt = tcp::get_send_next(lp);
+    let cases = [
+        ("without ACK",         0,                       tcp::RST,            SynSent),
+        ("acknowledging ISS",   snd_nxt.wrapping_sub(1), tcp::RST | tcp::ACK, SynSent),
+        ("acknowledging a SYN", snd_nxt,                 tcp::RST | tcp::ACK, Closed),
+    ];
+    let got = cases.map(|(_, ack, flags, _)| {
+        tcp_test_feed(peer, port, lp, 0, ack, flags, &[]);
+        tcp::get_state(lp)
+    });
+    for ((what, _, _, want), got) in cases.into_iter().zip(got) {
+        if got != Some(want) {
+            return Err(alloc::format!("SYN-SENT, RST {}: state {:?}, expected {:?}",
+                what, got, want));
+        }
+        test_println!("  SYN-SENT, RST {} → {:?} ✓", what, want);
+    }
+    Ok(())
 }
 
 /// Test 524: TCP stream recv is length-bounded — a short read returns at
