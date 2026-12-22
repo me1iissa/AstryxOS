@@ -3400,7 +3400,9 @@ pub mod exit_test_hook {
     /// kernel, which otherwise takes a sibling on another CPU; op 3 makes the
     /// same happen at a point inside a later system call (`arm_group_exit`,
     /// arg = point << 8 | status); op 4 waits (5 s at most) until every thread
-    /// of process `arg` is asleep, i.e. off the CPU until something wakes it.
+    /// of process `arg` is asleep, i.e. off the CPU until something wakes it;
+    /// op 5 records a stop or continue of a process (`post_child_event`,
+    /// arg = pid << 8 | stop signal, or 0 there for a continue).
     ///
     /// Then holds a killed thread, off its address space, until every other
     /// thread of its process is Dead (0.5 s at most), as if the CPU had been
@@ -3424,6 +3426,10 @@ pub mod exit_test_hook {
                     if asleep(arg) { break; }
                     super::sleep_ticks(1);
                 },
+                5 => super::post_child_event(arg >> 8, match arg as u8 {
+                    0 => super::ChildEvent::Continued,
+                    sig => super::ChildEvent::Stopped(sig),
+                }),
                 _ => {}
             }
         }
@@ -6692,21 +6698,111 @@ impl ChildExit {
     }
 }
 
+/// A state change of a live child that its parent may collect with WUNTRACED,
+/// WSTOPPED or WCONTINUED (POSIX.1-2017 waitpid(), waitid()).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "test-mode"), allow(dead_code))] // see `post_child_event`
+pub enum ChildEvent {
+    /// Stopped by this signal.
+    Stopped(u8),
+    /// Continued by SIGCONT.
+    Continued,
+}
+
+impl ChildEvent {
+    /// The wait4(2) status word: WIFSTOPPED with WSTOPSIG in bits 8..15, or
+    /// WIFCONTINUED.
+    fn wait_status(self) -> i32 {
+        match self {
+            ChildEvent::Stopped(sig) => (sig as i32) << 8 | 0x7f,
+            ChildEvent::Continued => 0xffff,
+        }
+    }
+
+    /// waitid(2) `(si_code, si_status)`: `(CLD_STOPPED, stop signal)` or
+    /// `(CLD_CONTINUED, SIGCONT)`.
+    fn siginfo_code_status(self) -> (i32, i32) {
+        const CLD_STOPPED: i32 = 5;
+        const CLD_CONTINUED: i32 = 6;
+        match self {
+            ChildEvent::Stopped(sig) => (CLD_STOPPED, sig as i32),
+            ChildEvent::Continued => (CLD_CONTINUED, crate::signal::SIGCONT as i32),
+        }
+    }
+}
+
+/// A live child with a stop or continue to report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildChange {
+    pub pid: Pid,
+    /// Real user ID (waitid(2) `si_uid`).
+    pub uid: u32,
+    pub event: ChildEvent,
+}
+
+/// What a wait call reports about one child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildReport {
+    /// It terminated.
+    Exited(ChildExit),
+    /// It is alive, and stopped or continued.
+    Changed(ChildChange),
+}
+
+impl ChildReport {
+    /// The child, and its real user ID (waitid(2) `si_pid`, `si_uid`).
+    pub fn pid_uid(&self) -> (Pid, u32) {
+        match *self {
+            ChildReport::Exited(c) => (c.pid, c.uid),
+            ChildReport::Changed(c) => (c.pid, c.uid),
+        }
+    }
+
+    /// The status word wait4(2) stores through `wstatus`.
+    pub fn wait_status(&self) -> i32 {
+        match self {
+            ChildReport::Exited(c) => c.wait_status(),
+            ChildReport::Changed(c) => c.event.wait_status(),
+        }
+    }
+
+    /// waitid(2) `(si_code, si_status)`.
+    pub fn siginfo_code_status(&self) -> (i32, i32) {
+        match self {
+            ChildReport::Exited(c) => c.siginfo_code_status(),
+            ChildReport::Changed(c) => c.event.siginfo_code_status(),
+        }
+    }
+}
+
 /// What a child scan reports and whether it reaps (wait4/waitid `options`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitMode {
     /// Report terminated children (WEXITED; always set for wait4/waitpid).
-    /// Without it only stop/continue events are wanted, which this kernel
-    /// never produces, and a terminated child is no longer an eligible child
-    /// at all: it can never stop or continue again (POSIX.1-2017 waitid()).
+    /// Without it only stop/continue events are wanted, and a terminated
+    /// child is no longer an eligible child at all: it can never stop or
+    /// continue again (POSIX.1-2017 waitid()).
     pub exited: bool,
-    /// Reap the reported child (false for waitid WNOWAIT).
+    /// Report children that stopped (WUNTRACED, WSTOPPED).
+    pub stopped: bool,
+    /// Report children that continued (WCONTINUED).
+    pub continued: bool,
+    /// Take the report: reap a terminated child, forget a stop or continue
+    /// (false for waitid WNOWAIT, which leaves it to be reported again).
     pub consume: bool,
 }
 
 impl WaitMode {
-    /// wait4/waitpid: report and reap terminated children.
-    pub const REAP: WaitMode = WaitMode { exited: true, consume: true };
+    /// wait4/waitpid without options: report and reap terminated children.
+    pub const REAP: WaitMode =
+        WaitMode { exited: true, stopped: false, continued: false, consume: true };
+
+    fn wants(self, event: ChildEvent) -> bool {
+        match event {
+            ChildEvent::Stopped(_) => self.stopped,
+            ChildEvent::Continued => self.continued,
+        }
+    }
 }
 
 /// Result of one scan of the caller's children.
@@ -6715,7 +6811,10 @@ pub enum WaitScan {
     /// A terminated child matched; it has been reaped unless the scan was
     /// asked not to consume it (WNOWAIT).
     Reaped(ChildExit),
-    /// At least one child matches but none has terminated yet.
+    /// None has terminated, but a matching child stopped or continued; the
+    /// event has been cleared unless the scan was asked not to consume it.
+    Changed(ChildChange),
+    /// At least one child matches but none has anything to report yet.
     NotYet,
     /// No child matches the selector at all (ECHILD).
     NoChild,
@@ -6731,17 +6830,20 @@ pub fn waitpid(parent_pid: Pid, wait_pid: i64) -> Option<(Pid, i32)> {
     let selector = if wait_pid < 0 { WaitSelector::Any } else { WaitSelector::Pid(wait_pid as Pid) };
     match wait_child(parent_pid, selector, WaitMode::REAP) {
         WaitScan::Reaped(c) => Some((c.pid, c.exit_code)),
-        WaitScan::NotYet | WaitScan::NoChild => None,
+        // REAP asks for no stop or continue.
+        WaitScan::Changed(_) | WaitScan::NotYet | WaitScan::NoChild => None,
     }
 }
 
 /// Scan `parent_pid`'s children for one matching `selector` that has
-/// terminated.  With `mode.consume` the child is reaped (its process entry and
-/// threads removed); without it (waitid WNOWAIT) it is only reported and stays
-/// waitable.  Distinguishes "no matching child" (ECHILD) from "matching
-/// children, none terminated yet" so callers never have to guess.  Without
-/// `mode.exited` terminated children are neither reported nor counted, so the
-/// scan is `NotYet` while a matching child is alive and `NoChild` otherwise.
+/// terminated or, if none has, for one with a stop or continue `mode` asks for.
+/// With `mode.consume` a terminated child is reaped (its process entry and
+/// threads removed) and a stop or continue is cleared, the child living on;
+/// without it (waitid WNOWAIT) it is only reported and stays waitable.
+/// Distinguishes "no matching child" (ECHILD) from "matching children, nothing
+/// to report yet" so callers never have to guess.  Without `mode.exited`
+/// terminated children are neither reported nor counted, so the scan is
+/// `NotYet` while a matching child is alive and `NoChild` otherwise.
 pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> WaitScan {
     // Step 1: Find and remove zombie child from PROCESS_TABLE.
     // Collect thread TIDs while we have the lock, but do NOT lock THREAD_TABLE
@@ -6752,6 +6854,7 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
         let caller_pgid = procs.iter().find(|p| p.pid == parent_pid).map(|p| p.pgid);
         let mut any_match = false;
         let mut zombie_idx = None;
+        let mut changed = None;
         for (i, p) in procs.iter().enumerate() {
             if p.parent_pid != parent_pid || p.pid == parent_pid
                 || !selector.matches(p, caller_pgid)
@@ -6764,11 +6867,27 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
                 zombie_idx = Some(i);
                 break;
             }
+            // A child on its way out reports its end next, nothing before it.
+            if changed.is_none() && !p.state.is_terminating() {
+                changed = p.signal_state.as_ref()
+                    .and_then(|ss| ss.child_event)
+                    .filter(|&event| mode.wants(event))
+                    .map(|event| (i, event));
+            }
         }
-        let idx = match zombie_idx {
-            Some(i) => i,
-            None if any_match => return WaitScan::NotYet,
-            None => return WaitScan::NoChild,
+        let idx = match (zombie_idx, changed) {
+            (Some(i), _) => i,
+            (None, Some((i, event))) => {
+                let child = &mut procs[i];
+                if mode.consume {
+                    if let Some(ss) = child.signal_state.as_mut() {
+                        ss.child_event = None;
+                    }
+                }
+                return WaitScan::Changed(ChildChange { pid: child.pid, uid: child.uid, event });
+            }
+            (None, None) if any_match => return WaitScan::NotYet,
+            (None, None) => return WaitScan::NoChild,
         };
 
         let child = &procs[idx];
@@ -6820,8 +6939,9 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
 
 /// Flip every thread of `parent_pid` that is parked in wait4/waitid back to
 /// Ready so it rescans its children.  The exit paths do this inline; this is
-/// for the few places that mark a process Zombie directly.  Takes THREAD_TABLE
-/// only — call with PROCESS_TABLE released.
+/// for the few places that mark a process Zombie directly, and for a child that
+/// stops or continues (`post_child_event`).  Takes THREAD_TABLE only — call with
+/// PROCESS_TABLE released.
 pub fn wake_child_waiters(parent_pid: Pid) {
     let mut threads = THREAD_TABLE.lock();
     for t in threads.iter_mut() {
@@ -6830,6 +6950,38 @@ pub fn wake_child_waiters(parent_pid: Pid) {
         {
             t.state = ThreadState::Ready;
         }
+    }
+}
+
+/// Record that `pid` has stopped or continued and tell its parent: threads
+/// parked in wait4/waitid rescan their children, and SIGCHLD is generated unless
+/// the parent's SIGCHLD action has SA_NOCLDSTOP (POSIX.1-2017 sigaction()).  A
+/// new event replaces one that was not collected.  A process that has begun to
+/// terminate reports only its end, so nothing is recorded for it.
+///
+/// The event is written under PROCESS_TABLE and the waiters are woken under
+/// THREAD_TABLE afterwards, as at a child's exit; `syscall::wait_child_round`
+/// says why no wake-up is lost.  Call with no lock held.
+///
+/// Nothing in the kernel stops a process yet, so only the test suite calls this.
+#[cfg_attr(not(feature = "test-mode"), allow(dead_code))]
+pub fn post_child_event(pid: Pid, event: ChildEvent) {
+    use crate::signal::{SA_NOCLDSTOP, SIGCHLD};
+    let (parent_pid, send_sigchld) = {
+        let mut procs = PROCESS_TABLE.lock();
+        let Some(child) = procs.iter_mut().find(|p| p.pid == pid && !p.state.is_terminating())
+        else { return };
+        let Some(ss) = child.signal_state.as_mut() else { return };
+        ss.child_event = Some(event);
+        let parent_pid = child.parent_pid;
+        let wants_signal = procs.iter().find(|p| p.pid == parent_pid)
+            .and_then(|p| p.signal_state.as_ref())
+            .map_or(false, |ss| ss.action_flags[SIGCHLD as usize] & SA_NOCLDSTOP == 0);
+        (parent_pid, wants_signal)
+    };
+    wake_child_waiters(parent_pid);
+    if send_sigchld {
+        let _ = crate::signal::kill(parent_pid, SIGCHLD);
     }
 }
 
