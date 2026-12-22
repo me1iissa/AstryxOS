@@ -51010,35 +51010,57 @@ fn test_gdi_png_screenshot() -> bool {
 
 // ── Test 204: serial write_str — 16550A FIFO + chunked IRQ window ────────────
 //
-// Verifies that the refactored serial path completes large writes in a
-// bounded TSC window.  The previous per-byte cli/sti design produced one
-// VM-exit per byte under KVM (~3× per byte from cli + outb + sti); the
-// current chunked design batches up to FIFO_DEPTH (16) bytes per cli/sti
-// pair so a 1 KiB write costs ~64 cli/sti pairs instead of ~1024.
+// The serial driver cuts a write into chunks that fit the 16550A's 16-byte
+// transmit FIFO and disables interrupts once per chunk: not once per byte
+// (one cli/sti pair and one LSR poll for every byte), and not once for the
+// whole write (a long line would then block interrupts from start to end).
 //
-// We measure three things:
-//   (a) 1024-byte write — the demo-gate baseline.  At KVM-typical exit
-//       costs the old path was ~3-7 ms (and pinned CPU 2 during firefox
-//       workloads); the chunked path should complete in a small number of
-//       milliseconds (well under 100 ms even under nested virt).
-//   (b) 4096-byte write — exercises the inner loop across many FIFO
-//       chunks.  Bounded at 5 seconds as a catastrophic-regression guard.
-//   (c) RFLAGS.IF is restored after the call.  We snapshot it on entry
-//       (must be set in normal kernel operation post-init) and assert
-//       it is still set on return.
+// That is a property of structure, so it is counted, not timed.  For a write
+// of known length the driver reports the bytes sent, the THRE polls, the
+// interrupts-off windows, the most bytes sent in one window, and any poll or
+// byte done with interrupts on.  The counts belong to the one call
+// (`WriteTrace` lives on the caller's stack), so output from other CPUs,
+// interrupt handlers or other threads cannot disturb them.  The limits come
+// from the hardware's FIFO size, not from the driver's own chunk constant.
 //
-// This is a "sanity" test, not a micro-benchmark — the exact cycle count
-// varies across KVM hosts and QEMU versions.  The 100 ms bound on (a) is
-// chosen so a regression that reintroduces per-byte cli/sti will trip it
-// on every supported host while a correctly-batched path passes with
-// orders-of-magnitude margin.
+// The one outside effect: an earlier test may have turned the scheduler off
+// while a thread on this CPU was part-way through a line.  The re-entry guard
+// then diverts the call past the chunked path and the trace says so.  The
+// scheduler is switched on for a moment so that thread can finish its line,
+// and the write is repeated.
+//
+// Elapsed time says nothing about the structure.  On real hardware a byte is
+// 10 bit times (start, 8 data, stop), 87 us at 115200 baud.  The emulated UART
+// this suite runs on does not pace output at the baud rate: THRE is always set
+// and the time is the cost of one port write per byte, measured at about 3 us
+// per byte on an emulated CPU and 81 us under nested KVM on a quiet host.  On a
+// loaded host the same write has cost up to 451 us per byte; the interval also
+// includes waiting for the port lock and being descheduled.  So time is only a
+// guard against a catastrophe (e.g. every THRE poll running to its spin
+// limit), at 11 times that slowest figure.
 fn test_serial_write_fifo_irq_window() -> bool {
+    use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+    use crate::drivers::serial::{serial_print_traced, write_bytes_com1_traced, WriteTrace};
     test_header!("serial write_str — 16550A FIFO + chunked IRQ window");
+
+    /// Transmit FIFO size of the 16550A (PC16550D data sheet).  Deliberately
+    /// not the driver's constant: changing that one must fail here.
+    const HW_TX_FIFO: usize = 16;
+    const LIMIT_US_PER_BYTE: u64 = 5_000;
 
     let tsc_per_tick = crate::arch::x86_64::irq::TSC_PER_TICK
         .load(core::sync::atomic::Ordering::Acquire);
     if tsc_per_tick == 0 {
         test_fail!("serial_fifo_irq", "TSC_PER_TICK = 0 — calibration not run");
+        return false;
+    }
+    if !crate::hal::interrupts_enabled() {
+        test_fail!("serial_fifo_irq", "interrupts are off on entry — nothing to measure");
+        return false;
+    }
+    // The counts below mean nothing if a window can open and close unseen.
+    if !WriteTrace::sees_brief_window() {
+        test_fail!("serial_fifo_irq", "the trace misses a window that closes again at once");
         return false;
     }
 
@@ -51051,108 +51073,76 @@ fn test_serial_write_fifo_irq_window() -> bool {
         ((hi as u64) << 32) | lo as u64
     };
 
-    // Build a 4096-byte string on the stack to write in one serial_println!
-    // call, measuring the TSC delta across the call.
-    //
-    // We use a fixed-pattern ASCII string (repeating 'A'–'Z') so the length
-    // is well-defined and the FIFO behaviour is exercised for many bytes.
-    // The newline at the end expands to \r\n, making the wire length 4097 B.
-    const BUF_LEN: usize = 4096;
-    let mut msg = [b'A'; BUF_LEN];
-    // Pattern: A-Z repeating.
-    for i in 0..BUF_LEN {
-        msg[i] = b'A' + (i % 26) as u8;
+    // 4096 letters, then a newline that only the raw writes include.
+    let mut msg = [b'\n'; 4097];
+    for (i, b) in msg[..4096].iter_mut().enumerate() {
+        *b = b'A' + (i % 26) as u8;
     }
-    // SAFETY: msg is pure ASCII (A–Z), so it is valid UTF-8.
-    let msg_str = unsafe { core::str::from_utf8_unchecked(&msg) };
 
-    // Helper: convert a TSC delta to (ms, tenths) using tsc_per_tick
-    // (cycles per 10 ms PIT tick, so a tenth of a ms is a hundredth of it).
-    let ms_pair = |dt: u64| -> (u64, u64) {
-        let ten_x = dt / (tsc_per_tick / 100).max(1);
-        (ten_x / 10, ten_x % 10)
+    // Run one write and check it.  `wire` is the number of bytes it must put
+    // on the wire and `max_windows` the most chunks the driver may cut it into.
+    let check = |what: &str, wire: usize, max_windows: usize,
+                 write: &dyn Fn() -> WriteTrace| -> bool {
+        let mut tries = 0;
+        let deadline = get_ticks() + 2 * TICK_HZ;
+        let (t, us) = loop {
+            let t0 = rdtsc();
+            let t = write();
+            let us = rdtsc().wrapping_sub(t0) / (tsc_per_tick / 10_000).max(1);
+            tries += 1;
+            if !t.reentered || get_ticks() >= deadline { break (t, us); }
+            let was_active = crate::sched::is_active();
+            if !was_active { crate::sched::enable(); }
+            crate::sched::yield_cpu();
+            if !was_active { crate::sched::disable(); }
+        };
+        let if_after = crate::hal::interrupts_enabled();
+        // Fewer windows than this cannot carry the bytes one FIFO at a time.
+        let min_windows = wire.div_ceil(HW_TX_FIFO);
+        let limit_us = wire as u64 * LIMIT_US_PER_BYTE;
+        test_println!(
+            "  {}: {} bytes, {} polls, {} windows (allowed {}..={}), largest {} \
+             (max {}), unmasked {}, tries {}, {} us (limit {}), IF after={}",
+            what, t.bytes, t.polls, t.windows, min_windows, max_windows,
+            t.largest_window, HW_TX_FIFO, t.unmasked, tries, us, limit_us, if_after);
+        let wrong = if t.reentered {
+            "every attempt was diverted by the re-entry guard"
+        } else if t.bytes != wire {
+            "wrong number of bytes sent"
+        } else if t.unmasked != 0 {
+            "bytes are sent with interrupts enabled"
+        } else if t.largest_window > HW_TX_FIFO || t.windows < min_windows {
+            "interrupts stay off for more than one FIFO's worth of bytes"
+        } else if t.windows > max_windows || t.polls > max_windows {
+            "more interrupt windows or THRE polls than the FIFO needs"
+        } else if !if_after {
+            "RFLAGS.IF not restored"
+        } else if us > limit_us {
+            "write took catastrophically long"
+        } else {
+            return true;
+        };
+        test_fail!("serial_fifo_irq", "{}: {}", what, wrong);
+        false
     };
 
-    // ── (a) 1024-byte demo-gate baseline ──────────────────────────────────────
-    // The chunked path should make this trivially fast (a handful of ms even
-    // under nested virt KVM).  The old per-byte path was ~3-7 ms on bare
-    // metal and worse under KVM — but the *VM-exit* count was where the
-    // demo-gate damage came from, not wall time on this test.  Using a
-    // 100 ms ceiling here is comfortably above the chunked-path expected
-    // cost on every supported host AND tight enough that a regression to
-    // the old per-byte design (or worse, FIFO disabled) would fail
-    // deterministically under TCG.
-    let small_str = unsafe { core::str::from_utf8_unchecked(&msg[..1024]) };
-    let t0 = rdtsc();
-    crate::serial_println!("{}", small_str);
-    let t1 = rdtsc();
-    let small_dt = t1.wrapping_sub(t0);
-    let (small_ms, small_ms_f) = ms_pair(small_dt);
-    test_println!(
-        "  1024-byte serial write: {} TSC cycles (~{}.{} ms)",
-        small_dt, small_ms, small_ms_f,
-    );
-    // 100 ms = 10 ticks worth of TSC cycles.
-    let small_limit = tsc_per_tick.saturating_mul(10);
-    if small_dt > small_limit {
-        test_fail!("serial_fifo_irq",
-            "1024-byte write took {} TSC cycles (>{}, ~100 ms) — \
-             chunked FIFO write path likely regressed to per-byte cli/sti",
-            small_dt, small_limit);
-        return false;
-    }
-
-    // ── (b) Measure TSC delta for the 4 KiB write ────────────────────────────
-    let t0 = rdtsc();
-    // This call goes through _serial_print → WriteAdapter → write_chunk
-    // (16-byte FIFO bursts), ~256 chunks for 4096 bytes.
-    crate::serial_println!("{}", msg_str);
-    let t1 = rdtsc();
-
-    let elapsed_tsc = t1.wrapping_sub(t0);
-    let (elapsed_ms, elapsed_ms_frac) = ms_pair(elapsed_tsc);
-
-    test_println!(
-        "  4096-byte serial write: {} TSC cycles (~{}.{} ms)",
-        elapsed_tsc, elapsed_ms, elapsed_ms_frac,
-    );
-
-    // Old approach (no FIFO, cli for full write): ~356 ms for 4096 bytes.
-    // Per-byte cli/sti approach: bounded only by KVM exit cost × byte-count.
-    // Chunked path: bounded by port-I/O burst cost across ~256 chunks.
-    // We bound at 5000 ms (5e9 cycles at 1 GHz) to catch catastrophic
-    // regressions (e.g. FIFO disabled + baud-rate spin inside cli).
-    //
-    // tsc_per_tick is cycles per 10 ms; 5000 ms = 500 ticks.
-    let limit_tsc = tsc_per_tick.saturating_mul(500); // 500 × 10ms = 5000ms
-    if elapsed_tsc > limit_tsc {
-        test_fail!("serial_fifo_irq",
-            "4096-byte write took {} TSC cycles (>{} limit) — \
-             FIFO or chunked IRQ window not working",
-            elapsed_tsc, limit_tsc);
-        return false;
-    }
-
-    // ── (b) Verify IF is restored after serial_println! ───────────────────────
-    // We need interrupts to have been enabled before the call (normal kernel
-    // operation after init).  Read RFLAGS after the timed write — they should
-    // still have IF set (bit 9).
-    let rflags_after: u64;
-    unsafe {
-        core::arch::asm!(
-            "pushfq; pop {rflags}",
-            rflags = out(reg) rflags_after,
-            options(nomem, nostack),
-        );
-    }
-    let if_after = rflags_after & (1 << 9) != 0;
-    test_println!("  RFLAGS.IF after write: {} (expected: true)", if_after);
-
-    if !if_after {
-        test_fail!("serial_fifo_irq",
-            "RFLAGS.IF is clear after serial_println! — \
-             per-byte IRQ restore is broken");
-        return false;
+    for len in [1024usize, 4096] {
+        // SAFETY: the slice is pure ASCII (A–Z), so it is valid UTF-8.
+        let text = unsafe { core::str::from_utf8_unchecked(&msg[..len]) };
+        // Formatted path: '\n' goes out as "\r\n".  To keep that pair together
+        // a chunk is closed once fewer than 2 slots are free, so every chunk
+        // holds at least HW_TX_FIFO - 1 bytes except the last one of each of
+        // the two formatted pieces (the text and the newline).
+        let wire = len + 2;
+        if !check("formatted", wire, wire / (HW_TX_FIFO - 1) + 2,
+                  &|| serial_print_traced(format_args!("{}\n", text))) {
+            return false;
+        }
+        // Raw path (log-ring drain): no newline expansion, every chunk full.
+        if !check("raw", len, len.div_ceil(HW_TX_FIFO),
+                  &|| write_bytes_com1_traced(&msg[msg.len() - len..])) {
+            return false;
+        }
     }
 
     test_pass!("serial write_str — 16550A FIFO + chunked IRQ window");
