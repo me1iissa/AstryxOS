@@ -297,13 +297,13 @@ static void case_out_of_range(void) {
     static const int numbers[] = { 256 + SIGUSR1, 256, 65, -1 };
     char d[200];
     siginfo_t si;
-    reset();
     memset(&si, 0, sizeof si);
     si.si_code = SI_QUEUE;
     int pid = getpid(), tid = (int)syscall(SYS_gettid);
     for (int i = 0; i < 4; i++) {
         int sig = numbers[i], ok = 1;
         long r[5];
+        reset();
         for (int c = 0; c < 5; c++) {
             errno = 0;
             r[c] = c == 0 ? syscall(SYS_kill, pid, sig)
@@ -316,7 +316,6 @@ static void case_out_of_range(void) {
         }
         kill(pid, SIGUSR1);   /* still caught, and by nothing before this */
         int caught = count[SIGUSR1];
-        count[SIGUSR1] = 0;
         char name[64];
         snprintf(name, sizeof name, "signal number %d refused", sig);
         snprintf(d, sizeof d, "kill=%ld tkill=%ld tgkill=%ld rt_tgsigqueueinfo=%ld "
