@@ -720,8 +720,21 @@ pub fn ring_poll_bell_for(source: PollBellSource) {
     BELL_RINGS_BY_SOURCE[source as usize].fetch_add(1, Ordering::Relaxed);
     crate::arch::x86_64::irq::assert_not_in_timer_interrupt(
         "ring_poll_bell_for (waits for POLL_BELL)");
+    #[cfg(feature = "test-mode")]
+    if crate::proc::process_table_owner::held_by_current() {
+        BELL_RINGS_HOLDING_PROCESS_TABLE.fetch_add(1, Ordering::Relaxed);
+        crate::serial_println!(
+            "[POLL_BELL/LOCK-ORDER] tid {} rings the bell ({}) while holding PROCESS_TABLE",
+            crate::proc::current_tid(), BELL_SOURCE_NAMES[source as usize]);
+    }
     drain_bell_and_wake();
 }
+
+/// Test builds only: thread-context rings made while the ringing thread held
+/// `PROCESS_TABLE`, the reverse of the `POLL_BELL → PROCESS_TABLE` order
+/// [`wait_poll_event`] uses.  Must stay zero.
+#[cfg(feature = "test-mode")]
+pub static BELL_RINGS_HOLDING_PROCESS_TABLE: AtomicU64 = AtomicU64::new(0);
 
 /// Thread-context drain of the whole bell.  It wakes every parked poller, so
 /// it also delivers any ring an interrupt handler had to leave pending (see
