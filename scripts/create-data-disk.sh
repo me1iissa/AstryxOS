@@ -29,6 +29,17 @@
 #                   the harness auto-regen never passes it).  Safe because the
 #                   atomic rename leaves existing readers on the old inode.
 #
+# Exit status:
+#   0  the image was built, or exists and --force was not given
+#   1  a step failed, a tool is missing, or an option is wrong
+#   3  REFUSED to protect an image (the two cases above).  Nothing is wrong with
+#      the build; qemu-harness.py reports it as "refused for safety".
+#   5  REFUSED content: an upstream artefact does not match scripts/upstream.lock,
+#      the pinned C library is not usable, or a file needs more than the x86-64
+#      baseline.  A failed build, and qemu-harness.py reports it as one.  (4 is
+#      upstream-fetch.py's network failure, which never leaves this script.)
+# With 1, 3 and 5 an existing image is left as it was.
+#
 # Isolated / alternate-image builds (additive — default behaviour unchanged):
 #   --output=PATH        Write the produced image to PATH instead of
 #                        build/data.img (env: ASTRYXOS_DATA_IMG).  Lets a
@@ -70,7 +81,7 @@ FIREFOX=false
 # lands at /disk/opt/firefox/.
 #
 #   glibc (default) — upstream Mozilla ESR 115 binary linked against glibc;
-#                     paired with host glibc (install-glibc.sh), per-component
+#                     paired with a pinned glibc (install-glibc.sh), per-component
 #                     headless stubs (install-firefox-stubs.sh), and the real
 #                     fontconfig/freetype/libdbus overlays.  Hits the W101
 #                     plateau (sc=2902, TID 2 in NS_ProcessNextEvent — glibc
@@ -250,22 +261,70 @@ done
 # files that do not belong to the browser's libraries.
 case "${ALLOW_LATEST}" in 1|true) export ASTRYXOS_FIREFOX_ALLOW_LATEST=1 ;; esac
 
+# refuse_content REASON — never build an image from this.  Not status 3: see
+# "Exit status" at the top.
+refuse_content() {
+    echo "[DATA-DISK] REFUSED: $1 — not building an image" >&2
+    exit 5
+}
+
 # step_failed RC MESSAGE — an optional staging step failed.  Most failures (no
 # network, a missing host tool) only cost the image a feature.  Status 3 means
 # upstream-fetch.py refused a file that does not match scripts/upstream.lock:
 # never build an image after that.
 step_failed() {
     if [ "$1" = 3 ]; then
-        echo "[DATA-DISK] REFUSED: an upstream artefact does not match scripts/upstream.lock (see above) — not building an image" >&2
-        exit 3
+        refuse_content "an upstream artefact does not match scripts/upstream.lock (see above)"
     fi
     echo "$2"
 }
 # step_fatal RC SCRIPT — a step the caller asked for failed: always stop, with
-# status 3 for a refused artefact and 1 for anything else.
+# status 5 for a refused artefact and 1 for anything else.
 step_fatal() {
     step_failed "$1" "[DATA-DISK] FATAL: $2 failed"
     exit 1
+}
+
+# guest_libc_failed RC WHAT — code that would run in the guest could not be made
+# from the pinned C libraries (status 3), or does not compile.  Always stop.
+guest_libc_failed() {
+    if [ "$1" = 3 ]; then
+        refuse_content "$2: the pinned C library is not usable (see above)"
+    fi
+    step_fatal "$1" "$2"
+}
+
+# build_test_prog musl|glibc NAME [CFLAGS...] — compile userspace/NAME.c for the
+# guest into build/NAME, and have it staged as /bin/NAME and checked.  Always from
+# scratch: it takes under a second, and a binary left by an older version of this
+# script may be linked with the build machine's C library.
+COMPILED_BINS=()
+build_test_prog() {
+    local libc="$1" name="$2" src="${ROOT_DIR}/userspace/$2.c" out="${BUILD_DIR}/$2"; shift 2
+    rm -f "${out}"
+    if [ ! -f "${src}" ]; then
+        echo "[DATA-DISK] FATAL: ${src} is missing — not building an image without ${name}" >&2
+        exit 1
+    fi
+    bash "${ROOT_DIR}/scripts/guest-libc.sh" cc "${libc}" "${out}" "${src}" "$@" 2>&1 \
+        | sed 's/^/[DATA-DISK] /' || guest_libc_failed $? "compiling ${name}.c (${libc})"
+    COMPILED_BINS+=("${name}")
+    echo "[DATA-DISK] Compiled ${name} (${libc}, $(stat -c%s "${out}") bytes)"
+}
+
+# check_isa WHAT REPORT [--runtime] FILE... — stop unless every FILE runs on the
+# guest's x86-64 baseline CPU.  The JSON evidence goes to build/REPORT.
+check_isa() {
+    local what="$1" report="${BUILD_DIR}/$2" runtime=(); shift 2
+    [ "${1:-}" != --runtime ] || { runtime=(--runtime); shift; }
+    if [ $# = 0 ]; then
+        echo "[DATA-DISK] ISA check: no ${what} on this image, nothing checked"
+        return
+    fi
+    if ! python3 "${ROOT_DIR}/scripts/check-isa.py" "${runtime[@]}" "$@" > "${report}"; then
+        refuse_content "a file for the guest needs more than the x86-64 baseline, or could not be checked (see above and ${report})"
+    fi
+    echo "[DATA-DISK] ISA check: ${what}: $# files accepted (how: ${report})"
 }
 
 case "${FIREFOX_VARIANT}" in
@@ -587,16 +646,18 @@ else
     echo "[DATA-DISK]          fontconfig stub's pattern resolves on the data disk."
 fi
 
+# The steps that copy libraries from this machine's packages name them here.
+HOST_LIBS="${BUILD_DIR}/host-libs.txt"
+rm -f "${HOST_LIBS}"
+
 if [ "${FIREFOX_VARIANT}" = "glibc" ]; then
-# ── Stage glibc runtime libraries (non-fatal) ─────────────────────────────────
-# install-glibc.sh copies host glibc to build/disk/lib64 and
-# build/disk/lib/x86_64-linux-gnu.  We call it here so any --force re-run also
-# refreshes the libraries.  Failure only produces a warning.
-if [ -f "${ROOT_DIR}/scripts/install-glibc.sh" ]; then
-    GLIBC_FLAGS=""
-    [ "${FORCE}" = true ] && GLIBC_FLAGS="--force"
-    bash "${ROOT_DIR}/scripts/install-glibc.sh" ${GLIBC_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: install-glibc.sh failed — glibc libs may be absent"
+# ── Stage the pinned glibc runtime libraries ──────────────────────────────────
+# From the packages in scripts/upstream.lock, into build/disk/lib64 and
+# build/disk/lib/x86_64-linux-gnu.  An image with another glibc, or none, is not
+# built: `install-glibc.sh --check` below looks again after the other steps.
+if [ "${WILL_WRITE}" = true ]; then
+    bash "${ROOT_DIR}/scripts/install-glibc.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
+        guest_libc_failed $? "install-glibc.sh"
 fi
 
 # ── Stage Firefox ESR to build/disk/opt/firefox/ (non-fatal) ─────────────────
@@ -720,7 +781,7 @@ if [ -d "${INTERPOSER_DIR}" ] && command -v gcc &>/dev/null; then
     INTERPOSER_OUT="${BUILD_DIR}/disk/lib64/${INTERPOSER_SO}"
     if [ ! -f "${INTERPOSER_OUT}" ] || [ "${FORCE}" = true ] || \
        [ "${INTERPOSER_DIR}/interposer.c" -nt "${INTERPOSER_OUT}" ]; then
-        if make -C "${INTERPOSER_DIR}" \
+        if make -B -C "${INTERPOSER_DIR}" \
                 SONAME="${INTERPOSER_SO}" \
                 OUTDIR="${BUILD_DIR}/disk/lib64" \
                 >/dev/null 2>&1; then
@@ -1030,153 +1091,6 @@ if [ "${PIVOT_E_GIT}" = "1" ] || [ "${PIVOT_E_GIT}" = "true" ]; then
     fi
 fi
 
-# ── Compile hello oracle binary (musl static ELF) ────────────────────────────
-# hello is the primary musl-linked test fixture used by test_musl_hello,
-# test_sigchld_delivery, and test_ascension_init (all read /disk/bin/hello).
-# Compiled from userspace/hello.c with musl-gcc -static so the binary has no
-# dynamic-linker dependency — the kernel's static ELF loader handles it
-# directly without PT_INTERP dispatch.
-# Ref: musl libc — https://musl.libc.org/, ELF-64 spec §2 Program Header.
-HELLO_SRC="${ROOT_DIR}/userspace/hello.c"
-HELLO_BIN="${BUILD_DIR}/hello"
-if [ -f "${HELLO_SRC}" ]; then
-    if [ ! -f "${HELLO_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${HELLO_SRC}" -nt "${HELLO_BIN}" ]; then
-        # Prefer x86_64-linux-musl-gcc (cross-musl); fall back to musl-gcc
-        # (musl-tools apt package).  Both produce a static x86_64 ELF.
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${HELLO_BIN}" "${HELLO_SRC}"
-            echo "[DATA-DISK] Compiled hello (musl static ELF, $(stat -c%s "${HELLO_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/hello will be absent"
-        fi
-    fi
-fi
-
-# ── Compile wait_test (musl static ELF) ──────────────────────────────────────
-# Exercises wait4/waitpid/waitid status reporting (POSIX.1-2017 wait(),
-# waitpid(), waitid(); <sys/wait.h> status macros).  Run by the kernel test
-# runner as /disk/bin/wait_test.  Same compiler selection as hello above.
-WAIT_TEST_SRC="${ROOT_DIR}/userspace/wait_test.c"
-WAIT_TEST_BIN="${BUILD_DIR}/wait_test"
-if [ -f "${WAIT_TEST_SRC}" ]; then
-    if [ ! -f "${WAIT_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${WAIT_TEST_SRC}" -nt "${WAIT_TEST_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${WAIT_TEST_BIN}" "${WAIT_TEST_SRC}"
-            echo "[DATA-DISK] Compiled wait_test (musl static ELF, $(stat -c%s "${WAIT_TEST_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/wait_test will be absent"
-        fi
-    fi
-fi
-
-# ── Compile sigabi_test (musl static ELF) ────────────────────────────────────
-# Signal-set numbering at the user boundary (sigprocmask(2), sigpending(2),
-# sigaction(2) sa_mask, signalfd(2)).  Run by the kernel test runner as
-# /disk/bin/sigabi_test.
-SIGABI_TEST_SRC="${ROOT_DIR}/userspace/sigabi_test.c"
-SIGABI_TEST_BIN="${BUILD_DIR}/sigabi_test"
-if [ -f "${SIGABI_TEST_SRC}" ]; then
-    if [ ! -f "${SIGABI_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${SIGABI_TEST_SRC}" -nt "${SIGABI_TEST_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${SIGABI_TEST_BIN}" "${SIGABI_TEST_SRC}"
-            echo "[DATA-DISK] Compiled sigabi_test (musl static ELF, $(stat -c%s "${SIGABI_TEST_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/sigabi_test will be absent"
-        fi
-    fi
-fi
-
-# ── Compile uaccess_test (musl static ELF) ────────────────────────────────────
-# Bad user pointers must make a system call fail with EFAULT.  Run by the kernel
-# test runner as /disk/bin/uaccess_test.
-UACCESS_TEST_SRC="${ROOT_DIR}/userspace/uaccess_test.c"
-UACCESS_TEST_BIN="${BUILD_DIR}/uaccess_test"
-if [ -f "${UACCESS_TEST_SRC}" ]; then
-    if [ ! -f "${UACCESS_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${UACCESS_TEST_SRC}" -nt "${UACCESS_TEST_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${UACCESS_TEST_BIN}" "${UACCESS_TEST_SRC}"
-            echo "[DATA-DISK] Compiled uaccess_test (musl static ELF, $(stat -c%s "${UACCESS_TEST_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/uaccess_test will be absent"
-        fi
-    fi
-fi
-
-# ── Compile timerfd_poll_test (musl static ELF) ──────────────────────────────
-# timerfd wake-ups through poll(2) / epoll_wait(2) (timerfd_create(2)).  Run by
-# the kernel test runner as /disk/bin/timerfd_poll_test.
-TFD_TEST_SRC="${ROOT_DIR}/userspace/timerfd_poll_test.c"
-TFD_TEST_BIN="${BUILD_DIR}/timerfd_poll_test"
-if [ -f "${TFD_TEST_SRC}" ]; then
-    if [ ! -f "${TFD_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${TFD_TEST_SRC}" -nt "${TFD_TEST_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${TFD_TEST_BIN}" "${TFD_TEST_SRC}"
-            echo "[DATA-DISK] Compiled timerfd_poll_test (musl static ELF, $(stat -c%s "${TFD_TEST_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/timerfd_poll_test will be absent"
-        fi
-    fi
-fi
-
-# ── Compile syscall_state_test (musl static) if source present ───────────────
-# Checks that a system call's pathnames and entry registers belong to the
-# calling thread across a sleep inside the call.  Run by the kernel test
-# runner as /disk/bin/syscall_state_test.  Same compiler selection as above.
-SYSCALL_STATE_SRC="${ROOT_DIR}/userspace/syscall_state_test.c"
-SYSCALL_STATE_BIN="${BUILD_DIR}/syscall_state_test"
-if [ -f "${SYSCALL_STATE_SRC}" ]; then
-    if [ ! -f "${SYSCALL_STATE_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${SYSCALL_STATE_SRC}" -nt "${SYSCALL_STATE_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -pthread -o "${SYSCALL_STATE_BIN}" "${SYSCALL_STATE_SRC}"
-            echo "[DATA-DISK] Compiled syscall_state_test (musl static ELF, $(stat -c%s "${SYSCALL_STATE_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/syscall_state_test will be absent"
-        fi
-    fi
-fi
-
 # NOTE: host busybox-static fallback removed (PR #467 follow-up).
 # The Ubuntu 24.04 busybox-static package may ship a PT_INTERP-bearing binary
 # that the DT_NEEDED readelf check cannot detect; staging it causes a glibc
@@ -1187,21 +1101,6 @@ fi
 # test is gated by the allow-fail list.  Add build-busybox.sh to CI when a
 # bare-CI busybox fixture is required.
 
-# ── Compile glibc_hello oracle binary if source present ──────────────────────
-GLIBC_HELLO_SRC="${ROOT_DIR}/userspace/glibc_hello.c"
-GLIBC_HELLO_BIN="${BUILD_DIR}/glibc_hello"
-if [ -f "${GLIBC_HELLO_SRC}" ]; then
-    if [ ! -f "${GLIBC_HELLO_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${GLIBC_HELLO_SRC}" -nt "${GLIBC_HELLO_BIN}" ]; then
-        if command -v gcc &>/dev/null; then
-            gcc -O2 -o "${GLIBC_HELLO_BIN}" "${GLIBC_HELLO_SRC}"
-            echo "[DATA-DISK] Compiled glibc_hello (glibc dynamic ELF)"
-        else
-            echo "[DATA-DISK] WARNING: gcc not found — cannot compile glibc_hello"
-        fi
-    fi
-fi
-
 # Skip if image exists and --force not given
 if [ -f "${DATA_IMG}" ] && [ "$FORCE" = false ]; then
     echo "[DATA-DISK] ${DATA_IMG} already exists (use --force to recreate)"
@@ -1209,6 +1108,29 @@ if [ -f "${DATA_IMG}" ] && [ "$FORCE" = false ]; then
 fi
 
 mkdir -p "${BUILD_DIR}"
+
+# ── Compile the test programs ────────────────────────────────────────────────
+# Run by the kernel test runner as /disk/bin/<name>; what each one checks is said
+# at the top of its source.  The musl ones are static, so the kernel's ELF loader
+# handles them without PT_INTERP.  hello is also the child that test_sigchld and
+# test_ascension_init start; glibc_hello is the oracle for the glibc dynamic
+# linker, so only an image with a glibc has it.  scripts/guest-libc.sh says what
+# they are linked with.  To add one, add its line here, with the name written out:
+# staging, the ISA check and the host tests take the names from these lines.  A
+# glibc one also goes on the `rm` line below.
+build_test_prog musl hello
+build_test_prog musl wait_test
+build_test_prog musl sigabi_test
+build_test_prog musl uaccess_test
+build_test_prog musl timerfd_poll_test
+build_test_prog musl syscall_state_test -pthread
+build_test_prog musl mprotect_test
+build_test_prog musl exec_cloexec_test
+if [ "${FIREFOX_VARIANT}" = glibc ]; then
+    build_test_prog glibc glibc_hello
+else
+    rm -f "${BUILD_DIR}/glibc_hello" "${BUILD_DIR}/disk/bin/glibc_hello"
+fi
 
 echo "[DATA-DISK] Creating ${SIZE_MB} MiB ext2 data disk..."
 
@@ -1319,7 +1241,7 @@ printf 'AstryxOS documentation placeholder.\n' \
 
 # ── Copy userspace test binaries into staging tree ───────────────────────────
 # Search order for each binary:
-#   1. build/<name>          — compiled inline above (hello, glibc_hello) or by
+#   1. build/<name>          — compiled above (build_test_prog) or by
 #                              a standalone build script (build-busybox.sh places
 #                              busybox at build/disk/bin/busybox, not build/busybox)
 #   2. userspace/<name>      — pre-built ELF checked into the repo tree
@@ -1329,8 +1251,7 @@ printf 'AstryxOS documentation placeholder.\n' \
 #                              build-tcc.sh).  If the file is already at the
 #                              destination we skip the copy (same inode is fine).
 USERSPACE="${ROOT_DIR}/userspace"
-# glibc_hello is the oracle binary for all glibc compat work
-TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test sigabi_test uaccess_test timerfd_poll_test syscall_state_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
+TEST_BINS=("${COMPILED_BINS[@]}" mmap_test dynamic_hello dynamic_hello_pie clone_thread_test socket_test alias_test vdso_probe busybox tcc)
 for bin in "${TEST_BINS[@]}"; do
     SRC=""
     if [ -f "${BUILD_DIR}/${bin}" ]; then
@@ -1350,61 +1271,60 @@ for bin in "${TEST_BINS[@]}"; do
     fi
 done
 
-# ── exec_cloexec_test (static musl): compile and stage ──────────────────────
-# execve(2) with close-on-exec pipe, AF_UNIX and eventfd descriptors.  Run by
-# the kernel test runner as /disk/bin/exec_cloexec_test.
-EXEC_CLOEXEC_TEST_SRC="${ROOT_DIR}/userspace/exec_cloexec_test.c"
-EXEC_CLOEXEC_TEST_BIN="${BUILD_DIR}/exec_cloexec_test"
-if [ -f "${EXEC_CLOEXEC_TEST_SRC}" ]; then
-    if [ ! -f "${EXEC_CLOEXEC_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${EXEC_CLOEXEC_TEST_SRC}" -nt "${EXEC_CLOEXEC_TEST_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${EXEC_CLOEXEC_TEST_BIN}" "${EXEC_CLOEXEC_TEST_SRC}"
-            echo "[DATA-DISK] Compiled exec_cloexec_test (musl static ELF, $(stat -c%s "${EXEC_CLOEXEC_TEST_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/exec_cloexec_test will be absent"
-        fi
-    fi
-    if [ -f "${EXEC_CLOEXEC_TEST_BIN}" ]; then
-        cp -f "${EXEC_CLOEXEC_TEST_BIN}" "${STAGING_TREE}/bin/exec_cloexec_test"
-        echo "[DATA-DISK] Staged exec_cloexec_test to /bin/exec_cloexec_test"
-    fi
+# ── Everything above must run on the guest's CPU ─────────────────────────────
+# The guest provides the x86-64 baseline only.  Check what was staged, whatever it
+# came from: programs, libraries compiled on this machine and musl by their
+# instructions (none of them selects code at run time), glibc's shared objects by
+# what they declare (they do).
+ISA_FILES=()
+for bin in "${TEST_BINS[@]}"; do
+    [ ! -f "${STAGING_TREE}/bin/${bin}" ] || ISA_FILES+=("${STAGING_TREE}/bin/${bin}")
+done
+check_isa "test programs" isa-programs.json "${ISA_FILES[@]}"
+
+# Staged by build-musl.sh or an Alpine package set; /lib/ld-musl-x86_64.so.1 is
+# the interpreter of dynamic_hello.
+ISA_FILES=()
+for lib in ld-musl-x86_64.so.1 libc.musl-x86_64.so.1 libc.so; do
+    for dir in lib usr/lib; do
+        [ ! -f "${STAGING_TREE}/${dir}/${lib}" ] || ISA_FILES+=("${STAGING_TREE}/${dir}/${lib}")
+    done
+done
+check_isa "musl C library" isa-musl.json "${ISA_FILES[@]}"
+
+if [ "${FIREFOX_VARIANT}" = glibc ]; then
+    bash "${ROOT_DIR}/scripts/install-glibc.sh" --check 2>&1 | sed 's/^/[DATA-DISK] /' || \
+        guest_libc_failed $? "install-glibc.sh --check"
+    ISA_FILES=() ISA_BUILT=()
+    for dir in lib64 lib/x86_64-linux-gnu; do
+        for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1 \
+                   libresolv.so.2 libstdc++.so.6 libgcc_s.so.1; do
+            ISA_FILES+=("${STAGING_TREE}/${dir}/${lib}")
+        done
+        # The stubs that no real library replaced, and the interposer.
+        for lib in "${BUILD_DIR}"/firefox-stubs/*.so* "${STAGING_TREE}/${dir}/libfontconfig-interposer.so"; do
+            ! cmp -s "${lib}" "${STAGING_TREE}/${dir}/${lib##*/}" || ISA_BUILT+=("${STAGING_TREE}/${dir}/${lib##*/}")
+        done
+    done
+    check_isa "glibc C library" isa-runtime.json --runtime "${ISA_FILES[@]}"
+    check_isa "browser stub libraries compiled here" isa-stubs.json "${ISA_BUILT[@]}"
 fi
 
-# ── mprotect_test (static musl): compile and stage ──────────────────────────
-# Checks that mprotect(2) never lets a store reach a frame another mapping or
-# process still owns (page cache, fork copy-on-write), that shared mappings
-# still write through, and that a range with a hole fails with ENOMEM.  Run by
-# the kernel test runner as /disk/bin/mprotect_test.  Kept in its own block,
-# compiled and staged here, so other test programs can be added elsewhere in
-# this script without touching it.
-MPROTECT_TEST_SRC="${ROOT_DIR}/userspace/mprotect_test.c"
-MPROTECT_TEST_BIN="${BUILD_DIR}/mprotect_test"
-if [ -f "${MPROTECT_TEST_SRC}" ]; then
-    if [ ! -f "${MPROTECT_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${MPROTECT_TEST_SRC}" -nt "${MPROTECT_TEST_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${MPROTECT_TEST_BIN}" "${MPROTECT_TEST_SRC}"
-            echo "[DATA-DISK] Compiled mprotect_test (musl static ELF, $(stat -c%s "${MPROTECT_TEST_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/mprotect_test will be absent"
-        fi
-    fi
-    if [ -f "${MPROTECT_TEST_BIN}" ]; then
-        cp -f "${MPROTECT_TEST_BIN}" "${STAGING_TREE}/bin/mprotect_test"
-        echo "[DATA-DISK] Staged mprotect_test to /bin/mprotect_test"
+# Libraries copied from this machine's own packages are neither pinned nor built
+# for a known CPU level.  Only the browser and the optional oracle program use
+# them, so one above the baseline is reported and does not stop the image.
+if [ "${FIREFOX_VARIANT}" = glibc ] && [ -s "${HOST_LIBS}" ]; then
+    ISA_FILES=()
+    while read -r lib; do
+        for dir in lib64 lib/x86_64-linux-gnu; do
+            [ ! -f "${STAGING_TREE}/${dir}/${lib}" ] || ISA_FILES+=("${STAGING_TREE}/${dir}/${lib}")
+        done
+    done < <(sort -u "${HOST_LIBS}")
+    echo "[DATA-DISK] NOTE: copied from this machine's packages, not pinned: $(sort -u "${HOST_LIBS}" | paste -sd ' ')"
+    if [ "${#ISA_FILES[@]}" -gt 0 ] && ! python3 "${ROOT_DIR}/scripts/check-isa.py" --runtime "${ISA_FILES[@]}" \
+            2>&1 > "${BUILD_DIR}/isa-host-libs.json" \
+            | sed 's/REFUSED:/above the baseline:/; s/^/[DATA-DISK]   /'; then
+        echo "[DATA-DISK] WARNING: the files named above may need more than the x86-64 baseline; unless they select that code at run time, a program that uses them dies in the guest with an invalid-opcode fault (${BUILD_DIR}/isa-host-libs.json)" >&2
     fi
 fi
 
