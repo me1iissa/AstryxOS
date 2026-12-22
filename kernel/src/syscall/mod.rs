@@ -2611,24 +2611,10 @@ pub mod exec_audit {
 }
 
 /// Wake the vfork parent if the current thread is a vfork child.
-/// Called from both sys_exec() and exit_thread().
-///
-/// The token is taken and the parent made runnable in one THREAD_TABLE hold.
-/// The parent's time limit withdraws the token under the same lock, so a
-/// parent that has stopped waiting is never woken here out of a later wait.
+/// Called from sys_exec() and the exit paths; see `proc::complete_vfork`.
 pub fn wake_vfork_parent() {
     let tid = crate::proc::current_tid();
-    let parent_tid = {
-        let mut threads = crate::proc::THREAD_TABLE.lock();
-        let parent_tid = threads.iter_mut().find(|t| t.tid == tid)
-            .and_then(|t| t.vfork_parent_tid.take());
-        if let Some(p) = threads.iter_mut().find(|t| Some(t.tid) == parent_tid) {
-            if p.state == crate::proc::ThreadState::Blocked {
-                p.state = crate::proc::ThreadState::Ready;
-            }
-        }
-        parent_tid
-    };
+    let parent_tid = crate::proc::complete_vfork(&mut crate::proc::THREAD_TABLE.lock(), tid);
     if let Some(ptid) = parent_tid {
         crate::serial_println!("[VFORK] child tid={} woke parent tid={}", tid, ptid);
     }

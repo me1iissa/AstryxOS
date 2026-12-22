@@ -2924,6 +2924,10 @@ pub fn run() -> ! {
     total += 1;
     if test_vfork_parent_survives_stray_wakes() { passed += 1; }
 
+    // ── ... is woken at once when somebody else ends its child (userspace) ──
+    total += 1;
+    if test_vfork_parent_wakes_when_child_is_killed() { passed += 1; }
+
     // ── ... and stops waiting when it is killed or its time limit passes ──
     total += 1;
     if test_vfork_parent_wait_is_bounded() { passed += 1; }
@@ -19662,6 +19666,7 @@ fn test_futex_shared_crossmm_wake() -> bool {
             robust_list_len: 0,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            vfork_teardown_pending: false,
             idle_role: crate::proc::IdleRole::None,
         });
     }
@@ -19824,6 +19829,7 @@ fn test_futex_shared_dead_skip_and_drain() -> bool {
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: crate::proc::IdleRole::None,
     };
 
@@ -52850,6 +52856,84 @@ fn test_vfork_parent_survives_stray_wakes() -> bool {
     true
 }
 
+/// A CLONE_VFORK parent resumes promptly when somebody else ends its child:
+/// a child that is killed has terminated (vfork(2), clone(2)), whether or not
+/// it could still run any code of its own exit.
+///
+/// Runs `/disk/bin/vfork_wait_test killed` (userspace/vfork_wait_test.c), which
+/// decides each case.  For the cases "ended from outside" this function is the
+/// killer: a vfork child whose process holds a pipe at fd KILL_RD is ended once
+/// it is blocked, one with a pipe at KILL_SPIN after it has run for a while.
+fn test_vfork_parent_wakes_when_child_is_killed() -> bool {
+    use crate::proc::{exit_test_hook as hook, ProcessState, ThreadState, Tid, PROCESS_TABLE,
+        THREAD_TABLE};
+    const NAME: &str = "vfork parent wakes when its child is killed";
+    const PATH: &str = "/disk/bin/vfork_wait_test";
+    const KILL_RD: usize = 12; // KILL_RD, KILL_SPIN in vfork_wait_test.c
+    const KILL_SPIN: usize = 13;
+    const OUTSIDE_KILLS: usize = 4;
+    test_header!(NAME);
+
+    let Some(user_pid) = crate::vfs::read_file(PATH).ok()
+        .and_then(|elf| blocked_user_process("vfork_wait_test", &elf, &["vfork_wait_test", "killed"]))
+    else {
+        test_fail!(NAME, "cannot start {} — rebuild data.img", PATH);
+        return false;
+    };
+    let out_pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, out_pipe);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    hook::count_lives(true); // opens the program's side channel
+    crate::proc::unblock_process(user_pid);
+
+    let mut killed: alloc::vec::Vec<Tid> = alloc::vec::Vec::new();
+    let mut outcome = None;
+    let mut out = alloc::vec::Vec::new();
+    yield_until_ticks(150 * crate::arch::x86_64::irq::TICK_HZ, || {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(out_pipe, &mut buf) {
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
+        }
+        outcome = PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal));
+        if !matches!(outcome, Some((s, ..)) if s != ProcessState::Zombie) { return true; }
+        // The child of a vfork parent in `user_pid` that is parked, if any.
+        let child = {
+            let threads = THREAD_TABLE.lock();
+            threads.iter().find(|c| !killed.contains(&c.tid) && threads.iter().any(|p|
+                    Some(p.tid) == c.vfork_parent_tid && p.pid == user_pid
+                        && p.state == ThreadState::Blocked))
+                .map(|c| (c.tid, c.pid, c.state))
+        };
+        let Some((tid, pid, state)) = child else { return false };
+        let in_read = crate::syscall::is_pipe_fd(pid, KILL_RD) && state == ThreadState::Blocked;
+        let spinning = crate::syscall::is_pipe_fd(pid, KILL_SPIN);
+        if in_read || spinning {
+            if spinning { crate::proc::sleep_ticks(5); }
+            killed.push(tid);
+            crate::proc::kill_thread(tid);
+        }
+        false
+    });
+    hook::count_lives(false);
+    if !was_active { crate::sched::disable(); }
+    crate::ipc::pipe::pipe_close_reader(out_pipe);
+    for l in core::str::from_utf8(&out).unwrap_or("<non-utf8>").lines() {
+        test_println!("  {}", l);
+    }
+    let _ = crate::proc::waitpid(0, user_pid as i64);
+    if outcome != Some((ProcessState::Zombie, 0, 0)) || killed.len() != OUTSIDE_KILLS {
+        test_fail!(NAME, "(state, failed cases, signal)={:?} (Zombie expected within 150 s); {} \
+            children ended from outside, want {}; see [VFORK_WAIT] FAIL lines",
+            outcome, killed.len(), OUTSIDE_KILLS);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 /// The vfork(2) parent's wait re-checks its condition after every wake-up, so
 /// it must have a way out when the child never finishes.  A kernel worker
 /// waits, through the function both clone paths use, for a child that never
@@ -52866,8 +52950,8 @@ fn test_vfork_parent_survives_stray_wakes() -> bool {
 ///   3. its time limit passes while the scheduler is disabled and it is alive:
 ///      the wait idles between checks, ends at the limit and returns with
 ///      interrupts enabled;
-///   4. another thread marks the child Dead, and the child is reaped with its
-///      token still set: the wait reports the time limit, not a completion.
+///   4. another thread marks the child Dead: the reaper reports the completion
+///      for it, and the wait ends long before its limit.
 ///
 /// Every wait is bounded by ticks; the result does not depend on the number
 /// of CPUs.  A worker is used instead of a real vfork caller because a parent
@@ -52879,7 +52963,7 @@ fn test_vfork_parent_wait_is_bounded() -> bool {
     const NAME: &str = "vfork parent's wait is bounded";
     test_header!(NAME);
 
-    const LIMIT: [u64; 5] = [15, 300, 15, 15, 15];
+    const LIMIT: [u64; 5] = [15, 300, 15, 15, 300];
     const SCHED_OFF_TICKS: u64 = 100;
     static CASE: AtomicU64 = AtomicU64::new(0);
     static CHILD: AtomicU64 = AtomicU64::new(0);
@@ -52976,7 +53060,7 @@ fn test_vfork_parent_wait_is_bounded() -> bool {
             1 => outcome == Some((VforkWait::Killed, true)) && ticks < SCHED_OFF_TICKS,
             3 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[3]
                 && ticks < SCHED_OFF_TICKS && idled && irqs_on,
-            4 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[4]
+            4 => outcome == Some((VforkWait::Completed, false)) && ticks < LIMIT[4] / 2
                 && child_reaped,
             _ => outcome.is_none() && matches!(state, None | Some(ThreadState::Dead)),
         };
@@ -67878,6 +67962,7 @@ fn test_268_exit_group_clears_sibling_cleartid() -> bool {
             robust_list_len: rll,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            vfork_teardown_pending: false,
             idle_role: crate::proc::IdleRole::None,
         };
 
@@ -68170,6 +68255,7 @@ fn test_269_sigkill_clears_sibling_cleartid() -> bool {
             robust_list_len: rll,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            vfork_teardown_pending: false,
             idle_role: crate::proc::IdleRole::None,
         };
 

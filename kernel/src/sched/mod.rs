@@ -1197,6 +1197,9 @@ fn reap_dead_threads_sched() {
             // schedule(), BEFORE mirror_maintain in the same pass, so without
             // this a thread mirrored on a prior pass would strand its tid.
             percpu::mirror_forget(t.mirror_slot, t.tid);
+            // A vfork child killed by another thread has not reported to its
+            // parent.  It is off every CPU for good now, so do it here.
+            crate::proc::complete_vfork(&mut threads, reaped_tid);
             threads.swap_remove(idx);
             if base > 0 && size > 0 {
                 removed.push((base, size, last_cpu, reaped_tid));
@@ -2869,8 +2872,15 @@ was_emergency_4k={}",
                         continue 'pick;
                     }
                     _ => {
-                        // Dead, or already reaped.  Halt until a peer
-                        // becomes Ready.
+                        // Dead, or already reaped.  Never runs on from here if
+                        // it was killed on a user address space.
+                        proc::park_killed_on_user_space();
+                        // The reaper skips a current thread, so a killed vfork
+                        // child reports to its parent here (a new candidate).
+                        if proc::complete_vfork(&mut THREAD_TABLE.lock(), current_tid).is_some() {
+                            continue 'pick;
+                        }
+                        // Halt until a peer becomes Ready.
                         crate::arch::x86_64::irq::reset_watchdog_counter();
                         crate::perf::record_idle_tick();
                         if note_picker_hlt(current_tid) {
