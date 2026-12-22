@@ -969,6 +969,13 @@ pub fn run() -> ! {
     total += 1;
     if test_signal_subsystem() { passed += 1; }
 
+    // ── Test 18d/18e: signal set numbering, userspace and in-kernel ─────
+
+    total += 1;
+    if test_signal_set_abi_userspace() { passed += 1; }
+    total += 1;
+    if test_signal_set_numbering() { passed += 1; }
+
     // ── Test 18b: [SIGNAL/VMA] snapshot policy ──────────────────────────
 
     total += 1;
@@ -10999,7 +11006,7 @@ fn test_signal_subsystem() -> bool {
     // 2. Blocked-signal masking
     test_println!("  Testing blocked-signal masking...");
     ss.send(crate::signal::SIGUSR2);
-    ss.blocked = 1u64 << crate::signal::SIGUSR2;
+    ss.set_blocked(crate::signal::sigbit(crate::signal::SIGUSR2));
     if ss.dequeue().is_some() {
         test_fail!("Signal subsystem", "dequeued blocked signal SIGUSR2");
         return false;
@@ -11074,6 +11081,172 @@ fn test_signal_subsystem() -> bool {
 
     test_pass!("Signal delivery trampoline");
     true
+}
+
+// ── Test 18d: signal set numbering (userspace) ──────────────────────────────
+//
+// Runs /disk/bin/sigabi_test (userspace/sigabi_test.c), which checks that every
+// signal set crossing the user boundary carries signal N at bit N-1
+// (sigsetops(3)), printing one "[SIGABI] PASS|FAIL <case>" line per case.  Its
+// exit status is the number of failed cases.
+
+fn test_signal_set_abi_userspace() -> bool {
+    const NAME: &str = "signal set numbering (userspace)";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/sigabi_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/sigabi_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "sigabi_test", &elf_data, &["sigabi_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => { test_fail!(NAME, "create_user_process_with_args_blocked: {:?}", e); return false; }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    // The whole report is under 4 KiB, so it fits in the pipe: read it once
+    // the program has finished (or the deadline has passed).
+    let deadline = crate::arch::x86_64::irq::get_ticks() + 60 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        outcome = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+        if !matches!(outcome, Some((st, ..)) if st != crate::proc::ProcessState::Zombie) { break; }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut buf = [0u8; 512];
+    while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    }
+    let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
+    for line in text.lines() { test_println!("  {}", line); }
+
+    // Never leave a stuck program running into the rest of the suite.
+    let finished = matches!(outcome, Some((crate::proc::ProcessState::Zombie, ..)));
+    if !finished {
+        let _ = crate::signal::kill(user_pid, crate::signal::SIGKILL);
+        for _ in 0..20 { crate::sched::yield_cpu(); }
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (exit_code, term_signal, parent) = match outcome {
+        Some((_, code, sig, parent)) if finished => (code, sig, parent),
+        other => {
+            test_fail!(NAME, "sigabi_test did not finish within 60 s (state={:?})", other.map(|o| o.0));
+            return false;
+        }
+    };
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 || !text.contains("[SIGABI] done failures=0") {
+        test_fail!(NAME, "{} failed case(s) (exit_code={}, term_signal={}) — see [SIGABI] lines",
+            exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 18e: signal set numbering (in-kernel) ──────────────────────────────
+//
+// The parts of the numbering a Linux program cannot reach: the range limits of
+// `sigbit` / `lowest_signal`, posting an out-of-range signal, the per-process
+// pending hint, the native sigprocmask call, and SIGKILL in a signalfd mask.
+// Expected values are literals, so the test cannot agree with the helper by
+// construction.
+
+fn test_signal_set_numbering() -> bool {
+    use crate::signal::{lowest_signal, sigbit, SignalState, SIGKILL, SIGUSR1};
+    const NAME: &str = "signal set numbering (in-kernel)";
+    test_header!(NAME);
+    let mut ok = true;
+    macro_rules! want {
+        ($what:expr, $got:expr, $want:expr) => {{
+            let (got, want) = ($got, $want);
+            if got != want {
+                test_fail!(NAME, "{}: got {:x?}, want {:x?}", $what, got, want);
+                ok = false;
+            }
+        }};
+    }
+
+    for (sig, bit) in [(0u8, 0u64), (1, 1), (9, 0x100), (10, 0x200), (19, 0x4_0000),
+                       (64, 1 << 63), (65, 0), (128, 0), (255, 0)] {
+        want!(alloc::format!("sigbit({})", sig), sigbit(sig), bit);
+    }
+    for sig in 1..=64u8 {
+        want!("lowest_signal(sigbit(n))", lowest_signal(sigbit(sig)), Some(sig));
+    }
+    want!("lowest_signal(empty)", lowest_signal(0), None);
+
+    // Posting: signal N sets bit N-1; 0 and out-of-range numbers set nothing.
+    let mut ss = SignalState::new();
+    for sig in [0u8, 65, 128, 255] { ss.send(sig); }
+    want!("pending after out-of-range send", ss.pending, 0);
+    ss.send(SIGUSR1);
+    want!("pending after send(SIGUSR1)", ss.pending, 0x200);
+    ss.set_blocked(!0);
+    want!("blocked after set_blocked(all)", ss.blocked, !0x4_0100u64);
+    want!("dequeue of a blocked signal", ss.dequeue(), None);
+    ss.send(SIGKILL);
+    want!("dequeue(SIGKILL) under a full mask", ss.dequeue(), Some(SIGKILL));
+
+    // Native sigprocmask and the pending hint, on the running process.  Its
+    // signal state is put back afterwards.
+    let pid = crate::proc::current_pid();
+    let swap_state = |new: Option<SignalState>| {
+        crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)
+            .and_then(|p| core::mem::replace(&mut p.signal_state, new))
+    };
+    let saved = swap_state(Some(SignalState::new()));
+    let saved_hint = saved.as_ref().map_or(0, |s| s.pending);
+    let (block, unblock, setmask) = (0u32, 1u32, 2u32);
+    want!("native SIG_SETMASK all", crate::syscall::sys_sigprocmask(setmask, !0), 0);
+    want!("native SIG_UNBLOCK {SIGUSR1}",
+        crate::syscall::sys_sigprocmask(unblock, 0x200) as u64, !0x4_0100u64);
+    want!("native SIG_SETMASK {}",
+        crate::syscall::sys_sigprocmask(setmask, 0) as u64, !0x4_0300u64);
+    want!("native SIG_BLOCK {SIGKILL,SIGUSR1,SIGSTOP}",
+        crate::syscall::sys_sigprocmask(block, 0x4_0300), 0);
+    want!("native mask read-back", crate::syscall::sys_sigprocmask(block, 0), 0x200);
+    want!("kill(self, SIGUSR1)", crate::signal::kill(pid, SIGUSR1), 0);
+    want!("pending hint", crate::proc::signal_pending_hint_get(pid), 0x200);
+    want!("kill(self, 65)", crate::signal::kill(pid, 65), -22);
+    // A signalfd never reports SIGKILL or SIGSTOP, however its mask is set.
+    want!("kill(self, SIGKILL)", crate::signal::kill(pid, SIGKILL), 0);
+    let id = crate::ipc::signalfd::create(pid, 0x4_0100);
+    want!("signalfd {SIGKILL,SIGSTOP} readable", crate::ipc::signalfd::is_readable(id), false);
+    crate::ipc::signalfd::update_mask(id, 0x4_0300);
+    let mut info = [0u8; 256];
+    want!("signalfd bytes read", crate::ipc::signalfd::read(id, info.as_mut_ptr(), 256), Ok(128));
+    want!("ssi_signo", info[0], SIGUSR1);
+    crate::ipc::signalfd::close(id);
+    swap_state(saved);
+    crate::proc::signal_pending_hint_set(pid, saved_hint);
+
+    if ok { test_pass!(NAME); }
+    ok
 }
 
 // ── Test 18b: [SIGNAL/VMA] snapshot policy ──────────────────────────────────
@@ -26179,7 +26352,7 @@ fn test_sigchld_delivery() -> bool {
         procs.iter()
             .find(|p| p.pid == parent_pid)
             .and_then(|p| p.signal_state.as_ref())
-            .map(|s| s.pending & (1u64 << crate::signal::SIGCHLD) != 0)
+            .map(|s| s.pending & crate::signal::sigbit(crate::signal::SIGCHLD) != 0)
             .unwrap_or(false)
     };
     let wait = tick_wait(SIGCHLD_TICKS, sigchld_pending);
@@ -26972,7 +27145,7 @@ fn test_signalfd() -> bool {
     test_println!("  process signal_state ready ✓");
 
     // 2. Create a signalfd for SIGUSR1 (signal 10).
-    let sigusr1_mask: u64 = 1 << (10 - 1);
+    let sigusr1_mask = crate::signal::sigbit(crate::signal::SIGUSR1);
     let id = crate::ipc::signalfd::create(pid, sigusr1_mask);
     if id == u64::MAX {
         test_fail!("signalfd", "create() returned MAX (no free slots)");
@@ -26987,16 +27160,16 @@ fn test_signalfd() -> bool {
     }
     test_println!("  is_readable with no signals = false ✓");
 
-    // 4. Inject SIGUSR1 into the process manually.
+    // 4. Post SIGUSR1 to the process the way kill(2) does.
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(ss) = p.signal_state.as_mut() {
-                ss.pending |= sigusr1_mask;
+                ss.send_for_pid(crate::signal::SIGUSR1, pid);
             }
         }
     }
-    test_println!("  SIGUSR1 injected into pending ✓");
+    test_println!("  SIGUSR1 posted ✓");
 
     // 5. Now is_readable should be true.
     if !crate::ipc::signalfd::is_readable(id) {
@@ -29046,7 +29219,7 @@ fn test_process_groups() -> bool {
         let procs = crate::proc::PROCESS_TABLE.lock();
         let check = |pid: u64| procs.iter().find(|p| p.pid == pid)
             .and_then(|p| p.signal_state.as_ref())
-            .map(|ss| ss.pending & (1u64 << crate::signal::SIGUSR1) != 0)
+            .map(|ss| ss.pending & crate::signal::sigbit(crate::signal::SIGUSR1) != 0)
             .unwrap_or(false);
         (check(pid1), check(pid2))
     };
@@ -37123,7 +37296,7 @@ fn test_syscall_alarm_delivers_sigalrm() -> bool {
         let procs = crate::proc::PROCESS_TABLE.lock();
         procs.iter().find(|p| p.pid == test_pid)
             .and_then(|p| p.signal_state.as_ref())
-            .map(|ss| ss.pending & (1u64 << crate::signal::SIGALRM) != 0)
+            .map(|ss| ss.pending & crate::signal::sigbit(crate::signal::SIGALRM) != 0)
             .unwrap_or(false)
     };
 
@@ -37216,7 +37389,7 @@ fn test_syscall_setitimer_itimer_real() -> bool {
         let procs = crate::proc::PROCESS_TABLE.lock();
         procs.iter().find(|p| p.pid == test_pid)
             .and_then(|p| p.signal_state.as_ref())
-            .map(|ss| ss.pending & (1u64 << crate::signal::SIGALRM) != 0)
+            .map(|ss| ss.pending & crate::signal::sigbit(crate::signal::SIGALRM) != 0)
             .unwrap_or(false)
     };
 
@@ -38123,7 +38296,7 @@ fn test_rt_tgsigqueueinfo_delivers() -> bool {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(ss) = p.signal_state.as_mut() {
-                ss.pending &= !(1u64 << SIGUSR1);
+                ss.pending &= !crate::signal::sigbit(SIGUSR1);
             }
         }
     }
@@ -38152,7 +38325,7 @@ fn test_rt_tgsigqueueinfo_delivers() -> bool {
         let procs = crate::proc::PROCESS_TABLE.lock();
         procs.iter().find(|p| p.pid == pid)
             .and_then(|p| p.signal_state.as_ref())
-            .map(|ss| ss.pending & (1u64 << SIGUSR1) != 0)
+            .map(|ss| ss.pending & crate::signal::sigbit(SIGUSR1) != 0)
             .unwrap_or(false)
     };
     if !pending {
@@ -38166,7 +38339,7 @@ fn test_rt_tgsigqueueinfo_delivers() -> bool {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(ss) = p.signal_state.as_mut() {
-                ss.pending &= !(1u64 << SIGUSR1);
+                ss.pending &= !crate::signal::sigbit(SIGUSR1);
             }
         }
     }
@@ -52859,6 +53032,8 @@ fn test_222_syscall_arg_validation_matrix() -> bool {
                 build_args: |p| [0, p, 0, 8, 0, 0], discipline: Validated },
         Entry { nr: 14,  name: "rt_sigprocmask-oldset", ptr_label: "oldset",
                 build_args: |p| [0, 0, p, 8, 0, 0], discipline: Validated },
+        Entry { nr: 127, name: "rt_sigpending-set", ptr_label: "set",
+                build_args: |p| [p, 8, 0, 0, 0, 0], discipline: Validated },
 
         // (futex timespec validation also lives in PR #242; testing it via
         // the dispatch matrix is unsafe because a `null timeout` is the
@@ -65059,12 +65234,8 @@ fn test_271_tokio_syscall_backfills() -> bool {
     // (SIGCHLD = 17, SIGTERM = 15, SIGINT = 2) so tokio's signal::unix path
     // accepts the result.
     {
-        const SIGCHLD: u64 = 17;
-        const SIGTERM: u64 = 15;
-        const SIGINT:  u64 = 2;
-        let mask: u64 = (1u64 << (SIGCHLD - 1))
-                      | (1u64 << (SIGTERM - 1))
-                      | (1u64 << (SIGINT  - 1));
+        use crate::signal::{sigbit, SIGCHLD, SIGINT, SIGTERM};
+        let mask: u64 = sigbit(SIGCHLD) | sigbit(SIGTERM) | sigbit(SIGINT);
         // arg1 = -1 (create new), passed as u64::MAX since the sys_signalfd4
         // helper accepts both `i64 == -1` and `u64::MAX` per its callsite.
         let r = dispatch(282 /*signalfd*/, u64::MAX, &mask as *const u64 as u64, 8, 0, 0, 0);

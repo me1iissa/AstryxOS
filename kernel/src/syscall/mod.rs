@@ -6217,6 +6217,8 @@ pub(crate) fn sys_sigaction(sig: u8, handler_addr: u64) -> i64 {
     0
 }
 
+/// Native (Aether) sigprocmask.  `new_mask` and the returned old mask hold
+/// signal N at bit N-1, as every signal set does (see `signal::sigbit`).
 pub(crate) fn sys_sigprocmask(how: u32, new_mask: u64) -> i64 {
     const SIG_BLOCK: u32 = 0;
     const SIG_UNBLOCK: u32 = 1;
@@ -6237,14 +6239,11 @@ pub(crate) fn sys_sigprocmask(how: u32, new_mask: u64) -> i64 {
     let old_mask = sig_state.blocked;
 
     match how {
-        SIG_BLOCK => sig_state.blocked |= new_mask,
-        SIG_UNBLOCK => sig_state.blocked &= !new_mask,
-        SIG_SETMASK => sig_state.blocked = new_mask,
+        SIG_BLOCK => sig_state.set_blocked(old_mask | new_mask),
+        SIG_UNBLOCK => sig_state.set_blocked(old_mask & !new_mask),
+        SIG_SETMASK => sig_state.set_blocked(new_mask),
         _ => return -22,
     }
-
-    // SIGKILL and SIGSTOP can never be blocked
-    sig_state.blocked &= !((1u64 << crate::signal::SIGKILL) | (1u64 << crate::signal::SIGSTOP));
 
     old_mask as i64
 }
@@ -6359,9 +6358,7 @@ pub(crate) fn sys_sigreturn() -> i64 {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(proc_entry) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(ref mut ss) = proc_entry.signal_state {
-                ss.blocked = saved_mask;
-                // SIGKILL/SIGSTOP can never be blocked.
-                ss.blocked &= !((1u64 << crate::signal::SIGKILL) | (1u64 << crate::signal::SIGSTOP));
+                ss.set_blocked(saved_mask);
             }
         }
     }

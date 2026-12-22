@@ -3293,9 +3293,9 @@ fn generate_proc_status_impl(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
             for sig in 1..crate::signal::MAX_SIGNAL {
                 match ss.actions[sig as usize] {
                     crate::signal::SigAction::Ignore =>
-                        ign |= 1u64 << (sig - 1),
+                        ign |= crate::signal::sigbit(sig),
                     crate::signal::SigAction::Handler { .. } =>
-                        cgt |= 1u64 << (sig - 1),
+                        cgt |= crate::signal::sigbit(sig),
                     _ => {}
                 }
             }

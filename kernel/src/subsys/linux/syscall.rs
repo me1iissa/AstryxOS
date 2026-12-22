@@ -5597,18 +5597,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
             0
         }
-        // 127: rt_sigpending(set, sigsetsize) — stub: no pending signals
-        127 => {
-            if arg1 != 0 && crate::syscall::validate_user_ptr(arg1, arg2 as usize) {
-                #[cfg(feature = "firefox-test-core")]
-                crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Memset, arg1 as *const u8, arg2 as usize);
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::write_bytes(arg1 as *mut u8, 0, arg2 as usize);
-                }
-            }
-            0
-        }
+        // 127: rt_sigpending(set, sigsetsize)
+        127 => sys_rt_sigpending_linux(arg1, arg2),
         // 128: rt_sigtimedwait(set, info, timeout, sigsetsize) — stub EINTR
         128 => -4, // EINTR
         // 130: rt_sigsuspend(mask, sigsetsize) — yield + EINTR
@@ -9595,13 +9585,11 @@ fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -
         let prior = sig_state.blocked;
         if let Some(nm) = new_mask {
             match how {
-                SIG_BLOCK => sig_state.blocked |= nm,
-                SIG_UNBLOCK => sig_state.blocked &= !nm,
-                SIG_SETMASK => sig_state.blocked = nm,
+                SIG_BLOCK => sig_state.set_blocked(prior | nm),
+                SIG_UNBLOCK => sig_state.set_blocked(prior & !nm),
+                SIG_SETMASK => sig_state.set_blocked(nm),
                 _ => unreachable!(), // already validated above
             }
-            sig_state.blocked &= !((1u64 << crate::signal::SIGKILL)
-                                  | (1u64 << crate::signal::SIGSTOP));
         }
         prior
     };
@@ -9617,6 +9605,23 @@ fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -
     }
 
     0
+}
+
+/// rt_sigpending for Linux ABI.
+///
+/// Per `sigpending(2)`: stores the signals that are both pending and blocked
+/// from delivery.  As in `sys_rt_sigprocmask_linux`, user memory is written
+/// only after `PROCESS_TABLE` is released.
+fn sys_rt_sigpending_linux(set: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return -22; // EINVAL — the x86-64 kernel sigset_t is 8 bytes
+    }
+    let pid = crate::proc::current_pid_lockless();
+    let waiting = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.signal_state.as_ref())
+        .map_or(0, |s| s.pending & s.blocked);
+    if crate::syscall::copy_to_user(set, &waiting.to_le_bytes()) { 0 } else { -14 }
 }
 
 /// FUTEX_WAKE_GHOST emission counter — incremented every time the

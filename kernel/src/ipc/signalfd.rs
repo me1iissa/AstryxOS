@@ -9,6 +9,8 @@ extern crate alloc;
 
 use spin::Mutex;
 
+use crate::signal::{lowest_signal, sigbit, UNBLOCKABLE_SIGNALS};
+
 /// Max concurrent signalfd instances.
 const MAX_SIGNALFDS: usize = 32;
 
@@ -55,7 +57,8 @@ pub struct SignalFdEntry {
     pub in_use:  bool,
     /// PID of the process that created this signalfd.
     pub pid:     u64,
-    /// Bitmask of signals this fd monitors (signal N = bit N-1).
+    /// Set of signals this fd monitors (see [`sigbit`]).  Never contains
+    /// SIGKILL or SIGSTOP, which signalfd(2) silently ignores.
     pub sigmask: u64,
 }
 
@@ -70,6 +73,7 @@ static TABLE: Mutex<[SignalFdEntry; MAX_SIGNALFDS]> =
 
 /// Create a new signalfd. Returns slot index or u64::MAX.
 pub fn create(pid: u64, sigmask: u64) -> u64 {
+    let sigmask = sigmask & !UNBLOCKABLE_SIGNALS;
     let mut table = TABLE.lock();
     for (i, slot) in table.iter_mut().enumerate() {
         if !slot.in_use {
@@ -84,7 +88,7 @@ pub fn create(pid: u64, sigmask: u64) -> u64 {
 pub fn update_mask(id: u64, sigmask: u64) {
     let mut table = TABLE.lock();
     if let Some(slot) = table.get_mut(id as usize) {
-        if slot.in_use { slot.sigmask = sigmask; }
+        if slot.in_use { slot.sigmask = sigmask & !UNBLOCKABLE_SIGNALS; }
     }
 }
 
@@ -132,13 +136,13 @@ pub fn read(id: u64, buf: *mut u8, count: usize) -> Result<usize, i64> {
                     let ss = match p.signal_state.as_mut() {
                         Some(s) => s, None => break,
                     };
-                    let masked = ss.pending & entry.sigmask;
-                    if masked == 0 { break; }
-                    let bit = masked.trailing_zeros(); // lowest matching signal
-                    ss.pending &= !(1u64 << bit);
+                    let sig = match lowest_signal(ss.pending & entry.sigmask) {
+                        Some(s) => s, None => break,
+                    };
+                    ss.pending &= !sigbit(sig);
                     // Keep the fast-path hint coherent after direct pending mutation.
                     crate::proc::signal_pending_hint_set(p.pid, ss.pending);
-                    (bit + 1) as u32 // convert to signal number (1-based)
+                    sig as u32
                 }
             }
         };
