@@ -5481,7 +5481,7 @@ pub(crate) fn sys_lseek(fd_num: usize, offset: i64, whence: u32) -> i64 {
 pub(crate) fn sys_dup(old_fd: usize) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
+    let proc = match crate::proc::process_for_open(&mut procs, pid) {
         Some(p) => p,
         None => return -3,
     };
@@ -5548,7 +5548,7 @@ pub(crate) fn sys_dup(old_fd: usize) -> i64 {
 pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
+    let proc = match crate::proc::process_for_open(&mut procs, pid) {
         Some(p) => p,
         None => return -3,
     };
@@ -5678,7 +5678,7 @@ fn install_pipe(pipe_id: u64, fds_out: u64, extra_flags: u32) -> Result<(usize, 
     let mut stored = None;
     loop {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs.iter_mut().find(|p| p.pid == pid).ok_or(-3i64)?; // ESRCH
+        let proc = crate::proc::process_for_open(&mut procs, pid).ok_or(-3i64)?; // ESRCH
         let fds = &mut proc.file_descriptors;
         // The two lowest free slots, in or just past the table.
         let mut free = (0..crate::vfs::MAX_FDS_PER_PROCESS)
@@ -5696,6 +5696,8 @@ fn install_pipe(pipe_id: u64, fds_out: u64, extra_flags: u32) -> Result<(usize, 
             out[4..].copy_from_slice(&(wi as u32).to_ne_bytes());
             crate::mm::uaccess::copy_out_user(fds_out, &out).map_err(|e| e.errno())?;
             stored = Some((ri, wi));
+            #[cfg(feature = "test-mode")]
+            crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_FD_INSTALL);
             continue;
         }
         while fds.len() <= wi { fds.push(None); }
@@ -5753,24 +5755,7 @@ pub(crate) fn alloc_socket_fd(
         file_type: crate::vfs::FileType::CharDevice,
         open_path: alloc::string::String::new(),
     };
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3, // ESRCH
-    };
-    for i in 0..proc.file_descriptors.len() {
-        if proc.file_descriptors[i].is_none() {
-            proc.file_descriptors[i] = Some(fd);
-            return i as i64;
-        }
-    }
-    if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let idx = proc.file_descriptors.len();
-        proc.file_descriptors.push(Some(fd));
-        idx as i64
-    } else {
-        -24 // EMFILE
-    }
+    crate::proc::install_fd(pid, fd)
 }
 
 /// Get the pipe_id for a pipe file descriptor.
@@ -6087,12 +6072,17 @@ pub(crate) fn get_unix_socket_id(pid: u64, fd_num: usize) -> u64 {
 /// read/write calls return -EAGAIN instead of blocking (per `socket(2)`
 /// `SOCK_NONBLOCK`).
 pub(crate) fn alloc_unix_socket_fd(pid: u64, unix_id: u64, cloexec: bool, nonblock: bool) -> i64 {
+    crate::proc::install_fd(pid, unix_socket_fd(unix_id, cloexec, nonblock))
+}
+
+/// The descriptor that [`alloc_unix_socket_fd`] opens.
+pub(crate) fn unix_socket_fd(unix_id: u64, cloexec: bool, nonblock: bool) -> crate::vfs::FileDescriptor {
     // O_NONBLOCK = 0x800 (Linux ABI).  Stored in the lower 12 bits of
     // `flags` so fcntl(F_GETFL/F_SETFL) round-trips and read/write paths
     // can branch on it.
     let mut flag_bits: u32 = 0x4000_0000 | UNIX_SOCKET_FLAG; // SOCKET_FD | UNIX_FLAG
     if nonblock { flag_bits |= 0x0800; }
-    let fd = crate::vfs::FileDescriptor {
+    crate::vfs::FileDescriptor {
         mount_idx: usize::MAX,
         inode: unix_id,
         offset: 0,
@@ -6101,24 +6091,6 @@ pub(crate) fn alloc_unix_socket_fd(pid: u64, unix_id: u64, cloexec: bool, nonblo
         cloexec,
         file_type: crate::vfs::FileType::Socket,
         open_path: alloc::string::String::new(),
-    };
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3,
-    };
-    for i in 0..proc.file_descriptors.len() {
-        if proc.file_descriptors[i].is_none() {
-            proc.file_descriptors[i] = Some(fd);
-            return i as i64;
-        }
-    }
-    if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let idx = proc.file_descriptors.len();
-        proc.file_descriptors.push(Some(fd));
-        idx as i64
-    } else {
-        -24 // EMFILE
     }
 }
 

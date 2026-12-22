@@ -88,8 +88,9 @@
 //! map mutex and immediately drop it after returning a snapshot.  The one
 //! exception is `PROCESS_TABLE`, held over a CR3 load and its bookkeeping
 //! (`proc::enter_process_address_space`) and over the check that no CPU is left
-//! on an address space about to be freed (`proc::free_process_memory`), which
-//! orders the two; nothing takes `PROCESS_TABLE` while holding this lock.
+//! on an address space about to be freed, this one leaving it if it must
+//! (`proc::free_process_memory`), which orders the two; nothing takes
+//! `PROCESS_TABLE` while holding this lock.
 //!
 //! `QUARANTINE.lock` is also a leaf lock for waiting acquirers.  It is
 //! acquired only from [`quarantine_free`] (called from PTE-teardown paths,

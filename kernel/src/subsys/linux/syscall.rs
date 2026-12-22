@@ -1767,7 +1767,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 // Per socket(2): SOCK_CLOEXEC and SOCK_NONBLOCK in the `type`
                 // argument must be applied atomically to the returned fd —
                 // POSIX.1-2017 socket(2), same contract as AF_UNIX above.
-                crate::syscall::alloc_socket_fd(pid, socket_id, sock_type as u32, cloexec, nonblock)
+                let fd = crate::syscall::alloc_socket_fd(
+                    pid, socket_id, sock_type as u32, cloexec, nonblock);
+                // No descriptor → nothing owns the socket; free it.
+                if fd < 0 { crate::net::socket::socket_close(socket_id); }
+                fd
             } else {
                 -22 // EINVAL — unsupported domain
             }
@@ -2114,7 +2118,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
 
             // Allocate the new fd.  SOCK_STREAM type code = 1.
-            crate::syscall::alloc_socket_fd(pid, child_id, 1, cloexec, nonblock)
+            let nfd = crate::syscall::alloc_socket_fd(pid, child_id, 1, cloexec, nonblock);
+            // No descriptor → nothing owns the connection; close it.
+            if nfd < 0 { crate::net::socket::socket_close(child_id); }
+            nfd
         }
         // 44: sendto(sockfd, buf, len, flags, addr, addrlen)
         44 => {
@@ -2980,23 +2987,43 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             .map(|f| (f.mount_idx, f.inode))
                             .collect();
                         // Allocate fds in the receiver's process for the prefix.
-                        let new_fd_nums: Vec<i32> = {
+                        let (new_fd_nums, pinned): (Vec<i32>, bool) = {
+                            #[cfg(feature = "test-mode")]
+                            crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_FD_INSTALL);
                             let mut procs = crate::proc::PROCESS_TABLE.lock();
-                            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                                scm_fds.into_iter().map(|fdesc| {
-                                    // Find free slot.
-                                    let slot = p.file_descriptors.iter()
-                                        .position(|e| e.is_none())
-                                        .unwrap_or(p.file_descriptors.len());
-                                    if slot == p.file_descriptors.len() {
-                                        p.file_descriptors.push(Some(fdesc));
-                                    } else {
-                                        p.file_descriptors[slot] = Some(fdesc);
-                                    }
-                                    slot as i32
-                                }).collect()
-                            } else { Vec::new() }
+                            let Some(p) = crate::proc::process_for_open(&mut procs, pid) else {
+                                // The process is ending: the message goes with
+                                // it, and so does every descriptor in it.
+                                drop(procs);
+                                scm_fds.extend(remainder);
+                                crate::syscall::scm_drop_fds(scm_fds);
+                                return -3; // ESRCH
+                            };
+                            // The remainder goes back to the socket's queue below.
+                            // Hold the socket until then: if a close(2) or an exit
+                            // dropped its last reference first, nothing would empty
+                            // that queue again.
+                            let pinned = !remainder.is_empty()
+                                && p.file_descriptors.get(fd).and_then(|f| f.as_ref())
+                                    .map_or(false, |f| f.inode == unix_id
+                                        && f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0)
+                                && crate::net::unix::try_pin(unix_id);
+                            let nums = scm_fds.into_iter().map(|fdesc| {
+                                // Find free slot.
+                                let slot = p.file_descriptors.iter()
+                                    .position(|e| e.is_none())
+                                    .unwrap_or(p.file_descriptors.len());
+                                if slot == p.file_descriptors.len() {
+                                    p.file_descriptors.push(Some(fdesc));
+                                } else {
+                                    p.file_descriptors[slot] = Some(fdesc);
+                                }
+                                slot as i32
+                            }).collect();
+                            (nums, pinned)
                         };
+                        #[cfg(feature = "test-mode")]
+                        crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_SCM_REQUEUE);
                         // Balance the enqueue-time pin now that the fd-table slot
                         // holds the reference (PROCESS_TABLE lock released above).
                         for (m, ino) in to_unpin {
@@ -3007,9 +3034,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // cmsg(3): descriptors that did not fit are NOT orphaned —
                         // CWE-772).  Keeping the original byte_offset preserves the
                         // first-byte-touch delivery contract so the next recvmsg
-                        // with a larger control buffer adopts them.
-                        if !remainder.is_empty() {
+                        // with a larger control buffer adopts them.  If this call's
+                        // descriptor was closed meanwhile, they are dropped.
+                        if pinned {
                             crate::syscall::scm_queue(unix_id, batch_off, remainder);
+                            crate::net::unix::close(unix_id);
+                        } else {
+                            crate::syscall::scm_drop_fds(remainder);
                         }
                         // The control buffer truncated the batch (either some fds
                         // did not fit, or ctrl_ptr was 0 / rejected with nfds > 0):
@@ -3421,27 +3452,17 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 Ok(pair) => pair,
                 Err(e) => return e,
             };
-            let fd_a = crate::syscall::alloc_unix_socket_fd(pid, a, cloexec, nonblock);
-            if fd_a < 0 {
-                crate::net::unix::close(a);
-                crate::net::unix::close(b);
-                return fd_a;
-            }
-            let fd_b = crate::syscall::alloc_unix_socket_fd(pid, b, cloexec, nonblock);
-            if fd_b < 0 {
-                // Best-effort cleanup of fd_a's slot before propagating EMFILE.
-                {
-                    let mut procs = crate::proc::PROCESS_TABLE.lock();
-                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(slot) = p.file_descriptors.get_mut(fd_a as usize) {
-                            *slot = None;
-                        }
-                    }
+            // Both descriptors or neither: another thread never sees one alone.
+            let [fd_a, fd_b] = match crate::proc::install_fds(pid,
+                [a, b].map(|id| crate::syscall::unix_socket_fd(id, cloexec, nonblock)))
+            {
+                Ok(fds) => fds,
+                Err(errno) => {
+                    crate::net::unix::close(a);
+                    crate::net::unix::close(b);
+                    return errno;
                 }
-                crate::net::unix::close(a);
-                crate::net::unix::close(b);
-                return fd_b;
-            }
+            };
             unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::ptr::write(sv_ptr,       fd_a as u32);
@@ -7486,8 +7507,10 @@ fn sys_open_path_inner(path_bytes: &[u8], flags: u64, _mode: u64) -> i64 {
         return match crate::drivers::pty::alloc() {
             Some(pty_n) => {
                 let fd = crate::vfs::FileDescriptor::pty_master(pty_n);
+                #[cfg(feature = "test-mode")]
+                crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_FD_INSTALL);
                 let mut procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                if let Some(p) = crate::proc::process_for_open(&mut procs, pid) {
                     let slot = p.file_descriptors.iter().position(|s| s.is_none()).unwrap_or_else(|| {
                         p.file_descriptors.push(None);
                         p.file_descriptors.len() - 1
@@ -7495,7 +7518,9 @@ fn sys_open_path_inner(path_bytes: &[u8], flags: u64, _mode: u64) -> i64 {
                     p.file_descriptors[slot] = Some(fd);
                     slot as i64
                 } else {
-                    -22
+                    drop(procs);
+                    crate::drivers::pty::free(pty_n);
+                    -3 // ESRCH
                 }
             }
             None => -24, // EMFILE
@@ -7506,7 +7531,7 @@ fn sys_open_path_inner(path_bytes: &[u8], flags: u64, _mode: u64) -> i64 {
         if let Ok(n) = path["/dev/pts/".len()..].parse::<u8>() {
             let fd = crate::vfs::FileDescriptor::pty_slave(n);
             let mut procs = crate::proc::PROCESS_TABLE.lock();
-            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(p) = crate::proc::process_for_open(&mut procs, pid) {
                 let slot = p.file_descriptors.iter().position(|s| s.is_none()).unwrap_or_else(|| {
                     p.file_descriptors.push(None);
                     p.file_descriptors.len() - 1
@@ -10690,16 +10715,6 @@ fn sys_eventfd_linux(initval: u64, flags: u32) -> i64 {
     }
 
     let pid = crate::proc::current_pid_lockless();
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => {
-            drop(procs); // the close rings the poll bell
-            crate::ipc::eventfd::close(efd_id);
-            return -3;
-        }
-    };
-
     // EFD_CLOEXEC = 0x80000, EFD_NONBLOCK = 0x800
     let efd_cloexec  = (flags & 0x0008_0000) != 0;
     let efd_nonblock = (flags & 0x0000_0800) != 0;
@@ -10715,25 +10730,9 @@ fn sys_eventfd_linux(initval: u64, flags: u32) -> i64 {
         open_path: alloc::string::String::new(),
     };
 
-    // Find a free slot.
-    let mut slot = None;
-    for (i, f) in proc.file_descriptors.iter().enumerate() {
-        if f.is_none() { slot = Some(i); break; }
-    }
-    let idx = if let Some(i) = slot {
-        i
-    } else if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let i = proc.file_descriptors.len();
-        proc.file_descriptors.push(None);
-        i
-    } else {
-        drop(procs); // the close rings the poll bell
-        crate::ipc::eventfd::close(efd_id);
-        return -24; // EMFILE
-    };
-
-    proc.file_descriptors[idx] = Some(fd);
-    idx as i64
+    let n = crate::proc::install_fd(pid, fd);
+    if n < 0 { crate::ipc::eventfd::close(efd_id); }
+    n
 }
 
 /// pipe2(pipefd[2], flags) — Create a pipe with optional flags.
@@ -10855,7 +10854,11 @@ fn sys_memfd_create(_name: u64, flags: u64) -> i64 {
 
     let fd_num = match crate::vfs::open(pid, path_str, open_flags) {
         Ok(n) => n,
-        Err(_) => return -12, // ENOMEM
+        Err(_) => {
+            // No descriptor → nothing will ever remove the file below.
+            let _ = crate::vfs::remove(path_str);
+            return -12; // ENOMEM
+        }
     };
 
     // Resolve the inode for this fd so we can register sealing capability.
@@ -11259,7 +11262,7 @@ fn signal_pending(pid: u64) -> bool {
 fn sys_epoll_create1(_flags: u32) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
+    let proc = match crate::proc::process_for_open(&mut procs, pid) {
         Some(p) => p,
         None    => return -9, // EBADF
     };
@@ -11650,25 +11653,9 @@ fn sys_timerfd_create(clockid: u32) -> i64 {
 
     let pid = crate::proc::current_pid_lockless();
     let fd = crate::vfs::FileDescriptor::timer_fd(slot_id);
-
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => { crate::ipc::timerfd::close(slot_id); return -3; }
-    };
-    for (i, slot) in proc.file_descriptors.iter().enumerate() {
-        if slot.is_none() {
-            proc.file_descriptors[i] = Some(fd);
-            return i as i64;
-        }
-    }
-    if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let idx = proc.file_descriptors.len();
-        proc.file_descriptors.push(Some(fd));
-        return idx as i64;
-    }
-    crate::ipc::timerfd::close(slot_id);
-    -24 // EMFILE
+    let n = crate::proc::install_fd(pid, fd);
+    if n < 0 { crate::ipc::timerfd::close(slot_id); }
+    n
 }
 
 /// `timerfd_settime(fd, flags, *new_value, *old_value)` — arm/disarm a timer.
@@ -11766,24 +11753,9 @@ fn sys_signalfd4(fd_num: u64, mask_ptr: u64, sizemask: u64, _flags: u32) -> i64 
         if slot_id == u64::MAX { return -24; } // EMFILE
 
         let fd = crate::vfs::FileDescriptor::signal_fd(slot_id);
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => { crate::ipc::signalfd::close(slot_id); return -3; }
-        };
-        for (i, slot) in proc.file_descriptors.iter().enumerate() {
-            if slot.is_none() {
-                proc.file_descriptors[i] = Some(fd);
-                return i as i64;
-            }
-        }
-        if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-            let idx = proc.file_descriptors.len();
-            proc.file_descriptors.push(Some(fd));
-            return idx as i64;
-        }
-        crate::ipc::signalfd::close(slot_id);
-        -24 // EMFILE
+        let n = crate::proc::install_fd(pid, fd);
+        if n < 0 { crate::ipc::signalfd::close(slot_id); }
+        n
     } else {
         // Update existing signalfd's mask.
         if !crate::syscall::is_signalfd_fd(pid, fd_num as usize) { return -9; } // EBADF
@@ -11803,25 +11775,9 @@ fn sys_inotify_init1(_flags: u32) -> i64 {
 
     let pid = crate::proc::current_pid_lockless();
     let fd = crate::vfs::FileDescriptor::inotify_fd(slot_id);
-
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => { crate::ipc::inotify::close(slot_id); return -3; }
-    };
-    for (i, slot) in proc.file_descriptors.iter().enumerate() {
-        if slot.is_none() {
-            proc.file_descriptors[i] = Some(fd);
-            return i as i64;
-        }
-    }
-    if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let idx = proc.file_descriptors.len();
-        proc.file_descriptors.push(Some(fd));
-        return idx as i64;
-    }
-    crate::ipc::inotify::close(slot_id);
-    -24
+    let n = crate::proc::install_fd(pid, fd);
+    if n < 0 { crate::ipc::inotify::close(slot_id); }
+    n
 }
 
 /// `inotify_add_watch(fd, pathname, mask)` — add a watch descriptor.

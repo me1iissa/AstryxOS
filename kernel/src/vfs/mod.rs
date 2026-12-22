@@ -2457,7 +2457,7 @@ fn reopen_proc_fd(
         open_path,
     };
 
-    let cproc = procs.iter_mut().find(|p| p.pid == caller_pid)
+    let cproc = crate::proc::process_for_open(&mut procs, caller_pid)
         .ok_or(VfsError::InvalidArg)?;
     let free_idx = cproc.file_descriptors.iter().position(|f| f.is_none());
     let fd_idx = if let Some(i) = free_idx {
@@ -2591,8 +2591,10 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
 
     // Add to process's fd table.
     let fd_idx = {
+        #[cfg(feature = "test-mode")]
+        crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_FD_INSTALL);
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs.iter_mut().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
+        let proc = crate::proc::process_for_open(&mut procs, pid).ok_or(VfsError::InvalidArg)?;
 
         // Find first free fd slot by index, then insert after the loop to avoid
         // move-in-loop borrow issues.

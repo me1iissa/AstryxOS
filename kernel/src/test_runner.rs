@@ -1185,6 +1185,12 @@ pub fn run() -> ! {
     total += 1;
     if test_group_exit_drops_references_once() { passed += 1; }
     total += 1;
+    if test_last_thread_exit_drops_references_once() { passed += 1; }
+    total += 1;
+    if test_exit_that_sleeps_leaves_address_space() { passed += 1; }
+    total += 1;
+    if test_no_descriptor_after_group_exit() { passed += 1; }
+    total += 1;
     if test_clone_vm_refused_while_exiting() { passed += 1; }
     total += 1;
     if test_vfork_ranges_after_parent_death() { passed += 1; }
@@ -4326,6 +4332,9 @@ pub fn run() -> ! {
     total += 1;
     if test_page_cache_invariant_audit() { passed += 1; }
 
+    total += 1;
+    if test_no_page_tables_freed_while_loaded_here() { passed += 1; }
+
     let (at_bound, loaded) = crate::proc::exit_test_hook::drain_counts();
     test_println!("  whole suite: drain waits at their bound={} address spaces freed while loaded={}",
         at_bound, loaded);
@@ -4377,6 +4386,22 @@ fn test_thread_cpu_state_no_violations() -> bool {
     if genuine != 0 {
         test_fail!(NAME, "{} [THREAD-CPU-STATE] invariant breaks reported during the suite \
             (want 0; see the serial log)", genuine);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Post-suite check that no exit and no execve(2) in the whole run freed page
+/// tables that were loaded on the CPU that freed them (Intel SDM Vol. 3A, 4.10).
+/// The figure for other CPUs in the suite's closing line is not checked: a CPU
+/// that the host does not run for a while can raise it.
+fn test_no_page_tables_freed_while_loaded_here() -> bool {
+    const NAME: &str = "no CPU freed page tables it had loaded during the suite";
+    test_header!(NAME);
+    let freed = crate::proc::exit_test_hook::FREED_LOADED_HERE.load(Ordering::SeqCst);
+    if freed != 0 {
+        test_fail!(NAME, "{} address spaces; see the [EXIT_RELEASE] lines", freed);
         return false;
     }
     test_pass!(NAME);
@@ -16549,9 +16574,16 @@ fn test_exit_release_before_wait() -> bool {
     // memory kept for a process that still runs on it), one Zombie transition, one SIGCHLD (none for the program itself, whose
     // parent is the idle process), and not reaped before the release.
     let (mut lives, mut wrong, mut borrowers, mut kept) = (0u32, 0u32, 0u32, 0u32);
+    // Processes ended by the last of several threads that called exit(2) together,
+    // and those whose descriptors were not released, or too early.
+    let (mut late_claims, mut late_bad) = (0u64, 0u32);
     for (i, c) in hook::LIFE.iter().enumerate() {
         let v = c.load(Ordering::SeqCst);
         if v == 0 { continue; }
+        let (claims, releases) = (v / hook::LATE_CLAIM & 63, v / hook::LATE_RELEASE & 63);
+        late_claims += claims;
+        late_bad += (claims != releases) as u32;
+        let v = v % hook::LATE_CLAIM;
         lives += 1;
         let has_parent = i != pid as usize % hook::LIFE.len() || parent != 0;
         // Who must release depends on how the process started: one that runs
@@ -16579,8 +16611,9 @@ fn test_exit_release_before_wait() -> bool {
     let late = hook::LATE_THREADS.load(Ordering::SeqCst);
     let in_use = hook::FREED_IN_USE.load(Ordering::SeqCst);
     test_println!("  status={:?} processes ended={} (on a parent's memory: {}, memory kept for one: {}) \
-         not exactly once={} threads created into an ended process={} freed in use={}",
-        status, lives, borrowers, kept, wrong, late, in_use);
+         not exactly once={} threads created into an ended process={} freed in use={} \
+         ended by the last of several exit(2)={} (wrong: {})",
+        status, lives, borrowers, kept, wrong, late, in_use, late_claims, late_bad);
     // Orphans handed to pid 1, which does not wait for them here.
     while let Some((p, _)) = crate::proc::waitpid(1, -1) {
         test_println!("  reaped orphan pid {}", p);
@@ -16621,6 +16654,12 @@ fn test_exit_release_before_wait() -> bool {
     if wrong != 0 || lives < 100 || borrowers != BORROWERS {
         test_fail!(NAME, "{} of {} processes did not end exactly once ({} on a parent's memory, want {})",
             wrong, lives, borrowers, BORROWERS);
+        return false;
+    }
+    if late_claims == 0 || late_bad != 0 {
+        test_fail!(NAME, "{} processes ended by the last of several threads in exit(2) (want some); {} \
+             released no descriptors, or while a sleep would bring back their page tables",
+            late_claims, late_bad);
         return false;
     }
     if kept != KEPT || in_use != 0 {
@@ -17060,12 +17099,113 @@ fn test_killed_vfork_parent_stops() -> bool {
 /// not drop it again: run the two in that order on descriptors whose objects
 /// have a second holder elsewhere.
 fn test_group_exit_drops_references_once() -> bool {
+    exit_drops_references_once("group exit drops each descriptor reference once", false)
+}
+
+/// The same for the other way to end a process: its last thread calls exit(2).
+/// (POSIX.1-2017 `_exit()` makes no difference between the two.)
+fn test_last_thread_exit_drops_references_once() -> bool {
+    exit_drops_references_once("last thread's exit drops each descriptor reference once", true)
+}
+
+/// A blocked process whose program ends with exit(0), not exit_group(0).
+fn blocked_exit_process(name: &str) -> Option<u64> {
+    // The program ends with `mov rax, 231; xor rdi, rdi; syscall`: exit_group(0).
+    // Make that exit(0), number 60.
+    let mut elf = crate::proc::hello_elf::HELLO_ELF;
+    let nr = elf.windows(7).position(|w| w == [0x48, 0xC7, 0xC0, 231, 0, 0, 0]).expect("its exit call");
+    elf[nr + 3] = 60;
+    blocked_user_process(name, &elf, &["x"])
+}
+
+/// Let `pid` run until it is a Zombie, for 30 s at most: its (exit status,
+/// signal), (0, 0) if the program reached its exit(0).
+fn run_until_ended(pid: u64) -> Option<(i32, u8)> {
+    use crate::proc::{ProcessState, PROCESS_TABLE};
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    crate::proc::unblock_process(pid);
+    let deadline = crate::arch::x86_64::irq::get_ticks() + 30 * crate::arch::x86_64::irq::TICK_HZ;
+    let ended = || PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid && p.state == ProcessState::Zombie)
+        .map(|p| (p.exit_code, p.term_signal));
+    while ended().is_none() && crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    if !was_active { crate::sched::disable(); }
+    ended()
+}
+
+/// Closing the descriptors of an exiting process can sleep, and a thread that
+/// slept is back on its process's page tables: it must leave them before it
+/// frees them (Intel SDM Vol. 3A, 4.10).  Let an exit(2) sleep at that point.
+///
+/// There it also ends two other processes, as a signal can: one with page tables
+/// of its own, one that borrows those of the exiting process (clone(2),
+/// CLONE_VM).  Neither may take the caller off its page tables.
+fn test_exit_that_sleeps_leaves_address_space() -> bool {
+    use crate::proc::{self, exit_test_hook as hook, PROCESS_TABLE};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "an exit that sleeps leaves its address space before the free";
+    test_header!(NAME);
+    let made = ["exit_sleeps", "exit_other", "exit_borrower"].map(blocked_exit_process);
+    // The borrower first: its page tables are kept while it is alive.
+    let end_all = || for p in made.iter().rev().flatten() {
+        proc::exit_group_pid(*p, 0); // nothing to do unless the test went wrong
+        let _ = proc::waitpid(0, *p as i64);
+    };
+    let [Some(pid), Some(other), Some(borrower)] = made else {
+        end_all();
+        test_fail!(NAME, "no process"); return false;
+    };
+    let replaced = {
+        let mut procs = PROCESS_TABLE.lock();
+        let cr3 = procs.iter().find(|p| p.pid == pid).expect("just created").cr3;
+        let b = procs.iter_mut().find(|p| p.pid == borrower).expect("just created");
+        b.cr3 = cr3;
+        b.vm_space.take()
+    };
+    if let Some(space) = replaced { proc::free_vm_space(space); }
+
+    let before = (hook::drain_counts(), hook::BACK_ON_USER_SPACE.load(Ordering::SeqCst),
+        hook::LOST_OWN_SPACE.load(Ordering::SeqCst));
+    hook::arm_sleep_after_release(pid, [other, borrower]);
+    let ended = run_until_ended(pid);
+    hook::arm_sleep_after_release(0, [0, 0]);
+    let back = hook::BACK_ON_USER_SPACE.load(Ordering::SeqCst) - before.1;
+    let lost = hook::LOST_OWN_SPACE.load(Ordering::SeqCst) - before.2;
+    let drains = hook::drain_counts();
+    // All three have ended and given up their page tables, by the exit alone.
+    let done = PROCESS_TABLE.lock().iter().filter(|p| [pid, other, borrower].contains(&p.pid)
+        && p.state == proc::ProcessState::Zombie && p.vm_space.is_none() && p.cr3 == 0).count();
+    end_all();
+    test_println!("  ended {:?}, {} of 3 without page tables; back on its page tables after the sleep: {}; moved off them by ending \
+        another process: {}; (waits at their bound, freed while loaded) {:?} -> {:?}",
+        ended, done, back, lost, before.0, drains);
+    if ended != Some((0, 0)) || back != 1 || done != 3 {
+        test_fail!(NAME, "the exit did not take the path under test");
+        return false;
+    }
+    if lost != 0 {
+        test_fail!(NAME, "ending another process took the caller's page tables away, {} of 2", lost);
+        return false;
+    }
+    if drains != before.0 {
+        test_fail!(NAME, "page tables freed with a CPU on them");
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+fn exit_drops_references_once(name: &str, run_to_exit: bool) -> bool {
     use crate::proc::{self, PROCESS_TABLE};
     use crate::vfs::{FileDescriptor, FileType};
-    const NAME: &str = "group exit drops each descriptor reference once";
-    test_header!(NAME);
-    let Some(pid) = blocked_user_process("exit_fds", &proc::hello_elf::HELLO_ELF, &["x"]) else {
-        test_fail!(NAME, "no process"); return false;
+    test_header!(name);
+    let Some(pid) = blocked_exit_process("exit_fds") else {
+        test_fail!(name, "no process"); return false;
     };
     let pipe = crate::ipc::pipe::create_pipe();
     crate::ipc::pipe::pipe_add_writer(pipe);
@@ -17091,7 +17231,17 @@ fn test_group_exit_drops_references_once() -> bool {
         crate::ipc::eventfd::debug_ref_count(efd), crate::net::unix::debug_ref_count(sock));
 
     let before = counts();
-    proc::exit_group_pid(pid, 0);
+    if run_to_exit {
+        let ended = run_until_ended(pid);
+        if ended != Some((0, 0)) {
+            test_fail!(name, "the program did not end by exit(0) within 30 s: {:?}", ended);
+            proc::exit_group_pid(pid, 0);
+            let _ = proc::waitpid(0, pid as i64);
+            return false;
+        }
+    } else {
+        proc::exit_group_pid(pid, 0);
+    }
     let after_exit = counts();
     let slots: Vec<bool> = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
         .map(|p| p.file_descriptors.iter().map(|f| f.is_some()).collect()).unwrap_or_default();
@@ -17118,8 +17268,169 @@ fn test_group_exit_drops_references_once() -> bool {
     if before != (2, 2, 2) || after_exit != (1, 1, 1) || after_close != (1, 1, 1)
         || slots != [false, false, false, true]
     {
-        test_fail!(NAME, "references did not drop by exactly one: {:?} -> {:?} -> {:?}, slots {:?}",
+        test_fail!(name, "references did not drop by exactly one: {:?} -> {:?} -> {:?}, slots {:?}",
             before, after_exit, after_close, slots);
+        return false;
+    }
+    test_pass!(name);
+    true
+}
+
+/// Once a group exit has taken a process's descriptor table, no descriptor is
+/// opened in the process: nothing would ever close it (POSIX.1-2017 `_exit()`:
+/// all of the process's open descriptors are closed).  A thread of it that is
+/// inside pipe(2), socket(2), ... on another CPU has already created the object
+/// by then; run a complete group exit at exactly that point of each call.  The
+/// call must fail, open nothing and leave no object behind.  Neither may a call
+/// that fails in a live process because its table is full (EMFILE).
+fn test_no_descriptor_after_group_exit() -> bool {
+    use crate::net::{socket, tcp, unix};
+    use crate::proc::{self, exit_test_hook as hook, PROCESS_TABLE};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "no descriptor is opened in a process after its group exit";
+    test_header!(NAME);
+
+    // What exists now, per kind.  The slot tables hand out their lowest free
+    // slot, so the slot the next object would get tells whether one was lost.
+    let pipes = || crate::ipc::pipe::pipe_count();
+    let unix_socks = || unix::in_use();
+    let inet_socks = || socket::SOCKETS.lock().len();
+    let eventfds = || (0..64).filter(|&i| crate::ipc::eventfd::debug_ref_count(i) > 0).count();
+    let timerfds = || { let i = crate::ipc::timerfd::create(1); crate::ipc::timerfd::close(i); i as usize };
+    let signalfds = || { let i = crate::ipc::signalfd::create(0, 0); crate::ipc::signalfd::close(i); i as usize };
+    let inotifies = || { let i = crate::ipc::inotify::create(); crate::ipc::inotify::close(i); i as usize };
+    let ptys = || crate::drivers::pty::alloc()
+        .map_or(usize::MAX, |n| { crate::drivers::pty::free(n); n as usize });
+    let tmp_files = || crate::vfs::readdir("/tmp").map_or(0, |e| e.len());
+
+    let mut out = [0u8; 8];
+    let out = out.as_mut_ptr() as u64;
+    let mask = 0u64;
+    let mask = &mask as *const u64 as u64;
+    let ptmx = b"/dev/ptmx\0".as_ptr() as u64;
+    // A control-only message (recvmsg(2)) with room for two descriptors; three
+    // are queued, so one does not fit.
+    let mut ctrl = [0u8; 24];
+    let mut data = [0u8; 8];
+    let iov = [data.as_mut_ptr() as u64, data.len() as u64];
+    let mut hdr = [0u64; 7];
+    hdr[2] = iov.as_ptr() as u64;
+    hdr[3] = 1;
+    hdr[4] = ctrl.as_mut_ptr() as u64;
+    let hdr = hdr.as_mut_ptr();
+    const ACCEPT: u64 = 43;
+    const RECVMSG: u64 = 47;
+    const SOCKETPAIR: u64 = 53;
+    const PORT: u16 = 47266;
+    const PEER: [u8; 4] = [127, 0, 0, 13];
+    /// No exit: the process lives and its descriptor table is full.
+    const FULL: u64 = 0;
+
+    let cases: [(&str, u64, [u64; 4], u64, &dyn Fn() -> usize); 18] = [
+        ("pipe2", 293, [out, 0, 0, 0], hook::AT_FD_INSTALL, &pipes),
+        ("socket(AF_UNIX)", 41, [1, 1, 0, 0], hook::AT_FD_INSTALL, &unix_socks),
+        ("socketpair", SOCKETPAIR, [1, 1, 0, out], hook::AT_FD_INSTALL, &unix_socks),
+        ("accept(AF_UNIX)", ACCEPT, [0; 4], hook::AT_FD_INSTALL, &unix_socks),
+        ("socket(AF_INET)", 41, [2, 2, 0, 0], hook::AT_FD_INSTALL, &inet_socks),
+        ("accept(AF_INET)", ACCEPT, [0; 4], hook::AT_FD_INSTALL, &inet_socks),
+        ("eventfd2", 290, [0; 4], hook::AT_FD_INSTALL, &eventfds),
+        ("timerfd_create", 283, [1, 0, 0, 0], hook::AT_FD_INSTALL, &timerfds),
+        ("signalfd4", 289, [u64::MAX, mask, 8, 0], hook::AT_FD_INSTALL, &signalfds),
+        ("inotify_init1", 294, [0; 4], hook::AT_FD_INSTALL, &inotifies),
+        ("memfd_create", 319, [0; 4], hook::AT_FD_INSTALL, &tmp_files),
+        ("open(/dev/ptmx)", 2, [ptmx, 0, 0, 0], hook::AT_FD_INSTALL, &ptys),
+        ("recvmsg, before opening", RECVMSG, [0, hdr as u64, 0, 0], hook::AT_FD_INSTALL, &eventfds),
+        ("recvmsg, after opening", RECVMSG, [0, hdr as u64, 0, 0], hook::AT_SCM_REQUEUE, &eventfds),
+        ("pipe2, one free", 293, [out, 0, 0, 0], FULL, &pipes),
+        ("socketpair, one free", SOCKETPAIR, [1, 1, 0, out], FULL, &unix_socks),
+        ("socket(AF_INET), full", 41, [2, 2, 0, 0], FULL, &inet_socks),
+        ("memfd_create, full", 319, [0; 4], FULL, &tmp_files),
+    ];
+    let mut bad = 0;
+    for (what, nr, mut args, point, count) in cases {
+        let Some(pid) = blocked_user_process("late_fd", &proc::hello_elf::HELLO_ELF, &["x"]) else {
+            test_fail!(NAME, "no process"); return false;
+        };
+        if point == FULL {
+            let mut procs = PROCESS_TABLE.lock();
+            let fds = &mut procs.iter_mut().find(|p| p.pid == pid).expect("just created").file_descriptors;
+            let console = fds[0].clone();
+            fds.resize(crate::vfs::MAX_FDS_PER_PROCESS, console);
+            if what.ends_with("one free") { fds[5] = None; }
+        }
+        let open = || PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .map(|p| (p.file_descriptors.iter().flatten().count(), p.state.is_terminating()));
+        let open_before = open().map_or(0, |o| o.0);
+        let before = count();
+        let twice_before = unix::CLOSED_FREE.load(Ordering::Relaxed);
+        // What the call needs.  The process's exit closes what is opened in it.
+        let creds = unix::PeerCreds { pid: 0, uid: 0, gid: 0 };
+        let mut peer = None;
+        let mut listener = None;
+        if what == "accept(AF_UNIX)" {
+            let (l, c) = (unix::create(unix::SockKind::Stream, creds), unix::create(unix::SockKind::Stream, creds));
+            let ready = unix::bind(l, b"\0late_fd") == 0 && unix::listen(l, 1) == 0
+                && unix::connect(c, b"\0late_fd", creds) == 0;
+            if !ready { test_println!("  {}: could not connect", what); bad += 1; }
+            args[0] = crate::syscall::alloc_unix_socket_fd(pid, l, false, false) as u64;
+            peer = Some(c);
+        } else if what == "accept(AF_INET)" {
+            let l = socket::socket_create(socket::SocketType::Tcp);
+            if let Some(s) = socket::SOCKETS.lock().iter_mut().find(|s| s.id == l) {
+                s.local_port = PORT;
+                s.bound = true;
+            }
+            if tcp::listen(PORT).is_err() || tcp::test_inject_established(PORT, PEER, 51113, &[]).is_err() {
+                test_println!("  {}: could not connect", what); bad += 1;
+            }
+            args[0] = crate::syscall::alloc_socket_fd(pid, l, 1, false, false) as u64;
+            listener = Some(l);
+        } else if nr == RECVMSG {
+            let (a, b) = unix::socketpair(unix::SockKind::Stream, creds);
+            args[0] = crate::syscall::alloc_unix_socket_fd(pid, b, false, false) as u64;
+            let fds = (0..3).map(|_| {
+                let mut fd = crate::vfs::FileDescriptor::timer_fd(crate::ipc::eventfd::create(0, 0));
+                fd.file_type = crate::vfs::FileType::EventFd;
+                fd
+            }).collect();
+            crate::syscall::scm_queue(b, unix::enqueue_offset_for(b), fds);
+            // An earlier case has had the kernel update the length.
+            unsafe { hdr.add(5).write(ctrl.len() as u64); }
+            peer = Some(a);
+        }
+        // Make the call as a thread of `pid`, and then, if its exit has begun,
+        // some that only add a descriptor for something already open.
+        hook::arm_group_exit(point, 5);
+        let me = proc::current_pid_lockless();
+        proc::set_current_pid(pid);
+        let call = |nr, a: [u64; 4]| crate::syscall::dispatch_linux_kernel(nr, a[0], a[1], a[2], a[3], 0, 0);
+        let ret = call(nr, args);
+        let refused = point == FULL
+            || [(32, [0; 4]), (33, [0, 9, 0, 0]), (72, [0; 4]), (291, [0; 4])] // dup, dup2, F_DUPFD, epoll_create1
+                .iter().all(|&(nr, a)| call(nr, a) < 0);
+        proc::set_current_pid(me);
+        hook::arm_group_exit(0, 0);
+        if let Some(a) = peer { unix::close(a); }
+        if let Some(l) = listener { socket::socket_close(l); }
+        let after = count();
+        let state = open();
+        let twice = unix::CLOSED_FREE.load(Ordering::Relaxed) - twice_before;
+        // An exit leaves a descriptor of an AF_INET socket (here the listener)
+        // in the table: only the counted kinds are taken out.
+        let left = open_before + listener.is_some() as usize;
+        // recvmsg(2) has its message once the descriptors are open.
+        let ok = (ret < 0) != (point == hook::AT_SCM_REQUEUE) && refused && after == before
+            && twice == 0 && state == Some((left, point != FULL));
+        test_println!("  {}: returned {}, objects {} -> {}, open descriptors {} -> {:?}, \
+            sockets closed twice {}, dup etc. refused {} {}",
+            what, ret, before, after, open_before, state, twice, refused, if ok { "ok" } else { "WRONG" });
+        if !ok { bad += 1; }
+        // `true`: the exit did run, at that point of the call.
+        if !matches!(state, Some((_, true))) { proc::exit_group_pid(pid, 5); }
+        let _ = proc::waitpid(0, pid as i64);
+    }
+    if bad != 0 {
+        test_fail!(NAME, "{} of {} calls opened a descriptor or left an object", bad, cases.len());
         return false;
     }
     test_pass!(NAME);

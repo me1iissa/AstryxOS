@@ -145,15 +145,26 @@ static void poll_case(const char *name, enum how how, int rounds, int hold) {
     report(name, bad == 0, d);
 }
 
+/* Stores to `p` first: pipe(2) in the test kernel cannot take a page fault on
+ * its result array (a defect of its own, not tested here). */
+static int make_pipe(volatile int *p) {
+    p[0] = p[1] = -1;
+    return pipe((int *)p);
+}
+
 /* Fork children running `body`, give a second exit time to do damage, then
- * accept wait status `a` or `b`. */
+ * accept wait status `a` or `b`.  The child holds the only write end of a pipe
+ * and never closes it, so once it has ended a read must find end-of-file
+ * (POSIX.1-2017 _exit(): its open descriptors are closed). */
 static void status_case(const char *name, void (*body)(void), int rounds, int a, int b) {
     char d[160] = "";
     int bad = 0;
     for (int i = 0; i < rounds; i++) {
-        int st = -1;
+        int st = -1, eof[2];
+        if (make_pipe(eof)) { report(name, 0, "pipe"); return; }
         pid_t p = fork();
         if (p == 0) { body(); _exit(99); }
+        close(eof[1]);
         sleep_ms(60);
         /* 3 s at most: a process whose exit is lost never becomes waitable. */
         pid_t r = waitpid(p, &st, WNOHANG);
@@ -161,10 +172,16 @@ static void status_case(const char *name, void (*body)(void), int rounds, int a,
             sleep_ms(20);
             r = waitpid(p, &st, WNOHANG);
         }
-        if ((r != p || !WIFEXITED(st) || (WEXITSTATUS(st) != a && WEXITSTATUS(st) != b))
-            && bad++ == 0)
+        /* A child of the child may hold the write end for a moment longer. */
+        struct pollfd pfd = { eof[0], POLLIN, 0 };
+        char c;
+        int closed = poll(&pfd, 1, 3000) == 1 && read(eof[0], &c, 1) == 0;
+        close(eof[0]);
+        if ((r != p || !WIFEXITED(st) || (WEXITSTATUS(st) != a && WEXITSTATUS(st) != b)
+             || !closed) && bad++ == 0)
             snprintf(d, sizeof d, "round %d: waitpid=%d (child %d) status=0x%x, "
-                     "want exit %d", i, (int)r, (int)p, st, a);
+                     "want exit %d; end-of-file on its pipe: %s", i, (int)r, (int)p, st, a,
+                     closed ? "yes" : "no");
     }
     if (bad) snprintf(d + strlen(d), sizeof d - strlen(d), " [%d/%d rounds]", bad, rounds);
     report(name, bad == 0, d);
@@ -344,13 +361,6 @@ static void body_killed_in_clone_vm(void) {
 static int cmd[2], go[2], result[2];
 static unsigned char *resident, *untouched;
 static int owner_reaped_first;
-
-/* Stores to `p` first: pipe(2) in the test kernel cannot take a page fault on
- * its result array (a defect of its own, not tested here). */
-static int make_pipe(volatile int *p) {
-    p[0] = p[1] = -1;
-    return pipe((int *)p);
-}
 
 /* Twice: say hello, then again once the owner is dead.  All the code and data
  * the second pass needs is in memory after the first (one page of code), except
