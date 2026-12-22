@@ -330,6 +330,9 @@ static void body_killed_in_clone_vm(void) {
     CLONE_HEADROOM();
     ctl(OP_GROUP_EXIT_AT, AT_CLONE_VM_READY << 8 | 5);
     clone(vfork_child, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, NULL);
+    /* Not reached.  Also keeps the call from being a tail call, which would
+     * give up the headroom first. */
+    _exit(9);
 }
 
 /* An address space whose owner dies before a CLONE_VM child that runs on it.
