@@ -1575,7 +1575,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let buf = arg2 as *mut u8;
             let count = arg3 as usize;
             let offset = arg4 as i64;
-            if let Err(e) = check_rw_buffer(arg1, arg2, count) { return e; }
+            if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
             // Save, seek, read, restore
             let saved = crate::syscall::sys_lseek(fd, 0, 1 /*SEEK_CUR*/);
@@ -1594,7 +1594,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let buf = arg2 as *const u8;
             let count = arg3 as usize;
             let offset = arg4 as i64;
-            if let Err(e) = check_rw_buffer(arg1, arg2, count) { return e; }
+            if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
             let saved = crate::syscall::sys_lseek(fd, 0, 1);
             let sk = crate::syscall::sys_lseek(fd, offset, 0);
@@ -6621,14 +6621,23 @@ fn preflight_mremap_dest(dest: u64, len: usize) -> bool {
         crate::mm::vmm::get_cr3(), dest, len) == len
 }
 
+/// Descriptors that a call serves from the terminal when they have no file
+/// behind them: standard input for read/readv ([`read_trusted`]), standard
+/// output and error for write/writev ([`write_trusted`]), none for the
+/// positioned calls.
+const TTY_READ_FDS: &[u64] = &[0];
+const TTY_WRITE_FDS: &[u64] = &[1, 2];
+const NO_TTY_FDS: &[u64] = &[];
+
 /// The error for a read/write call whose user range was refused: EBADF if
 /// `fd` is not open (it takes precedence over a bad buffer), else EFAULT.
-/// Descriptors 0-2 with no file behind them are the terminal, so they count as
-/// open.  Only reached on the refusal path; accepted calls pay no fd lookup.
+/// Descriptors in `tty_fds` are the terminal when no file is behind them, so
+/// they count as open.  Only reached on the refusal path; accepted calls pay no
+/// fd lookup.
 #[cold]
-fn bad_range_errno(fd: u64) -> i64 {
+fn bad_range_errno(fd: u64, tty_fds: &[u64]) -> i64 {
     let pid = crate::proc::current_pid_lockless();
-    let open = fd <= 2 || crate::proc::PROCESS_TABLE.lock().iter()
+    let open = tty_fds.contains(&fd) || crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid)
         .and_then(|p| p.file_descriptors.get(fd as usize))
         .map_or(false, |f| f.is_some());
@@ -6638,13 +6647,13 @@ fn bad_range_errno(fd: u64) -> i64 {
 /// Refuse a read/write data buffer that is not wholly in user space, before
 /// anything is transferred, waited for or consumed (POSIX.1-2017 read(),
 /// write(): EFAULT).  A zero-length transfer touches no memory, so its address
-/// is not examined.
+/// is not examined.  `tty_fds`: see [`bad_range_errno`].
 #[inline]
-fn check_rw_buffer(fd: u64, buf: u64, count: usize) -> Result<(), i64> {
+fn check_rw_buffer(fd: u64, tty_fds: &[u64], buf: u64, count: usize) -> Result<(), i64> {
     if count == 0 || crate::syscall::validate_user_or_kdispatch_ptr(buf, count) {
         Ok(())
     } else {
-        Err(bad_range_errno(fd))
+        Err(bad_range_errno(fd, tty_fds))
     }
 }
 
@@ -6656,10 +6665,12 @@ fn check_rw_buffer(fd: u64, buf: u64, count: usize) -> Result<(), i64> {
 /// segment of non-zero length, is not wholly in user space.  POSIX would also
 /// allow a partial count for a bad later segment; refusing the whole call keeps
 /// the outcome independent of how much data happened to be ready.
-fn import_iovec(fd: u64, iov_ptr: u64, iovcnt: u64) -> Result<alloc::vec::Vec<[u64; 2]>, i64> {
+fn import_iovec(fd: u64, tty_fds: &[u64], iov_ptr: u64, iovcnt: u64)
+    -> Result<alloc::vec::Vec<[u64; 2]>, i64>
+{
     if iovcnt > 1024 { return Err(-22); } // EINVAL: IOV_MAX
     // struct iovec { void *iov_base; size_t iov_len; } = [u64; 2]
-    check_rw_buffer(fd, iov_ptr, iovcnt as usize * 16)?;
+    check_rw_buffer(fd, tty_fds, iov_ptr, iovcnt as usize * 16)?;
     // SAFETY: range-checked above.  Copied into kernel memory under one SMAP
     // bracket (Intel SDM Vol. 3A §4.6), so the entries checked below are the
     // entries used.
@@ -6672,14 +6683,14 @@ fn import_iovec(fd: u64, iov_ptr: u64, iovcnt: u64) -> Result<alloc::vec::Vec<[u
         total = total.checked_add(len).filter(|&t| t <= i64::MAX as u64).ok_or(-22i64)?;
     }
     for &[base, len] in &iovecs {
-        check_rw_buffer(fd, base, len as usize)?;
+        check_rw_buffer(fd, tty_fds, base, len as usize)?;
     }
     Ok(iovecs)
 }
 
 /// Linux read(fd, buf, count) — same semantics as AstryxOS read.
 pub fn sys_read_linux(fd: u64, buf: u64, count: u64) -> i64 {
-    match check_rw_buffer(fd, buf, count as usize) {
+    match check_rw_buffer(fd, TTY_READ_FDS, buf, count as usize) {
         Ok(()) => read_trusted(fd, buf, count),
         Err(e) => e,
     }
@@ -7065,7 +7076,7 @@ fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Linux write(fd, buf, count) — same semantics as AstryxOS write.
 pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
-    match check_rw_buffer(fd, buf, count as usize) {
+    match check_rw_buffer(fd, TTY_WRITE_FDS, buf, count as usize) {
         Ok(()) => write_trusted(fd, buf, count),
         Err(e) => e,
     }
@@ -8525,7 +8536,7 @@ fn mprotect_note_enomem(pid: u64, base: u64, end: u64, first_unmapped: u64) {
 /// writev(fd, iov, iovcnt) — Write from multiple buffers.
 pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     if iovcnt == 0 { return 0; }
-    let iovecs_owned = match import_iovec(fd, iov_ptr, iovcnt) {
+    let iovecs_owned = match import_iovec(fd, TTY_WRITE_FDS, iov_ptr, iovcnt) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -8560,7 +8571,7 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
 /// struct iovec { void *iov_base; size_t iov_len; } = [u64; 2] on x86_64.
 fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     if iovcnt == 0 { return 0; }
-    let iovecs_owned = match import_iovec(fd, iov_ptr, iovcnt) {
+    let iovecs_owned = match import_iovec(fd, TTY_READ_FDS, iov_ptr, iovcnt) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -12514,7 +12525,7 @@ fn sys_getdents(fd: u64, buf: u64, count: u64) -> i64 {
 fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
     // Before the seek, so a refused call leaves the file offset alone.
-    let iovecs_owned = match import_iovec(fd, iov_ptr, iovcnt) {
+    let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -12550,7 +12561,7 @@ fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
 fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
     // Before the seek, so a refused call leaves the file offset alone.
-    let iovecs_owned = match import_iovec(fd, iov_ptr, iovcnt) {
+    let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
         Ok(v) => v,
         Err(e) => return e,
     };

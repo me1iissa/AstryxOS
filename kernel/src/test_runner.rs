@@ -52902,8 +52902,17 @@ fn test_security_user_ptr_validation_cwe823() -> bool {
     // false, so the arm's gate reduces to pure validate_user_ptr and must still
     // reject KBASE.  The under-bypass purity of validate_user_ptr is guarded by
     // the STRICT arms below (getrandom) and by sysinfo/getrusage (Tests 248/249).
-    let r_preadv  = crate::syscall::dispatch_linux(295, 0, KBASE, 1, 0, 0, 0);
-    let r_pwritev = crate::syscall::dispatch_linux(296, 1, KBASE, 1, 0, 0, 0);
+    // Unlike readv/writev, these two have no terminal behind descriptors 0-2,
+    // so they need a descriptor that is known to be open: on a closed one the
+    // right answer is EBADF.
+    let fd = crate::syscall::sys_open_test("/tmp/cwe823_positioned", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */);
+    if fd < 0 {
+        test_fail!("security_user_ptr_validation_cwe823", "open of a scratch file returned {}", fd);
+        return false;
+    }
+    let r_preadv  = crate::syscall::dispatch_linux(295, fd as u64, KBASE, 1, 0, 0, 0);
+    let r_pwritev = crate::syscall::dispatch_linux(296, fd as u64, KBASE, 1, 0, 0, 0);
+    crate::syscall::sys_close_test(fd as usize);
     test_println!("  preadv  = {}, pwritev = {}", r_preadv, r_pwritev);
     if r_preadv != EFAULT || r_pwritev != EFAULT {
         test_fail!("security_user_ptr_validation_cwe823",
@@ -53032,6 +53041,8 @@ impl RwFds {
 ///
 /// The first hostile address is a kernel buffer holding a known pattern: a
 /// kernel without the check reads or overwrites it harmlessly and visibly.
+/// Where the argument is the iovec array, that buffer is a well-formed array
+/// naming a good segment, so a kernel that reads it completes the transfer.
 /// The other addresses would fault such a kernel, so a row tries them only
 /// after it has refused the first one.
 #[cfg(feature = "test-mode")]
@@ -53076,32 +53087,59 @@ fn test_rw_buffer_range_efault() -> bool {
     let mut canary = alloc::boxed::Box::new([CANARY; 64]);
     let kva = canary.as_mut_ptr();
     let canary_ok = || (0..64).all(|i| unsafe { core::ptr::read_volatile(kva.add(i)) } == CANARY);
+    // The kernel-owned buffer of the iovec-array rows.  Nothing writes it.
+    let kiov = alloc::boxed::Box::new([[SEG0, 8u64], [0, 0]]);
+    let kiov_va = kiov.as_ptr() as u64;
 
     let mut ok = true;
     macro_rules! check {
         ($c:expr, $($m:tt)*) => { if !$c { test_fail!(NAME, $($m)*); ok = false; } };
     }
 
-    // Descriptors 0 and 1 with no file behind them are the terminal: lift out
-    // whatever the suite left there for the two calls.
+    use Arg::*;
+    let kernel_buf = |arg: Arg| if arg == IovArray { kiov_va } else { kva as u64 };
+    let call = |nr: u64, fd: u64, arg: Arg, p: u64| match arg {
+        Buffer => sc(nr, fd, p, LEN, 0, 0, 0),
+        IovArray => sc(nr, fd, p, 1, 0, 0, 0),
+        SecondSegment => sc(nr, fd, iov([[SEG0, 8], [p, LEN]]), 2, 0, 0, 0),
+    };
+    // Every call of the family, with the descriptors it serves from the
+    // terminal when they have no file behind them.
+    let family: [(&str, u64, &[u64]); 8] = [
+        ("read", 0, &[0]), ("write", 1, &[1, 2]), ("pread64", 17, &[]), ("pwrite64", 18, &[]),
+        ("readv", 19, &[0]), ("writev", 20, &[1, 2]), ("preadv", 295, &[]), ("pwritev", 296, &[]),
+    ];
+
+    // Descriptors 0-2 with no file, and one that was never open.  Lift out
+    // whatever the suite left at 0-2 for each call.  One the call serves from
+    // the terminal is EFAULT; any other is EBADF, with a bad buffer and with a
+    // good one alike.
     let pid = crate::proc::current_pid_lockless();
     let swap_fd = |n: usize, new: Option<crate::vfs::FileDescriptor>| {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         let slot = procs.iter_mut().find(|p| p.pid == pid)?.file_descriptors.get_mut(n)?;
         core::mem::replace(slot, new)
     };
-    for (name, nr) in [("read(terminal)", 0u64), ("write(terminal)", 1)] {
-        let saved = swap_fd(nr as usize, None);
-        let r = sc(nr, nr, kva as u64, LEN, 0, 0, 0);
-        swap_fd(nr as usize, saved);
-        check!(r == EFAULT && canary_ok(), "{} Buffer = kernel buffer: returned {}, want {}", name, r, EFAULT);
-        unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+    for (name, nr, tty_fds) in family {
+        for fd in [0u64, 1, 2, 4000] {
+            let tty = tty_fds.contains(&fd);
+            let want = if tty { EFAULT } else { EBADF };
+            for &arg in if nr <= 18 { &[Buffer][..] } else { &[IovArray, SecondSegment][..] } {
+                let saved = swap_fd(fd as usize, None);
+                let r = call(nr, fd, arg, kernel_buf(arg));
+                // Not made on the terminal, where it would transfer.
+                let good = if tty { want } else { call(nr, fd, arg, if arg == IovArray { iov([[SEG0, 8], [0, 0]]) } else { SEG1 }) };
+                swap_fd(fd as usize, saved);
+                check!(r == want && canary_ok(), "{}(fd {}, no file) {:?} = kernel buffer: returned {}, want {}", name, fd, arg, r, want);
+                check!(good == want, "{}(fd {}, no file) {:?} = user buffer: returned {}, want {}", name, fd, arg, good, want);
+                unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+            }
+        }
     }
 
     match RwFds::open() {
         Err(what) => { check!(false, "fixture: {}", what); }
         Ok(f) => {
-            use Arg::*;
             let rows: [(&str, u64, u64, &[Arg]); 18] = [
                 ("read(file)", 0, f.file, &[Buffer]),
                 ("read(pipe)", 0, f.pipe_r, &[Buffer]),
@@ -53123,25 +53161,22 @@ fn test_rw_buffer_range_efault() -> bool {
                 ("pwritev(file)", 296, f.file, &[IovArray, SecondSegment]),
             ];
             let hostile = [
-                ("kernel buffer", kva as u64),
+                ("kernel buffer", 0), // replaced by `kernel_buf(arg)`
                 ("non-canonical", 0x0000_9000_0000_0000),
                 ("straddles the user limit", USER_VA_LIMIT - 8),
                 ("address + length wraps", u64::MAX - 7),
             ];
-            let call = |nr: u64, fd: u64, arg: Arg, p: u64| match arg {
-                Buffer => sc(nr, fd, p, LEN, 0, 0, 0),
-                IovArray => sc(nr, fd, p, 1, 0, 0, 0),
-                SecondSegment => sc(nr, fd, iov([[SEG0, 8], [p, LEN]]), 2, 0, 0, 0),
-            };
             for (name, nr, fd, args) in rows {
                 for &arg in args {
                     for (what, p) in hostile {
+                        let p = if p == 0 { kernel_buf(arg) } else { p };
                         let before = f.state();
                         fill(0x100, 0xEE, 8);
                         let r = call(nr, fd, arg, p);
                         let after = f.state();
                         let mut bad = before.changes(&after);
                         if !canary_ok() { bad.push("kernel buffer overwritten"); }
+                        if unsafe { core::ptr::read_volatile(&*kiov) } != [[SEG0, 8], [0, 0]] { bad.push("kernel iovec array overwritten"); }
                         if user(0x100, 8) != [0xEE; 8] { bad.push("first segment transferred"); }
                         check!(r == EFAULT && bad.is_empty(), "{} {:?} = {} {:#x}: returned {}, want {}; {:?}",
                                name, arg, what, p, r, EFAULT, bad);
@@ -53151,14 +53186,6 @@ fn test_rw_buffer_range_efault() -> bool {
                 }
             }
 
-            // A descriptor that is not open is EBADF whatever the buffer is.
-            for (name, nr) in [("read", 0u64), ("write", 1), ("pread64", 17), ("pwrite64", 18),
-                               ("readv", 19), ("writev", 20), ("preadv", 295), ("pwritev", 296)] {
-                for arg in if nr <= 18 { &[Buffer][..] } else { &[IovArray, SecondSegment][..] } {
-                    let r = call(nr, 4000, *arg, kva as u64);
-                    check!(r == EBADF, "{}(closed fd) {:?} = kernel buffer: returned {}, want {}", name, arg, r, EBADF);
-                }
-            }
             // A zero-length transfer touches no memory and is not refused.
             for (name, nr) in [("read", 0u64), ("write", 1), ("pread64", 17), ("pwrite64", 18)] {
                 let r = sc(nr, f.file, kva as u64, 0, 0, 0, 0);
