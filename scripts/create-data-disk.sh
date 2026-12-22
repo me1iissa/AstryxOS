@@ -1083,6 +1083,30 @@ if [ -f "${WAIT_TEST_SRC}" ]; then
     fi
 fi
 
+# ── Compile sigabi_test (musl static ELF) ────────────────────────────────────
+# Signal-set numbering at the user boundary (sigprocmask(2), sigpending(2),
+# sigaction(2) sa_mask, signalfd(2)).  Run by the kernel test runner as
+# /disk/bin/sigabi_test.
+SIGABI_TEST_SRC="${ROOT_DIR}/userspace/sigabi_test.c"
+SIGABI_TEST_BIN="${BUILD_DIR}/sigabi_test"
+if [ -f "${SIGABI_TEST_SRC}" ]; then
+    if [ ! -f "${SIGABI_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${SIGABI_TEST_SRC}" -nt "${SIGABI_TEST_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -o "${SIGABI_TEST_BIN}" "${SIGABI_TEST_SRC}"
+            echo "[DATA-DISK] Compiled sigabi_test (musl static ELF, $(stat -c%s "${SIGABI_TEST_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/sigabi_test will be absent"
+        fi
+    fi
+fi
+
 # ── Compile timerfd_poll_test (musl static ELF) ──────────────────────────────
 # timerfd wake-ups through poll(2) / epoll_wait(2) (timerfd_create(2)).  Run by
 # the kernel test runner as /disk/bin/timerfd_poll_test.
@@ -1283,7 +1307,7 @@ printf 'AstryxOS documentation placeholder.\n' \
 #                              destination we skip the copy (same inode is fine).
 USERSPACE="${ROOT_DIR}/userspace"
 # glibc_hello is the oracle binary for all glibc compat work
-TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test timerfd_poll_test syscall_state_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
+TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test sigabi_test timerfd_poll_test syscall_state_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
 for bin in "${TEST_BINS[@]}"; do
     SRC=""
     if [ -f "${BUILD_DIR}/${bin}" ]; then

@@ -4309,7 +4309,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // `int`s, so only the low 32 bits of their registers are meaningful.
         61 => crate::syscall::sys_wait4(arg1 as i32, arg2, arg3 as u32, arg4),
         // 62: kill(pid, sig)
-        62 => crate::signal::kill(arg1, arg2 as u8),
+        62 => crate::signal::kill_arg(arg1, arg2),
         // 72: fcntl(fd, cmd, arg)
         72 => sys_fcntl(arg1, arg2, arg3),
         // 79: getcwd(buf, size) — user-mode entry gate on buf (CWE-823).
@@ -4516,7 +4516,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // Sends signal `sig` to thread `tid` in thread group `tgid`.
         // For single-threaded processes tgid == pid; look up by tgid (arg1),
         // not by tid (arg2) which is only a thread identifier, not a process id.
-        234 => crate::signal::kill(arg1, arg3 as u8),
+        234 => crate::signal::kill_arg(arg1, arg3),
         // 247: waitid(idtype, id, infop, options, rusage)
         247 => crate::syscall::sys_waitid(arg1 as u32, arg2 as i32, arg3, arg4 as u32, arg5),
         // 257: openat(dirfd, pathname, flags, mode)
@@ -5597,18 +5597,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
             0
         }
-        // 127: rt_sigpending(set, sigsetsize) — stub: no pending signals
-        127 => {
-            if arg1 != 0 && crate::syscall::validate_user_ptr(arg1, arg2 as usize) {
-                #[cfg(feature = "firefox-test-core")]
-                crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Memset, arg1 as *const u8, arg2 as usize);
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::write_bytes(arg1 as *mut u8, 0, arg2 as usize);
-                }
-            }
-            0
-        }
+        // 127: rt_sigpending(set, sigsetsize)
+        127 => sys_rt_sigpending_linux(arg1, arg2),
         // 128: rt_sigtimedwait(set, info, timeout, sigsetsize) — stub EINTR
         128 => -4, // EINTR
         // 130: rt_sigsuspend(mask, sigsetsize) — yield + EINTR
@@ -5686,12 +5676,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // tgkill(2) (signal::kill).  Per tkill(2): ESRCH if no such thread.
         200 => {
             let tid = arg1;
-            let sig = arg2 as u8;
             let owner_pid = crate::proc::pid_for_tid(tid);
             if owner_pid == 0 {
                 -3 // ESRCH — no thread carries this tid
             } else {
-                crate::signal::kill(owner_pid, sig)
+                crate::signal::kill_arg(owner_pid, arg2)
             }
         }
         // 201: time(tloc) — seconds since Epoch; optionally write to *tloc.
@@ -5958,7 +5947,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // arg1=tgid, arg2=tid, arg3=sig, arg4=uinfo*
             // sig==0 is a validity probe — just return 0.
             if arg3 == 0 { return 0; }
-            crate::signal::kill(arg1, arg3 as u8)
+            crate::signal::kill_arg(arg1, arg3)
         }
 
         // 300: fanotify_init(flags, event_f_flags) — stub ENOSYS
@@ -9408,7 +9397,7 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
     /// Maximum valid user-space pointer (below the kernel half).
     const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
 
-    let sig = sig as u8;
+    let sig = crate::signal::signal_arg(sig).unwrap_or(0);
     if sig == 0 || sig >= MAX_SIGNAL || sig == SIGKILL || sig == SIGSTOP {
         return -22;
     }
@@ -9595,13 +9584,11 @@ fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -
         let prior = sig_state.blocked;
         if let Some(nm) = new_mask {
             match how {
-                SIG_BLOCK => sig_state.blocked |= nm,
-                SIG_UNBLOCK => sig_state.blocked &= !nm,
-                SIG_SETMASK => sig_state.blocked = nm,
+                SIG_BLOCK => sig_state.set_blocked(prior | nm),
+                SIG_UNBLOCK => sig_state.set_blocked(prior & !nm),
+                SIG_SETMASK => sig_state.set_blocked(nm),
                 _ => unreachable!(), // already validated above
             }
-            sig_state.blocked &= !((1u64 << crate::signal::SIGKILL)
-                                  | (1u64 << crate::signal::SIGSTOP));
         }
         prior
     };
@@ -9617,6 +9604,23 @@ fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -
     }
 
     0
+}
+
+/// rt_sigpending for Linux ABI.
+///
+/// Per `sigpending(2)`: stores the signals that are both pending and blocked
+/// from delivery.  As in `sys_rt_sigprocmask_linux`, user memory is written
+/// only after `PROCESS_TABLE` is released.
+fn sys_rt_sigpending_linux(set: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return -22; // EINVAL — the x86-64 kernel sigset_t is 8 bytes
+    }
+    let pid = crate::proc::current_pid_lockless();
+    let waiting = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.signal_state.as_ref())
+        .map_or(0, |s| s.pending & s.blocked);
+    if crate::syscall::copy_to_user(set, &waiting.to_le_bytes()) { 0 } else { -14 }
 }
 
 /// FUTEX_WAKE_GHOST emission counter — incremented every time the
@@ -11960,8 +11964,15 @@ fn itimerspec_bytes(interval_ns: u64, value_ns: u64) -> [u8; 32] {
 ///
 /// If `fd == -1`, create a new signalfd. Otherwise update the mask of fd.
 fn sys_signalfd4(fd_num: u64, mask_ptr: u64, sizemask: u64, _flags: u32) -> i64 {
-    if sizemask < 8 || !crate::syscall::validate_user_or_kdispatch_ptr(mask_ptr, 8) { return -22; } // EINVAL/EFAULT
-    let sigmask = unsafe { *(mask_ptr as *const u64) };
+    if sizemask < 8 { return -22; } // EINVAL
+    if !crate::syscall::validate_user_or_kdispatch_ptr(mask_ptr, 8) { return -14; } // EFAULT
+    // SAFETY: the 8 bytes were just checked to lie in the user half (or come
+    // from in-kernel test dispatch).  The guard sets EFLAGS.AC so that SMAP
+    // permits the load (Intel SDM Vol. 3A §4.6); the pointer may be unaligned.
+    let sigmask = unsafe {
+        let _g = crate::arch::x86_64::smap::UserGuard::new();
+        core::ptr::read_unaligned(mask_ptr as *const u64)
+    };
     let pid = crate::proc::current_pid_lockless();
 
     // fd == u64::MAX means -1 (create new).
