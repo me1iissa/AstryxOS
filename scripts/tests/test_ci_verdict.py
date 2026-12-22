@@ -772,6 +772,102 @@ def _load_watch_test():
     return mod
 
 
+# ── [BUILD] identity: --expect-commit / --expect-feature ────────────────────
+
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _build_line(commit=COMMIT, dirty=0, features="default,test-mode"):
+    return (f"[BUILD] commit={commit} dirty={dirty} tree=0123456789ab "
+            f"features={features} profile=release\n")
+
+
+class BuildIdentityTests(unittest.TestCase):
+
+    def _decide(self, text, rc=1, klass=cv.CLASS_EXITED, commit=COMMIT,
+                features=("test-mode",)):
+        return cv.decide(text, rc, klass, ALLOW, FLOOR,
+                         expect_commit=commit, expect_features=features)
+
+    def test_parse(self):
+        b = cv.parse_build_line("noise\n" + _build_line())
+        self.assertEqual(b, {
+            "line": _build_line().strip(), "commit": COMMIT, "dirty": False,
+            "tree": "0123456789ab",
+            "features": ["default", "test-mode"], "profile": "release"})
+        b = cv.parse_build_line("[BUILD] commit=unknown dirty=1 tree=unknown "
+                                "features= profile=debug")
+        self.assertEqual((b["commit"], b["dirty"], b["features"]),
+                         ("unknown", True, []))
+        self.assertIsNone(cv.parse_build_line("[BUILD] commit=0123"))
+
+    def test_parse_interleaved_output(self):
+        ln = _build_line().rstrip("\n")
+        hb = "[HB] tick=500 cpu=1 pf=12 sc=0\n"
+        for text in (f"[APIC] AP 1 onl{ln}ine\n",      # glued on both sides
+                     ln[:40] + hb + ln[40:] + "\r\n",  # heartbeat inside
+                     ln[:40] + "[HB] tick=500 cpu=1 pf=12 sc=0\r\n" + ln[40:]):
+            b = cv.parse_build_line(text)
+            self.assertIsNotNone(b, text)
+            self.assertEqual(b["line"], ln)
+        # Damage that cannot be undone reads as no identity, never a wrong one.
+        self.assertIsNone(cv.parse_build_line(
+            ln[:40] + "other cpu" + ln[40:]))
+
+    def test_match(self):
+        v = self._decide(_build_line() + suite())
+        self.assertEqual((v["exit_code"], v["reason"]), (0, "ok"))
+        self.assertEqual(v["build"]["commit"], COMMIT)
+        self.assertEqual(
+            self._decide(_build_line() + suite(), commit=COMMIT[:12])
+            ["exit_code"], 0)
+
+    def test_wrong_commit(self):
+        v = self._decide(_build_line(commit="f" * 40) + suite())
+        self.assertEqual(v["exit_code"], 6)
+        self.assertIn("f" * 40, v["reason"])
+        # A failing suite from the wrong kernel is not a real failure either.
+        v = self._decide(_build_line(commit="f" * 40) + suite(fails=["x"]),
+                         rc=3)
+        self.assertEqual(v["exit_code"], 6)
+        # Nor is its hang the hang of the commit under test.
+        v = self._decide(_build_line(commit="f" * 40), None, cv.CLASS_IDLE)
+        self.assertEqual(v["exit_code"], 6)
+
+    def test_dirty_kernel_is_not_the_commit(self):
+        v = self._decide(_build_line(dirty=1) + suite())
+        self.assertEqual(v["exit_code"], 6)
+        self.assertIn("modified", v["reason"])
+
+    def test_missing_line(self):
+        self.assertEqual(self._decide(suite())["exit_code"], 6)
+        # A guest that hung before printing it is still a hang.
+        v = self._decide("BdsDxe: starting\n", None, cv.CLASS_IDLE)
+        self.assertEqual(v["exit_code"], 2)
+        self.assertIn("[BUILD]", v["reason"])
+
+    def test_missing_feature(self):
+        v = self._decide(_build_line(features="default,test-mode-trace")
+                         + suite(), commit=None)
+        self.assertEqual(v["exit_code"], 6)
+        self.assertIn("test-mode", v["reason"])
+
+    def test_every_boot_in_the_log_must_match(self):
+        v = self._decide(_build_line() + _build_line(commit="f" * 40)
+                         + suite())
+        self.assertEqual(v["exit_code"], 6)
+
+    def test_arguments_absent(self):
+        for text in (suite(), _build_line(commit="f" * 40) + suite()):
+            v = cv.decide(text, 1, cv.CLASS_EXITED, ALLOW, FLOOR)
+            self.assertEqual((v["exit_code"], v["reason"]), (0, "ok"))
+
+    def test_empty_or_short_commit_is_an_error_not_a_disabled_check(self):
+        for bad in ("", "abc", "HEAD"):
+            with self.assertRaises(ValueError):
+                self._decide(suite(), commit=bad)
+
+
 class FakeQemu:
     """Writes ``text`` to the serial log on first poll, then either exits
     with ``rc`` or stays alive until killed (rc=None).  ``attached`` mimics
@@ -869,6 +965,24 @@ class WatchTestCliTests(unittest.TestCase):
         while proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(wt._observed_status(proc, proc.poll()), None)
+
+    def test_cli_expected_build(self):
+        want = ("--expect-commit", COMMIT, "--expect-feature", "test-mode")
+        code, _ = self._run(_build_line() + suite(), rc=1, extra=want)
+        self.assertEqual(code, 0)
+        code, v = self._run(suite(), rc=1, extra=want)
+        self.assertEqual((code, v["verdict"]), (6, "INCOMPLETE"))
+
+    def test_cli_empty_expected_commit_fails_before_boot(self):
+        wt = _load_watch_test()
+        with mock.patch.object(wt, "launch_qemu") as launch, \
+                mock.patch.object(sys, "argv", [
+                    "watch-test.py", "--no-build", "--expect-commit", ""]), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                self.assertRaises(SystemExit) as cm:
+            wt.main()
+        self.assertEqual(cm.exception.code, 1)
+        launch.assert_not_called()
 
     def test_cli_unexpected_skip_fails(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1076,6 +1190,15 @@ class CiKernelSmokeScriptTests(unittest.TestCase):
         self._run([0], extra=("--expected-skip", "other.json"))
         i = self.argv0.index("--expected-skip")
         self.assertEqual(self.argv0[i + 1], "other.json")
+
+    def test_expected_build_reaches_the_watcher(self):
+        self._run([0])
+        self.assertNotIn("--expect-commit", self.argv0)
+        self._run([0], extra=("--expect-commit", COMMIT,
+                              "--expect-feature", "test-mode"))
+        i = self.argv0.index("--expect-commit")
+        self.assertEqual(self.argv0[i:i + 4], ["--expect-commit", COMMIT,
+                                               "--expect-feature", "test-mode"])
 
     def test_exhausted(self):
         rc, out, recs, logs, summ, gho = self._run([2, 2, 6])

@@ -105,14 +105,27 @@ python3 scripts/qemu-harness.py start \
 Options:
 
 - `--no-build` — skip cargo build; use the existing `kernel.bin` from a
-  previous build.
-- `--features FLAGS` — comma-separated kernel feature flags passed
-  verbatim to cargo.  Empty string (the default) builds the default
-  desktop kernel with no `--features` flag.
+  previous build.  When `--features` is also given and the staged kernel
+  was built with a different feature set, `start` refuses before QEMU is
+  launched (exit 1, JSON with `refused: "features-mismatch"` naming both
+  sets).  A staged kernel built from a different commit or source tree
+  than the checkout has now is reported (`staged_matches_tree: false`,
+  one line on stderr) and still boots.
+- `--strict-build` — with `--no-build`, also refuse when the staged
+  kernel was built from a different commit or source tree, or when that
+  cannot be determined.
+- `--features FLAGS` — kernel feature flags, separated by commas or
+  spaces, passed verbatim to cargo.  Empty string (the default) builds
+  the default desktop kernel with no `--features` flag.
 - `--gdb-port PORT` — attach QEMU's built-in GDB stub to TCP port PORT.
   Required to use any Tier 2 subcommand.
 - `--gdb-wait` — start QEMU frozen (`-S`); the kernel will not execute until a
   debugger sends `continue`. Implies `--gdb-port`.
+
+The kernel prints one `[BUILD] commit=... dirty=... tree=... features=...
+profile=...` line at boot.  `status`, `wait` and the event stream report it
+as `booted_build`, with `build_match` saying whether it is the kernel that
+was staged when the session started.
 
 ### `stop`
 

@@ -39,6 +39,14 @@ must hold:
      or QEMU was killed by the watcher only AFTER the end marker was seen
      (kdb builds keep the guest alive after the suite).
 
+  7. when the caller names the kernel under test (``--expect-commit``,
+     ``--expect-feature``), the ``[BUILD]`` line the kernel prints at boot
+     says it is that kernel: that commit, unmodified, with those features.
+     A log that does not is INCOMPLETE, whatever the suite said: it holds no
+     evidence about the kernel under test, which is neither a FAIL (a test
+     of that kernel failed) nor a PASS.  Exception: a guest that hung, timed
+     out or crashed before printing the line keeps that class.
+
 Anything else is not a pass.  An idle or hard timeout is never a pass and is
 never downgraded by the allow regex.  Keyword scans ("panic", "page fault")
 never decide anything — ordinary passing runs print those words; they are
@@ -90,6 +98,13 @@ _AUDIT_RE = re.compile(
 _QEXIT_RE = re.compile(r"\[QEMU-EXIT\] code=(\d+)")
 _FAIL_NAME_RE = re.compile(r"\[FAIL\] (.*?)(?: \u2014 |$)")
 _SKIP_NAME_RE = re.compile(r"\[SKIP\] (.*?)(?: \u2014 |$)")
+
+# The kernel's identity (kernel/build.rs).  Not anchored to a line: another
+# CPU's output may be glued to either end, so the last field is a closed set.
+_BUILD_RE = re.compile(
+    r"\[BUILD\] commit=([0-9a-f]{40,64}|unknown) dirty=([01]) "
+    r"tree=([0-9a-f]{12}|unknown) features=([a-z0-9,-]*) "
+    r"profile=(release|debug)")
 
 # Diagnostics only — never part of the pass decision.
 _DIAG = {
@@ -191,6 +206,57 @@ def read_log_text(path: Union[str, Path]) -> str:
         return ""
 
 
+def _clean(serial_text: str) -> str:
+    """Drop CRs and re-join lines the timer heartbeat split."""
+    return _HB_SPLICE_RE.sub("", serial_text.replace("\r", ""))
+
+
+def _build_lines(text: str) -> list:
+    return [{"line": m.group(0), "commit": m.group(1),
+             "dirty": m.group(2) == "1", "tree": m.group(3),
+             "features": [f for f in m.group(4).split(",") if f],
+             "profile": m.group(5)} for m in _BUILD_RE.finditer(text)]
+
+
+def parse_build_line(serial_text: str) -> Optional[dict]:
+    """The identity in the first readable ``[BUILD]`` line, or None."""
+    return next(iter(_build_lines(_clean(serial_text))), None)
+
+
+def normalize_feature(name: str) -> str:
+    """A cargo feature name as the ``[BUILD]`` line spells it."""
+    return name.strip().lower().replace("_", "-")
+
+
+def check_expected_commit(commit: str) -> str:
+    """Raise ``ValueError`` unless ``commit`` is a hash (7+ hex digits): an
+    empty string from a failed ``git rev-parse`` must not disable the check."""
+    if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+        raise ValueError(f"expected commit {commit!r} is not a commit hash "
+                         "of at least 7 lower-case hex digits")
+    return commit
+
+
+def _identity_problems(builds: list, commit: Optional[str],
+                       features) -> list[str]:
+    """Why the kernel(s) that wrote this log are not the expected one."""
+    out = []
+    for b in builds:
+        if commit is not None:
+            if not b["commit"].startswith(commit):
+                out.append(f"kernel was built from commit {b['commit']}, "
+                           f"expected {commit}")
+            elif b["dirty"]:
+                out.append(f"kernel was built from a modified tree of commit "
+                           f"{commit} (tree={b['tree']})")
+        missing = [f for f in map(normalize_feature, features)
+                   if f not in b["features"]]
+        if missing:
+            out.append(f"kernel was built without {', '.join(missing)} "
+                       f"(features={','.join(b['features'])})")
+    return list(dict.fromkeys(out))
+
+
 def _compile(allow: Union[str, Pattern, None]) -> Optional[Pattern]:
     if allow is None or allow == "":
         return None
@@ -235,18 +301,25 @@ def decide(serial_text: str,
            min_total: int = 0,
            elapsed_s: Optional[float] = None,
            require_audit: bool = True,
-           expected_skips: Optional[list] = None) -> dict:
+           expected_skips: Optional[list] = None,
+           expect_commit: Optional[str] = None,
+           expect_features=()) -> dict:
     """Return the structured verdict for one run.  See the module docstring.
 
     ``qemu_rc`` is QEMU's exit status, or None when it was not observed
     (killed by the watcher, or an unrelated process).  ``expected_skips``
     is the entry list from ``load_expected_skips()``; None reports skips
-    without gating them.  Raises ``re.error`` for an invalid allow regex
-    and ``ValueError`` for an unknown class."""
+    without gating them.  ``expect_commit`` (hash or prefix) and
+    ``expect_features`` name the kernel under test (rule 7).  Raises
+    ``re.error`` for an invalid allow regex and ``ValueError`` for an unknown
+    class or a malformed commit."""
     if watcher_class not in WATCHER_CLASSES:
         raise ValueError(f"unknown watcher_class {watcher_class!r}")
     allow_re = _compile(allow_regex)
-    text = _HB_SPLICE_RE.sub("", serial_text.replace("\r", ""))
+    if expect_commit is not None:
+        check_expected_commit(expect_commit)
+    text = _clean(serial_text)
+    builds = _build_lines(text)
 
     # ── Parse ──────────────────────────────────────────────────────────────
     results = list(_RESULTS_RE.finditer(text))
@@ -422,18 +495,29 @@ def decide(serial_text: str,
             "min_total": min_total,
             "elapsed_s": None if elapsed_s is None else round(elapsed_s, 1),
             "diagnostics": diagnostics,
+            "build": builds[0] if builds else None,
             "reason": "; ".join(reasons) if reasons else "ok",
             "reasons": list(reasons),
         }
 
+    # ── Is this the kernel under test?  Nothing below means anything if not ──
+    wrong = _identity_problems(builds, expect_commit, expect_features)
+    if wrong:
+        reasons.extend(wrong)
+        return _out(EXIT_INCOMPLETE)
+    no_identity = ("no readable [BUILD] line: cannot tell which kernel ran"
+                   if (expect_commit is not None or expect_features)
+                   and not builds else None)
+
     # ── Timeouts: never a pass, never downgraded ───────────────────────────
     if watcher_class == CLASS_HARD:
-        reasons.append("hard timeout")
+        reasons.extend(filter(None, ["hard timeout", no_identity]))
         return _out(EXIT_TIMEOUT)
     if watcher_class == CLASS_IDLE:
         reasons.append("hung: no serial output for the idle window"
                        + (" (after the suite completed)" if suite_complete
                           else " before the suite completed"))
+        reasons.extend(filter(None, [no_identity]))
         return _out(EXIT_HUNG)
 
     # ── QEMU ended (on its own or killed after a marker) ───────────────────
@@ -444,10 +528,15 @@ def decide(serial_text: str,
             reasons.insert(0, f"QEMU exited with status {qemu_rc}, which the "
                               "kernel never produces")
             return _out(EXIT_CRASH)
+        reasons.extend(filter(None, [no_identity]))
         if diagnostics["bugcheck"]:
             reasons.insert(0, "kernel bugcheck")
         elif diagnostics["kernel_panic"]:
             reasons.insert(0, "kernel panic")
+        return _out(EXIT_INCOMPLETE)
+
+    if no_identity:
+        reasons.append(no_identity)
         return _out(EXIT_INCOMPLETE)
 
     # Complete evidence.  The exit status must match the outcome.
@@ -570,6 +659,15 @@ def tabulate(verdicts: list, expected: Optional[int] = None) -> str:
     return "\n".join(out) + "\n"
 
 
+def add_identity_arguments(ap) -> None:
+    ap.add_argument("--expect-commit", default=None, metavar="HASH",
+                    help="the log must come from a kernel built from this "
+                         "commit, unmodified (default: not checked)")
+    ap.add_argument("--expect-feature", action="append", default=[],
+                    metavar="NAME", dest="expect_features",
+                    help="the kernel must have this cargo feature; repeatable")
+
+
 def main(argv=None) -> int:
     """Offline re-judge of a saved serial log (debug aid, one-shot), or
     ``tabulate [--expected N] DIR...`` to summarise every *.verdict.json
@@ -605,14 +703,19 @@ def main(argv=None) -> int:
                     help="default: ci/test-floor.json")
     ap.add_argument("--expected-skip", default=None, metavar="PATH",
                     help="expected-skip list (default: ci/expected-skip.json)")
+    add_identity_arguments(ap)
     a = ap.parse_args(argv)
     try:
+        if a.expect_commit is not None:
+            check_expected_commit(a.expect_commit)
         mt = load_min_total() if a.min_total is None else a.min_total
         skips = load_expected_skips(a.expected_skip)
     except ValueError as e:
         ap.error(str(e))
     v = decide(read_log_text(a.serial_log), a.qemu_rc, a.watcher_class,
-               a.allow_fail, mt, expected_skips=skips)
+               a.allow_fail, mt, expected_skips=skips,
+               expect_commit=a.expect_commit,
+               expect_features=a.expect_features)
     print(json.dumps(v, indent=2, ensure_ascii=False))
     return v["exit_code"]
 

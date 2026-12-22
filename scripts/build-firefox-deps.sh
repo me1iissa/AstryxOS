@@ -280,16 +280,12 @@ download_extract() {
     local filename; filename="$(basename "${url}")"
     local archive="${SOURCES_DIR}/${filename}"
     if [ ! -d "${SOURCES_DIR}/${dir}" ]; then
-        if [ ! -f "${archive}" ]; then
-            # Check FFDeps/ local cache first
-            if [ -f "${FFDEPS_DIR}/${filename}" ]; then
-                log "Using local archive for ${name}: FFDeps/${filename}"
-                cp "${FFDEPS_DIR}/${filename}" "${archive}"
-            else
-                log "Downloading ${name}..."
-                wget -q --show-progress -O "${archive}" "${url}"
-            fi
+        # Prefer the FFDeps/ local cache; either way the bytes must match the lock.
+        if [ ! -f "${archive}" ] && [ -f "${FFDEPS_DIR}/${filename}" ]; then
+            log "Using local archive for ${name}: FFDeps/${filename}"
+            cp "${FFDEPS_DIR}/${filename}" "${archive}"
         fi
+        python3 "${ROOT_DIR}/scripts/upstream-fetch.py" get "${url}" --dest "${archive}"
         log "Extracting ${name}..."
         tar -xf "${archive}" -C "${SOURCES_DIR}"
     fi
@@ -320,7 +316,7 @@ EXPAT_VER="2.6.4"
 if should_build "zlib"; then
     step "zlib ${ZLIB_VER}"
     download_extract zlib \
-        "https://zlib.net/zlib-${ZLIB_VER}.tar.gz" \
+        "https://zlib.net/fossils/zlib-${ZLIB_VER}.tar.gz" \
         "zlib-${ZLIB_VER}"
     pushd "${SOURCES_DIR}/zlib-${ZLIB_VER}" > /dev/null
     ./configure \
@@ -517,11 +513,9 @@ if should_build "sqlite"; then
         if [ -f "${local_zip}" ]; then
             log "Using local archive for sqlite: FFDeps/${SQLITE_ZIP}"
             cp "${local_zip}" "${cache_zip}"
-        else
-            log "Downloading SQLite amalgamation..."
-            wget -q --show-progress -O "${cache_zip}" \
-                "https://www.sqlite.org/2025/${SQLITE_ZIP}"
         fi
+        python3 "${ROOT_DIR}/scripts/upstream-fetch.py" \
+            get "https://www.sqlite.org/2025/${SQLITE_ZIP}" --dest "${cache_zip}"
         log "Extracting SQLite amalgamation..."
         unzip -q "${cache_zip}" -d "${SOURCES_DIR}"
     fi

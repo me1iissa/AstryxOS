@@ -38,9 +38,9 @@ FORCE=0
 echo "=== AstryxOS musl libc build ==="
 
 # ── Preflight checks ─────────────────────────────────────────────────────────
-for tool in gcc make curl tar; do
+for tool in gcc make python3 tar; do
     if ! command -v "$tool" &>/dev/null; then
-        echo "ERROR: '$tool' not found. Install build-essential + curl." >&2
+        echo "ERROR: '$tool' not found. Install build-essential + python3." >&2
         exit 1
     fi
 done
@@ -55,10 +55,8 @@ fi
 mkdir -p "${BUILD_DIR}/musl-src" "${MUSL_INSTALL}"
 
 # ── Download ──────────────────────────────────────────────────────────────────
-if [[ ! -f "${BUILD_DIR}/musl-src/${MUSL_TARBALL}" ]]; then
-    echo "[musl] Downloading musl ${MUSL_VERSION}…"
-    curl -L --retry 5 -o "${BUILD_DIR}/musl-src/${MUSL_TARBALL}" "${MUSL_URL}"
-fi
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" \
+    get "${MUSL_URL}" --dest "${BUILD_DIR}/musl-src/${MUSL_TARBALL}"
 
 # ── Extract ───────────────────────────────────────────────────────────────────
 if [[ ! -d "${MUSL_SRC}" ]]; then

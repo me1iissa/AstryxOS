@@ -89,9 +89,6 @@ SSHD_CLIENT_DIR="${SSHD_CACHE_DIR}/client"
 CLIENT_KEY="${SSHD_CLIENT_DIR}/ed25519"
 CLIENT_PUB="${CLIENT_KEY}.pub"
 
-ALPINE_VERSION="v3.20"
-ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main"
-
 FORCE=false
 for arg in "$@"; do
     case "${arg}" in
@@ -113,28 +110,15 @@ fi
 # ── Step 1: install dropbear into the shared rootfs (idempotent) ─────────────
 DROPBEAR_BIN_ROOTFS="${ROOTFS}/usr/sbin/dropbear"
 DROPBEARKEY_BIN_ROOTFS="${ROOTFS}/usr/bin/dropbearkey"
-if [ ! -x "${DROPBEAR_BIN_ROOTFS}" ] || [ ! -x "${DROPBEARKEY_BIN_ROOTFS}" ] || [ "${FORCE}" = true ]; then
-    echo "[SSHD] Installing dropbear via apk into ${ROOTFS} ..."
-    # apk.static under our shared rootfs occasionally exits non-zero with
-    # "N errors updating directory permissions" because the rootfs was
-    # bootstrapped under unshare-less constraints (no setuid for /var/cache
-    # etc.).  These warnings are cosmetic; the binary itself unpacks fine
-    # provided busybox.static is present to satisfy POSIX permissions.
-    # We tolerate apk's non-zero exit and instead rely on the post-call
-    # `[ ! -x dropbear ]` sentinel check below to confirm the binary
-    # actually landed.  Strip pipefail for the apk-call subshell only so
-    # the rest of the script keeps the strict-mode guarantees.
-    set +o pipefail
-    "${APK_STATIC}" \
-        --repository "${ALPINE_MAIN}" \
-        --keys-dir "${ALPINE_KEYS}" \
-        --root "${ROOTFS}" \
-        --arch x86_64 \
-        --no-scripts \
-        --update-cache \
-        add dropbear 2>&1 | sed 's/^/[SSHD]   /' || true
-    set -o pipefail
-fi
+# Installs the locked package set (scripts/upstream.lock) from verified files;
+# does nothing when exactly those versions are already in the rootfs.
+# The rootfs is Firefox's: after a --latest build it is not locked either.
+LATEST=""
+case "${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}" in 1|true) LATEST="--latest" ;; esac
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
+    --set sshd --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" --no-scripts \
+    $([ "${FORCE}" = true ] && echo --force --refresh) ${LATEST} \
+    dropbear 2>&1 | sed 's/^/[SSHD]   /'
 
 if [ ! -x "${DROPBEAR_BIN_ROOTFS}" ]; then
     echo "[SSHD] ERROR: ${DROPBEAR_BIN_ROOTFS} still missing after apk add"

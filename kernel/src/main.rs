@@ -346,6 +346,9 @@ pub unsafe extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     // Print welcome message to both serial and framebuffer
     let banner = "========================================";
     serial_println!("{}", banner);
+    // Which source and feature set this binary was built from (build.rs).
+    // One literal: scripts/qemu-harness.py also finds it in the kernel image.
+    serial_println!("{}", env!("ASTRYX_BUILD_LINE"));
     serial_println!("  AstryxOS - Aether Kernel v0.1");
     serial_println!("  Architecture: x86_64 (UEFI)");
     serial_println!("  Framebuffer: {}x{}", info.framebuffer.width, info.framebuffer.height);

@@ -311,6 +311,13 @@ jobs:
       # path where a hang, bugcheck, panic or truncated suite reports success.
       - name: CI verdict unit tests (watch-test.py pass/fail decision)
         run: python3 -m unittest discover -s scripts/tests -v
+      # scripts/upstream.lock pins every upstream file the scripts download, by
+      # SHA-256; scripts/upstream-fetch.py verifies it before use (its unit tests
+      # run in the step above).  Failure mode this prevents: a script fetching
+      # something around the lock, so that a changed upstream package silently
+      # changes the test image.  Host-only, no network.
+      - name: Upstream lock + raw-download ratchet
+        run: python3 scripts/upstream-fetch.py lint
 
   kernel-build:
     name: bootloader + kernel builds
@@ -541,6 +548,12 @@ jobs:
       # summary, emits a ::warning:: annotation when the job passed only after
       # a retry, and keeps each attempt's serial log + verdict JSON, which the
       # upload step below publishes whenever the run was not a first-try pass.
+      #
+      # --expect-commit / --expect-feature: the serial log must say it came
+      # from THIS checkout built with test-mode, so a kernel left over in a
+      # restored cache or staged from another build cannot decide the job.
+      # `git rev-parse HEAD`, not the PR head sha: on pull_request events
+      # actions/checkout checks out the merge commit.
       - name: Run headless test suite (SMP=1, bounded retry on W215 flake)
         id: smoke
         env:
@@ -549,6 +562,7 @@ jobs:
           bash scripts/ci-kernel-smoke.sh --attempts 3 \
             --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
             --expected-skip ci/expected-skip.json \
+            --expect-commit "$(git rev-parse HEAD)" --expect-feature test-mode \
             --out-dir build/ci-smoke --label "kernel-smoke SMP=1"
 
       - name: Allowlist drift check (informational, always runs)
@@ -712,6 +726,7 @@ jobs:
           bash scripts/ci-kernel-smoke.sh --attempts 1 \
             --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
             --expected-skip ci/expected-skip.json \
+            --expect-commit "$(git rev-parse HEAD)" --expect-feature test-mode \
             --out-dir build/ci-smoke --label "kernel-smoke SMP=2"
 
       - name: Upload serial logs + verdict (unless a first-try pass)
@@ -947,6 +962,7 @@ jobs:
           bash scripts/ci-kernel-smoke.sh --attempts 1 \
             --allow-fail "\[FAIL\] (${{ steps.allowlist.outputs.regex }})" \
             --expected-skip ci/expected-skip.json \
+            --expect-commit "$(git rev-parse HEAD)" --expect-feature test-mode \
             --out-dir "build/calibrate/run${{ matrix.run }}" \
             --label "calibrate run ${{ matrix.run }}" || true
 

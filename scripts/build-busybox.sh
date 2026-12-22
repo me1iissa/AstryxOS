@@ -31,7 +31,6 @@ BUSYBOX_VER="1.36.1"
 BUSYBOX_SRC_DIR="${ROOT_DIR}/BusyBox/busybox-${BUSYBOX_VER}"
 BUSYBOX_ARCHIVE="${ROOT_DIR}/BusyBox/busybox-${BUSYBOX_VER}.tar.bz2"
 BUSYBOX_URL="https://busybox.net/downloads/busybox-${BUSYBOX_VER}.tar.bz2"
-BUSYBOX_SHA256="b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314"
 
 DISK_BIN="${BUILD_DIR}/disk/bin"
 DISK_USR_INCLUDE="${BUILD_DIR}/disk/usr/include"
@@ -160,22 +159,8 @@ fi
 # ── Fetch BusyBox source if missing ─────────────────────────────────────────
 mkdir -p "${ROOT_DIR}/BusyBox"
 if [ ! -d "${BUSYBOX_SRC_DIR}" ]; then
-    if [ ! -f "${BUSYBOX_ARCHIVE}" ]; then
-        log "Downloading BusyBox ${BUSYBOX_VER} from ${BUSYBOX_URL}..."
-        if command -v wget &>/dev/null; then
-            wget -q --show-progress -O "${BUSYBOX_ARCHIVE}" "${BUSYBOX_URL}"
-        else
-            curl -fSL -o "${BUSYBOX_ARCHIVE}" "${BUSYBOX_URL}"
-        fi
-    fi
-    log "Verifying sha256..."
-    actual_sha="$(sha256sum "${BUSYBOX_ARCHIVE}" | awk '{print $1}')"
-    if [ "${actual_sha}" != "${BUSYBOX_SHA256}" ]; then
-        log "ERROR: sha256 mismatch"
-        log "  expected: ${BUSYBOX_SHA256}"
-        log "  actual:   ${actual_sha}"
-        exit 1
-    fi
+    python3 "${ROOT_DIR}/scripts/upstream-fetch.py" \
+        get "${BUSYBOX_URL}" --dest "${BUSYBOX_ARCHIVE}"
     log "Extracting ${BUSYBOX_ARCHIVE}..."
     tar -xjf "${BUSYBOX_ARCHIVE}" -C "${ROOT_DIR}/BusyBox/"
 fi

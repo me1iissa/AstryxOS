@@ -85,10 +85,6 @@ ALPINE_KEYS="${ROOTFS}/etc/apk/keys"
 # apk-static binary is shared with firefox-musl (read-only).
 APK_STATIC="${HOME}/.cache/astryxos-firefox-musl/apk-tools/sbin/apk.static"
 
-ALPINE_VERSION="v3.20"
-ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main"
-ALPINE_COMMUNITY="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/community"
-
 FORCE=false
 for arg in "$@"; do
     case "${arg}" in
@@ -120,23 +116,12 @@ fi
 # ── Step 1: apk add curl, jq, tar into the shared TLS rootfs ─────────────────
 # These pull in oniguruma, libcurl, libpsl, nghttp2, zlib, zstd, libacl.
 NEEDED_BINS="${ROOTFS}/usr/bin/curl ${ROOTFS}/usr/bin/jq ${ROOTFS}/bin/tar"
-NEED_INSTALL=false
-for b in ${NEEDED_BINS}; do
-    [ -f "${b}" ] || NEED_INSTALL=true
-done
-if [ "${NEED_INSTALL}" = true ] || [ "${FORCE}" = true ]; then
-    echo "[PIVOT-E] Installing curl + jq + tar into ${ROOTFS} via apk ..."
-    # The "errors updating directory permissions" warning is expected when
-    # apk runs outside a chroot; the package contents are still extracted.
-    "${APK_STATIC}" \
-        --repository "${ALPINE_MAIN}" \
-        --repository "${ALPINE_COMMUNITY}" \
-        --keys-dir "${ALPINE_KEYS}" \
-        --root "${ROOTFS}" \
-        --arch x86_64 \
-        --update-cache \
-        add curl jq tar 2>&1 | sed 's/^/[PIVOT-E]   /' || true
-fi
+# Installs the locked package set (scripts/upstream.lock) from verified files;
+# does nothing when exactly those versions are already in the rootfs.
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
+    --set pivot-e --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" \
+    $([ "${FORCE}" = true ] && echo --force --refresh) \
+    curl jq tar 2>&1 | sed 's/^/[PIVOT-E]   /'
 for b in ${NEEDED_BINS}; do
     if [ ! -f "${b}" ]; then
         echo "[PIVOT-E] ERROR: ${b} still missing after apk add"

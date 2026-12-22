@@ -91,10 +91,10 @@ FIREFOX_VARIANT="${ASTRYXOS_FIREFOX_VARIANT:-glibc}"
 FIREFOX_VARIANT_EXPLICIT=false
 [ -n "${ASTRYXOS_FIREFOX_VARIANT:-}" ] && FIREFOX_VARIANT_EXPLICIT=true
 
-# Skip the Alpine version pins in scripts/firefox-musl-versions.lock and build
+# Skip the Alpine package pins in scripts/upstream.lock and build
 # against whatever ${ALPINE_VERSION} (install-firefox-musl.sh) currently
-# serves.  Forwarded to install-firefox-musl.sh as --latest; off by default
-# so a plain rebuild is reproducible.  See scripts/firefox-musl-versions.lock.
+# serves.  Off by default so a plain rebuild is reproducible.  Exported below to
+# every script that installs into the Firefox rootfs.  See scripts/upstream.lock.
 ALLOW_LATEST="${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}"
 
 # When set (env or --xeyes flag), also stage the Alpine xeyes binary + its
@@ -245,6 +245,28 @@ for arg in "$@"; do
         [0-9]*) SIZE_MB="$arg" ;;
     esac
 done
+# The debug, xeyes, busybox and sshd steps share the Firefox rootfs, so they have
+# to make the same choice: a locked set would empty a --latest rootfs and stage
+# files that do not belong to the browser's libraries.
+case "${ALLOW_LATEST}" in 1|true) export ASTRYXOS_FIREFOX_ALLOW_LATEST=1 ;; esac
+
+# step_failed RC MESSAGE — an optional staging step failed.  Most failures (no
+# network, a missing host tool) only cost the image a feature.  Status 3 means
+# upstream-fetch.py refused a file that does not match scripts/upstream.lock:
+# never build an image after that.
+step_failed() {
+    if [ "$1" = 3 ]; then
+        echo "[DATA-DISK] REFUSED: an upstream artefact does not match scripts/upstream.lock (see above) — not building an image" >&2
+        exit 3
+    fi
+    echo "$2"
+}
+# step_fatal RC SCRIPT — a step the caller asked for failed: always stop, with
+# status 3 for a refused artefact and 1 for anything else.
+step_fatal() {
+    step_failed "$1" "[DATA-DISK] FATAL: $2 failed"
+    exit 1
+}
 
 case "${FIREFOX_VARIANT}" in
     glibc|musl) ;;
@@ -584,7 +606,7 @@ if [ -f "${ROOT_DIR}/scripts/install-firefox.sh" ]; then
     FIREFOX_FLAGS=""
     [ "${FORCE}" = true ] && FIREFOX_FLAGS="--force"
     bash "${ROOT_DIR}/scripts/install-firefox.sh" ${FIREFOX_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: install-firefox.sh failed — /opt/firefox may be absent"
+        step_failed $? "[DATA-DISK] WARNING: install-firefox.sh failed — /opt/firefox may be absent"
 fi
 
 # ── Inject debug .symtab into libxul.so (non-fatal) ──────────────────────────
@@ -598,7 +620,7 @@ if [ -f "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ] && \
     SYM_FLAGS=""
     [ "${FORCE}" = true ] && SYM_FLAGS="--force"
     bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: inject-libxul-symbols.sh failed — libxul.so will lack .symtab"
+        step_failed $? "[DATA-DISK] WARNING: inject-libxul-symbols.sh failed — libxul.so will lack .symtab"
 fi
 
 # ── Build Firefox headless stub libraries (non-fatal) ────────────────────────
@@ -666,13 +688,13 @@ fi
 # Must run AFTER install-firefox-stubs.sh (evicts its stubs) and after
 # install-fonts-real.sh / install-dbus-real.sh (its libatspi/libcairo depend on
 # the real libfontconfig/libfreetype/libdbus-1 those ship).  Requires outbound
-# access to archive.ubuntu.com; failure only produces a warning (the headless
+# access to snapshot.ubuntu.com; failure only produces a warning (the headless
 # stub build still works).
 if [ -f "${ROOT_DIR}/scripts/install-gtk-real-glibc.sh" ]; then
     GTK_FLAGS=""
     [ "${FORCE}" = true ] && GTK_FLAGS="--force"
     bash "${ROOT_DIR}/scripts/install-gtk-real-glibc.sh" ${GTK_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: install-gtk-real-glibc.sh failed — GTK/X11 stubs remain (headless only)"
+        step_failed $? "[DATA-DISK] WARNING: install-gtk-real-glibc.sh failed — GTK/X11 stubs remain (headless only)"
 fi
 
 # ── Build libfontconfig-interposer.so (defensive wrapper) ────────────────────
@@ -750,7 +772,7 @@ if [ -f "${ROOT_DIR}/scripts/install-firefox-musl.sh" ]; then
     # picks firefox-esr vs firefox-132 layout uniformly across the pipeline.
     ASTRYXOS_FIREFOX_PACKAGE="${FIREFOX_PACKAGE}" \
         bash "${ROOT_DIR}/scripts/install-firefox-musl.sh" ${MUSL_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        { echo "[DATA-DISK] FATAL: install-firefox-musl.sh failed"; exit 1; }
+        step_fatal $? install-firefox-musl.sh
 fi
 
 # ── Optional: stage Alpine -dbg debug companions ─────────────────────────────
@@ -770,7 +792,7 @@ if [ "${FIREFOX_DEBUG_MODE}" != off ] && \
     # (only meaningful when FIREFOX_PACKAGE=firefox; firefox-esr has no -dbg).
     ASTRYXOS_FIREFOX_PACKAGE="${FIREFOX_PACKAGE}" \
         bash "${ROOT_DIR}/scripts/install-firefox-musl-debug.sh" ${DBG_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        echo "[DATA-DISK] WARNING: install-firefox-musl-debug.sh failed — /usr/lib/debug not staged"
+        step_failed $? "[DATA-DISK] WARNING: install-firefox-musl-debug.sh failed — /usr/lib/debug not staged"
 fi
 
 # ── Optional: inject .symtab into the musl libxul.so ─────────────────────────
@@ -804,11 +826,12 @@ if [ "${FIREFOX_DEBUG_MODE}" != off ] && \
    [ -f "${LIBXUL_STAGED}" ]; then
     MUSL_SYM_FLAGS="--musl"
     [ "${FORCE}" = true ] && MUSL_SYM_FLAGS="${MUSL_SYM_FLAGS} --force"
-    if bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${MUSL_SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' ; then
-        :
-    else
-        echo "[DATA-DISK] WARNING: inject-libxul-symbols.sh --musl failed — libxul.so will lack .symtab"
-    fi
+    # A --latest browser has a Build ID the lock does not know.  The escape is for
+    # this one command: every later step stays locked.
+    SYM_ENV=()
+    case "${ALLOW_LATEST}" in 1|true) SYM_ENV=(ASTRYXOS_FETCH_ALLOW_UNPINNED=1) ;; esac
+    env "${SYM_ENV[@]}" bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${MUSL_SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
+        step_failed $? "[DATA-DISK] WARNING: inject-libxul-symbols.sh --musl failed — libxul.so will lack .symtab"
 elif [ "${FIREFOX_DEBUG_MODE}" != off ] && [ "${FIREFOX_PACKAGE}" = "firefox" ]; then
     echo "[DATA-DISK] Skipping Mozilla tecken libxul .symtab injection — firefox-dbg companion covers libxul attribution natively via .gnu_debuglink."
 fi
@@ -864,7 +887,7 @@ if [ "${XEYES}" = "1" ] || [ "${XEYES}" = "true" ]; then
         XEYES_FLAGS=""
         [ "${FORCE}" = true ] && XEYES_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-xeyes.sh" ${XEYES_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-xeyes.sh failed"; exit 1; }
+            step_fatal $? install-xeyes.sh
     fi
 fi
 
@@ -878,7 +901,7 @@ if [ "${BUSYBOX_CLI}" = "1" ] || [ "${BUSYBOX_CLI}" = "true" ]; then
         BB_FLAGS=""
         [ "${FORCE}" = true ] && BB_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-busybox-cli.sh" ${BB_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-busybox-cli.sh failed"; exit 1; }
+            step_fatal $? install-busybox-cli.sh
     fi
 fi
 
@@ -889,14 +912,14 @@ if [ "${SSHD}" = "1" ] || [ "${SSHD}" = "true" ]; then
         BUSYBOX_CLI=1
         if [ -f "${ROOT_DIR}/scripts/install-busybox-cli.sh" ]; then
             bash "${ROOT_DIR}/scripts/install-busybox-cli.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
-                { echo "[DATA-DISK] FATAL: install-busybox-cli.sh failed (see lines above)"; exit 1; }
+                step_fatal $? install-busybox-cli.sh
         fi
     fi
     if [ -f "${ROOT_DIR}/scripts/install-sshd.sh" ]; then
         SSHD_FLAGS=""
         [ "${FORCE}" = true ] && SSHD_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-sshd.sh" ${SSHD_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-sshd.sh failed"; exit 1; }
+            step_fatal $? install-sshd.sh
     fi
 fi
 
@@ -906,7 +929,7 @@ if [ "${TLS_STACK}" = "1" ] || [ "${TLS_STACK}" = "true" ]; then
         TLS_FLAGS=""
         [ "${FORCE}" = true ] && TLS_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-tls-stack.sh" ${TLS_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-tls-stack.sh failed"; exit 1; }
+            step_fatal $? install-tls-stack.sh
     fi
 fi
 
@@ -950,7 +973,7 @@ if [ "${PIVOT_E}" = "1" ] || [ "${PIVOT_E}" = "true" ]; then
         elif [ -f "${ROOT_DIR}/scripts/install-busybox-cli.sh" ]; then
             echo "[DATA-DISK] NOTE: --pivot-e implies --busybox (Tier A surface) — auto-enabling."
             bash "${ROOT_DIR}/scripts/install-busybox-cli.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
-                { echo "[DATA-DISK] FATAL: install-busybox-cli.sh failed"; exit 1; }
+                step_fatal $? install-busybox-cli.sh
         fi
     fi
     # Tier B substrate (libssl/libcrypto).  Same pattern.
@@ -961,7 +984,7 @@ if [ "${PIVOT_E}" = "1" ] || [ "${PIVOT_E}" = "true" ]; then
         elif [ -f "${ROOT_DIR}/scripts/install-tls-stack.sh" ]; then
             echo "[DATA-DISK] NOTE: --pivot-e implies --tls (libssl/libcrypto for curl HTTPS) — auto-enabling."
             bash "${ROOT_DIR}/scripts/install-tls-stack.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
-                { echo "[DATA-DISK] FATAL: install-tls-stack.sh failed"; exit 1; }
+                step_fatal $? install-tls-stack.sh
         fi
     fi
     if [ -f "${ROOT_DIR}/scripts/install-pivot-e.sh" ]; then
@@ -972,7 +995,7 @@ if [ "${PIVOT_E}" = "1" ] || [ "${PIVOT_E}" = "true" ]; then
         PE_FLAGS=""
         [ "${FORCE}" = true ] && PE_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-pivot-e.sh" ${PE_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-pivot-e.sh failed"; exit 1; }
+            step_fatal $? install-pivot-e.sh
     fi
 fi
 
@@ -987,7 +1010,7 @@ if [ "${PIVOT_E_TUI}" = "1" ] || [ "${PIVOT_E_TUI}" = "true" ]; then
         PET_FLAGS=""
         [ "${FORCE}" = true ] && PET_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-pivot-e-tui.sh" ${PET_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-pivot-e-tui.sh failed"; exit 1; }
+            step_fatal $? install-pivot-e-tui.sh
     fi
 fi
 
@@ -1003,7 +1026,7 @@ if [ "${PIVOT_E_GIT}" = "1" ] || [ "${PIVOT_E_GIT}" = "true" ]; then
         PEG_FLAGS=""
         [ "${FORCE}" = true ] && PEG_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-pivot-e-git.sh" ${PEG_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-pivot-e-git.sh failed"; exit 1; }
+            step_fatal $? install-pivot-e-git.sh
     fi
 fi
 
