@@ -1458,6 +1458,11 @@ pub fn init_ap() {
         //   - bit  9 (IF) — kernel must enter with interrupts disabled until
         //                   the entry stub has switched to the kernel stack.
         //   - bit 10 (DF) — System V AMD64 ABI requires DF=0 on call boundaries.
+        //   - bit 14 (NT) — IRETQ raises #GP(0) while NT is set (Intel SDM
+        //                   Vol. 2A, IRET, 64-bit mode exceptions).  POPFQ can
+        //                   set NT in ring 3, and the epilogue leaves through
+        //                   IRETQ after a sigreturn from a fault, so an
+        //                   unmasked NT lets any program bugcheck the kernel.
         //   - bit 18 (AC) — CWE-269 / CWE-693.  Without this bit masked, an
         //                   unprivileged ring-3 process can set EFLAGS.AC=1
         //                   from userspace (the AC bit is not privileged) and
@@ -1476,7 +1481,7 @@ pub fn init_ap() {
         //                   `kernel/src/arch/x86_64/idt.rs`) covers the
         //                   INT 0x80 / INT 0x2E / exception entry paths,
         //                   which bypass FMASK.
-        const FMASK: u64 = 0x40700;
+        const FMASK: u64 = 0x44700;
         crate::hal::wrmsr(0xC000_0084, FMASK);
 
         // ── Per-CPU data for SWAPGS ─────────────────────────────────

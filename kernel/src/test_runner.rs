@@ -18387,7 +18387,9 @@ fn test_mprotect_cow_userspace() -> bool {
 // faults and system calls that raise a signal, a first-touch fault, a
 // copy-on-write fault, timer ticks with a competing process) and checks its
 // own data and that it gets DF=1 back; the signal case also requires DF=0 at
-// the first instruction of every handler (psABI section 3.2.1).  Here, no
+// the first instruction of every handler (psABI section 3.2.1), and the nt case
+// returns from a handler with RFLAGS.NT set, which must not reach the kernel's
+// IRETQ (a kernel that lets it through bugchecks there).  Here, no
 // handler may have begun with DF set: not during a case, and not since boot
 // (the kernel's own backwards memmove runs with DF=1 and can be interrupted
 // too).  A vector that was never entered with DF=1 would satisfy that too, so a
@@ -18430,7 +18432,8 @@ fn test_entry_direction_flag_userspace() -> bool {
     const PAGE_FAULT: u8 = 14;
     for (case, must_interrupt) in [
         ("int80", None), ("int2e", None), ("signal", Some(PAGE_FAULT)),
-        ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)), ("spin", Some(TIMER_VECTOR)),
+        ("nt", Some(PAGE_FAULT)), ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)),
+        ("spin", Some(TIMER_VECTOR)),
     ] {
         let before: alloc::vec::Vec<u64> = ENTRIES_WITH_DF.iter().map(|c| c.load(Relaxed)).collect();
         let interrupted = |v: u8| USER_DF_INTERRUPTED[v as usize].load(Relaxed);
@@ -65592,12 +65595,16 @@ virtio-serial on {:#x}", GATES.len(), VIRTIO_SERIAL_VECTOR);
 // while compiled code requires DF=0 at every call (System V AMD64 psABI
 // §3.2.1).  So the first instruction of every installed stub must be CLD
 // (opcode FC): before the CALL, and on no conditional path.  SYSCALL bypasses
-// the IDT; IA32_FMASK must clear DF (bit 10) on every online CPU.  SYSENTER is
+// the IDT; IA32_FMASK must clear DF on every online CPU, and with it the other
+// flags ring 3 controls that the kernel must not run with: TF, IF, NT (IRETQ
+// raises #GP while it is set, Intel SDM Vol. 2A) and AC.  SYSENTER is
 // not used: with IA32_SYSENTER_CS = 0 it raises #GP (Intel SDM Vol. 2B).
 fn test_idt_stubs_clear_direction_flag() -> bool {
     use crate::arch::x86_64::{apic, cpu_ctrl, idt};
     const NAME: &str = "[ARCH/IDT] every kernel entry clears the direction flag";
     const CLD: u8 = 0xFC;
+    // TF, IF, DF, NT, AC (Intel SDM Vol. 1, section 3.4.3).
+    const SYSCALL_MUST_CLEAR: u64 = 1 << 8 | 1 << 9 | 1 << 10 | 1 << 14 | 1 << 18;
     test_header!(NAME);
 
     let (mut gates, mut bad) = (0, 0);
@@ -65614,9 +65621,10 @@ fn test_idt_stubs_clear_direction_flag() -> bool {
     }
     for cpu in (0..apic::MAX_CPUS).filter(|&c| apic::is_cpu_online(c)) {
         let fmask = cpu_ctrl::snapshot(cpu).map_or(0, |s| s.fmask);
-        if fmask & (1 << 10) == 0 {
+        let missing = SYSCALL_MUST_CLEAR & !fmask;
+        if missing != 0 {
             bad += 1;
-            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear DF", cpu, fmask);
+            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear {:#x}", cpu, fmask, missing);
         }
     }
     // SAFETY: IA32_SYSENTER_CS (174H) is architectural on every x86-64 CPU.
@@ -65626,10 +65634,10 @@ fn test_idt_stubs_clear_direction_flag() -> bool {
         test_println!("  SYSENTER is enabled (IA32_SYSENTER_CS={:#x})", sysenter_cs);
     }
     if bad != 0 {
-        test_fail!(NAME, "{} kernel entry path(s) can run with DF set ({} gates checked)", bad, gates);
+        test_fail!(NAME, "{} kernel entry path(s) can run with a user-set flag ({} gates checked)", bad, gates);
         return false;
     }
-    test_println!("  {} gates start with CLD; IA32_FMASK clears DF on every online CPU", gates);
+    test_println!("  {} gates start with CLD; IA32_FMASK clears TF, IF, DF, NT and AC on every online CPU", gates);
     test_pass!(NAME);
     true
 }

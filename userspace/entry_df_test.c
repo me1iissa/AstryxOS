@@ -26,6 +26,7 @@
 
 #define PG 4096UL
 #define DF (1UL << 10)
+#define NT "0x4000" /* nested task, bit 14 */
 
 /* Read RFLAGS into operand `out`, stepping over the red zone (psABI 3.2.2). */
 #define READ_FLAGS(out) \
@@ -236,9 +237,9 @@ static int case_spin(void)
 enum { FAULT = SIGSEGV, CALL = SIGUSR1, CALL2 = SIGUSR2 };
 static struct {
     volatile int runs;
-    int siginfo, nested;              /* set by the test; nested: signal to raise, or 0 */
+    int siginfo, nested, set_nt;      /* set by the test; nested: signal to raise, or 0 */
     unsigned long entry[2], resumed;  /* RFLAGS: at each entry, after the nested signal */
-    int sig[2], bad_context, on_altstack;
+    int sig[2], bad_context, on_altstack, interrupted;
 } h;
 static uint8_t *guarded, *altstack;
 #define ALTSTACK (16 * PG)
@@ -270,7 +271,33 @@ __attribute__((used)) void on_signal_body(int sig, siginfo_t *si, void *uc, unsi
                       || !(((ucontext_t *)uc)->uc_mcontext.gregs[REG_EFL] & DF)))
         h.bad_context = 1;
     if (sig == FAULT && mprotect(guarded, PG, PROT_READ | PROT_WRITE)) _exit(101);
-    if (n == 0 && h.nested) h.resumed = raise_df(h.nested);
+    if (n == 0 && h.nested) {
+        h.resumed = raise_df(h.nested);
+        /* The second handler has already run, not merely been left pending. */
+        h.interrupted = h.runs == 2;
+    }
+    if (h.set_nt)
+        __asm__ volatile("lea -128(%%rsp), %%rsp\n\tpushfq\n\torq $" NT ", (%%rsp)\n\tpopfq\n\t"
+                         "lea 128(%%rsp), %%rsp" : : : "memory", "cc");
+}
+
+/* Reset the record, install the handler for all three signals and make the
+ * page read-only. */
+static int arm(int flags)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    memset(&h, 0, sizeof h);
+    h.siginfo = flags & SA_SIGINFO;
+    sa.sa_handler = on_signal;
+    sa.sa_flags = flags;
+    if (!guarded) guarded = anon(PG, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    if (mprotect(guarded, PG, PROT_READ | PROT_WRITE)) return fail("mprotect");
+    fill(guarded, 1);
+    if (sigaction(FAULT, &sa, NULL) || sigaction(CALL, &sa, NULL)
+        || sigaction(CALL2, &sa, NULL) || mprotect(guarded, PG, PROT_READ))
+        return fail("setup");
+    return 0;
 }
 
 /* Every variant runs and prints what it saw, whether or not one failed. */
@@ -291,31 +318,23 @@ static int case_signal(void)
     altstack = anon(ALTSTACK, PROT_READ | PROT_WRITE, MAP_PRIVATE);
     stack_t ss = { .ss_sp = altstack, .ss_size = ALTSTACK };
     if (sigaltstack(&ss, NULL)) return fail("sigaltstack");
-    guarded = anon(PG, PROT_READ | PROT_WRITE, MAP_PRIVATE);
     for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        memset(&h, 0, sizeof h);
-        h.siginfo = v[i].flags & SA_SIGINFO;
+        if (arm(v[i].flags)) return 1;
         h.nested = v[i].nested;
-        sa.sa_handler = on_signal;
-        sa.sa_flags = v[i].flags;
-        if (mprotect(guarded, PG, PROT_READ | PROT_WRITE)) return fail("mprotect");
-        fill(guarded, 1);
-        if (sigaction(FAULT, &sa, NULL) || sigaction(CALL, &sa, NULL)
-            || sigaction(CALL2, &sa, NULL) || mprotect(guarded, PG, PROT_READ))
-            return fail("setup");
 
         unsigned long after = raise_df(v[i].sig);
 
         int faulted = v[i].sig == FAULT || v[i].nested == FAULT, ok = 1;
         ok &= h.runs == 1 + !!v[i].nested && h.sig[0] == v[i].sig && h.sig[1] == v[i].nested;
         ok &= !(h.entry[0] & DF) && (after & DF) && !h.bad_context;
-        ok &= !v[i].nested || (!(h.entry[1] & DF) && (h.resumed & DF));
+        ok &= !v[i].nested || (h.interrupted && !(h.entry[1] & DF) && (h.resumed & DF));
         ok &= guarded[5] == (faulted ? 0xEE : pat(0, 5)) && intact(guarded, 1, 5);
         printf("[ENTRY_DF] %s %s: runs=%d DF entry=%d", ok ? "ok" : "BAD", v[i].name,
                h.runs, !!(h.entry[0] & DF));
-        if (v[i].nested) printf("/%d resumed=%d", !!(h.entry[1] & DF), !!(h.resumed & DF));
+        if (v[i].nested)
+            printf("/%d nested=%d resumed=%d", !!(h.entry[1] & DF), h.interrupted, !!(h.resumed & DF));
+        /* Reported, not required: sigaltstack(2) is a stub in this kernel.  Once
+         * it is implemented, h.on_altstack must become part of `ok`. */
         printf(" after=%d%s%s\n", !!(after & DF), h.bad_context ? " bad context" : "",
                v[i].flags & SA_ONSTACK && !h.on_altstack ? " (alternate stack not used)" : "");
         bad += !ok;
@@ -323,11 +342,27 @@ static int case_signal(void)
     return bad ? fail("wrong direction flag or data, see the BAD lines") : 0;
 }
 
+/* A handler for a fault returns with RFLAGS.NT set.  NT is not privileged, and
+ * SYSCALL clears only what IA32_FMASK names.  sigreturn(2) from a fault ends in
+ * IRETQ, which raises #GP in ring 0 if NT is still set (Intel SDM Vol. 2A,
+ * IRET, 64-bit mode exceptions), so a kernel that lets NT in stops here. */
+static int case_nt(void)
+{
+    if (arm(0)) return 1;
+    h.set_nt = 1;
+    unsigned long after = raise_df(FAULT);
+    if (h.runs != 1) return fail("the handler did not run once");
+    if (guarded[5] != 0xEE || !intact(guarded, 1, 5)) return fail("wrong data after the handler");
+    if (!(after & DF)) return fail("DF not restored by sigreturn");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; int (*run)(void); } cases[] = {
         { "int80", case_int80 }, { "int2e", case_int2e }, { "signal", case_signal },
-        { "zero", case_zero },   { "cow", case_cow },     { "spin", case_spin },
+        { "nt", case_nt },       { "zero", case_zero },   { "cow", case_cow },
+        { "spin", case_spin },
     };
     for (size_t i = 0; argc == 2 && i < sizeof cases / sizeof cases[0]; i++) {
         if (strcmp(argv[1], cases[i].name)) continue;
