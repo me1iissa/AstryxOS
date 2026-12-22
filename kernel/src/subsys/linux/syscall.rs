@@ -3537,19 +3537,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // for cleanup on execve / vfork-child exit.
                         if new_stack != 0 {
                             match crate::proc::alloc_vfork_child_stack(pid, new_stack) {
-                                Some(child_rsp) => {
+                                Some((child_rsp, range)) => {
                                     let mut threads = crate::proc::THREAD_TABLE.lock();
                                     if let Some(t) = threads.iter_mut().find(|t| t.tid == child_tid) {
                                         t.user_entry_rsp = child_rsp;
                                         // Record the isolated-stack VMA so
-                                        // we can unmap it later.  Base is
-                                        // computed from the RSP we just
-                                        // returned; see alloc_vfork_child_stack
-                                        // for the size constant.
-                                        const VFORK_STACK_SIZE: u64 = 64 * 1024;
-                                        // child_rsp = base + length - 8
-                                        let base = (child_rsp + 8) - VFORK_STACK_SIZE;
-                                        t.vfork_isolated_stack = Some((base, VFORK_STACK_SIZE));
+                                        // we can unmap it later.
+                                        t.vfork_isolated_stack = Some(range);
                                     }
                                 }
                                 None => {

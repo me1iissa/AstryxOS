@@ -17,13 +17,15 @@
  * window even on one CPU.  OP_GROUP_EXIT ends the caller's process with status
  * `arg` the way a sibling thread's exit_group(2) on another CPU does, while the
  * caller is still inside its system call.  OP_GROUP_EXIT_AT does so at a point
- * inside the caller's next execve(2) or clone(2).
+ * inside the caller's next execve(2) or clone(2).  OP_WAIT_ASLEEP returns when
+ * every thread of process `arg` is asleep.
  *
  * One "[EXIT_RELEASE] PASS|FAIL <case>" line per case; the exit status is the
  * number of failed cases.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -40,9 +42,11 @@
 #define OP_HOLD       1
 #define OP_GROUP_EXIT 2
 #define OP_GROUP_EXIT_AT 3
+#define OP_WAIT_ASLEEP 4
 #define AT_EXEC        1             /* new image built, not yet installed */
 #define AT_CLONE_ENTRY 2             /* new thread not yet created */
 #define AT_CLONE_READY 3             /* new thread created, not yet runnable */
+#define AT_CLONE_VM_READY 5          /* new process built, not yet entered */
 #define PAGE          4096L
 #define MAP_PAGES     2048L          /* 8 MiB per child */
 #define TOLERANCE     512L           /* kernel stacks, page tables, others */
@@ -321,6 +325,131 @@ static void case_vfork(const char *name, int (*child)(void *), int maps, int rou
     report(name, !bad, d);
 }
 
+static void body_killed_in_clone_vm(void) {
+    static char stack[16384] __attribute__((aligned(16)));
+    CLONE_HEADROOM();
+    ctl(OP_GROUP_EXIT_AT, AT_CLONE_VM_READY << 8 | 5);
+    clone(vfork_child, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, NULL);
+}
+
+/* An address space whose owner dies before a CLONE_VM child that runs on it.
+ * `cmd` tells the owner's second thread to call exit_group(2), `go` releases
+ * the child, which reports on `result`. */
+static int cmd[2], go[2], result[2];
+static unsigned char *resident, *untouched;
+static int owner_reaped_first;
+
+/* Stores to `p` first: pipe(2) in the test kernel cannot take a page fault on
+ * its result array (a defect of its own, not tested here). */
+static int make_pipe(volatile int *p) {
+    p[0] = p[1] = -1;
+    return pipe((int *)p);
+}
+
+/* Twice: say hello, then again once the owner is dead.  All the code and data
+ * the second pass needs is in memory after the first (one page of code), except
+ * `untouched`: it takes a fault that only the owner's records can resolve, so
+ * it is left out if they are gone. */
+static __attribute__((noinline, aligned(4096))) int outliving_child(void *arg) {
+    char c;
+    (void)arg;
+    for (int pass = 0; pass < 2; pass++) {
+        int me = (int)syscall(SYS_getpid);
+        if (pass && syscall(SYS_read, go[0], &c, 1) != 1) me = -1;
+        for (long k = 0; k < 16 * PAGE; k += 511) {
+            if (resident[k] != 0x77 + pass) me = -1;
+            resident[k] = 0x78 + pass;
+        }
+        if (pass && !owner_reaped_first) {
+            for (long k = 0; k < 16 * PAGE; k += 511) if (untouched[k]) me = -1;
+            memset(untouched, 1, 16 * PAGE);
+        }
+        syscall(SYS_write, result[1], &me, sizeof me);
+    }
+    syscall(SYS_exit_group, 0);
+    return 0;
+}
+
+static void *exit_group_on_command(void *arg) {
+    char c;
+    sibling_up = 1;
+    if (read(cmd[0], &c, 1) == 1) syscall(SYS_exit_group, 7);
+    return arg;
+}
+
+static void outlived_owner(int by_signal) {
+    static char stack[16384] __attribute__((aligned(16)));
+    CLONE_HEADROOM();
+    resident = mmap(NULL, 32 * PAGE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (resident == MAP_FAILED) _exit(120);
+    untouched = resident + 16 * PAGE;
+    memset(resident, 0x77, 16 * PAGE);
+    /* This thread blocks in the vfork-style clone; the other one takes the
+     * signal or calls exit_group(2). */
+    start_sibling(by_signal ? spin_in_syscalls : exit_group_on_command);
+    clone(outliving_child, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, NULL);
+    for (;;) sched_yield();
+}
+
+/* The child's next report; -2 if there is none within 10 s, or it died. */
+static int next_report(void) {
+    struct pollfd pfd = { result[0], POLLIN, 0 };
+    int v = -2;
+    if (poll(&pfd, 1, 10000) != 1 || read(result[0], &v, sizeof v) != sizeof v) return -2;
+    return v;
+}
+
+static void case_outlived(const char *name, int by_signal, int reap_first) {
+    char d[160] = "";
+    siginfo_t si;
+    int st = -1;
+    if (make_pipe(cmd) || make_pipe(go) || make_pipe(result)) { report(name, 0, "pipe"); return; }
+    owner_reaped_first = reap_first;
+    pid_t p = fork(), r = -1;
+    if (p == 0) outlived_owner(by_signal);
+    close(result[1]);
+    int child = next_report();
+    if (child > 0) ctl(OP_WAIT_ASLEEP, child);      /* in read(2), on no CPU */
+    if (by_signal) kill(p, SIGKILL); else write(cmd[1], "x", 1);
+    if (reap_first) r = waitpid(p, &st, 0);
+    else waitid(P_PID, (id_t)p, &si, WEXITED | WNOWAIT);
+    write(go[1], "x", 1);
+    int again = next_report();
+    if (!reap_first) r = waitpid(p, &st, 0);
+    int st_ok = by_signal ? WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL
+                          : WIFEXITED(st) && WEXITSTATUS(st) == 7;
+    int ok = child > 0 && again == child && r == p && st_ok;
+    if (!ok) snprintf(d, sizeof d, "child %d reported %d after its owner's death; "
+                      "waitpid=%d (owner %d) status=0x%x", child, again, (int)r, (int)p, st);
+    report(name, ok, d);
+    close(result[0]); close(cmd[0]); close(cmd[1]); close(go[0]); close(go[1]);
+}
+
+/* argv[1] "borrow-exit" or "borrow-exec", for the kernel test of the ranges the
+ * kernel maps for a vfork child: the child announces itself on fd 1, waits on a
+ * pipe that the kernel test finds and writes to, then exits or execs. */
+static int parked_child(void *arg) {
+    char c;
+    syscall(SYS_write, 1, "x", 1);
+    syscall(SYS_read, go[0], &c, 1);
+    if (arg) {
+        char *argv[] = { "exit_release_test", "exec", NULL }, *envp[] = { NULL };
+        execve("/disk/bin/exit_release_test", argv, envp);
+    }
+    syscall(SYS_exit_group, 3);
+    return 0;
+}
+
+static void borrow_and_block(int exec) {
+    static char stack[16384] __attribute__((aligned(16)));
+    CLONE_HEADROOM();
+    if (make_pipe(go)) _exit(124);
+    clone(parked_child, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD,
+          exec ? stack : NULL);
+    _exit(125);
+}
+
 /* Parent and child end at about the same time (either order). */
 static void body_orphan(void) {
     if (fork() == 0) { touch_mapping(); syscall(SYS_exit_group, 0); }
@@ -330,7 +459,8 @@ static void body_orphan(void) {
 }
 
 int main(int argc, char **argv) {
-    (void)argv;
+    if (argc > 1 && strncmp(argv[1], "borrow-", 7) == 0)
+        borrow_and_block(strcmp(argv[1], "borrow-exec") == 0);
     if (argc > 1) _exit(123);        /* the image BY_EXIT_IN_EXEC must not reach */
     setvbuf(stdout, NULL, _IONBF, 0);
     poll_case("exit_group, polled", BY_EXIT_GROUP, 40, 0);
@@ -355,6 +485,11 @@ int main(int argc, char **argv) {
     case_vfork("vfork child of a vfork child maps memory", nesting_child, 0, 3);
     case_vfork("fork from a vfork child copies its memory", forking_child, 0, 2);
     case_vfork("fork from a vfork child that has mapped memory", forking_child, 1, 2);
+    status_case("process ends while a clone(CLONE_VM) creates its child",
+                body_killed_in_clone_vm, 3, 5, 5);
+    case_outlived("owner killed before its CLONE_VM child", 1, 0);
+    case_outlived("owner killed and reaped before its CLONE_VM child", 1, 1);
+    case_outlived("owner calls exit_group before its CLONE_VM child ends", 0, 0);
     ctl(OP_HOLD, 1);
     status_case("two threads call exit at the same time", body_two_exits, 4, 6, 6);
     status_case("parent and child exit together", body_orphan, 4, 5, 5);

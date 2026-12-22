@@ -83,7 +83,8 @@ pub enum ProcessState {
     /// not see it yet.
     Exiting,
     /// Terminated and waiting for the parent to collect its status.  The
-    /// address space has been released: `vm_space` is `None`.
+    /// address space has been released (`vm_space` is `None`), unless another
+    /// process still ran on it (`live_borrower`).
     Zombie,
 }
 
@@ -92,6 +93,16 @@ impl ProcessState {
     pub fn is_terminating(self) -> bool {
         matches!(self, ProcessState::Exiting | ProcessState::Zombie)
     }
+}
+
+/// A range the kernel mapped for a vfork(2) child in the address space the
+/// child borrows.  `cr3` names that address space: the child's parent pid does
+/// not, because the parent may die first and hand the child to pid 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VforkRange {
+    pub cr3: u64,
+    pub base: u64,
+    pub length: u64,
 }
 
 /// Thread state.
@@ -346,12 +357,12 @@ pub struct Thread {
     /// `vfork(2)` still leaves the parent observable to corruption after it
     /// resumes — including any saved stack-protector canary copies that
     /// SSP-instrumented callers (libxul) place on the stack.  This field
-    /// records the `(base, length)` of the isolated stack VMA so the
+    /// records the isolated stack VMA and its address space so the
     /// kernel can unmap it from the parent's address space on
     /// `execve(2)` / vfork-child exit.  `None` for every non-vfork
     /// path (initial thread, fork-style clone with a fresh CR3, kernel
     /// threads, AP idle threads).
-    pub vfork_isolated_stack: Option<(u64, u64)>,
+    pub vfork_isolated_stack: Option<VforkRange>,
     /// Per `clone(2)`/`vfork(2)`: companion to `vfork_isolated_stack`.  The
     /// `CLONE_VM|CLONE_VFORK` child path provisions a minimal per-vfork-child
     /// "thread-control block" page so the child can read its `%fs:0`-relative
@@ -365,9 +376,9 @@ pub struct Thread {
     /// — preserving the canary-isolation invariant — and pre-populates only
     /// the self-pointer at offset 0 plus the `canceldisable` byte at offset
     /// 64 (POSIX `pthread_setcancelstate(3)` PTHREAD_CANCEL_DISABLE).  This
-    /// field records `(base, length)` so the kernel can unmap it at
+    /// field records the range so the kernel can unmap it at
     /// `execve(2)` / vfork-child exit.  `None` for every non-vfork path.
-    pub vfork_isolated_tls: Option<(u64, u64)>,
+    pub vfork_isolated_tls: Option<VforkRange>,
     /// Per-CPU idle role (see [`IdleRole`]).  Set only by the two idle-thread
     /// constructors; every other constructor uses `IdleRole::None`.
     pub idle_role: IdleRole,
@@ -2564,7 +2575,31 @@ pub fn address_space_owner(procs: &[Process], pid: Pid) -> Option<usize> {
     if cr3 == 0 || cr3 == crate::mm::vmm::get_kernel_cr3() {
         return None;
     }
+    space_with_cr3(procs, cr3)
+}
+
+/// Index of the process whose `VmSpace` describes the page tables `cr3`.
+fn space_with_cr3(procs: &[Process], cr3: u64) -> Option<usize> {
     procs.iter().position(|o| o.vm_space.as_ref().map_or(false, |vs| vs.cr3 == cr3))
+}
+
+/// A process other than `pid` that still runs on the address space `pid` owns:
+/// a vfork(2)/CLONE_VM child (clone(2)) that has neither exec'd nor finished
+/// its exit.  While there is one, the page tables must not be freed: the
+/// scheduler loads them whenever it resumes that process, whether or not any
+/// CPU has them loaded now.
+///
+/// Once `pid`'s exit is claimed, `None` stays true: such a child is created
+/// only by a live process on the same page tables (`publish_borrower`).
+fn live_borrower(procs: &[Process], pid: Pid) -> Option<Pid> {
+    let cr3 = procs.iter().find(|p| p.pid == pid)?.vm_space.as_ref()?.cr3;
+    if cr3 == 0 || cr3 == crate::mm::vmm::get_kernel_cr3() {
+        return None;
+    }
+    procs.iter()
+        .find(|p| p.pid != pid && p.state != ProcessState::Zombie
+            && p.vm_space.is_none() && p.cr3 == cr3)
+        .map(|p| p.pid)
 }
 
 /// The `VmSpace` that describes the address space `pid` runs on
@@ -2737,61 +2772,17 @@ pub fn exit_thread(exit_code: i64) -> ! {
         exit_test_hook::hold(pid);
     }
 
+    // If this thread is a vfork child that ends without execve(2), give back
+    // the ranges mapped for it in the address space it borrows.  Before
+    // `free_process_memory`, which ends the borrowing: from then on the owner
+    // may free the page tables.  And before `wake_vfork_parent()`: the parent
+    // must not resume, and perhaps reuse the addresses, with the unmap pending.
+    release_vfork_ranges(tid);
+
     // Release the address space before the process becomes a Zombie, so that a
     // parent that has collected the status finds the memory free.  No locks held.
     if ends_process {
         free_process_memory(pid);
-    }
-
-    // Vfork isolated-stack cleanup: if this thread is a vfork child that
-    // was given a kernel-allocated isolated stack by `alloc_vfork_child_stack`
-    // and exited WITHOUT execve(2) (the execve case is handled in
-    // `syscall::sys_exec` step 5a), unmap the stack from the parent's
-    // address space now.  The parent is still alive (zombie-able) and owns
-    // the cr3 we mapped against; failing to unmap here would leak the VMA
-    // until the parent itself exits.
-    //
-    // Ordering: this runs BEFORE `wake_vfork_parent()` to match the
-    // canonical sys_exec Case C order — the parent must observe the
-    // teardown completed (mapping unmapped, TLB shootdown ack'd) before
-    // it is unblocked, so a parent thread that immediately runs and
-    // reuses the same VA range cannot race against our pending unmap.
-    {
-        let isolated = {
-            let threads = THREAD_TABLE.lock();
-            threads.iter().find(|t| t.tid == tid)
-                .and_then(|t| t.vfork_isolated_stack)
-        };
-        if let Some((base, length)) = isolated {
-            if parent_pid != 0 {
-                vfork_isolated_stack_cleanup(parent_pid, base, length);
-            }
-            let mut threads = THREAD_TABLE.lock();
-            if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                t.vfork_isolated_stack = None;
-            }
-        }
-    }
-
-    // Vfork isolated-TLS cleanup: companion to the stack cleanup above.
-    // The per-vfork-child TCB page lives in the parent's address space —
-    // tearing it down here (before `wake_vfork_parent()`) ensures the parent
-    // never sees a stale `[vfork-tls]` VMA after resume.
-    {
-        let isolated_tls = {
-            let threads = THREAD_TABLE.lock();
-            threads.iter().find(|t| t.tid == tid)
-                .and_then(|t| t.vfork_isolated_tls)
-        };
-        if let Some((base, length)) = isolated_tls {
-            if parent_pid != 0 {
-                vfork_isolated_tls_cleanup(parent_pid, base, length);
-            }
-            let mut threads = THREAD_TABLE.lock();
-            if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                t.vfork_isolated_tls = None;
-            }
-        }
     }
 
     // Everything is released: let a wait see the process.  Must precede every
@@ -3013,26 +3004,32 @@ pub mod exit_test_hook {
     // ── Life-cycle counts (userspace/exit_release_test.c) ──────────────────
     //
     // Per process: how often its end went through each step.  A process that
-    // owned its address space must show exactly one RELEASED, one that ran on
-    // a borrowed one (or on the kernel's) exactly one NOTHING_OWNED; each must
-    // show one ZOMBIE and one SIGCHLD, and never REAPED_EARLY.
+    // owned its address space must show exactly one RELEASED, or one KEPT if
+    // another process still ran on it; one that ran on a borrowed one (or on
+    // the kernel's) exactly one NOTHING_OWNED.  Each must show one ZOMBIE and
+    // one SIGCHLD, and never REAPED_EARLY.
 
     /// Set while the counts are kept and the side channel below is open.
     pub static COUNTING: AtomicBool = AtomicBool::new(false);
     /// The address space was taken out of the process and is being freed.
-    pub const RELEASED: u32 = 1;
+    pub const RELEASED: u64 = 1;
     /// A release was attempted and the process owned no address space.
-    pub const NOTHING_OWNED: u32 = 1 << 6;
-    pub const ZOMBIE: u32 = 1 << 12;
-    pub const SIGCHLD: u32 = 1 << 18;
-    /// Reaped while it still owned its address space.
-    pub const REAPED_EARLY: u32 = 1 << 24;
+    pub const NOTHING_OWNED: u64 = 1 << 6;
+    pub const ZOMBIE: u64 = 1 << 12;
+    pub const SIGCHLD: u64 = 1 << 18;
+    /// Reaped while it still owned its address space (and had not KEPT it).
+    pub const REAPED_EARLY: u64 = 1 << 24;
     /// Started on its parent's address space (vfork, CLONE_VM).
-    pub const BORROWED: u32 = 1 << 30;
+    pub const BORROWED: u64 = 1 << 30;
     /// Nobody could wait for it: its entry was removed instead of published.
-    pub const DISCARDED: u32 = 1 << 31;
+    pub const DISCARDED: u64 = 1 << 31;
+    /// The address space was left alone: another process still ran on it.
+    pub const KEPT: u64 = 1 << 32;
     /// Indexed by pid modulo the length (pids only grow; the test uses ~150).
-    pub static LIFE: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+    pub static LIFE: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+    /// Address spaces about to be freed while a live process had their CR3.
+    /// Must stay 0; counted from a plain scan, not from `live_borrower`.
+    pub static FREED_IN_USE: AtomicU32 = AtomicU32::new(0);
     static HOLD: AtomicBool = AtomicBool::new(false);
     const HOLD_TICKS: u64 = 3;
 
@@ -3041,6 +3038,7 @@ pub mod exit_test_hook {
     pub const AT_CLONE_ENTRY: u64 = 2;
     pub const AT_CLONE_READY: u64 = 3;
     pub const AT_INT2E_END: u64 = 4;
+    pub const AT_CLONE_VM_READY: u64 = 5;
     /// (point << 8 | exit status) of the one group exit to run, 0 = none.
     static GROUP_EXIT_AT: AtomicU64 = AtomicU64::new(0);
     /// Threads left able to run in a process that had begun to terminate.
@@ -3081,9 +3079,29 @@ pub mod exit_test_hook {
         }
         COUNTING.store(on, Ordering::SeqCst);
     }
-    pub fn life(pid: super::Pid, step: u32) {
+    pub fn life(pid: super::Pid, step: u64) {
         if COUNTING.load(Ordering::SeqCst) {
             LIFE[pid as usize % LIFE.len()].fetch_add(step, Ordering::SeqCst);
+        }
+    }
+
+    /// `pid`'s entry is about to be removed by its reaper.
+    pub fn reaped(pid: super::Pid, has_space: bool) {
+        if has_space && LIFE[pid as usize % LIFE.len()].load(Ordering::SeqCst) & KEPT == 0 {
+            life(pid, REAPED_EARLY);
+        }
+    }
+
+    /// `pid`'s page tables `cr3` are about to be freed; no lock held.
+    pub(super) fn freeing(pid: super::Pid, cr3: u64) {
+        let user = super::PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid != pid && p.cr3 == cr3 && p.state != super::ProcessState::Zombie)
+            .map(|p| p.pid);
+        if let Some(user) = user.filter(|_| cr3 != crate::mm::vmm::get_kernel_cr3()) {
+            FREED_IN_USE.fetch_add(1, Ordering::SeqCst);
+            crate::serial_println!(
+                "[EXIT_RELEASE] page tables {:#x} of PID {} freed while PID {} runs on them",
+                cr3, pid, user);
         }
     }
 
@@ -3102,6 +3120,13 @@ pub mod exit_test_hook {
         }
     }
 
+    /// Every thread of `pid` is waiting for something.
+    pub fn asleep(pid: super::Pid) -> bool {
+        use super::ThreadState::{Blocked, Sleeping};
+        super::THREAD_TABLE.lock().iter().filter(|t| t.pid == pid)
+            .all(|t| matches!(t.state, Blocked | Sleeping))
+    }
+
     /// Called at the end of every Linux system call, with no lock held.
     ///
     /// Serves the test program's side channel, getpid(CTL_MAGIC, op, arg):
@@ -3109,7 +3134,8 @@ pub mod exit_test_hook {
     /// killed by a group exit that ran to completion while it was in the
     /// kernel, which otherwise takes a sibling on another CPU; op 3 makes the
     /// same happen at a point inside a later system call (`arm_group_exit`,
-    /// arg = point << 8 | status).
+    /// arg = point << 8 | status); op 4 waits (5 s at most) until every thread
+    /// of process `arg` is asleep, i.e. off the CPU until something wakes it.
     ///
     /// Then holds a killed thread, off its address space, until every other
     /// thread of its process is Dead (0.5 s at most), as if the CPU had been
@@ -3129,6 +3155,10 @@ pub mod exit_test_hook {
                     super::exit_group_pid(pid, arg as i64);
                 }
                 3 => arm_group_exit(arg >> 8, arg as u8),
+                4 => for _ in 0..500 {
+                    if asleep(arg) { break; }
+                    super::sleep_ticks(1);
+                },
                 _ => {}
             }
         }
@@ -3344,6 +3374,11 @@ pub fn test_kill_check_would_park(tid: Tid) -> bool {
 /// thread's own kernel stack.  A process that borrows its parent's address
 /// space (vfork child) releases nothing here: its `vm_space` stays `None` even
 /// if it maps memory (`address_space_owner`).
+///
+/// If such a child is still alive, its owner's address space is not freed but
+/// left in the dying process's entry, where the child's faults and mapping
+/// calls still find it.  Reaping the entry then drops the record and leaks the
+/// frames: nothing passes the ownership on.
 pub fn free_process_memory(pid: Pid) {
     use crate::mm::{refcount, pmm, vmm};
     use crate::mm::vma::VmBacking;
@@ -3401,6 +3436,12 @@ pub fn free_process_memory(pid: Pid) {
     const CR3_DRAIN_MAX_TICKS: u64 = 30; // ~300 ms at 100 Hz — a few ticks + slow-I/O margin
     let (drain_cr3, owns_vm_space) = {
         let procs = PROCESS_TABLE.lock();
+        // Before the wait: a borrower on another CPU would only run it out, and
+        // one that leaves during the wait may have siblings still on a CPU.
+        if let Some(borrower) = live_borrower(&procs, pid) {
+            drop(procs);
+            return address_space_kept(pid, borrower);
+        }
         match procs.iter().find(|p| p.pid == pid) {
             Some(p) => (p.cr3, p.vm_space.is_some()),
             None => (0, false),
@@ -3498,6 +3539,11 @@ pub fn free_process_memory(pid: Pid) {
     // from accidentally switching to the freed PML4.
     let vm_space = {
         let mut procs = PROCESS_TABLE.lock();
+        // Same hold as the take, so this alone decides that nobody is left.
+        if let Some(borrower) = live_borrower(&procs, pid) {
+            drop(procs);
+            return address_space_kept(pid, borrower);
+        }
         if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
             proc.cr3 = 0;
             proc.vm_space.take()
@@ -3518,6 +3564,8 @@ pub fn free_process_memory(pid: Pid) {
     };
 
     let cr3 = vm_space.cr3;
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::freeing(pid, cr3);
 
     // W216 mm_sem write-lock: exclude every concurrent PTE-mutating reader
     // (page-fault demand-page, mmap/munmap/mprotect/madvise/brk) until the
@@ -3610,6 +3658,15 @@ pub fn free_process_memory(pid: Pid) {
     free_user_page_tables(cr3);
 
     crate::serial_println!("[PROC] PID {} memory freed", pid);
+}
+
+/// Record that `pid` ended without releasing its address space.
+fn address_space_kept(pid: Pid, borrower: Pid) {
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::life(pid, exit_test_hook::KEPT);
+    crate::serial_println!(
+        "[PROC] PID {} memory kept: PID {} still runs on it (leaked once PID {} is reaped)",
+        pid, borrower, pid);
 }
 
 /// Free all physical pages and page table structures owned by a VmSpace.
@@ -3977,53 +4034,9 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     crate::syscall::futex_drain_pid(pid);
 
     // Close pipe and socket fds before releasing memory so peers see EOF / peer-close
-    // promptly.  Iterate a snapshot to avoid holding PROCESS_TABLE while calling
-    // into PIPE_TABLE / unix socket TABLE (lock ordering: resource table before
-    // PROCESS_TABLE).
-    let (pipe_ends, socket_ids, eventfd_ids): (
-        alloc::vec::Vec<(u64, bool)>,
-        alloc::vec::Vec<u64>,
-        alloc::vec::Vec<u64>,
-    ) = {
-        let procs = PROCESS_TABLE.lock();
-        let (mut pipes, mut sockets, mut eventfds) =
-            (alloc::vec::Vec::new(), alloc::vec::Vec::new(), alloc::vec::Vec::new());
-        if let Some(p) = procs.iter().find(|p| p.pid == pid) {
-            for f in p.file_descriptors.iter().filter_map(|f| f.as_ref()) {
-                if f.file_type == crate::vfs::FileType::Pipe
-                    && f.mount_idx == usize::MAX
-                    && f.flags & 0x8000_0000 != 0
-                {
-                    pipes.push((f.inode, f.flags & 1 == 1));
-                } else if f.file_type == crate::vfs::FileType::Socket
-                    && f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0
-                {
-                    sockets.push(f.inode);
-                } else if f.file_type == crate::vfs::FileType::EventFd {
-                    eventfds.push(f.inode);
-                }
-            }
-        }
-        (pipes, sockets, eventfds)
-    };
-    for (pipe_id, is_write) in pipe_ends {
-        if is_write {
-            crate::ipc::pipe::pipe_close_writer(pipe_id);
-        } else {
-            crate::ipc::pipe::pipe_close_reader(pipe_id);
-        }
-    }
-    // Decrement the refcount on each inherited unix socket; only the last
-    // close tears the slot down and notifies the peer.
-    for socket_id in socket_ids {
-        crate::net::unix::close(socket_id);
-    }
-    // Drop the exiting process's eventfd open-file-description refs; the
-    // slot is freed only when the last reference (e.g. a parent's fd in
-    // the inherited case) goes away — per POSIX close(2) last-reference
-    // semantics, mirroring the socket/pipe handling above.
-    for efd_id in eventfd_ids {
-        crate::ipc::eventfd::close(efd_id);
+    // promptly.  Only the last reference tears an object down (POSIX close()).
+    for fd in detach_counted_fds(pid) {
+        release_detached_fd(&fd);
     }
 
     // Release POSIX file locks held by this process (C1).
@@ -4045,13 +4058,11 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // the init process shall inherit the child."  Without a userspace init,
     // we play that role here for any zombie whose adoptive parent (PID 1) is
     // itself exiting or already a zombie.
-    let (mut parent_pid, orphan_zombie_pids, pdeath_deliveries): (
-        Pid,
+    let (orphan_zombie_pids, pdeath_deliveries): (
         alloc::vec::Vec<(Pid, alloc::vec::Vec<Tid>)>,
         alloc::vec::Vec<(Pid, u8)>,
     ) = {
         let mut procs = PROCESS_TABLE.lock();
-        let pp = procs.iter().find(|p| p.pid == pid).map(|p| p.parent_pid).unwrap_or(0);
         // Determine whether the conventional adopter (PID 1) is alive and able
         // to eventually reap: if PID 1 is the dying process, missing, or itself
         // terminating, downstream zombies will never be reaped through wait4().
@@ -4096,16 +4107,14 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
                 let cpid = p.pid;
                 let tids = p.threads.clone();
                 #[cfg(feature = "test-mode")]
-                if p.vm_space.is_some() {
-                    exit_test_hook::life(cpid, exit_test_hook::REAPED_EARLY);
-                }
+                exit_test_hook::reaped(cpid, p.vm_space.is_some());
                 procs.swap_remove(i);
                 orphans.push((cpid, tids));
                 continue;
             }
             i += 1;
         }
-        (pp, orphans, pdeath_deliveries)
+        (orphans, pdeath_deliveries)
     };
     // Deliver PR_SET_PDEATHSIG signals to children that requested them.
     // signal::kill() acquires PROCESS_TABLE, so this must run after the lock
@@ -4141,6 +4150,9 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // out-of-band callers (yield_self == false) are already on the kernel CR3.
     if yield_self {
         leave_user_address_space();
+        // Same reasons and order as in exit_thread.  Out-of-band callers have no
+        // thread of the dying process, so they skip this.
+        release_vfork_ranges(calling_tid);
     }
     // Free user memory (no locks held).
     //
@@ -4173,48 +4185,9 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // sibling — closes that pre-existing leak.
     free_process_memory(pid);
 
-    // Vfork isolated-stack cleanup: same rationale as exit_thread (see
-    // there for the longer comment).  We harvest the field from the
-    // calling thread (the vfork child) and unmap the recorded VMA from
-    // the parent's address space.  Out-of-band callers (yield_self==false)
-    // do not own a calling_tid of the dying process, so they skip this.
-    //
-    // Ordering: runs BEFORE `wake_vfork_parent()` to match sys_exec
-    // Case C — the parent must observe a fully torn-down mapping before
-    // it is unblocked.
-    if yield_self && calling_tid != 0 && parent_pid != 0 {
-        let isolated = {
-            let threads = THREAD_TABLE.lock();
-            threads.iter().find(|t| t.tid == calling_tid)
-                .and_then(|t| t.vfork_isolated_stack)
-        };
-        if let Some((base, length)) = isolated {
-            vfork_isolated_stack_cleanup(parent_pid, base, length);
-            let mut threads = THREAD_TABLE.lock();
-            if let Some(t) = threads.iter_mut().find(|t| t.tid == calling_tid) {
-                t.vfork_isolated_stack = None;
-            }
-        }
-
-        // Companion: vfork isolated-TLS cleanup.  Same ordering rationale —
-        // parent must observe the mapping torn down before it resumes.
-        let isolated_tls = {
-            let threads = THREAD_TABLE.lock();
-            threads.iter().find(|t| t.tid == calling_tid)
-                .and_then(|t| t.vfork_isolated_tls)
-        };
-        if let Some((base, length)) = isolated_tls {
-            vfork_isolated_tls_cleanup(parent_pid, base, length);
-            let mut threads = THREAD_TABLE.lock();
-            if let Some(t) = threads.iter_mut().find(|t| t.tid == calling_tid) {
-                t.vfork_isolated_tls = None;
-            }
-        }
-    }
-
     // Everything is released: let a wait see the process.  Must precede every
     // wake of the parent below.
-    parent_pid = publish_zombie(pid);
+    let parent_pid = publish_zombie(pid);
 
     // vfork completion: if the caller is a vfork child fatal-faulting mid-
     // execve (e.g. a synchronous fatal CPU exception routed here from
@@ -4654,10 +4627,11 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
 }
 
 /// Drop the open-file-description reference of a descriptor that execve(2)
-/// (close-on-exec) or dup2(2) (replaced slot) has taken out of a descriptor
-/// table: an anonymous pipe end, an AF_UNIX socket or an eventfd.  The object
-/// goes away only with its last reference (POSIX `close()`), so one still open
-/// in another process is unaffected.  Other types carry no count here.
+/// (close-on-exec), dup2(2) (replaced slot) or a process exit has taken out of
+/// a descriptor table: an anonymous pipe end, an AF_UNIX socket or an eventfd.
+/// The object goes away only with its last reference (POSIX `close()`), so one
+/// still open in another process is unaffected.  Other types carry no count
+/// here.
 ///
 /// The caller must not hold `PROCESS_TABLE`: dropping a last reference wakes
 /// waiters and rings the poll bell, and the lock order is poll bell first,
@@ -4672,6 +4646,30 @@ pub fn release_detached_fd(fd: &crate::vfs::FileDescriptor) {
         crate::vfs::FileType::EventFd => crate::ipc::eventfd::close(fd.inode),
         _ => {}
     }
+}
+
+/// Take the descriptors `release_detached_fd` counts out of `pid`'s table, for
+/// a process that is ending.  Emptying the slots in one `PROCESS_TABLE` hold is
+/// what makes each reference drop exactly once: a thread of the process that is
+/// already Dead but still inside a system call on another CPU finds its
+/// descriptor closed instead of dropping the reference again.
+fn detach_counted_fds(pid: Pid) -> Vec<crate::vfs::FileDescriptor> {
+    use crate::vfs::FileType;
+    let mut detached = Vec::new();
+    if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        for slot in p.file_descriptors.iter_mut() {
+            if slot.as_ref().map_or(false, |f| match f.file_type {
+                // Anonymous pipe ends only, as in `close_pipe_fd`.
+                FileType::Pipe => f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0,
+                FileType::EventFd => true,
+                FileType::Socket => f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0,
+                _ => false,
+            }) {
+                detached.extend(slot.take());
+            }
+        }
+    }
+    detached
 }
 
 /// Fork a process: create a child that is a copy of the parent.
@@ -4943,6 +4941,43 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
     Some((child_pid, child_tid))
 }
 
+/// Enter a new process that runs on its parent's page tables, with its one
+/// thread, unless the parent is terminating or has changed address space
+/// (execve(2) by another thread) since the child was given its `cr3`.  Both are
+/// checked in the hold that publishes the child, so an exit that has been
+/// claimed and finds no such process (`live_borrower`) can free the tables.
+///
+/// `false`: refused, and everything the child held has been given back.  The
+/// clone(2) caller gets EAGAIN; if it is being killed it never sees it.
+fn publish_borrower(child: Process, mut thread: Thread) -> bool {
+    let pid = child.pid;
+    let refused = {
+        let mut procs = PROCESS_TABLE.lock();
+        if procs.iter().any(|p| p.pid == child.parent_pid
+            && !p.state.is_terminating() && p.cr3 == child.cr3)
+        {
+            #[cfg(feature = "test-mode")]
+            exit_test_hook::life(pid, exit_test_hook::BORROWED);
+            procs.push(child);
+            None
+        } else {
+            Some(child)
+        }
+    };
+    if let Some(child) = refused {
+        for fd in child.file_descriptors.iter().flatten() {
+            release_detached_fd(fd);
+        }
+        // Never ran: the reaper frees its kernel stack.
+        thread.state = ThreadState::Dead;
+        THREAD_TABLE.lock().push(thread);
+        return false;
+    }
+    push_user_thread(thread, fpu_state_for_child());
+    proc_metrics::register(pid);
+    true
+}
+
 /// Fork a process under `CLONE_VM` semantics: the child shares the parent's
 /// virtual memory (no copy-on-write).  Writes by the child are immediately
 /// visible to the parent and vice-versa.
@@ -4972,11 +5007,6 @@ pub fn fork_process_share_vm(
     let child_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let child_tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
 
-    // Allocate a fresh kernel stack for the child.  Kernel stacks are never
-    // shared — only user-mode memory follows `CLONE_VM`.
-    let (stack_base, stack_top) = alloc_kernel_stack()?;
-    let kstack_span = stack_top - stack_base; // honest span (may be 4 KiB)
-
     // Copy parent's file descriptors, CWD, and security credentials.
     // Per clone(2)/clone3(2):
     //   - WITH CLONE_FILES, the child SHARES the parent's descriptor table
@@ -4993,7 +5023,12 @@ pub fn fork_process_share_vm(
          parent_pgid, parent_sid, parent_no_new_privs, parent_cap_permitted,
          parent_cap_effective, parent_rlimits_soft, parent_cr3, parent_exe_path) = {
         let procs = PROCESS_TABLE.lock();
+        // RLIMIT_NPROC.
+        let count = procs.iter().filter(|p| p.state != ProcessState::Zombie).count();
         let parent = procs.iter().find(|p| p.pid == parent_pid)?;
+        if count >= parent.rlimits_soft[6] as usize {
+            return None; // EAGAIN
+        }
         (
             parent.file_descriptors.clone(),
             parent.cwd.clone(),
@@ -5008,6 +5043,12 @@ pub fn fork_process_share_vm(
         )
     };
 
+    // Allocate a fresh kernel stack for the child.  Kernel stacks are never
+    // shared — only user-mode memory follows `CLONE_VM`.  Last step that can
+    // fail for lack of memory, and nothing to undo if it does.
+    let (stack_base, stack_top) = alloc_kernel_stack()?;
+    let kstack_span = stack_top - stack_base; // honest span (may be 4 KiB)
+
     // Bump socket fd refcounts for the duplicated table (same rationale as
     // fork_process — POSIX.1-2017 §2.14 / man 2 fork).
     inc_socket_refs_for_fork(&fds);
@@ -5017,15 +5058,6 @@ pub fn fork_process_share_vm(
     inc_pipe_refs_for_fork(&fds);
     // And eventfd open-file-description refs (see `inc_eventfd_refs_for_fork`).
     inc_eventfd_refs_for_fork(&fds);
-
-    // RLIMIT_NPROC.
-    {
-        let procs = PROCESS_TABLE.lock();
-        let count = procs.iter().filter(|p| p.state != ProcessState::Zombie).count();
-        if count >= parent_rlimits_soft[6] as usize {
-            return None; // EAGAIN
-        }
-    }
 
     // Read parent's user-mode return site and TLS base.  RIP/RSP from the
     // parent's syscall frame; the caller will override them per clone_args.
@@ -5184,10 +5216,10 @@ pub fn fork_process_share_vm(
     };
 
     #[cfg(feature = "test-mode")]
-    exit_test_hook::life(child_pid, exit_test_hook::BORROWED);
-    PROCESS_TABLE.lock().push(child_proc);
-    push_user_thread(child_thread, fpu_state_for_child());
-    proc_metrics::register(child_pid);
+    exit_test_hook::group_exit_at(exit_test_hook::AT_CLONE_VM_READY);
+    if !publish_borrower(child_proc, child_thread) {
+        return None;
+    }
 
     crate::serial_println!(
         "[PROC] fork_share_vm: child PID {} TID {} (parent PID {} CR3={:#x}, shared)",
@@ -5273,17 +5305,18 @@ pub fn fork_process_share_vm(
 /// 4. Writes that `arg` word to the corresponding slot in the new isolated
 ///    stack so the child's `pop %rdi` reads the right value.
 /// 5. Returns the new RSP value (`new_top - 8`) for the caller to install on
-///    `Thread.user_entry_rsp` in place of the parent-frame `new_stack`.
+///    `Thread.user_entry_rsp` in place of the parent-frame `new_stack`, and
+///    the range.
 ///
 /// # Cleanup
 ///
-/// The base+length of the isolated stack is recorded by the caller on
+/// The returned range is recorded by the caller on
 /// `Thread.vfork_isolated_stack`.  It is unmapped from the parent's address
 /// space in two places:
-///   * `execve(2)` case (C) — `syscall::sys_exec` after the new VmSpace is
+///   * `execve(2)` case (C) — `syscall::sys_exec`, before the new VmSpace is
 ///     installed and the parent is woken via `wake_vfork_parent()`.
-///   * Vfork-child exit (`exit`, `exit_group`, or fatal signal) — via
-///     `vfork_isolated_stack_cleanup()` invoked from the thread-exit path.
+///   * Vfork-child exit (`exit`, `exit_group`, or fatal signal) — from the
+///     exit path.  Both go through `release_vfork_ranges()`.
 ///
 /// # References
 ///
@@ -5291,7 +5324,9 @@ pub fn fork_process_share_vm(
 /// * Linux `clone(2)` / `clone3(2)` (ABI for the `stack` argument)
 /// * x86_64 SysV ABI - calling convention for the `__clone` shim
 /// * ELF gABI §6 (stack-protector canary placement)
-pub fn alloc_vfork_child_stack(parent_pid: Pid, parent_new_stack: u64) -> Option<u64> {
+pub fn alloc_vfork_child_stack(
+    parent_pid: Pid, parent_new_stack: u64,
+) -> Option<(u64, VforkRange)> {
     use crate::mm::vma::{VmArea, VmBacking, VmaError,
                          PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS, MAP_STACK,
                          page_align_up};
@@ -5425,38 +5460,42 @@ pub fn alloc_vfork_child_stack(parent_pid: Pid, parent_new_stack: u64) -> Option
         base, top, top - 8, arg_word, parent_new_stack
     );
 
-    Some(top - 8)
+    Some((top - 8, VforkRange { cr3: parent_cr3, base, length }))
 }
 
-/// Tear down an isolated vfork-child stack VMA from the **parent's** address
-/// space.  Called from `execve(2)` (case C — shared-VM child installing a
-/// fresh image) and from the vfork-child exit path.
-///
-/// The caller passes the `(base, length)` previously recorded on
-/// `Thread.vfork_isolated_stack` plus the parent's `cr3`.  The VmSpace entry is
-/// removed via `remove_range` and the range's pages are then unmapped via
-/// `unmap_and_free_range_in` (which decrements refcounts and frees frames whose
-/// ref reaches zero) — in that order, with the range reserved in between.  See
-/// [`teardown_range_in_parent`] for why the order and the reservation matter.
-///
-/// Safe to call multiple times — repeated calls on the same `(base, length)`
-/// are no-ops because the VMA / PTEs have already been removed.
-pub fn vfork_isolated_stack_cleanup(parent_pid: Pid, base: u64, length: u64) {
-    let Some((parent_cr3, unmapped)) = teardown_range_in_parent(parent_pid, base, length)
-    else {
+/// Unmap the ranges mapped for the vfork child `tid` in the address space it
+/// borrows, and forget them.  No-op for any other thread.  Call with no lock
+/// held, while the child still counts as a user of that address space
+/// (`live_borrower`): until its execve(2) installs the new one, or its exit
+/// clears its `cr3`.
+pub fn release_vfork_ranges(tid: Tid) {
+    let (stack, tls) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid)
+        .map_or((None, None), |t| (t.vfork_isolated_stack.take(), t.vfork_isolated_tls.take()));
+    if let Some(range) = stack {
+        vfork_isolated_stack_cleanup(range);
+    }
+    if let Some(range) = tls {
+        vfork_isolated_tls_cleanup(range);
+    }
+}
+
+/// Tear down an isolated vfork-child stack VMA in the address space it was
+/// created in (see [`teardown_vfork_range`]).  Safe to call multiple times.
+pub fn vfork_isolated_stack_cleanup(range: VforkRange) {
+    let Some((owner, unmapped)) = teardown_vfork_range(range) else {
         return;
     };
 
     crate::serial_println!(
         "[VFORK-STACK] cleanup parent_pid={} cr3={:#x} base={:#x} length={:#x} unmapped_pages={}",
-        parent_pid, parent_cr3, base, length, unmapped
+        owner, range.cr3, range.base, range.length, unmapped
     );
 }
 
-/// Remove the records for `[base, base+length)` from the address space
-/// `parent_pid` runs on (`address_space_owner`) and then clear the range's
-/// page-table entries, keeping the range accounted for throughout.  Returns `(cr3, pages_unmapped)`, or `None` when
-/// the process is gone or has no address space.
+/// Remove the records for `range` from the address space it was created in and
+/// then clear the range's page-table entries, keeping the range accounted for
+/// throughout.  Returns `(owner pid, pages_unmapped)`, or `None` when that
+/// address space no longer has an owner, and the range is gone with it.
 ///
 /// # Why the records must go first
 ///
@@ -5483,28 +5522,25 @@ pub fn vfork_isolated_stack_cleanup(parent_pid: Pid, base: u64, length: u64) {
 /// running.  A teardown reservation covers exactly that gap: published under
 /// the lock after the removal, retired once the entries are clear, and treated
 /// as occupied by placement in between.
-fn teardown_range_in_parent(parent_pid: Pid, base: u64, length: u64) -> Option<(u64, usize)> {
+fn teardown_vfork_range(range: VforkRange) -> Option<(Pid, usize)> {
+    let VforkRange { cr3, base, length } = range;
     // ── Phase 1 (lock) — drop the records, then reserve the range they
     // described, before the lock is released.
-    let (parent_cr3, teardown_slot) = {
+    let (owner, teardown_slot) = {
         let mut procs = PROCESS_TABLE.lock();
-        // None: the owner has released the address space, this range included.
-        let space = address_space_mut(&mut procs, parent_pid)?;
-        // The cr3 used to publish is the cr3 used to sweep, carried out
-        // together, so the range reserved is provably the range cleared.
-        let cr3 = space.cr3;
-        let _ = space.remove_range(base, length);
+        let owner = space_with_cr3(&procs, cr3)?;
+        let _ = procs[owner].vm_space.as_mut()?.remove_range(base, length);
         let slot = crate::mm::vma::teardown_publish(cr3, base, base.saturating_add(length));
-        (cr3, slot)
+        (procs[owner].pid, slot)
     }; // PROCESS_TABLE released here
 
     // ── Phase 2 (lock-free) — clear the entries and release the frames.
     #[cfg(feature = "test-mode")]
-    teardown_gap_observe(parent_pid, parent_cr3, base, length);
-    let unmapped = crate::mm::vmm::unmap_and_free_range_in(parent_cr3, base, length);
+    teardown_gap_observe(cr3, base, length);
+    let unmapped = crate::mm::vmm::unmap_and_free_range_in(cr3, base, length);
     crate::mm::vma::teardown_retire(teardown_slot);
 
-    Some((parent_cr3, unmapped))
+    Some((owner, unmapped))
 }
 
 /// Teardowns that were about to clear entries while a record still described the
@@ -5533,10 +5569,10 @@ static TEARDOWN_UNACCOUNTED: core::sync::atomic::AtomicU64 =
 /// `vma::teardown_unreserved_count` records separately — compare the two before
 /// reading a non-zero `TEARDOWN_UNACCOUNTED` as an ordering defect.
 #[cfg(feature = "test-mode")]
-fn teardown_gap_observe(parent_pid: Pid, cr3: u64, base: u64, length: u64) {
+fn teardown_gap_observe(cr3: u64, base: u64, length: u64) {
     use core::sync::atomic::Ordering;
-    let still_described = address_space_mut(&mut PROCESS_TABLE.lock(), parent_pid)
-        .map_or(false, |s| s.find_vma(base).is_some());
+    let still_described = PROCESS_TABLE.lock().iter().filter_map(|p| p.vm_space.as_ref())
+        .any(|s| s.cr3 == cr3 && s.find_vma(base).is_some());
     if still_described {
         TEARDOWN_STALE_RECORD.fetch_add(1, Ordering::Relaxed);
     }
@@ -5623,12 +5659,8 @@ pub fn teardown_unaccounted_count() -> u64 {
 ///
 /// # Cleanup
 ///
-/// The base+length is recorded on `Thread.vfork_isolated_tls` and unmapped
-/// at the same three sites that release `vfork_isolated_stack`:
-///   * `execve(2)` case (C) — `syscall::sys_exec` after the new VmSpace is
-///     installed and the parent is woken via `wake_vfork_parent()`.
-///   * Vfork-child exit (`exit`, `exit_group`, or fatal signal) — via
-///     `vfork_isolated_tls_cleanup()` from the thread-exit path.
+/// The range is recorded on `Thread.vfork_isolated_tls` and unmapped together
+/// with `vfork_isolated_stack`, by `release_vfork_ranges()`.
 ///
 /// # References
 ///
@@ -5729,18 +5761,16 @@ pub fn alloc_vfork_child_tls(parent_pid: Pid) -> Option<u64> {
     Some(base)
 }
 
-/// Tear down the per-vfork-child TLS page from the parent's address space.
-/// Symmetric to `vfork_isolated_stack_cleanup` — same ordering and the same
-/// reservation, via [`teardown_range_in_parent`]; safe to call multiple times.
-pub fn vfork_isolated_tls_cleanup(parent_pid: Pid, base: u64, length: u64) {
-    let Some((parent_cr3, unmapped)) = teardown_range_in_parent(parent_pid, base, length)
-    else {
+/// Tear down the per-vfork-child TLS page.  Symmetric to
+/// `vfork_isolated_stack_cleanup`; safe to call multiple times.
+pub fn vfork_isolated_tls_cleanup(range: VforkRange) {
+    let Some((owner, unmapped)) = teardown_vfork_range(range) else {
         return;
     };
 
     crate::serial_println!(
         "[VFORK-TLS] cleanup parent_pid={} cr3={:#x} base={:#x} length={:#x} unmapped_pages={}",
-        parent_pid, parent_cr3, base, length, unmapped
+        owner, range.cr3, range.base, range.length, unmapped
     );
 }
 
@@ -5968,10 +5998,10 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
     };
 
     #[cfg(feature = "test-mode")]
-    exit_test_hook::life(child_pid, exit_test_hook::BORROWED);
-    PROCESS_TABLE.lock().push(child_proc);
-    push_user_thread(child_thread, fpu_state_for_child());
-    proc_metrics::register(child_pid);
+    exit_test_hook::group_exit_at(exit_test_hook::AT_CLONE_VM_READY);
+    if !publish_borrower(child_proc, child_thread) {
+        return None;
+    }
     note_if_emergency_kstack(child_pid, child_tid, stack_base, kstack_span);
     note_kstack_alloc(child_pid, child_tid, stack_base, kstack_span);
 
@@ -6183,9 +6213,7 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
         }
         let tids: Vec<Tid> = child.threads.clone();
         #[cfg(feature = "test-mode")]
-        if child.vm_space.is_some() {
-            exit_test_hook::life(pid, exit_test_hook::REAPED_EARLY);
-        }
+        exit_test_hook::reaped(pid, child.vm_space.is_some());
 
         // Remove the child process entry.
         procs.remove(idx);

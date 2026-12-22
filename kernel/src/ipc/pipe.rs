@@ -363,6 +363,12 @@ pub fn pipe_add_reader(pipe_id: u64) {
     }
 }
 
+/// Test-only: number of references to the write end (0 if the pipe is gone).
+#[cfg(feature = "test-mode")]
+pub fn debug_writer_count(pipe_id: u64) -> usize {
+    PIPE_TABLE.lock().iter().find(|p| p.id == pipe_id).map_or(0, |p| p.writers as usize)
+}
+
 /// Close the write end of a pipe.  When the writer count reaches zero,
 /// every reader parked on `PIPE_READ_WAITERS` for this pipe id is woken
 /// so it observes EOF (per `man 7 pipe`: "If all file descriptors

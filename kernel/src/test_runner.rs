@@ -1153,6 +1153,12 @@ pub fn run() -> ! {
 
     // ── A child is waitable only after its memory is released; exits once ──
     total += 1;
+    if test_group_exit_drops_references_once() { passed += 1; }
+    total += 1;
+    if test_clone_vm_refused_while_exiting() { passed += 1; }
+    total += 1;
+    if test_vfork_ranges_after_parent_death() { passed += 1; }
+    total += 1;
     if test_exit_release_before_wait() { passed += 1; }
 
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
@@ -16019,9 +16025,10 @@ fn test_exit_never_returns_to_user() -> bool {
 /// its entry must not stay behind as a Zombie; with pid 1 alive it must.
 /// (2) The shell's `kill <tid>` of a user process's only thread ends the
 /// process like SIGKILL does.
-/// (3) fork(2) from a vfork child whose parent has already released the address
-/// space they shared: there is nothing left to copy, so it must fail instead
-/// of starting a child on page tables that have been freed.
+/// (3) fork(2) from a vfork child whose parent has died: the address space is
+/// kept for the child and is copied while the parent's entry, which describes
+/// it, exists; once that is reaped there is nothing left to copy from, so fork
+/// must fail instead of starting a child on page tables nobody describes.
 fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
     use crate::proc::{self, ProcessState, PROCESS_TABLE};
     let spawn = |parent: u64| {
@@ -16068,17 +16075,20 @@ fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
     let copy = proc::fork_process(borrower, btid, &regs);
     let copied = copy.and_then(|(p, _)| state_of(p)).map(|s| !s.2);
     proc::exit_group_pid(owner, 0);
+    let kept = proc::fork_process(borrower, btid, &regs);
+    let kept_copied = kept.and_then(|(p, _)| state_of(p)).map(|s| !s.2);
+    let _ = proc::waitpid(0, owner as i64);
     let orphaned = proc::fork_process(borrower, btid, &regs);
-    test_println!("  fork from a vfork child: own address space {:?}; after its parent's exit: {:?}",
-        copied, orphaned);
-    for pid in [copy, orphaned].into_iter().flatten().map(|c| c.0).chain([borrower]) {
+    test_println!("  fork from a vfork child: own address space {:?}; after its parent's exit: {:?}; \
+        after its reaping: {:?}", copied, kept_copied, orphaned);
+    for pid in [copy, kept, orphaned].into_iter().flatten().map(|c| c.0).chain([borrower]) {
         proc::exit_group_pid(pid, 0);
     }
     for parent in [borrower, owner, 1, 0] {
         while let Some(_) = proc::waitpid(parent, if parent == 0 { owner as i64 } else { -1 }) {}
     }
 
-    copied == Some(true) && orphaned.is_none()
+    copied == Some(true) && kept_copied == Some(true) && orphaned.is_none()
         && without.is_none() && with_ok && killed == Some(true)
         && matches!(after_kill, Some((ProcessState::Zombie, 9, true)))
 }
@@ -16097,8 +16107,11 @@ fn test_exit_release_before_wait() -> bool {
     use core::sync::atomic::Ordering;
     const NAME: &str = "exit releases memory before wait reports it";
     /// Children the test program starts on its own memory: two cases of 5, one
-    /// of 3 with a second child inside each, two of 2.
-    const BORROWERS: u32 = 5 + 5 + 3 * 2 + 2 + 2;
+    /// of 3 with a second child inside each, two of 2, and three that outlive
+    /// the owner of that memory.
+    const BORROWERS: u32 = 5 + 5 + 3 * 2 + 2 + 2 + KEPT;
+    /// Processes that end before a process that runs on their memory.
+    const KEPT: u32 = 3;
     test_header!(NAME);
 
     let elf_data = match crate::vfs::read_file("/disk/bin/exit_release_test") {
@@ -16155,10 +16168,10 @@ fn test_exit_release_before_wait() -> bool {
         let _ = crate::proc::waitpid(parent, pid as i64);
     }
 
-    // Every process that ended: one release (or nothing to release), one
-    // Zombie transition, one SIGCHLD (none for the program itself, whose
+    // Every process that ended: one release (or nothing to release, or the
+    // memory kept for a process that still runs on it), one Zombie transition, one SIGCHLD (none for the program itself, whose
     // parent is the idle process), and not reaped before the release.
-    let (mut lives, mut wrong, mut borrowers) = (0u32, 0u32, 0u32);
+    let (mut lives, mut wrong, mut borrowers, mut kept) = (0u32, 0u32, 0u32, 0u32);
     for (i, c) in hook::LIFE.iter().enumerate() {
         let v = c.load(Ordering::SeqCst);
         if v == 0 { continue; }
@@ -16169,21 +16182,28 @@ fn test_exit_release_before_wait() -> bool {
         let borrowed = v & hook::BORROWED != 0;
         let discarded = v & hook::DISCARDED != 0;
         borrowers += borrowed as u32;
-        let want = if borrowed { hook::BORROWED + hook::NOTHING_OWNED } else { hook::RELEASED }
+        // Which processes had to keep their memory is pinned by the total.
+        let keeps = v & hook::KEPT != 0;
+        kept += keeps as u32;
+        let want = if borrowed { hook::BORROWED + hook::NOTHING_OWNED }
+              else if keeps { hook::KEPT } else { hook::RELEASED }
             + if discarded { hook::DISCARDED }
               else { hook::ZOMBIE + if has_parent { hook::SIGCHLD } else { 0 } };
         if v != want {
             wrong += 1;
             if wrong <= 5 {
                 test_println!("  pid {} (mod {}): released={} nothing_owned={} zombie={} sigchld={} \
-                     reaped_early={} borrowed={} discarded={}", i, hook::LIFE.len(),
-                    v & 63, v >> 6 & 63, v >> 12 & 63, v >> 18 & 63, v >> 24 & 63, borrowed, discarded);
+                     reaped_early={} borrowed={} discarded={} kept={}", i, hook::LIFE.len(),
+                    v & 63, v >> 6 & 63, v >> 12 & 63, v >> 18 & 63, v >> 24 & 63, borrowed, discarded,
+                    v >> 32);
             }
         }
     }
     let late = hook::LATE_THREADS.load(Ordering::SeqCst);
-    test_println!("  status={:?} processes ended={} (on a parent's memory: {}) not exactly once={} \
-         threads created into an ended process={}", status, lives, borrowers, wrong, late);
+    let in_use = hook::FREED_IN_USE.load(Ordering::SeqCst);
+    test_println!("  status={:?} processes ended={} (on a parent's memory: {}, memory kept for one: {}) \
+         not exactly once={} threads created into an ended process={} freed in use={}",
+        status, lives, borrowers, kept, wrong, late, in_use);
     // Orphans handed to pid 1, which does not wait for them here.
     while let Some((p, _)) = crate::proc::waitpid(1, -1) {
         test_println!("  reaped orphan pid {}", p);
@@ -16226,6 +16246,11 @@ fn test_exit_release_before_wait() -> bool {
             wrong, lives, borrowers, BORROWERS);
         return false;
     }
+    if kept != KEPT || in_use != 0 {
+        test_fail!(NAME, "{} address spaces kept for a process still running on them, want {}; \
+             {} freed under one", kept, KEPT, in_use);
+        return false;
+    }
     if late != 0 {
         test_fail!(NAME, "{} threads were left runnable in a process that had ended", late);
         return false;
@@ -16236,6 +16261,226 @@ fn test_exit_release_before_wait() -> bool {
     }
     if !late_ok {
         test_fail!(NAME, "an ending without a waiter, a thread-id kill or a fork from a vfork child went wrong");
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A process that will never run, for tests that end it or use its address space.
+fn blocked_user_process(name: &str, elf: &[u8], args: &[&str]) -> Option<u64> {
+    let pid = crate::proc::usermode::create_user_process_with_args_blocked(name, elf, args, &[]).ok()?;
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    let p = procs.iter_mut().find(|p| p.pid == pid)?;
+    p.linux_abi = true;
+    p.subsystem = crate::win32::SubsystemType::Linux;
+    p.parent_pid = 0;
+    Some(pid)
+}
+
+/// clone(CLONE_VM) in a process that has begun to terminate fails and leaves
+/// nothing behind: no child on page tables the exit is about to free, and no
+/// reference on the descriptors it had copied (here the write end of a pipe).
+fn test_clone_vm_refused_while_exiting() -> bool {
+    use crate::proc::{self, ProcessState, PROCESS_TABLE};
+    const NAME: &str = "clone(CLONE_VM) in a terminating process";
+    test_header!(NAME);
+    let Some(parent) = blocked_user_process("clone_vm_exiting", &proc::hello_elf::HELLO_ELF, &["x"]) else {
+        test_fail!(NAME, "no process"); return false;
+    };
+    let pipe = crate::ipc::pipe::create_pipe();
+    proc::attach_stdout_pipe(parent, pipe);
+    let set_state = |s| if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == parent) { p.state = s; };
+    let children = || PROCESS_TABLE.lock().iter().filter(|p| p.parent_pid == parent).map(|p| p.pid)
+        .collect::<Vec<u64>>();
+    let regs = proc::ForkUserRegs::default();
+
+    set_state(ProcessState::Exiting);
+    let refused = proc::fork_process_share_vm(parent, 0, &regs);
+    let left = children();
+    set_state(ProcessState::Active);
+    let writers = crate::ipc::pipe::debug_writer_count(pipe);
+    // The same call works in a live process, so the refusal is not vacuous.
+    let allowed = proc::fork_process_share_vm(parent, 0, &regs);
+    let ok = refused.is_none() && left.is_empty() && writers == 2 && allowed.is_some();
+    test_println!("  while terminating: {:?}, children {:?}, pipe writers {} (want 2); alive: {:?}",
+        refused, left, writers, allowed);
+
+    for c in children() { proc::exit_group_pid(c, 0); }
+    proc::exit_group_pid(parent, 0);
+    let _ = proc::waitpid(0, parent as i64);
+    crate::ipc::pipe::pipe_close_reader(pipe);
+    if ok { test_pass!(NAME); } else { test_fail!(NAME, "a child was created, or a reference was left"); }
+    ok
+}
+
+/// The ranges the kernel maps for a vfork child belong to the address space it
+/// borrows, not to whoever its parent is when it ends.  The parent of a child
+/// parked in read(2) dies; the child is then given to another process that has
+/// a page of its own at the same addresses, and execs or exits.  That page must
+/// survive; the range must be gone from the dead parent's records if they still
+/// exist (exec), and simply be forgotten if they do not (exit).
+fn test_vfork_ranges_after_parent_death() -> bool {
+    use crate::mm::vma::{VmArea, VmBacking, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS};
+    use crate::proc::{self, ProcessState, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork ranges after the parent's death";
+    test_header!(NAME);
+    let elf = match crate::vfs::read_file("/disk/bin/exit_release_test") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "exit_release_test: {:?} — rebuild data.img", e); return false; }
+    };
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    // Poll `f` for at most 30 s.
+    fn poll<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let end = crate::arch::x86_64::irq::get_ticks() + 30 * crate::arch::x86_64::irq::TICK_HZ;
+        loop {
+            if let Some(v) = f() { return Some(v); }
+            if crate::arch::x86_64::irq::get_ticks() >= end { return None; }
+            crate::sched::yield_cpu();
+            crate::hal::enable_interrupts();
+        }
+    }
+    let has_vma = |pid: u64, va: u64| PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .and_then(|p| p.vm_space.as_ref()).map(|vs| vs.find_vma(va).is_some());
+
+    let run = |arg: &str, reap_parent: bool, want_exit: i32| -> Option<bool> {
+        let out = crate::ipc::pipe::create_pipe();
+        let parent = blocked_user_process("borrow", &elf, &["exit_release_test", arg])?;
+        proc::attach_stdout_pipe(parent, out);
+        proc::unblock_process(parent);
+        // The child announces itself, then waits in read(2).
+        let mut b = [0u8; 1];
+        poll(|| crate::ipc::pipe::pipe_read(out, &mut b).filter(|&n| n == 1))?;
+        let (child, go) = PROCESS_TABLE.lock().iter().find(|p| p.parent_pid == parent).map(|p| {
+            // Its lowest pipe above stdio is the one the program made.
+            let go = p.file_descriptors.iter().skip(3).flatten()
+                .find(|f| f.file_type == crate::vfs::FileType::Pipe).map(|f| f.inode);
+            (p.pid, go)
+        })?;
+        let go = go?;
+        poll(|| proc::exit_test_hook::asleep(child).then_some(()))?;
+        let range = THREAD_TABLE.lock().iter().find(|t| t.pid == child)
+            .and_then(|t| t.vfork_isolated_stack)?;
+
+        // The parent dies; the child's new parent has the top page of the same
+        // range mapped.
+        proc::exit_group_pid(parent, 0);
+        if reap_parent { let _ = proc::waitpid(0, parent as i64); }
+        let adopter = blocked_user_process("adopter", &elf, &["x"])?;
+        let frame = crate::mm::pmm::alloc_page()?;
+        let page = range.base + range.length - 0x1000;
+        let cr3 = {
+            let mut procs = PROCESS_TABLE.lock();
+            let vs = procs.iter_mut().find(|p| p.pid == adopter)?.vm_space.as_mut()?;
+            vs.insert_vma(VmArea {
+                base: range.base, length: range.length, prot: PROT_READ | PROT_WRITE,
+                flags: MAP_PRIVATE | MAP_ANONYMOUS, backing: VmBacking::Anonymous, name: "[mine]",
+            }).ok()?;
+            vs.cr3
+        };
+        use crate::mm::vmm::{PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER, PAGE_NO_EXECUTE};
+        if !crate::mm::vmm::map_page_in(cr3, page, frame,
+            PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE) { return None; }
+        crate::mm::refcount::page_ref_inc(frame);
+        PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == child)?.parent_pid = adopter;
+
+        crate::ipc::pipe::pipe_write_atomic(go, b"x");
+        crate::ipc::pipe::wake_readers_all(go);
+        let end = poll(|| PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == child && p.state == ProcessState::Zombie)
+            .map(|p| (p.exit_code, p.term_signal)));
+        let adopter_vma = has_vma(adopter, page);
+        let adopter_page = crate::mm::vmm::virt_to_phys_in(cr3, page).map(|p| p & !0xfff);
+        let parent_vma = has_vma(parent, page);
+        test_println!("  {}: child ended {:?}; new parent's record kept: {:?}, page kept: {}; \
+            record left in the dead parent: {:?}",
+            arg, end, adopter_vma, adopter_page == Some(frame), parent_vma);
+
+        let _ = proc::waitpid(adopter, child as i64);
+        proc::exit_group_pid(adopter, 0);
+        let _ = proc::waitpid(0, adopter as i64);
+        if !reap_parent { let _ = proc::waitpid(0, parent as i64); }
+        crate::ipc::pipe::pipe_close_reader(out);
+        Some(end == Some((want_exit, 0)) && adopter_vma == Some(true) && adopter_page == Some(frame)
+            && parent_vma == if reap_parent { None } else { Some(false) })
+    };
+    let exec = run("borrow-exec", false, 123);
+    let exit = run("borrow-exit", true, 3);
+    if !was_active { crate::sched::disable(); }
+    if (exec, exit) != (Some(true), Some(true)) {
+        test_fail!(NAME, "exec {:?}, exit {:?} (None: could not set the case up)", exec, exit);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A group exit drops each pipe, AF_UNIX socket and eventfd reference once.  A
+/// thread of the process that is inside close(2) on another CPU meanwhile must
+/// not drop it again: run the two in that order on descriptors whose objects
+/// have a second holder elsewhere.
+fn test_group_exit_drops_references_once() -> bool {
+    use crate::proc::{self, PROCESS_TABLE};
+    use crate::vfs::{FileDescriptor, FileType};
+    const NAME: &str = "group exit drops each descriptor reference once";
+    test_header!(NAME);
+    let Some(pid) = blocked_user_process("exit_fds", &proc::hello_elf::HELLO_ELF, &["x"]) else {
+        test_fail!(NAME, "no process"); return false;
+    };
+    let pipe = crate::ipc::pipe::create_pipe();
+    crate::ipc::pipe::pipe_add_writer(pipe);
+    let efd = crate::ipc::eventfd::create(0, 0);
+    crate::ipc::eventfd::inc_ref(efd);
+    let (sock, peer) = crate::net::unix::socketpair(
+        crate::net::unix::SockKind::Stream, crate::net::unix::PeerCreds { pid: 0, uid: 0, gid: 0 });
+    crate::net::unix::inc_ref(sock);
+    let mut eventfd = FileDescriptor::timer_fd(efd);
+    eventfd.file_type = FileType::EventFd;
+    let mut socket = FileDescriptor::timer_fd(sock);
+    socket.file_type = FileType::Socket;
+    socket.flags = 0x4000_0000 | crate::syscall::UNIX_SOCKET_FLAG;
+    // A type that carries no count stays where it is.
+    let other = FileDescriptor::timer_fd(u64::MAX);
+    {
+        let mut procs = PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid).expect("just created");
+        p.file_descriptors = alloc::vec![
+            Some(FileDescriptor::pipe_write_end(pipe)), Some(eventfd), Some(socket), Some(other)];
+    }
+    let counts = || (crate::ipc::pipe::debug_writer_count(pipe) as u32,
+        crate::ipc::eventfd::debug_ref_count(efd), crate::net::unix::debug_ref_count(sock));
+
+    let before = counts();
+    proc::exit_group_pid(pid, 0);
+    let after_exit = counts();
+    let slots: Vec<bool> = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .map(|p| p.file_descriptors.iter().map(|f| f.is_some()).collect()).unwrap_or_default();
+    // The sibling's close(2): the VFS half for the pipe, and for the other two
+    // the look-up by descriptor number that the system call makes first.
+    let closed = crate::vfs::close(pid, 0).is_ok();
+    if crate::syscall::is_eventfd_fd(pid, 1) {
+        crate::ipc::eventfd::close(crate::syscall::get_eventfd_id(pid, 1));
+    }
+    if crate::syscall::is_unix_socket_fd(pid, 2) {
+        crate::net::unix::close(crate::syscall::get_unix_socket_id(pid, 2));
+    }
+    let after_close = counts();
+    test_println!("  (pipe writers, eventfd refs, socket refs): {:?}, after the exit {:?}, after a late \
+        close(2) {:?} (close found a descriptor: {}); slots still in use {:?}",
+        before, after_exit, after_close, closed, slots);
+
+    let _ = proc::waitpid(0, pid as i64);
+    if after_close.0 > 0 { crate::ipc::pipe::pipe_close_writer(pipe); }
+    crate::ipc::pipe::pipe_close_reader(pipe);
+    if after_close.1 > 0 { crate::ipc::eventfd::close(efd); }
+    if after_close.2 > 0 { crate::net::unix::close(sock); }
+    crate::net::unix::close(peer);
+    if before != (2, 2, 2) || after_exit != (1, 1, 1) || after_close != (1, 1, 1)
+        || slots != [false, false, false, true]
+    {
+        test_fail!(NAME, "references did not drop by exactly one: {:?} -> {:?} -> {:?}, slots {:?}",
+            before, after_exit, after_close, slots);
         return false;
     }
     test_pass!(NAME);
@@ -64598,7 +64843,8 @@ fn test_264_vfork_child_tls_layout() -> bool {
 
     // (e) Cleanup unmaps the page.
     const VFORK_TLS_SIZE: u64 = 4096;
-    crate::proc::vfork_isolated_tls_cleanup(parent_pid, base, VFORK_TLS_SIZE);
+    crate::proc::vfork_isolated_tls_cleanup(crate::proc::VforkRange {
+        cr3: parent_cr3, base, length: VFORK_TLS_SIZE });
     let post_cleanup = crate::mm::vmm::virt_to_phys_in(parent_cr3, base);
     if post_cleanup.is_some() {
         test_fail!("test264",
@@ -70592,7 +70838,7 @@ fn test_747_vfork_cleanup_removes_records_before_clearing() -> bool {
     let in_flight_before = crate::mm::vma::teardown_in_flight_count();
 
     // The real cleanup entry point, on a real address space.
-    crate::proc::vfork_isolated_stack_cleanup(pid, TEST_VA, LEN);
+    crate::proc::vfork_isolated_stack_cleanup(crate::proc::VforkRange { cr3, base: TEST_VA, length: LEN });
 
     let stale_after = crate::proc::teardown_stale_record_count();
     let unaccounted_after = crate::proc::teardown_unaccounted_count();
