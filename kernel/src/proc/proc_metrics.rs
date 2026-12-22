@@ -28,8 +28,8 @@
 //! PIDs are never re-used, so a process created after `METRICS_TABLE_SIZE`
 //! others is not measured.  The kernel test suite creates several hundred and
 //! waits on these counters in some of its tests, so the bound must stay above
-//! that.  (The signal-pending hint table, `SIGNAL_HINT_TABLE_SIZE`, can be
-//! smaller: a PID beyond it only takes the slow path.)
+//! that.  So must the signal-pending hint table, `SIGNAL_HINT_TABLE_SIZE`,
+//! whose contents some tests check: bump the two together.
 //!
 //! ## Hot-path discipline
 //!

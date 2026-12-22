@@ -775,8 +775,9 @@ pub fn test_advance_tid_allocator(next: Tid) -> Tid {
 // A false negative (hint == 0 but a signal IS pending) is impossible given
 // Release/Acquire ordering on every write/read pair.
 
-/// Upper bound on PIDs covered by the hint table.
-pub const SIGNAL_HINT_TABLE_SIZE: usize = 256;
+/// Upper bound on PIDs covered by the hint table.  PIDs are never re-used; a
+/// process beyond the bound works, but takes the slow path on every system call.
+pub const SIGNAL_HINT_TABLE_SIZE: usize = 1024;
 
 static SIGNAL_PENDING_HINT: [AtomicU64; SIGNAL_HINT_TABLE_SIZE] =
     [const { AtomicU64::new(0) }; SIGNAL_HINT_TABLE_SIZE];
