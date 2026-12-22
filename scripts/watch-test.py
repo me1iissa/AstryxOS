@@ -23,10 +23,10 @@ timeout, crash or incomplete run is never downgraded.
 Exit codes:
     0  — PASS        complete suite, no failures (or only allow-listed ones)
     1  — FAIL        complete suite with a failure that gates: an unexpected
-                     [FAIL], a failure-count mismatch (the kernel's count
-                     against the failures the log names), an audit violation,
-                     fewer tests than the floor, or a different number of
-                     CPUs online than --expect-cpus
+                     [FAIL] or [SKIP], a failure or skip count that does not
+                     match what the log names, an audit violation, fewer
+                     tests than the floor, or a different number of CPUs
+                     online than --expect-cpus
     2  — HUNG        idle timeout with no new serial output
     3  — TIMEOUT     hard timeout (total runtime exceeded)
     4  — CRASH       QEMU exited with a status the kernel never produces
@@ -35,7 +35,9 @@ Exit codes:
                      (bugcheck exit, QEMU exit before/mid suite, end marker
                      inconsistent with the results line or exit status),
                      or the log is not from the kernel named by
-                     --expect-commit / --expect-feature
+                     --expect-commit / --expect-feature, or --expect-cpus
+                     is given and the log does not say how many CPUs came
+                     online
 
 The verdict is printed as one '[CI-VERDICT] {json}' line and, with
 --verdict-json PATH, also written to PATH.

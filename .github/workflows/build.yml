@@ -526,11 +526,13 @@ jobs:
       # (tooling-smoke job) fails when they drift apart.
       #
       # Bounded retry, EXIT-CODE-PRECISE so it never retries a named test
-      # failure: 0=pass, 1=real test failure, 2=hung, 3=hard-timeout, 4=crash,
-      # 5=build, 6=incomplete (e.g. bugcheck exit).  1 fails at once; 2-6 are
-      # retried while attempts remain.  The parked content corruption (issue
-      # #714) can still end a run that way on rare occasions.  A first-try
-      # pass costs nothing extra.
+      # failure in a suite that ran to the end: 0=pass, 1=real test failure,
+      # 2=hung, 3=hard-timeout, 4=crash, 5=build, 6=incomplete (e.g. bugcheck
+      # exit).  1 fails at once; 2-6 are retried while attempts remain, even
+      # if a test had already failed in that attempt (the failure stays in
+      # that attempt's log and verdict).  The parked content corruption
+      # (issue #714) can still end a run that way on rare occasions.  A
+      # first-try pass costs nothing extra.
       #
       # Retries are never silent: scripts/ci-kernel-smoke.sh records every
       # attempt (exit code, verdict, passed/total, reason) in the step
@@ -598,8 +600,9 @@ jobs:
   # Failure mode this prevents: a change that breaks two-CPU operation every
   # time (the second CPU does not start, a cross-CPU test fails, every boot
   # hangs) merging with green checks.  An intermittent hang or crash can still
-  # pass on a retry; it then shows as a warning, a summary row per attempt and
-  # an uploaded artifact, not as a red check.
+  # pass on a retry, even if a test had already failed in that attempt; it
+  # then shows as a warning, a summary row per attempt and an uploaded
+  # artifact, not as a red check.
   #
   # #714 stays the reference for that corruption: its cause has not been
   # identified.  If this job turns flaky, measure it with the calibration jobs
