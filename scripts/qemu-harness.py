@@ -4316,7 +4316,7 @@ def cmd_start(args):
     # resolved by a linear-probe in the derivation itself (not bindable
     # ports are just forwarded; only the SLIRP side binds inside QEMU).
     features_str = (args.features or "")
-    feats = [f.strip() for f in features_str.split(",")]
+    feats = _split_features(features_str)
 
     # ── --ff-url: validate EARLY (before the expensive build) ────────────────
     # A bad URL must fail fast, not after a multi-minute kernel rebuild.  The
@@ -7186,7 +7186,7 @@ def cmd_snap_gate(args):
             shutil.rmtree(sess_esp, ignore_errors=True)
         shutil.copytree(snap_esp, sess_esp)
 
-        feats = [f.strip() for f in (launch.get("features") or "").split(",")]
+        feats = _split_features(launch.get("features"))
         kdb_host_port = launch.get("kdb_host_port") or 0
         if "kdb" in feats and not kdb_host_port:
             kdb_host_port = 9990 + (int(new_sid, 16) % 1000)

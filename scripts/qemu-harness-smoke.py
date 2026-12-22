@@ -2861,7 +2861,9 @@ def main():
         run_tier2(gdb_port=args.gdb_port, no_build=True)  # kernel already built
 
     if args.tier3:
-        run_tier3(no_build=True)
+        # Tier 3 needs a kdb kernel; tier 1 staged a test-mode one, which
+        # `start --no-build --features test-mode,kdb` refuses.
+        run_tier3(no_build=False)
 
     # ── Summary ───────────────────────────────────────────────────────────────
     n_fail = len(failures)
