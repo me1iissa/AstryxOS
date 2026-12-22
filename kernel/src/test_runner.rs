@@ -1292,6 +1292,11 @@ pub fn run() -> ! {
     total += 1;
     if test_mprotect_page_table_effects() { passed += 1; }
 
+    // ── Test 49e: kernel entry with the direction flag set (userspace) ────
+
+    total += 1;
+    if test_entry_direction_flag_userspace() { passed += 1; }
+
     // ── Test 49b: task#4 identity-range write-protect guard ───────────────
 
     total += 1;
@@ -3067,6 +3072,10 @@ pub fn run() -> ! {
     // system-call gate, which replaced its handler).
     total += 1;
     if test_idt_vector_inventory_one_handler_each() { passed += 1; }
+
+    // ── Every gate stub starts with CLD ──
+    total += 1;
+    if test_idt_stubs_clear_direction_flag() { passed += 1; }
 
     // ── Test 744: a range whose teardown is in flight is not handed out ──
     // munmap removes the VMA records under the process lock and clears the
@@ -18362,6 +18371,126 @@ fn test_mprotect_cow_userspace() -> bool {
         test_fail!(NAME,
             "{} failed case(s) (exit_code={}, term_signal={}) — see [MPROTECT_TEST] FAIL lines",
             exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 49e: kernel entry with the direction flag set (userspace) ─────────
+//
+// Runs /disk/bin/entry_df_test (userspace/entry_df_test.c) once per case.  An
+// interrupt or exception gate leaves RFLAGS.DF as the interrupted code had it
+// (Intel SDM Vol. 3A, "Flag Usage By Exception- or Interrupt-Handler
+// Procedure"), and with DF=1 every REP MOVS/STOS in the kernel runs backwards.
+// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E, a
+// fault handed to a signal handler, a first-touch fault, a copy-on-write
+// fault, timer ticks with a competing process) and checks its own data and
+// that it gets DF=1 back.  Here, no handler may have begun with DF set: not
+// during a case, and not since boot (the kernel's own backwards memmove runs
+// with DF=1 and can be interrupted too).  A vector that was never entered with
+// DF=1 would satisfy that too, so a case that depends on a fault or a timer
+// tick must also show that its vector interrupted ring 3 with DF=1.  (The two
+// INT cases need no such proof: the instruction after STD is the entry.)
+
+fn test_entry_direction_flag_userspace() -> bool {
+    use crate::arch::x86_64::apic::TIMER_VECTOR;
+    use crate::arch::x86_64::idt::{ENTRIES_WITH_DF, USER_DF_INTERRUPTED};
+    use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+    use core::sync::atomic::Ordering::Relaxed;
+    const NAME: &str = "kernel entry with the direction flag set";
+    const PATH: &str = "/disk/bin/entry_df_test";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    // Prints every vector entered with DF set since `before`; returns the sum.
+    let report = |label: &str, before: &[u64]| -> u64 {
+        let mut sum = 0;
+        for (v, c) in ENTRIES_WITH_DF.iter().enumerate() {
+            let n = c.load(Relaxed) - before.get(v).copied().unwrap_or(0);
+            if n != 0 {
+                test_println!("  {}: vector {:#x} entered with DF=1 {} time(s)", label, v, n);
+            }
+            sum += n;
+        }
+        sum
+    };
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut bad = 0;
+    const PAGE_FAULT: u8 = 14;
+    for (case, must_interrupt) in [
+        ("int80", None), ("int2e", None), ("signal", Some(PAGE_FAULT)),
+        ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)), ("spin", Some(TIMER_VECTOR)),
+    ] {
+        let before: alloc::vec::Vec<u64> = ENTRIES_WITH_DF.iter().map(|c| c.load(Relaxed)).collect();
+        let interrupted = |v: u8| USER_DF_INTERRUPTED[v as usize].load(Relaxed);
+        let interrupted_before = must_interrupt.map_or(0, interrupted);
+        let pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+            "entry_df_test", &elf_data, &["entry_df_test", case], &[],
+        ) {
+            Ok(pid) => pid,
+            Err(e) => {
+                test_println!("  {}: cannot start the program: {:?}", case, e);
+                bad += 1;
+                continue;
+            }
+        };
+        if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+        let pipe_id = crate::ipc::pipe::create_pipe();
+        crate::proc::attach_stdout_pipe(pid, pipe_id);
+        crate::proc::unblock_process(pid);
+
+        // The output is a few short lines, well inside the pipe's capacity.
+        let deadline = get_ticks() + 60 * TICK_HZ;
+        let mut outcome = None;
+        while get_ticks() < deadline {
+            crate::sched::yield_cpu();
+            outcome = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+            if !matches!(outcome, Some((s, ..)) if s != crate::proc::ProcessState::Zombie) { break; }
+            crate::hal::enable_interrupts();
+            for _ in 0..5000 { core::hint::spin_loop(); }
+        }
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for l in core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>").lines() {
+                test_println!("  {}", l);
+            }
+        }
+        crate::ipc::pipe::pipe_close_reader(pipe_id);
+        let ok = match outcome {
+            Some((crate::proc::ProcessState::Zombie, code, sig, parent)) => {
+                let _ = crate::proc::waitpid(parent, pid as i64);
+                code == 0 && sig == 0
+            }
+            _ => false,
+        };
+        if !ok { test_println!("  {}: program failed: {:?}", case, outcome); }
+        let mut exposed = true;
+        if let Some(v) = must_interrupt {
+            let n = interrupted(v) - interrupted_before;
+            test_println!("  {}: vector {:#x} interrupted ring 3 with DF=1 {} time(s)", case, v, n);
+            exposed = n != 0;
+        }
+        if report(case, &before) != 0 || !ok || !exposed { bad += 1; }
+    }
+    if !was_active { crate::sched::disable(); }
+
+    let since_boot = report("since boot", &[]);
+    if bad != 0 || since_boot != 0 {
+        test_fail!(NAME, "{} failed case(s), {} handler entries with DF=1 since boot", bad, since_boot);
         return false;
     }
     test_pass!(NAME);
@@ -65450,6 +65579,55 @@ fn test_idt_vector_inventory_one_handler_each() -> bool {
 
     test_println!("  {} gates, all vectors distinct and installed as declared; \
 virtio-serial on {:#x}", GATES.len(), VIRTIO_SERIAL_VECTOR);
+    test_pass!(NAME);
+    true
+}
+
+// ── Every way into ring 0 clears the direction flag ─────────────────────────
+//
+// A gate clears TF, NT, RF, VM and, for an interrupt gate, IF — not DF (Intel
+// SDM Vol. 3A, "Flag Usage By Exception- or Interrupt-Handler Procedure") —
+// while compiled code requires DF=0 at every call (System V AMD64 psABI
+// §3.2.1).  So the first instruction of every installed stub must be CLD
+// (opcode FC): before the CALL, and on no conditional path.  SYSCALL bypasses
+// the IDT; IA32_FMASK must clear DF (bit 10) on every online CPU.  SYSENTER is
+// not used: with IA32_SYSENTER_CS = 0 it raises #GP (Intel SDM Vol. 2B).
+fn test_idt_stubs_clear_direction_flag() -> bool {
+    use crate::arch::x86_64::{apic, cpu_ctrl, idt};
+    const NAME: &str = "[ARCH/IDT] every kernel entry clears the direction flag";
+    const CLD: u8 = 0xFC;
+    test_header!(NAME);
+
+    let (mut gates, mut bad) = (0, 0);
+    for v in 0..=255u8 {
+        let Some(h) = idt::installed_handler(v) else { continue };
+        gates += 1;
+        // SAFETY: an installed handler is mapped kernel text.
+        let first = unsafe { core::ptr::read_volatile(h as *const u8) };
+        if first != CLD {
+            bad += 1;
+            let name = idt::GATES.iter().find(|g| g.vector == v).map_or("?", |g| g.name);
+            test_println!("  vector {:#x} ('{}'): stub starts with {:#04x}, not CLD", v, name, first);
+        }
+    }
+    for cpu in (0..apic::MAX_CPUS).filter(|&c| apic::is_cpu_online(c)) {
+        let fmask = cpu_ctrl::snapshot(cpu).map_or(0, |s| s.fmask);
+        if fmask & (1 << 10) == 0 {
+            bad += 1;
+            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear DF", cpu, fmask);
+        }
+    }
+    // SAFETY: IA32_SYSENTER_CS (174H) is architectural on every x86-64 CPU.
+    let sysenter_cs = unsafe { crate::hal::rdmsr(0x174) };
+    if sysenter_cs & 0xFFFC != 0 {
+        bad += 1;
+        test_println!("  SYSENTER is enabled (IA32_SYSENTER_CS={:#x})", sysenter_cs);
+    }
+    if bad != 0 {
+        test_fail!(NAME, "{} kernel entry path(s) can run with DF set ({} gates checked)", bad, gates);
+        return false;
+    }
+    test_println!("  {} gates start with CLD; IA32_FMASK clears DF on every online CPU", gates);
     test_pass!(NAME);
     true
 }
