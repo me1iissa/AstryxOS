@@ -226,6 +226,9 @@ fn create_user_process_impl(
         }
     }
 
+    // Before the program can run: it may ask for its terminal at once.
+    if linux_abi { crate::drivers::tty::program_created(pid); }
+
     // A new program image starts with the initial FPU state (System V AMD64
     // psABI §3.4.1), never with whatever another thread left in the registers.
     let fpu = alloc::boxed::Box::new(proc::FpuState::initial());

@@ -77,8 +77,7 @@ pub fn dispatch(
                 match crate::vfs::fd_write(pid, fd as usize, arg2 as *const u8, count) {
                     Ok(n) => n as i64,
                     Err(_) if fd == 1 || fd == 2 => {
-                        crate::drivers::tty::TTY0.lock().write(slice);
-                        count as i64
+                        crate::drivers::tty::TTY0.write_user(arg2 as *const u8, count)
                     }
                     Err(_) => -9, // EBADF
                 }
@@ -116,55 +115,11 @@ pub fn dispatch(
                     None => -9, // EBADF
                 }
             } else {
-                // Try VFS first; fall back to TTY stdin for fd 0 if no file open.
+                if let Some(r) = crate::syscall::console_rw(pid, fd as usize, arg2, count, false) {
+                    return r;
+                }
                 match crate::vfs::fd_read(pid, fd as usize, arg2 as *mut u8, count) {
                     Ok(n) => n as i64,
-                    Err(_) if fd == 0 => {
-                        // stdin — read through TTY line discipline.
-                        // tty.read writes directly into the supplied
-                        // &mut [u8] so we bracket each spin iteration.
-                        //
-                        // LATENT arm: no in-tree caller reaches fd==0 read
-                        // today. Bound on TSC-floor get_ticks() rather than a
-                        // raw iteration counter — the LAPIC periodic timer can
-                        // stop under a wedged hypervisor (Intel SDM Vol.3A
-                        // Sec.11.5.4 / Vol.3B Sec.17.17), and a bare counter
-                        // over spin_loop() is CPU-speed-dependent (it would
-                        // collapse from ~minutes to sub-second 100%-CPU
-                        // busy-wait on a fast host). A short, fail-fast bound
-                        // is intentional here: this mirrors the sibling Linux
-                        // fd0 fallback's "don't stall for seconds in headless
-                        // test mode" intent, just expressed as a wall-clock
-                        // tick deadline instead of a raw spin-iteration count
-                        // so the bound holds regardless of host CPU speed.
-                        //
-                        // REVISIT on activation: returning 0 (EOF) on timeout
-                        // is the right default for an unattended/headless
-                        // caller, but is almost certainly WRONG once a real
-                        // interactive `orbit` `read(0)` consumer exists —
-                        // interactive stdin should block waiting for a
-                        // keypress, not spuriously EOF after ~tens of ms.
-                        // Do not treat this arm as "done" for interactive use
-                        // without revisiting the timeout/EOF semantics then.
-                        let start = crate::arch::x86_64::irq::get_ticks();
-                        const STDIN_TIMEOUT_TICKS: u64 = 2; // ~20ms @ 100 Hz — fail-fast default, latent path
-                        loop {
-                            {
-                                let mut tty = crate::drivers::tty::TTY0.lock();
-                                crate::drivers::tty::pump_keyboard(&mut tty);
-                                let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-                                let buf = unsafe { core::slice::from_raw_parts_mut(arg2 as *mut u8, count) };
-                                let n = tty.read(buf, count);
-                                if n > 0 {
-                                    return n as i64;
-                                }
-                            }
-                            if crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) >= STDIN_TIMEOUT_TICKS {
-                                return 0;
-                            }
-                            core::hint::spin_loop();
-                        }
-                    }
                     Err(_) => -9,
                 }
             }

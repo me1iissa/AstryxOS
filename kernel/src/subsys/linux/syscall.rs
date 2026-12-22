@@ -5310,7 +5310,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         112 => {
             let pid = crate::proc::current_pid_lockless();
             let mut procs = crate::proc::PROCESS_TABLE.lock();
+            // setsid(): EPERM if any process, the caller or another one, is in
+            // the group whose id the new group would have.
+            if procs.iter().any(|p| p.pgid as u64 == pid) { return -1; }
             if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                // A new session has no controlling terminal (`drivers::tty`).
                 p.pgid = pid as u32;
                 p.sid  = pid as u32;
             }
@@ -6451,19 +6455,18 @@ fn preflight_mremap_dest(dest: u64, len: usize) -> bool {
         crate::mm::vmm::get_cr3(), dest, len) == len
 }
 
-/// Descriptors that a call serves from the terminal when they have no file
-/// behind them: standard input for read/readv ([`read_trusted`]), standard
-/// output and error for write/writev ([`write_trusted`]), none for the
-/// positioned calls.
+/// Standard descriptors that count as open when a buffer is refused, whether or
+/// not they are: standard input for read/readv, standard output and error for
+/// write/writev (where [`write_trusted`] uses the console if they are not open),
+/// none for the positioned calls.
 const TTY_READ_FDS: &[u64] = &[0];
 const TTY_WRITE_FDS: &[u64] = &[1, 2];
 const NO_TTY_FDS: &[u64] = &[];
 
 /// The error for a read/write call whose user range was refused: EBADF if
 /// `fd` is not open (it takes precedence over a bad buffer), else EFAULT.
-/// Descriptors in `tty_fds` are the terminal when no file is behind them, so
-/// they count as open.  Only reached on the refusal path; accepted calls pay no
-/// fd lookup.
+/// Descriptors in `tty_fds` count as open.  Only reached on the refusal path;
+/// accepted calls pay no fd lookup.
 #[cold]
 fn bad_range_errno(fd: u64, tty_fds: &[u64]) -> i64 {
     let pid = crate::proc::current_pid_lockless();
@@ -6707,8 +6710,11 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
         return -9; // EBADF
     }
 
+    if let Some(r) = crate::syscall::console_rw(pid, fd as usize, buf, count, false) {
+        return r;
+    }
+
     // ── VFS file descriptors (covers ALL fds including 0/1/2) ──────────────
-    // Try VFS first; if fd 0 has no VFS file open (BadFd), fall through to TTY.
     //
     // B-1 file-buf witness: snapshot the FILE struct's `buf`/`buf_size`
     // doublet (musl 1.2.5 layout, FILE at page-offset 0x10 → fields at
@@ -6776,8 +6782,6 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
             }
             return n as i64;
         }
-        Err(crate::vfs::VfsError::BadFd) if fd == 0 => { /* fall through to TTY stdin */ }
-        Err(_) if fd == 0 => { /* fall through to TTY stdin */ }
         Err(e) => {
             // Map VfsError to its POSIX errno value (the enum discriminants
             // are the POSIX numbers by design — see `vfs::VfsError`).  This
@@ -6786,31 +6790,8 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
             // see W160 (virtio-blk EBADF on transient I/O timeout, which
             // previously collapsed to -9 here and tricked ld-linux into
             // reporting an invalid ELF header).
-            return -(e as i64);
+            -(e as i64)
         }
-    }
-
-    // fd 0 with no VFS file → stdin via TTY line discipline.
-    // Limit spin-wait to 500 iterations (~5ms at 100Hz timer) so that a
-    // user process calling read(0, …) in a loop does not stall the entire
-    // system for seconds waiting for keyboard input that will never arrive
-    // (especially in headless test mode).
-    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, count) };
-    let mut attempts = 0u32;
-    loop {
-        {
-            let mut tty = crate::drivers::tty::TTY0.lock();
-            crate::drivers::tty::pump_keyboard(&mut tty);
-            let n = tty.read(buf, count);
-            if n > 0 {
-                return n as i64;
-            }
-        }
-        attempts += 1;
-        if attempts > 500 {
-            return 0;
-        }
-        core::hint::spin_loop();
     }
 }
 
@@ -7096,24 +7077,26 @@ pub(crate) fn write_trusted(fd: u64, buf: u64, count: u64) -> i64 {
         };
     }
 
-    // ── VFS file descriptors (covers ALL fds including 0/1/2) ──────────────
-    // Try VFS first; if fd 1/2 has no VFS file open (BadFd), fall through to TTY.
-    match crate::vfs::fd_write(pid, fd as usize, buf_ptr, count) {
-        Ok(n) => return n as i64,
-        Err(_) if fd == 1 || fd == 2 => { /* fall through to TTY stdout/stderr */ }
-        Err(_) => return -9, // EBADF for other fds
+    if let Some(r) = crate::syscall::console_rw(pid, fd as usize, buf, count, true) {
+        return r;
     }
 
-    // fd 1/2 with no VFS file → TTY stdout/stderr.  Same SMAP discipline as
-    // the special-fd paths above: TTY's write() reads every byte of the slice
-    // into the line buffer, holding the read past the UserGuard would risk a
-    // mismatched bracket.  Snapshot first.
-    let tty_snap: alloc::vec::Vec<u8> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(buf_ptr, count).to_vec()
-    };
-    crate::drivers::tty::TTY0.lock().write(&tty_snap);
-    count as i64
+    // ── VFS file descriptors (covers ALL fds including 0/1/2) ──────────────
+    match crate::vfs::fd_write(pid, fd as usize, buf_ptr, count) {
+        Ok(n) => n as i64,
+        // Standard output or error is not open: use the console.
+        Err(crate::vfs::VfsError::BadFd) if (fd == 1 || fd == 2)
+            && !fd_is_open(pid, fd as usize) => crate::drivers::tty::TTY0.write_user(buf_ptr, count),
+        Err(_) if fd > 2 => -9, // EBADF
+        Err(e) => -(e as i64),
+    }
+}
+
+/// True if `fd` is an open descriptor of `pid`.
+fn fd_is_open(pid: u64, fd: usize) -> bool {
+    crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get(fd))
+        .is_some_and(|f| f.is_some())
 }
 
 /// True if `fd`'s status flags carry `O_NONBLOCK` (bit `0x0800`, Linux ABI).
@@ -7611,7 +7594,7 @@ fn sys_fstat_linux(fd_num: usize, stat_buf: u64) -> i64 {
 
     if fd.is_console {
         let st = crate::vfs::FileStat {
-            inode: 0,
+            inode: fd.inode,
             file_type: crate::vfs::FileType::CharDevice,
             size: 0,
             permissions: 0o666,
@@ -8425,6 +8408,26 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     total
 }
 
+/// readv(2) on the console: one read, spread over the segments.  A read per
+/// segment would wait for the next line after a line that ends exactly at the
+/// end of a segment.  The segments have been checked.
+fn readv_console(fd: u64, iovecs: &[[u64; 2]]) -> i64 {
+    let want = iovecs.iter().fold(0u64, |n, v| n.saturating_add(v[1])).min(4096);
+    let mut data = alloc::vec![0u8; want as usize];
+    let got = read_trusted(fd, data.as_mut_ptr() as u64, want);
+    let mut rest = &data[..got.max(0) as usize];
+    for &[base, len] in iovecs {
+        let (now, later) = rest.split_at(rest.len().min(len as usize));
+        // SAFETY: range-checked at import; no lock is held.
+        unsafe {
+            let _g = crate::arch::x86_64::smap::UserGuard::new();
+            core::ptr::copy_nonoverlapping(now.as_ptr(), base as *mut u8, now.len());
+        }
+        rest = later;
+    }
+    got
+}
+
 /// readv(fd, iov, iovcnt) — Scatter-gather read.
 ///
 /// Reads from `fd` into multiple buffers described by the iovec array.
@@ -8435,6 +8438,9 @@ fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if crate::syscall::fd_is_console(crate::proc::current_pid_lockless(), fd as usize) {
+        return readv_console(fd, &iovecs_owned);
+    }
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
@@ -8733,7 +8739,8 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: u64, count: usize) -> i
         Some(x) => x, None => return -9,
     };
     if is_console {
-        crate::serial_print!("{}", core::str::from_utf8(&buf).unwrap_or("?"));
+        // `buf` holds kernel memory already.
+        crate::drivers::tty::TTY0.write_bytes(&buf);
     } else if file_type == crate::vfs::FileType::Pipe {
         if pipe_flags & 1 != 0 {
             crate::ipc::pipe::pipe_write(out_inode, &buf);
@@ -11036,8 +11043,8 @@ fn write_hex64(out: &mut Vec<u8>, mut v: u64) {
 /// Determine the current ready event mask for fd `fd` in process `pid`.
 ///
 /// Rules:
-///  - fd 0 (stdin):        0 (no interactive keyboard in test mode)
-///  - fd 1/2 (stdout/err): EPOLLOUT
+///  - console:             EPOLLOUT; EPOLLIN when a read would return
+///  - fd 0/1/2 not open:   0 / EPOLLOUT / EPOLLOUT
 ///  - pipe read-end:       EPOLLIN if data available
 ///  - pipe write-end:      EPOLLOUT always
 ///  - regular file/dir:    EPOLLIN | EPOLLOUT
@@ -11070,7 +11077,9 @@ pub(crate) fn epoll_poll_events(pid: u64, fd: usize) -> u32 {
     match info {
         None => match fd { 0 => 0, 1 | 2 => EPOLLOUT, _ => EPOLLERR },
         Some((_, _, _, true, _, _)) => 0,
-        Some((_, _, true, _, _, _)) => EPOLLOUT,
+        Some((_, _, true, _, _, _)) => {
+            if crate::drivers::tty::TTY0.readable_by(pid) { EPOLLIN | EPOLLOUT } else { EPOLLOUT }
+        }
         Some((inode, _flags, false, false, crate::vfs::FileType::EventFd, _)) => {
             if crate::ipc::eventfd::is_readable(inode) { EPOLLIN } else { 0 }
         }
@@ -11217,7 +11226,7 @@ pub(crate) fn epoll_poll_events(pid: u64, fd: usize) -> u32 {
 /// An ignored signal never is: see `SignalState::pending`.
 /// Used by blocking syscalls (epoll_wait, select) to honour the POSIX contract
 /// that they must abort with EINTR when a signal is delivered during the wait.
-fn signal_pending(pid: u64) -> bool {
+pub(crate) fn signal_pending(pid: u64) -> bool {
     let procs = crate::proc::PROCESS_TABLE.lock();
     procs.iter().find(|p| p.pid == pid)
         .and_then(|p| p.signal_state.as_ref())
@@ -11353,6 +11362,9 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
     // level 0.  `evfd_slot` carries the eventfd slot id (FileDescriptor.inode)
     // when the watched fd is an eventfd, so the live generation can be read
     // lock-free below; `None` for every other fd type (level-diff governs).
+    // The console counts arrivals of input in the same way; it has the slot id
+    // below, which no eventfd uses.
+    const CONSOLE_RISE_SLOT: u64 = u64::MAX;
     // The epoll_id is also captured so the freshly-computed edge state can be
     // committed back to the instance after delivery.
     let epoll_id_for_commit;
@@ -11374,8 +11386,8 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
         inst.watches.iter().map(|w| {
             let evfd_slot = proc.file_descriptors.get(w.fd)
                 .and_then(|f| f.as_ref())
-                .filter(|f| matches!(f.file_type, crate::vfs::FileType::EventFd))
-                .map(|f| f.inode);
+                .filter(|f| f.is_console || matches!(f.file_type, crate::vfs::FileType::EventFd))
+                .map(|f| if f.is_console { CONSOLE_RISE_SLOT } else { f.inode });
             (w.fd, w.events, w.data, w.last_ready, w.et_rise, evfd_slot)
         }).collect()
     }; // lock released here
@@ -11422,7 +11434,11 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
             (subscribed & ready_ev) | (ready_ev & (EPOLLERR | EPOLLHUP));
         // Live rise generation for sources that expose one (eventfd only here).
         let current_rise = evfd_slot
-            .and_then(crate::ipc::eventfd::rise_seq)
+            .and_then(|slot| if slot == CONSOLE_RISE_SLOT {
+                Some(crate::drivers::tty::TTY0.arrivals())
+            } else {
+                crate::ipc::eventfd::rise_seq(slot)
+            })
             .unwrap_or(0);
         let delivered = if subscribed & EPOLLET != 0 {
             // Bits newly asserted by a level change since the last delivery …
@@ -11447,16 +11463,20 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
     };
 
     // ── Step 2: poll without holding the lock ────────────────────────────────
-    // Fills `fired` with the edge-aware deliverable events.  The EPOLLET edge
-    // state is committed separately in Step 2b (a single recompute + write-back)
-    // after the returned set is settled, so `do_poll` itself is side-effect-free
-    // on the instance and safe to call repeatedly in the wait loop.
-    let do_poll = |fired: &mut alloc::vec::Vec<EpollEvent>| {
+    // Fills `fired` with the edge-aware deliverable events, and `edges` with the
+    // `(fd, level, rise)` each decision about an EPOLLET watch was based on.
+    // They are committed in Step 2b, after the returned set is settled, so
+    // `do_poll` itself is side-effect-free on the instance and safe to call
+    // repeatedly in the wait loop.
+    let mut edges: alloc::vec::Vec<(usize, u32, u64)> = alloc::vec::Vec::new();
+    let mut do_poll = |fired: &mut alloc::vec::Vec<EpollEvent>| {
         fired.clear();
+        edges.clear();
         for &(fd, subscribed, data, last_ready, et_rise, evfd_slot) in &watches_snap {
             if fired.len() >= maxevents { break; }
-            let (delivered, _level, _rise) =
+            let (delivered, level, rise) =
                 watch_events(fd, subscribed, last_ready, et_rise, evfd_slot);
+            if subscribed & EPOLLET != 0 { edges.push((fd, level, rise)); }
             if delivered != 0 {
                 fired.push(EpollEvent { events: delivered, data });
             }
@@ -11561,8 +11581,8 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
     }
 
     // ── Step 2b: commit EPOLLET edge state ───────────────────────────────────
-    // Record, for every edge-triggered watch, the asserted readiness level as
-    // of NOW so the next `epoll_wait` reports only fresh transitions:
+    // Record, for every edge-triggered watch, the asserted readiness level so
+    // that the next `epoll_wait` reports only fresh transitions:
     //   * a watch that stayed high keeps its level → suppressed next time
     //     (this is what stops an edge-triggered notify-eventfd busy-spin: the
     //     counter stays 1, level stays EPOLLIN, last_ready=EPOLLIN ⇒
@@ -11570,16 +11590,23 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
     //   * a watch whose level DROPPED (e.g. the consumer drained the fd to
     //     not-ready) records the lower level, so the next rise is a genuine
     //     0→ready edge and fires again.
-    // We recompute the current level for each ET watch under no lock, then
-    // write the results back into the instance under a single brief lock hold.
+    // What is recorded is what the last `do_poll` saw, not a new sample: an
+    // event that arrived after it has not been reported, and recording it would
+    // lose it.  For the same reason a watch `do_poll` did not get to, because
+    // `maxevents` events had been found, keeps its state.  The level is looked
+    // at again only to notice that it has dropped since.
+    // This is done under no lock, then the results are written back into the
+    // instance under a single brief lock hold.
     // Level-triggered watches are never touched (their `last_ready` is unused).
     {
         let mut et_levels: alloc::vec::Vec<(usize, u32, u64)> = alloc::vec::Vec::new();
         for &(fd, subscribed, _data, last_ready, et_rise, evfd_slot) in &watches_snap {
             if subscribed & EPOLLET != 0 {
-                let (_delivered, level, rise) =
+                let (seen, rise) = edges.iter().find(|e| e.0 == fd)
+                    .map_or((last_ready, et_rise), |&(_, level, rise)| (level, rise));
+                let (_, level_now, _) =
                     watch_events(fd, subscribed, last_ready, et_rise, evfd_slot);
-                et_levels.push((fd, level, rise));
+                et_levels.push((fd, seen & level_now, rise));
             }
         }
         if !et_levels.is_empty() {

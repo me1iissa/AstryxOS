@@ -253,9 +253,9 @@ pub fn launch() -> ! {
         let mut had_input = false;
 
         // ── Drain ALL pending PS/2 scancodes in one burst ──────────
-        while let Some(scancode) = crate::arch::x86_64::irq::read_scancode() {
+        while let Some(scancode) = crate::drivers::tty::kernel_shell_scancode() {
             if let Some(event) = crate::drivers::keyboard::process_scancode(scancode) {
-                handle_key_event(&mut state, event);
+                crate::drivers::tty::run_shell_command(|| handle_key_event(&mut state, event));
                 had_input = true;
             }
         }
@@ -263,7 +263,7 @@ pub fn launch() -> ! {
         // ── Drain ALL pending serial bytes ─────────────────────────
         while let Some(byte) = crate::drivers::serial::try_read_byte() {
             if let Some(event) = serial_byte_to_key_event(byte) {
-                handle_key_event(&mut state, event);
+                crate::drivers::tty::run_shell_command(|| handle_key_event(&mut state, event));
                 had_input = true;
             }
         }
@@ -2386,7 +2386,7 @@ fn try_resolve_lib(path: &str) -> bool {
 /// Read the next key event from keyboard (PS/2) or serial, blocking via halt.
 fn read_editor_key() -> KeyEvent {
     loop {
-        while let Some(sc) = crate::arch::x86_64::irq::read_scancode() {
+        while let Some(sc) = crate::drivers::tty::kernel_shell_scancode() {
             if let Some(ev) = crate::drivers::keyboard::process_scancode(sc) {
                 return ev;
             }

@@ -46,6 +46,7 @@ pub enum VfsError {
     InvalidArg = 22,    // EINVAL
     TooManyOpenFiles = 24, // EMFILE
     NoSpace = 28,       // ENOSPC
+    NoDevice = 6,       // ENXIO
     BadFd = 9,          // EBADF
     /// Destination buffer is not accessible — the caller's memory could not be
     /// resolved for writing.  Per the `read(2)` man page EFAULT is returned
@@ -82,6 +83,7 @@ impl From<VfsError> for astryx_shared::NtStatus {
             VfsError::InvalidArg => STATUS_INVALID_PARAMETER,
             VfsError::TooManyOpenFiles => STATUS_FS_TOO_MANY_OPEN,
             VfsError::NoSpace => STATUS_DISK_FULL,
+            VfsError::NoDevice => STATUS_NO_SUCH_DEVICE,
             VfsError::BadFd => STATUS_INVALID_HANDLE,
             VfsError::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
             VfsError::Unsupported => STATUS_NOT_SUPPORTED,
@@ -128,6 +130,7 @@ pub mod flags {
     pub const O_WRONLY: u32 = 1;
     pub const O_RDWR: u32 = 2;
     pub const O_CREAT: u32 = 0x40;
+    pub const O_NOCTTY: u32 = 0x100;
     pub const O_TRUNC: u32 = 0x200;
     pub const O_APPEND: u32 = 0x400;
 }
@@ -462,6 +465,11 @@ pub static FILE_LOCKS: Mutex<Vec<FileLockEntry>> = Mutex::new(Vec::new());
 pub trait FileSystemOps: Send + Sync {
     fn name(&self) -> &str;
     fn create_file(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
+    /// Create a character-device node.  It has no contents; opening it is up to
+    /// the caller of `stat`.
+    fn create_char_device(&self, _parent_inode: u64, _name: &str) -> VfsResult<u64> {
+        Err(VfsError::Unsupported)
+    }
     fn create_dir(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
     fn remove(&self, parent_inode: u64, name: &str) -> VfsResult<()>;
     fn lookup(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
@@ -857,8 +865,7 @@ pub fn init() {
     let _ = create_file("/dev/zero");
     let _ = create_file("/dev/urandom");
     let _ = create_file("/dev/random");
-    let _ = create_file("/dev/console");
-    let _ = create_file("/dev/tty");
+    create_console_nodes();
     let _ = create_file("/dev/ptmx");
     let _ = mkdir("/dev/pts");
     // /dev/shm — POSIX shared memory (tmpfs on Linux).
@@ -2026,6 +2033,40 @@ pub fn create_file(path: &str) -> VfsResult<()> {
     Ok(())
 }
 
+/// `(mount, inode)` of `/dev/console` and `/dev/tty`.
+static CONSOLE_NODES: Mutex<[Option<(usize, u64)>; 2]> = Mutex::new([None; 2]);
+
+/// Create the device nodes of the console.
+fn create_console_nodes() {
+    for (i, path) in ["/dev/console", "/dev/tty"].into_iter().enumerate() {
+        let node = resolve_parent(path).ok().and_then(|(mount, parent, name)| {
+            let inode = fs_at(mount)?.0.create_char_device(parent, &name).ok()?;
+            path_cache::invalidate(mount, parent, &name);
+            Some((mount, inode))
+        });
+        CONSOLE_NODES.lock()[i] = node;
+    }
+}
+
+/// What a device node opens.
+#[derive(PartialEq)]
+enum Device { Console, PtySlave(u8), Other }
+
+/// open(2) of the device node `(mount, inode)`.  `/dev/tty` is the caller's
+/// controlling terminal; without one the open fails with ENXIO.  Opening
+/// `/dev/console` can give a session leader its controlling terminal.
+fn open_device_node(mount: usize, inode: u64, open_flags: u32) -> VfsResult<Device> {
+    let [console, tty] = *CONSOLE_NODES.lock();
+    let terminal = &crate::drivers::tty::TTY0;
+    if tty == Some((mount, inode)) {
+        if terminal.controls_caller() { return Ok(Device::Console); }
+        return crate::drivers::tty::caller_pty().map(Device::PtySlave).ok_or(VfsError::NoDevice);
+    }
+    if console != Some((mount, inode)) { return Ok(Device::Other); }
+    terminal.opened(open_flags);
+    Ok(Device::Console)
+}
+
 /// Create a directory.
 pub fn mkdir(path: &str) -> VfsResult<()> {
     let (mount_idx, parent_inode, name) = resolve_parent(path)?;
@@ -2620,6 +2661,12 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
     let file_stat = fs.stat(inode)?;
 
+    let device = if file_stat.file_type == FileType::CharDevice {
+        open_device_node(mount_idx, inode, open_flags)?
+    } else {
+        Device::Other
+    };
+
     if open_flags & flags::O_TRUNC != 0 && file_stat.file_type == FileType::RegularFile {
         fs.truncate(inode, 0)?;
         // Page-cache coherence (POSIX open(2) O_TRUNC + ftruncate(2)):
@@ -2628,15 +2675,21 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
         crate::mm::cache::truncate_range(mount_idx, inode, file_stat.size, 0);
     }
 
-    let fd = FileDescriptor {
-        inode,
-        mount_idx,
-        offset: 0,
-        flags: open_flags,
-        file_type: file_stat.file_type,
-        is_console: false,
-        cloexec: (open_flags & 0x0008_0000) != 0, // O_CLOEXEC
-        open_path: String::from(path),
+    let cloexec = (open_flags & 0x0008_0000) != 0; // O_CLOEXEC
+    let fd = match device {
+        Device::PtySlave(n) => {
+            FileDescriptor { flags: open_flags, cloexec, ..FileDescriptor::pty_slave(n) }
+        }
+        _ => FileDescriptor {
+            inode,
+            mount_idx,
+            offset: 0,
+            flags: open_flags,
+            file_type: file_stat.file_type,
+            is_console: device == Device::Console,
+            cloexec,
+            open_path: String::from(path),
+        },
     };
 
     // Add to process's fd table.

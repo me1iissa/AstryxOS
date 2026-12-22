@@ -68,12 +68,18 @@ impl RamInode {
 
     fn file_type(&self) -> FileType {
         match self {
+            RamInode::File { permissions, .. } if permissions & S_IFMT == S_IFCHR => FileType::CharDevice,
             RamInode::File { .. } => FileType::RegularFile,
             RamInode::Dir { .. } => FileType::Directory,
             RamInode::SymLink { .. } => FileType::SymLink,
         }
     }
 }
+
+/// File-type bits of a mode (`<sys/stat.h>`), and the type character device.  A
+/// [`RamInode::File`] keeps them in `permissions` if it is a device node.
+const S_IFMT: u32 = 0o170000;
+const S_IFCHR: u32 = 0o020000;
 
 /// RAM filesystem instance.
 pub struct RamFs {
@@ -166,6 +172,14 @@ impl FileSystemOps for RamFs {
         }
 
         Ok(new_ino)
+    }
+
+    fn create_char_device(&self, parent_inode: u64, name: &str) -> VfsResult<u64> {
+        let inode = self.create_file(parent_inode, name)?;
+        for node in self.inodes.lock().iter_mut().filter(|n| n.inode_number() == inode) {
+            if let RamInode::File { permissions, .. } = node { *permissions = S_IFCHR | 0o666; }
+        }
+        Ok(inode)
     }
 
     fn create_dir(&self, parent_inode: u64, name: &str) -> VfsResult<u64> {
@@ -317,9 +331,9 @@ impl FileSystemOps for RamFs {
         match &inodes[idx] {
             RamInode::File { inode, data, permissions, created, modified, accessed } => Ok(FileStat {
                 inode: *inode,
-                file_type: FileType::RegularFile,
+                file_type: inodes[idx].file_type(),
                 size: data.len() as u64,
-                permissions: *permissions,
+                permissions: *permissions & !S_IFMT,
                 created: *created,
                 modified: *modified,
                 accessed: *accessed,
@@ -606,7 +620,10 @@ impl FileSystemOps for RamFs {
         let idx = Self::find_inode_idx(&inodes, inode).ok_or(VfsError::NotFound)?;
 
         match &mut inodes[idx] {
-            RamInode::File { permissions, .. } => { *permissions = mode; Ok(()) }
+            RamInode::File { permissions, .. } => {
+                *permissions = (*permissions & S_IFMT) | (mode & !S_IFMT);
+                Ok(())
+            }
             RamInode::Dir { permissions, .. } => { *permissions = mode; Ok(()) }
             RamInode::SymLink { permissions, .. } => { *permissions = mode; Ok(()) }
         }

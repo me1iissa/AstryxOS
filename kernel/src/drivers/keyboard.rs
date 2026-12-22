@@ -43,7 +43,8 @@ const SELF_TEST_OK: u8 = 0x55;
 pub enum KeyEvent {
     /// A printable ASCII character (with modifiers already applied).
     Char(char),
-    /// Ctrl + a letter key (value is 'a'–'z', lowercase).
+    /// Ctrl + a key that types a control character: 'a'–'z' (lowercase), or one
+    /// of `@ [ \ ] ^ _` and space.
     Ctrl(char),
     /// Alt + a letter key (value is 'a'–'z', lowercase).
     Alt(char),
@@ -401,6 +402,9 @@ pub fn process_scancode(scancode: u8) -> Option<KeyEvent> {
         if let Some(ch) = base_char {
             if ctrl && ch.is_ascii_alphabetic() {
                 return Some(KeyEvent::Ctrl(ch.to_ascii_lowercase()));
+            }
+            if ctrl && matches!(ch, '@' | '[' | '\\' | ']' | '^' | '_' | ' ') {
+                return Some(KeyEvent::Ctrl(ch));
             }
             if alt && ch.is_ascii_alphabetic() {
                 return Some(KeyEvent::Alt(ch.to_ascii_lowercase()));
