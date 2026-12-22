@@ -148,7 +148,11 @@ pub struct TcpConnection {
 
     // Data buffers
     pub recv_buffer: Vec<u8>,  // application receive queue
-    pub send_buffer: Vec<u8>,  // data pending window space
+    /// Bytes accepted from the application but not yet given sequence numbers,
+    /// oldest first.  They are the direct continuation of the stream at
+    /// SND.NXT, so everything that consumes sequence space — new data, the
+    /// FIN — goes behind them.  Only [`segmentize_queued`] removes bytes.
+    pub send_buffer: Vec<u8>,
 
     // Retransmit queue
     retransmit_queue: VecDeque<RetransmitEntry>,
@@ -1214,8 +1218,45 @@ fn process_segment(conn: &mut TcpConnection, hdr: &TcpHeader, payload: &[u8],
 
 // ── Send path ─────────────────────────────────────────────────────────────────
 
+/// Move up to `max_segs` segments from the front of `send_buffer` into the
+/// retransmit queue, as far as the congestion window and the peer's window
+/// allow.  Returns the sequence number and payload of each, in order, for the
+/// caller to transmit after dropping the `TCP_CONNECTIONS` lock.
+///
+/// This is the only place where stream data is assigned sequence numbers
+/// (RFC 9293 §3.4), so bytes leave in the order they entered `send_buffer`.
+fn segmentize_queued(conn: &mut TcpConnection, now: u64, max_segs: usize)
+    -> Vec<(u32, Vec<u8>)>
+{
+    let in_flight  = conn.send_next.wrapping_sub(conn.send_unack);
+    let eff_window = conn.cwnd.min(conn.peer_window.max(MSS));
+    let can = (eff_window.saturating_sub(in_flight) as usize).min(conn.send_buffer.len());
+
+    let mut segs = Vec::new();
+    let mut taken = 0usize;
+    while taken < can && segs.len() < max_segs {
+        let end   = (taken + MSS as usize).min(can);
+        let chunk = conn.send_buffer[taken..end].to_vec();
+        let seq   = conn.send_next;
+        conn.send_next = seq.wrapping_add(chunk.len() as u32);
+        conn.retransmit_queue.push_back(RetransmitEntry {
+            seq,
+            data:       chunk.clone(),
+            sent_ticks: now,
+            rto:        conn.rto,
+            retries:    0,
+        });
+        segs.push((seq, chunk));
+        taken = end;
+    }
+    conn.send_buffer.drain(..taken);
+    segs
+}
+
 /// Send data on an established connection.
-/// Respects congestion window; buffers excess in send_buffer.
+///
+/// The data joins the end of `send_buffer`, and as much of the buffer as the
+/// window allows is transmitted at once; `tcp_timer_tick` sends the rest.
 pub fn send_data(port: u16, data: &[u8]) -> Result<usize, &'static str> {
     send_data_inner(port, None, data)
 }
@@ -1242,6 +1283,7 @@ fn send_data_inner(port: u16, peer: Option<(Ipv4Address, u16)>, data: &[u8])
         seg:       Vec<u8>,
     }
     let mut to_send: Vec<PendingSend> = Vec::new();
+    let write_space_edge;
 
     {
         let mut conns = TCP_CONNECTIONS.lock();
@@ -1250,38 +1292,30 @@ fn send_data_inner(port: u16, peer: Option<(Ipv4Address, u16)>, data: &[u8])
                     && peer.map_or(true, |(rip, rp)| c.remote_ip == rip && c.remote_port == rp))
             .ok_or("no established connection on port")?;
 
+        // Never transmit `data` ahead of bytes queued by an earlier call: they
+        // come first in the stream.
+        let was_full = conn.send_buffer.len() as u32 >= conn.sndbuf;
+        conn.send_buffer.extend_from_slice(data);
         let ticks = crate::arch::x86_64::irq::get_ticks();
-        let in_flight   = conn.send_next.wrapping_sub(conn.send_unack);
-        let eff_window  = conn.cwnd.min(conn.peer_window.max(MSS));
-        let can_send    = if eff_window > in_flight { (eff_window - in_flight) as usize } else { 0 };
-
-        let mut offset = 0usize;
-        while offset < data.len() && offset < can_send {
-            let end   = (offset + MSS as usize).min(data.len()).min(offset + can_send - offset);
-            let chunk = &data[offset..end];
-            let seq   = conn.send_next;
-            let seg   = build_segment(
+        for (seq, chunk) in segmentize_queued(conn, ticks, usize::MAX) {
+            let seg = build_segment(
                 conn.local_port, conn.remote_port,
                 seq, conn.recv_next,
                 PSH | ACK,
                 conn.local_ip, conn.remote_ip,
-                chunk,
+                &chunk,
             );
-            conn.retransmit_queue.push_back(RetransmitEntry {
-                seq,
-                data:       chunk.to_vec(),
-                sent_ticks: ticks,
-                rto:        conn.rto,
-                retries:    0,
-            });
-            conn.send_next = conn.send_next.wrapping_add(chunk.len() as u32);
             to_send.push(PendingSend { remote_ip: conn.remote_ip, seg });
-            offset = end;
         }
-        // Buffer data that didn't fit in the window.
-        if offset < data.len() {
-            conn.send_buffer.extend_from_slice(&data[offset..]);
-        }
+        write_space_edge = was_full && (conn.send_buffer.len() as u32) < conn.sndbuf;
+    }
+
+    // Sending the queued tail can make a full buffer writable again.  The
+    // timer drain will not see that crossing, so wake `poll(POLLOUT)` waiters
+    // from here (see the same edge in `tcp_timer_tick`).
+    if write_space_edge {
+        crate::ipc::waitlist::ring_poll_bell_for(
+            crate::ipc::waitlist::PollBellSource::InetTx);
     }
 
     for ps in to_send {
@@ -1369,49 +1403,31 @@ pub fn tcp_timer_tick() {
             // Drain send_buffer if the window reopened.  Send at most one MSS
             // per tick per connection; the buffer empties over successive
             // ticks as ACKs grow cwnd (RFC 5681 slow start).
-            if !conn.send_buffer.is_empty() {
-                let in_flight  = conn.send_next.wrapping_sub(conn.send_unack);
-                let eff_window = conn.cwnd.min(conn.peer_window.max(MSS));
-                if eff_window > in_flight {
-                    let can  = (eff_window - in_flight) as usize;
-                    let take = can.min(conn.send_buffer.len()).min(MSS as usize);
-                    // Detect the *rising* write-space edge (RFC 9293 §3.7): if
-                    // the send buffer was at/over the `sndbuf` high-water mark
-                    // before this drain — so the NDE-24 backpressure gate had
-                    // de-asserted POLLOUT (see `send_space_available`) — and
-                    // dropping `take` octets puts it back below the mark, a
-                    // parked `poll(POLLOUT)` producer must be woken.  Ringing
-                    // only on this rising edge (not on every drain of an
-                    // already-non-full buffer) avoids a wake storm on a busy
-                    // connection.  Mirrors the AF_UNIX recv-side write-space
-                    // wake and the POSIX rule that a `send(2)` that would no
-                    // longer block makes the socket writable.  Gated on the
-                    // two states that can buffer outbound app data (the same
-                    // states `send_space_available` evaluates for POLLOUT).
-                    if matches!(conn.state,
-                                TcpState::Established | TcpState::CloseWait)
-                        && (conn.send_buffer.len() as u32) >= conn.sndbuf
-                        && ((conn.send_buffer.len() - take) as u32) < conn.sndbuf
-                    {
-                        write_space_edge = true;
-                    }
-                    let chunk: Vec<u8> = conn.send_buffer.drain(..take).collect();
-                    let seq = conn.send_next;
-                    conn.retransmit_queue.push_back(RetransmitEntry {
-                        seq,
-                        data:       chunk.clone(),
-                        sent_ticks: now,
-                        rto:        conn.rto,
-                        retries:    0,
-                    });
-                    conn.send_next = conn.send_next.wrapping_add(take as u32);
-                    jobs.push(SendJob {
-                        lip: conn.local_ip, lp: conn.local_port,
-                        rip: conn.remote_ip, rp: conn.remote_port,
-                        seq, ack: conn.recv_next, flags: PSH | ACK,
-                        payload: chunk,
-                    });
-                }
+            let len_before = conn.send_buffer.len() as u32;
+            for (seq, payload) in segmentize_queued(conn, now, 1) {
+                jobs.push(SendJob {
+                    lip: conn.local_ip, lp: conn.local_port,
+                    rip: conn.remote_ip, rp: conn.remote_port,
+                    seq, ack: conn.recv_next, flags: PSH | ACK,
+                    payload,
+                });
+            }
+            // Detect the *rising* write-space edge (RFC 9293 §3.7): if the
+            // send buffer was at/over the `sndbuf` high-water mark before this
+            // drain — so the NDE-24 backpressure gate had de-asserted POLLOUT
+            // (see `send_space_available`) — and is now below it, a parked
+            // `poll(POLLOUT)` producer must be woken.  Ringing only on this
+            // rising edge (not on every drain of an already-non-full buffer)
+            // avoids a wake storm on a busy connection.  Mirrors the AF_UNIX
+            // recv-side write-space wake and the POSIX rule that a `send(2)`
+            // that would no longer block makes the socket writable.  Gated on
+            // the two states that can buffer outbound app data (the same
+            // states `send_space_available` evaluates for POLLOUT).
+            if matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+                && len_before >= conn.sndbuf
+                && (conn.send_buffer.len() as u32) < conn.sndbuf
+            {
+                write_space_edge = true;
             }
 
             // Graceful close (RFC 9293 §3.5): a close requested while the send

@@ -973,6 +973,12 @@ pub fn inc_ref(id: u64) {
     }
 }
 
+/// Test-only: open-file-description references on a socket (0 = free slot).
+#[cfg(feature = "test-mode")]
+pub fn debug_ref_count(id: u64) -> u32 {
+    TABLE.lock().0.get(id as usize).map_or(0, |s| s.ref_count)
+}
+
 /// Take one reference on a live socket, for a kernel path that must keep the
 /// slot from being freed and recycled while it sleeps (a blocking connect(2)
 /// whose descriptor may be closed by another thread meanwhile).  Returns

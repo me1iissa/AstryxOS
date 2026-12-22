@@ -248,6 +248,45 @@ pub(crate) fn installed_handler(vector: u8) -> Option<u64> {
     Some(e.offset_low as u64 | (e.offset_mid as u64) << 16 | (e.offset_high as u64) << 32)
 }
 
+/// Per-vector count of entries whose Rust handler began with RFLAGS.DF set.
+/// Any non-zero count is a bug in that vector's stub.  Test builds only.
+#[cfg(feature = "test-mode")]
+pub(crate) static ENTRIES_WITH_DF: [AtomicU64; IDT_ENTRIES] =
+    [const { AtomicU64::new(0) }; IDT_ENTRIES];
+
+/// First statement of every handler a gate stub calls: count the entry if the
+/// stub left the direction flag set.  Compiled out of non-test builds.
+#[inline(always)]
+pub(crate) fn note_entry_direction_flag(_vector: u8) {
+    #[cfg(feature = "test-mode")]
+    {
+        let rflags: u64;
+        // SAFETY: stack-balanced read of RFLAGS; changes no flag.
+        unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(preserves_flags)); }
+        if rflags & (1 << 10) != 0 {
+            ENTRIES_WITH_DF[_vector as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Per-vector count of ring-3 entries whose INTERRUPTED code had DF set, read
+/// from the RFLAGS the CPU pushed.  It shows that a test reached the vector
+/// with DF=1 at all: `ENTRIES_WITH_DF` is also 0 for an entry that never
+/// happened.  Counted for exceptions and the timer.  Test builds only.
+#[cfg(feature = "test-mode")]
+pub(crate) static USER_DF_INTERRUPTED: [AtomicU64; IDT_ENTRIES] =
+    [const { AtomicU64::new(0) }; IDT_ENTRIES];
+
+/// Count an entry from ring 3 whose saved RFLAGS has DF set.  Compiled out of
+/// non-test builds.
+#[inline(always)]
+pub(crate) fn note_interrupted_direction_flag(_vector: u8, _frame: &InterruptFrame) {
+    #[cfg(feature = "test-mode")]
+    if _frame.cs & 3 == 3 && _frame.rflags & (1 << 10) != 0 {
+        USER_DF_INTERRUPTED[_vector as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Address `init` writes into the IDT for `handler` (mcmodel=kernel fixup
 /// applied).
 pub(crate) fn gate_address(handler: extern "C" fn()) -> u64 {
@@ -307,6 +346,8 @@ pub fn init() {
 /// Common exception handler called from stubs.
 #[no_mangle]
 extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut InterruptFrame) {
+    note_entry_direction_flag(vector as u8);
+    note_interrupted_direction_flag(vector as u8, frame);
     // W215 Arm-1 diagnostic: a `#DB` (vector 1) trap may originate from the
     // hardware write-watchpoint armed by the cache CRC walker.  Dispatch
     // to the W215 handler first; if it consumes the trap, return to the
@@ -1827,58 +1868,22 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
     // path return false.
     let pid = crate::proc::current_pid_lockless();
 
-    // Look up the faulting address in the process's VmSpace.
-    // For vfork children (sharing parent's CR3), also check the parent's VmSpace
-    // if the child's own VmSpace doesn't have a matching VMA.
-    let (parent_pid_for_fallback, own_cr3) = {
-        // IF=0 fault-entry acquire: drain incoming shootdowns while spinning so
-        // a peer `clone_for_fork` holding PROCESS_TABLE across its CoW shootdown
-        // cannot deadlock against us (see `proc::lock_process_table_draining`).
-        let _pt_mark = crate::proc::mark_process_table_held();
-        let procs = crate::proc::lock_process_table_draining();
-        let proc = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return false,
-        };
-        (proc.parent_pid, proc.cr3)
-    };
-
-    // Determine which PID's VmSpace to use for this fault.
-    // Try own process first; if it has no VMA for this address, try the parent.
-    // This handles vfork children that share the parent's page tables.
-    let target_pid = {
-        // IF=0 fault-entry acquire — drain incoming shootdowns while spinning
-        // (see the acquire above and `proc::lock_process_table_draining`).
-        let _pt_mark = crate::proc::mark_process_table_held();
-        let procs = crate::proc::lock_process_table_draining();
-        let has_vma = procs.iter().find(|p| p.pid == pid)
-            .and_then(|p| p.vm_space.as_ref())
-            .and_then(|vs| vs.find_vma(faulting_addr))
-            .is_some();
-        if has_vma {
-            pid
-        } else if parent_pid_for_fallback != 0 {
-            // Check if parent has the same CR3 (shared address space = vfork)
-            let parent_cr3 = procs.iter().find(|p| p.pid == parent_pid_for_fallback)
-                .map(|p| p.cr3).unwrap_or(0);
-            if parent_cr3 == own_cr3 && parent_cr3 != 0 {
-                parent_pid_for_fallback
-            } else {
-                pid // Different CR3 — not a vfork child, use own VmSpace
-            }
-        } else {
-            pid
-        }
-    };
-
-    // IF=0 fault-entry acquire — drain incoming shootdowns while spinning
-    // (see the two acquires above and `proc::lock_process_table_draining`).
+    // Find the VmSpace that describes the address space this process runs on,
+    // by the rule the mapping calls use (`proc::address_space_owner`): its own,
+    // or, for a vfork(2)/CLONE_VM child, the one of whichever process owns the
+    // page tables.  That need not be the direct parent, which may itself be
+    // such a child.  `target_pid` names the owner in the re-checks below.
+    //
+    // IF=0 fault-entry acquire: drain incoming shootdowns while spinning so
+    // a peer `clone_for_fork` holding PROCESS_TABLE across its CoW shootdown
+    // cannot deadlock against us (see `proc::lock_process_table_draining`).
     let _pt_mark = crate::proc::mark_process_table_held();
     let mut procs = crate::proc::lock_process_table_draining();
-    let proc = match procs.iter_mut().find(|p| p.pid == target_pid) {
-        Some(p) => p,
+    let proc = match crate::proc::address_space_owner(&procs, pid) {
+        Some(i) => &mut procs[i],
         None => return false,
     };
+    let target_pid = proc.pid;
     let vm_space = match proc.vm_space.as_mut() {
         Some(vs) => vs,
         None => return false,
@@ -4098,12 +4103,25 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
 //   frame[-14]= r13
 //   frame[-15]= r14
 //   frame[-16]= r15
+//
+// ── Direction flag ──────────────────────────────────────────────────────────
+// The first instruction of EVERY gate stub, here and in irq.rs, is CLD.  An
+// interrupt or trap gate clears TF, NT, RF and VM (and IF for an interrupt
+// gate) but leaves DF as the interrupted code had it (Intel SDM Vol. 3A, "Flag
+// Usage By Exception- or Interrupt-Handler Procedure").  DF is not privileged,
+// and the kernel's own backwards memmove sets it too, so either can be
+// interrupted with DF=1.  Compiled code assumes DF=0 at every call (System V
+// AMD64 psABI §3.2.1): with DF=1 a REP MOVS/STOS writes below its target and
+// leaves the target itself unwritten.  CLD is unconditional — unlike CLAC it
+// exists on every CPU — and IRETQ reloads the interrupted RFLAGS, so the
+// interrupted code keeps its own DF.  SYSCALL clears DF through IA32_FMASK.
 macro_rules! isr_no_error {
     ($name:ident, $vector:expr) => {
         #[unsafe(naked)]
         extern "C" fn $name() {
             // Naked ISR stub. Saves all GPRs, calls handler, restores, irets.
             core::arch::naked_asm!(
+                "cld",              // DF=0 for compiled code (see "Direction flag" above)
                 // ── SMAP entry guard ────────────────────────────────────
                 // Force EFLAGS.AC=0 at the gate.  An IDT entry leaves AC
                 // at whatever the interrupted context held; for a ring-3
@@ -4172,6 +4190,7 @@ macro_rules! isr_with_error {
         extern "C" fn $name() {
             // Naked ISR stub for exceptions that push an error code.
             core::arch::naked_asm!(
+                "cld",              // DF=0 for compiled code (see "Direction flag" above)
                 // ── SMAP entry guard ────────────────────────────────────
                 // See `isr_no_error!` for the threat model.  Same
                 // rationale: clear EFLAGS.AC at the IDT gate so a
@@ -4255,6 +4274,7 @@ isr_no_error!(isr_simd_fp, 19u64);
 #[unsafe(naked)]
 extern "C" fn isr_syscall_int80() {
     core::arch::naked_asm!(
+        "cld",              // DF=0 for compiled code (see "Direction flag" above)
         // ── SMAP entry guard ────────────────────────────────────────────
         // INT 0x80 enters from ring 3 with the user RFLAGS preserved per
         // Intel SDM Vol. 3A §6.4 (interrupt RFLAGS preserve).  An
@@ -4326,6 +4346,7 @@ extern "C" fn isr_syscall_int80() {
 #[unsafe(naked)]
 extern "C" fn isr_syscall_int2e() {
     core::arch::naked_asm!(
+        "cld",              // DF=0 for compiled code (see "Direction flag" above)
         // ── SMAP entry guard ────────────────────────────────────────────
         // Same threat model as isr_syscall_int80 above: a ring-3
         // attacker can pre-set EFLAGS.AC=1 and INT 0x2E into the kernel

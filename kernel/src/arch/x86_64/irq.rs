@@ -978,11 +978,16 @@ pub fn idle_tick(slack: u64) -> bool {
 /// composable.  Per Intel SDM Vol. 2A (CLAC) the instruction raises #UD
 /// if CR4.SMAP=0, so the emit is gated on the runtime `SMAP_ENABLED`
 /// flag set by `arch::x86_64::enable_cpu_security_features`.
+///
+/// CLD comes first and is unconditional: the gate leaves RFLAGS.DF as the
+/// interrupted code had it (see "Direction flag" above `isr_no_error!` in
+/// idt.rs).
 macro_rules! irq_stub {
     ($name:ident, $handler:ident) => {
         #[unsafe(naked)]
         pub extern "C" fn $name() {
             core::arch::naked_asm!(
+                "cld",
                 // ── SMAP entry guard — see macro-level doc comment ──
                 "cmp byte ptr [rip + {smap_enabled}], 0",
                 "je 90f",
@@ -1027,6 +1032,7 @@ macro_rules! irq_stub {
 #[unsafe(naked)]
 pub extern "C" fn irq_timer_handler() {
     core::arch::naked_asm!(
+        "cld",
         // ── SMAP entry guard ────────────────────────────────────────────
         // Asynchronous LAPIC timer IRQ may land on a ring-3 context that
         // set EFLAGS.AC=1 in userspace (the AC bit is not privileged —
@@ -1100,6 +1106,10 @@ extern "C" fn sample_tick_trampoline(
     _frame_ptr: *const super::idt::InterruptFrame,
     _saved_rbp: u64,
 ) {
+    // SAFETY: see the function-level doc comment.
+    #[cfg(feature = "test-mode")]
+    super::idt::note_interrupted_direction_flag(
+        super::apic::TIMER_VECTOR, unsafe { &*_frame_ptr });
     #[cfg(feature = "firefox-test-core")]
     {
         // Skip the sampler entirely while a bugcheck is in flight; the
@@ -1197,6 +1207,7 @@ pub(crate) fn timer_tick_ipc_delivery(tick: u64) {
 
 /// Timer interrupt logic.
 extern "C" fn timer_tick() {
+    super::idt::note_entry_direction_flag(super::apic::TIMER_VECTOR);
     // Bail immediately if a bugcheck is in progress — avoid lock contention.
     if crate::ke::bugcheck::is_bugcheck_active() {
         if super::apic::is_enabled() { super::apic::lapic_eoi(); }
@@ -1531,6 +1542,7 @@ irq_stub!(irq_w215_dr_sync_handler, w215_dr_sync_interrupt);
 /// no shared lock to contend and the EOI takes no lock (it is issued whenever
 /// the LAPIC is enabled, which it always is for a CPU servicing this IPI).
 extern "C" fn resched_interrupt() {
+    super::idt::note_entry_direction_flag(crate::sched::RESCHED_VECTOR);
     crate::sched::note_resched_ipi();
     crate::sched::set_need_reschedule_local();
     if super::apic::is_enabled() { super::apic::lapic_eoi(); }
@@ -1554,6 +1566,7 @@ extern "C" fn resched_interrupt() {
 /// a scheduler tick so a freshly-Ready peer is picked up immediately on the
 /// woken CPU rather than waiting for the next loop iteration.
 extern "C" fn timer_wake_interrupt() {
+    super::idt::note_entry_direction_flag(TIMER_WAKE_VECTOR);
     TIMER_WAKE_IPI_RECEIVED.fetch_add(1, Ordering::Relaxed);
     crate::sched::timer_tick_schedule();
     if super::apic::is_enabled() { super::apic::lapic_eoi(); }
@@ -1564,6 +1577,7 @@ extern "C" fn timer_wake_interrupt() {
 /// EOIs the LAPIC.  Diagnostic-only; gated behind `w215-diag`.
 #[cfg(feature = "w215-diag")]
 extern "C" fn w215_dr_sync_interrupt() {
+    super::idt::note_entry_direction_flag(super::debug_reg::W215_DR_SYNC_VECTOR);
     crate::arch::x86_64::debug_reg::handle_w215_dr_sync_ipi();
 }
 
@@ -1573,6 +1587,7 @@ extern "C" fn w215_dr_sync_interrupt() {
 /// range if the active CR3 matches the target, and acknowledges via
 /// `pending=0`.  EOIs the LAPIC at the end.  See `mm/tlb.rs`.
 extern "C" fn tlb_shootdown_interrupt() {
+    super::idt::note_entry_direction_flag(crate::mm::tlb::TLB_SHOOTDOWN_VECTOR);
     crate::mm::tlb::handle_shootdown_ipi();
 }
 
@@ -1598,6 +1613,7 @@ extern "C" fn tlb_shootdown_interrupt() {
 /// wake the blocked submitter.  All of that is in the driver — this stub
 /// only routes to it.
 extern "C" fn virtio_blk_interrupt() {
+    super::idt::note_entry_direction_flag(crate::drivers::virtio_blk::VIRTIO_BLK_IRQ_VECTOR);
     crate::perf::record_interrupt(crate::drivers::virtio_blk::VIRTIO_BLK_IRQ_VECTOR);
     #[cfg(feature = "qga")]
     if virtio_intx_shared() {
@@ -1615,6 +1631,7 @@ extern "C" fn virtio_blk_interrupt() {
 /// `read_blocking()`, then LAPIC EOI.  The driver implements the entire
 /// sequence; this stub exists purely to route the IDT vector.
 extern "C" fn virtio_serial_interrupt() {
+    super::idt::note_entry_direction_flag(VIRTIO_SERIAL_VECTOR);
     // The virtio_serial driver module is only compiled with `--features qga`;
     // when absent, its IDT gate is still wired (idt.rs `GATES`) so the stub
     // stays present, but it must not reference the missing module.  No-op in that build —
@@ -1647,6 +1664,7 @@ fn virtio_intx_shared() -> bool {
 /// We run with IMS=0 (polling), so this should rarely fire.
 /// Just acknowledge the interrupt source and send EOI.
 extern "C" fn e1000_interrupt() {
+    super::idt::note_entry_direction_flag(43);
     // Read ICR to clear the interrupt source (must precede EOI for
     // level-triggered PCI interrupts to avoid re-assertion).
     let _icr = crate::net::e1000::acknowledge_irq();
@@ -1665,6 +1683,7 @@ extern "C" fn e1000_interrupt() {
 
 /// Mouse interrupt logic.
 extern "C" fn mouse_interrupt() {
+    super::idt::note_entry_direction_flag(super::apic::MOUSE_VECTOR);
     crate::perf::record_interrupt(44); // IRQ12 = vector 44
     crate::drivers::mouse::handle_irq();
 
@@ -1681,6 +1700,7 @@ extern "C" fn mouse_interrupt() {
 
 /// Keyboard interrupt logic.
 extern "C" fn keyboard_interrupt() {
+    super::idt::note_entry_direction_flag(super::apic::KEYBOARD_VECTOR);
     crate::perf::record_interrupt(33); // IRQ1 = vector 33
     // SAFETY: Reading keyboard data port 0x60.
     let scancode = unsafe { hal::inb(0x60) };
