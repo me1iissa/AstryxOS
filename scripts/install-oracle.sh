@@ -132,7 +132,7 @@ echo "[ORACLE] DT_NEEDED entries:"
 readelf -d "${ORACLE_BIN_CACHED}" 2>/dev/null \
     | awk -F'[][]' '/NEEDED/ {print "[ORACLE]   - "$2}'
 
-# Print the highest GLIBC_x.y symbol version required.  If the host glibc
+# Print the highest GLIBC_x.y symbol version required.  If the pinned glibc
 # staged by install-glibc.sh is older than this, the dynamic linker will
 # fail with "version `GLIBC_x.y' not found" before main() runs.
 MAX_GLIBC="$(objdump -p "${ORACLE_BIN_CACHED}" 2>/dev/null \

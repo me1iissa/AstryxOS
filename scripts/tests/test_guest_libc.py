@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+Host-side tests for what guest programs are made of: scripts/check-isa.py (is a
+file x86-64 baseline?), scripts/guest-libc.sh (the pinned C libraries) and the
+part of scripts/create-data-disk.sh that stops when either refuses.  Standard
+library, bash and binutils; no network, no image is written.
+
+    python3 -m unittest discover -s scripts/tests -v
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CHECK = REPO / "scripts" / "check-isa.py"
+BASELINE = "main: endbr64\n addl %eax,%ebx\n paddd %xmm0,%xmm1\n jz main\n rep bsf %eax,%ecx\n ret\n"
+NEWER = {"BMI1": "andn %eax,%ebx,%ecx", "BMI2": "shlx %eax,%ebx,%ecx",
+         "AVX": "vaddps %ymm0,%ymm1,%ymm2", "LZCNT": "lzcnt %eax,%ebx",
+         "MOVBE": "movbe (%rdi),%eax", "SSE4.1": "pextrw $1,%xmm0,(%rdi)"}
+# "x86 ISA needed" property (x86-64 psABI) with the given level bits.
+NOTE = ('.section .note.gnu.property,"a",@note\n .p2align 3\n .long 4, 16, 5\n .asciz "GNU"\n'
+        " .long 0xc0008002, 4, %d, 0\n")
+needs_as = unittest.skipUnless(shutil.which("as") and shutil.which("objdump"),
+                               "NOT TESTED: binutils (as, objdump) is not installed")
+
+
+class Tree(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="guest-libc-test-"))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("ASTRYXOS_")}
+        self.env["HOME"] = str(self.root)
+
+    def asm(self, text, name="t.o"):
+        out = self.root / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["as", "-o", str(out), "-"], input=text + "\n", text=True, check=True)
+        return out
+
+    def script(self, path, text):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+        return path
+
+
+class IsaTest(Tree):
+    def check(self, *args, rc=0, env=None):
+        r = subprocess.run([sys.executable, str(CHECK), *map(str, args)],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["ok"], rc == 0)
+        return out["files"][0]
+
+    @needs_as
+    def test_baseline_passes_and_says_that_nothing_is_declared(self):
+        f = self.check(self.asm(BASELINE))
+        self.assertEqual((f["verdict"], f["method"], f["declared"]), ("ok", "scan", None))
+        self.assertIn("no x86 ISA note", f["detail"])
+        self.assertIn("tzcnt", f["ambiguous"][0]["insn"])       # how `rep bsf` disassembles
+        f = self.check(self.asm(BASELINE + NOTE % 1))
+        self.assertEqual((f["method"], f["declared"]), ("scan", ["x86-64-baseline"]))
+
+    @needs_as
+    def test_each_newer_instruction_is_refused_by_name(self):
+        for ext, insn in NEWER.items():
+            f = self.check(self.asm(BASELINE + insn), rc=3)
+            self.assertEqual([e["insn"].split()[0] for e in f["evidence"]], [insn.split()[0]], ext)
+        f = self.check(self.asm(BASELINE + "\n".join(NEWER.values()) + "\n" + NOTE % 1), rc=3)
+        self.assertEqual({e["insn"].split()[0] for e in f["evidence"]},
+                         {i.split()[0] for i in NEWER.values()})
+        self.assertIn("andn %eax,%ebx,%ecx at 0x", f["detail"])
+        self.assertIn(" in main", f["detail"])
+        # Bytes that are no instruction at all are not waved through.
+        self.assertEqual(self.check(self.asm(BASELINE + ".byte 6"), rc=3)["verdict"], "refused")
+
+    @needs_as
+    def test_a_declared_higher_level_is_refused(self):
+        obj = self.asm(BASELINE + NOTE % 5)
+        for args in ((), ("--runtime",)):
+            f = self.check(*args, obj, rc=3)
+            self.assertEqual((f["verdict"], f["method"]), ("refused", "note"))
+            self.assertIn("x86-64-v3", f["detail"])
+
+    @needs_as
+    def test_runtime_files(self):
+        # libc.so.6: declares the baseline and holds AVX variants.
+        obj = self.asm(BASELINE + NEWER["AVX"] + "\n" + NOTE % 1)
+        f = self.check("--runtime", obj)
+        self.assertEqual((f["verdict"], f["method"]), ("ok", "note"))
+        self.assertIn("not scanned", f["detail"])
+        self.check(obj, rc=3)
+        # ld.so: no note, saves vector registers after a CPUID test.
+        text = BASELINE + "xsave (%rsp)\nvmovdqa %ymm0,(%rsp)\n"
+        f = self.check("--runtime", self.asm(text))
+        self.assertEqual({t["insn"].split()[0] for t in f["tolerated"]}, {"xsave", "vmovdqa"})
+        self.assertIn("nothing is declared", f["detail"])
+        for ext in ("BMI1", "BMI2", "AVX", "LZCNT", "MOVBE"):
+            self.check("--runtime", self.asm(text + NEWER[ext]), rc=3)
+
+    @needs_as
+    def test_what_cannot_be_checked_is_an_error(self):
+        elf = self.asm(BASELINE + NOTE % 1).read_bytes()
+        bad = self.root / "bad"
+        for data, want in ((b"#!/bin/sh\n", "not an ELF file"), (b"", "not an ELF file"),
+                           (elf[:40], "truncated"), (elf[:200], "truncated"),
+                           (elf[:-1], "truncated"),
+                           (elf[:4] + b"\x01" + elf[5:], "not an ELF64 file for x86-64")):
+            bad.write_bytes(data)
+            f = self.check(bad, rc=3)
+            self.assertEqual(f["verdict"], "error")
+            self.assertIn(want, f["detail"])
+        self.assertIn("No such file", self.check(self.root / "none", rc=3)["detail"])
+        self.assertIn("no code", self.check(self.asm(".data\n.long 1\n"), rc=3)["detail"])
+        f = self.check(self.asm(BASELINE), rc=3, env={**os.environ, "PATH": "/nonexistent"})
+        self.assertIn("cannot run objdump", f["detail"])
+
+    @needs_as
+    def test_committed_test_programs_are_baseline(self):
+        for name in ("mmap_test", "dynamic_hello", "dynamic_hello_pie", "clone_thread_test",
+                     "socket_test", "alias_test", "vdso_probe"):
+            self.check(REPO / "userspace" / name)
+
+
+class GuestLibcTest(Tree):
+    """scripts/guest-libc.sh with stand-ins for the helper, the musl build and
+    the compilers.  All of them log to `log`."""
+
+    def setUp(self):
+        super().setUp()
+        self.guest = self.script("scripts/guest-libc.sh",
+                                 (REPO / "scripts/guest-libc.sh").read_text())
+        self.locked, self.log = self.root / "locked", self.root / "log"
+        self.locked.write_text("source v1")
+        self.script("scripts/upstream-fetch.py",
+                    "import os, sys\nprint(os.environ['LOCKED'])\n"
+                    "sys.exit(int(os.environ.get('FETCH_RC', 0)))\n")
+        self.script("scripts/build-musl.sh",
+                    'echo "build $*" >> "$LOG"\n[ ! "$BUILD_FAILS" ] || exit 1\n'
+                    'd="${*: -1}"; mkdir -p "$d/lib"; echo lib > "$d/lib/libc.a"\n')
+        for cc in ("gcc", "musl-gcc", "x86_64-linux-musl-gcc"):
+            self.script(f"bin/{cc}", f"""#!/bin/bash
+case "$1" in --version) echo "${{CC_VERSION:-gcc 1}}"; exit ;; -print-file-name=*) echo /cc/include; exit ;; esac
+echo "{cc} $*" >> "$LOG"
+while [ "$1" != -o ]; do shift; done; echo prog > "$2"
+""")
+        self.env.update(PATH=f"{self.root}/bin:{self.env['PATH']}", LOG=str(self.log),
+                        LOCKED=str(self.locked), BUILD_FAILS="")
+
+    def cc(self, rc=0, **env):
+        self.log.write_text("")
+        out = self.root / "prog"
+        out.unlink(missing_ok=True)
+        r = subprocess.run(["bash", str(self.guest), "cc", "musl", str(out), "prog.c", "-pthread"],
+                           capture_output=True, text=True, env={**self.env, **env})
+        self.assertEqual(r.returncode, rc, r.stderr)
+        self.assertEqual(out.exists(), rc == 0)
+        lines = self.log.read_text().splitlines()
+        self.builds = [ln for ln in lines if ln.startswith("build ")]
+        self.compiled = [ln for ln in lines if not ln.startswith("build ")]
+        return r.stderr
+
+    def test_only_the_pinned_library_is_linked(self):
+        self.cc()
+        line, = self.compiled
+        self.assertTrue(line.startswith("gcc "))
+        lib = f"{self.root}/.cache/astryxos-guest-libc/musl-"
+        for want in ("-march=x86-64 ", "-mtune=generic", "-pthread", "-static", "-nostdlib",
+                     "-nostdinc", lib):
+            self.assertIn(want, line)
+        inputs = [w for w in line.split() if w.endswith((".o", ".a")) or w.startswith("-l")]
+        self.assertEqual([w.rsplit("/", 1)[1] for w in inputs if w.startswith(lib)],
+                         ["crt1.o", "crti.o", "libc.a", "crtn.o"])
+        self.assertEqual(len(inputs), 4)
+
+    def test_refuses_without_the_pinned_library(self):
+        for env in ({"FETCH_RC": "3"}, {"FETCH_RC": "4"}, {"BUILD_FAILS": "1"}):
+            err = self.cc(rc=3, **env)
+            self.assertEqual(self.compiled, [])
+            self.assertIn("REFUSED:", err)
+            self.assertIn("ASTRYXOS_GUEST_ALLOW_HOST_LIBC=1", err)
+            self.assertNotIn("WARNING", err)
+
+    def test_the_escape_uses_the_host_library_and_says_so(self):
+        err = self.cc(FETCH_RC="4", ASTRYXOS_GUEST_ALLOW_HOST_LIBC="1")
+        self.assertIn("WARNING: HOST C LIBRARY: prog is linked by", err)
+        line, = self.compiled
+        self.assertTrue(line.startswith("x86_64-linux-musl-gcc "))
+        self.assertIn("-march=x86-64 ", line)
+        self.cc(rc=3, FETCH_RC="4", ASTRYXOS_GUEST_ALLOW_HOST_LIBC="0")
+
+    def test_the_library_is_built_once_per_source_flags_and_compiler(self):
+        self.cc()
+        self.assertEqual(len(self.builds), 1)
+        self.assertIn("--cflags -O2 -fno-stack-protector -march=x86-64 -mtune=generic", self.builds[0])
+        self.assertIn("(verified)", self.cc())
+        self.assertEqual(self.builds, [])
+        def rebuilt(**env):
+            self.cc(**env)
+            self.assertEqual(len(self.builds), 1)
+            self.cc(**env)
+            self.assertEqual(self.builds, [])
+        self.locked.write_text("source v2")             # the lock was bumped
+        rebuilt()
+        self.guest.write_text(self.guest.read_text().replace('MUSL_CFLAGS="-O2', 'MUSL_CFLAGS="-Os'))
+        rebuilt()
+        rebuilt(CC_VERSION="gcc 2")
+        lib = next((self.root / ".cache/astryxos-guest-libc").glob("musl-*/lib/libc.a"))
+        for f in lib.parent.parent.parent.glob("musl-*/lib/libc.a"):
+            f.write_text("altered")
+        self.assertIn("does not match its manifest", self.cc())
+        self.assertEqual(len(self.builds), 1)
+
+
+@needs_as
+class DataDiskTest(Tree):
+    """create-data-disk.sh must not build an image from what is refused."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("create-data-disk.sh", "check-isa.py"):
+            self.script(f"scripts/{name}", (REPO / "scripts" / name).read_text())
+        # Stands in for the image writer: reaching it is the "accepted" outcome.
+        self.script("bin/mke2fs", '#!/bin/sh\n[ "$1" = -V ] || touch "$REACHED"\n')
+        self.reached = self.root / "reached"
+        self.env.update(PATH=f"{self.root}/bin:{self.env['PATH']}", REACHED=str(self.reached))
+        self.good, self.bad = self.asm(BASELINE, "good"), self.asm(BASELINE + NEWER["BMI1"], "bad")
+
+    def build(self, rc, *wants, variant="glibc"):
+        self.reached.unlink(missing_ok=True)
+        r = subprocess.run(["bash", str(self.root / "scripts/create-data-disk.sh"), "--force", "1"],
+                           capture_output=True, text=True,
+                           env={**self.env, "ASTRYXOS_FIREFOX_VARIANT": variant})
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertEqual(self.reached.exists(), rc == 0)
+        self.assertEqual((self.root / "build/data.img").exists(), rc == 0)
+        for want in wants:
+            self.assertIn(want, r.stdout + r.stderr)
+        if rc == 0:
+            (self.root / "build/data.img").unlink()
+
+    def compiler(self, action):
+        self.script("userspace/hello.c", "")
+        self.script("scripts/guest-libc.sh", action + "\n")
+
+    def test_a_refused_program_stops_the_image(self):
+        self.compiler(f'cp {self.good} "$3"')
+        self.build(0, "ISA check: 1 files are x86-64 baseline")
+        self.compiler(f'cp {self.bad} "$3"')
+        self.build(3, "REFUSED:", "bin/hello: contains instructions outside the baseline: andn")
+
+    def test_a_refused_committed_binary_stops_the_image(self):
+        shutil.copy(self.bad, self.script("userspace/mmap_test", ""))
+        self.build(3, "REFUSED:", "bin/mmap_test: contains", "andn", variant="musl")
+
+    def test_a_refused_runtime_file_stops_the_image(self):
+        for name in ("ld-linux-x86-64.so.2", "libc.so.6"):
+            lib = self.script(f"build/disk/lib64/{name}", "")
+            shutil.copy(self.bad, lib)
+            self.build(3, "REFUSED:", f"lib64/{name}: contains", "andn")
+            lib.unlink()
+
+    def test_an_unusable_c_library_stops_the_image(self):
+        self.compiler("exit 3")
+        self.build(3, "REFUSED: compiling hello.c (musl)")
+        self.compiler("exit 1")
+        self.build(1, "FATAL: compiling hello.c (musl) failed")
+        self.script("scripts/install-glibc.sh", "exit 3\n")
+        self.build(3, "REFUSED: install-glibc.sh")
+
+
+if __name__ == "__main__":
+    unittest.main()
