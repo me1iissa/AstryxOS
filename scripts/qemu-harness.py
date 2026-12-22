@@ -2720,7 +2720,8 @@ def _regen_data_img(root_dir: Path,
            # and prints a "REFUSED:" line when it declines to regenerate a
            # shared / in-use image (its atomic temp+rename write-safety guard).
            # `refused` lets the start path treat that distinctly from a build
-           # failure — boot the (untouched) stale image instead.  Never passes
+           # failure — boot the (untouched) stale image instead.  Its status 5
+           # (refused content) IS a build failure.  Never passes
            # --force-inuse: the auto path always fails safe.
            "refused": False,
            "refused_reason": None}

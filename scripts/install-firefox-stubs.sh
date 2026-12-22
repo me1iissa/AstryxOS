@@ -79,7 +79,8 @@ build_stub() {
     # -lc: allocator stubs forward to glibc malloc/free, so we need libc.
     # -nostartfiles keeps the stub tiny (no crt0 overhead) while still
     # allowing libc function calls via the PLT.
-    local gcc_args=(-shared -fPIC -nostartfiles -o "${out}" "${c_src}"
+    # -march: the guest has a baseline CPU, whatever this compiler defaults to.
+    local gcc_args=(-march=x86-64 -mtune=generic -shared -fPIC -nostartfiles -o "${out}" "${c_src}"
                     -Wl,-soname,"${soname}" -lc)
     if [ -n "${vscript}" ]; then
         gcc_args+=(-Wl,--version-script="${vscript}")

@@ -14,8 +14,10 @@ SRC    := interposer.c
 OUT    := $(OUTDIR)/$(SONAME)
 
 CC      ?= gcc
-CFLAGS  ?= -O2 -fPIC -Wall -Wextra
-LDFLAGS ?= -shared -Wl,-soname,$(SONAME) -ldl
+# The guest has a baseline CPU, and gets no start files from this machine (the
+# library has no constructors, so it needs none).
+CFLAGS  ?= -O2 -march=x86-64 -mtune=generic -fPIC -Wall -Wextra
+LDFLAGS ?= -shared -nostartfiles -Wl,-soname,$(SONAME) -ldl
 
 .PHONY: all clean
 
