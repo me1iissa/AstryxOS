@@ -15,7 +15,9 @@ stderr.
   get-set SET --cache DIR [--paths]      every artefact of a set
   apk-add --set S --root R --cache D PKG...
                                          install a locked Alpine package set
-                                         into rootfs R, without the network
+                                         into rootfs R, without the network.
+                                         PKG... are the set's root packages; any
+                                         other list than the lock's is refused
                                          (--latest: whatever the mirror has).
                                          A cached R is reused only if versions
                                          and file contents match the locked
@@ -23,8 +25,9 @@ stderr.
   verify                                 state of every cache entry, no network
   lint                                   lock schema + raw-download ratchet
   update ID [--url U]                    record a new digest on purpose
-  update-set SET --used-by F --cache D PKG...
-                                         re-resolve and record an Alpine set
+  update-set SET --used-by F --cache D [PKG...]
+                                         re-resolve and record an Alpine set;
+                                         PKG... replaces its root packages
 
 A cached file that does not match is refused, not deleted: remove it, or pass
 --refresh (what the scripts' own --force does) to download it again.  In a
@@ -34,11 +37,14 @@ Escape: --allow-unpinned or ASTRYXOS_FETCH_ALLOW_UNPINNED=1 accepts an artefact
 that has no digest or is not in the lock, with a warning on stderr.  It never
 waives a digest that IS recorded.
 
-Exit status: 0 ok; 2 usage; 3 refused (digest, size, not in the lock, or the
-locked artefact is no longer served); 4 network failure.  Callers may tolerate
-4; they must never tolerate 3.
+Exit status: 0 ok; 2 usage; 3 refused (digest, size or signature, not what the
+lock says, the locked artefact is no longer served, or a set that could not be
+installed or checked); 4 network failure.  Callers may tolerate 4; they must
+never tolerate 3.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
@@ -58,7 +64,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 LOCK = REPO / "scripts" / "upstream.lock"
 RATCHET_ALLOW = "ci/raw-download-allow.json"
-KEYS = ("origin", "range", "unpack", "src", "file", "sets", "used_by", "cache", "reason")
+KEYS = ("origin", "range", "unpack", "src", "file", "sets", "root_of", "used_by", "cache", "reason")
 ORIGINS = ("held", "publisher", "unpinned")
 REFUSED, NETWORK = 3, 4
 ALPINE = "https://dl-cdn.alpinelinux.org/alpine/v3.20"
@@ -148,6 +154,14 @@ class Lock:
             raise Fail(REFUSED, f"set '{name}': not in {self.path.name}")
         return got
 
+    def roots(self, name):
+        """The packages of an Alpine set that are asked for by name."""
+        got = [e.id[len("apk:"):] for e in self.in_set(name) if name in e.many("root_of")]
+        if not got:
+            raise Fail(REFUSED, f"no root packages recorded for set '{name}' in {self.path.name}: "
+                                f"run update-set {name} with its package list")
+        return got
+
     def save(self):
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text("\n".join(map(str, self.items)) + "\n")
@@ -227,7 +241,10 @@ def check(e, path, what):
 def apk_index(repo_url):
     """Text of the index an Alpine repository directory serves now."""
     with tempfile.NamedTemporaryFile() as t:
-        download(f"{repo_url}/APKINDEX.tar.gz", t.name)
+        try:
+            download(f"{repo_url}/APKINDEX.tar.gz", t.name)
+        except urllib.error.HTTPError as h:
+            raise Fail(NETWORK, f"cannot fetch the package index {h.url}: HTTP {h.code}") from None
         with tarfile.open(t.name) as tar:
             return tar.extractfile("APKINDEX").read().decode()
 
@@ -330,7 +347,8 @@ def drift(entries, root):
 
 
 def altered(entries, cache, root):
-    """Files under root that differ from the (already verified) packages."""
+    """Files under root that differ from the (already verified) packages.  One
+    that cannot be read is neither: refuse, and leave the rootfs alone."""
     bad = []
     for e in entries:
         with tarfile.open(Path(cache, e.file)) as tar:
@@ -338,14 +356,37 @@ def altered(entries, cache, root):
                 f = Path(root, m.name)
                 if m.name.startswith(".") or m.isdir():     # .PKGINFO, .SIGN.*
                     continue
-                if m.issym():
-                    same = f.is_symlink() and os.readlink(f) == m.linkname
-                else:
-                    same = (f.is_file() and not f.is_symlink() and digest(f)[0] ==
-                            hashlib.sha256(tar.extractfile(m).read()).hexdigest())
+                try:
+                    if m.issym():
+                        same = f.is_symlink() and os.readlink(f) == m.linkname
+                    else:
+                        same = (f.is_file() and not f.is_symlink() and digest(f)[0] ==
+                                hashlib.sha256(tar.extractfile(m).read()).hexdigest())
+                except OSError as err:
+                    raise Fail(REFUSED, f"{e.id[4:]}: cannot compare {f} with the packaged "
+                                        f"file: {err.strerror or err}") from None
                 if not same:
                     bad.append(f"{e.id[4:]}: /{m.name} is not the packaged file")
     return bad
+
+
+@contextlib.contextmanager
+def rootfs_lock(root):
+    """Hold a cached rootfs, which every worktree on the machine shares, for one
+    process at a time.  The lock file is next to the rootfs, which may be emptied
+    or replaced under the lock, and is never deleted: a waiter would be left with
+    the lock of a file that the next caller does not open.  It cannot go stale:
+    the kernel releases an flock(2) lock when the last descriptor of that open
+    file is closed, however its holders ended."""
+    path = root.with_name(root.name + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"waiting for {path}: another process is using this rootfs")
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield f.fileno()
 
 
 def reset_rootfs(root):
@@ -361,15 +402,26 @@ def reset_rootfs(root):
 
 
 def apk_add(lock, a):
+    want = sorted({p for s in a.set for p in lock.roots(s)})
+    if sorted(set(a.packages)) != want:
+        raise Fail(REFUSED, f"set {'+'.join(a.set)}: these are not the root packages that "
+                            f"{lock.path.name} records (root_of=)\n"
+                            f"    expected: {' '.join(want)}\n"
+                            f"    got:      {' '.join(sorted(set(a.packages)))}")
+    root = Path(a.root).resolve()
+    with rootfs_lock(root) as held:
+        return install_set(lock, a, root, held)
+
+
+def install_set(lock, a, root, held):
     """Install a locked set from verified files; the network is only used to
     fill the cache.  Nothing happens if the rootfs already holds the set, down to
     the contents of its files.  A rootfs with another version of a package (apk
     itself would not downgrade it) or an altered file is rebuilt; other sets that
     were in it are put back when their own script asks for them."""
     entries = [e for e in lock.entries if set(a.set) & set(e.many("sets"))]
-    for s in a.set:
-        lock.in_set(s)
-    root, cache, tag = Path(a.root).resolve(), Path(a.cache).resolve(), "+".join(a.set)
+    cache, tag = Path(a.cache).resolve(), "+".join(a.set)
+    root.mkdir(exist_ok=True)       # apk needs it; the last holder may have removed it
     have = installed(root)
     if a.latest:
         done = set(a.packages) <= set(have)
@@ -411,15 +463,21 @@ def apk_add(lock, a):
             repo.mkdir(parents=True)
             for e in entries:
                 (repo / e.file).symlink_to(cache / e.file)
-            subprocess.run([str(tool), "index", "--quiet", "--allow-untrusted",
-                            "--rewrite-arch", "x86_64", "-o",
-                            str(repo / "APKINDEX.tar.gz"), *map(str, repo.glob("*.apk"))],
-                           check=True, stdout=sys.stderr, stderr=subprocess.DEVNULL)
+            r = subprocess.run([str(tool), "index", "--quiet", "--allow-untrusted",
+                                "--rewrite-arch", "x86_64", "-o",
+                                str(repo / "APKINDEX.tar.gz"), *map(str, repo.glob("*.apk"))],
+                               stdout=sys.stderr, stderr=subprocess.PIPE, text=True,
+                               errors="replace")
+            if r.returncode:
+                raise Fail(REFUSED, f"set {tag}: 'apk index' of its verified packages failed "
+                                    f"(exit {r.returncode}); nothing was installed\n"
+                                    f"    {r.stderr.strip()[-500:]}")
             cmd += ["--no-network", "--allow-untrusted", "--repositories-file=/dev/null",
                     f"--repository={repo.parent}", "add", "--upgrade"]
         # apk exits non-zero when it cannot chown or chroot (we are not root), so
         # what is installed decides, not the exit status.
-        rc = subprocess.run(cmd + a.packages, stdout=sys.stderr).returncode
+        # It shares the lock, so that it is not left writing without one if we die.
+        rc = subprocess.run(cmd + a.packages, stdout=sys.stderr, pass_fds=[held]).returncode
     have = installed(root)
     bad = ([p for p in a.packages if p not in have] if a.latest
            else drift(entries, root) or altered(entries, cache, root))
@@ -431,9 +489,11 @@ def apk_add(lock, a):
 
 
 def cmd_update_set(lock, a):
-    """Resolve PKG... against the live repositories in an empty rootfs, then
-    hold and record every package of the closure.  Other sets are not resolved
-    again; those that a version change may have broken are reported."""
+    """Resolve PKG..., or else the recorded root packages, against the live
+    repositories in an empty rootfs, then hold and record every package of the
+    closure.  Other sets are not resolved again; those that a version change may
+    have broken are reported."""
+    roots = sorted(set(a.packages or lock.roots(a.set)))
     with tempfile.TemporaryDirectory(prefix="astryx-apkset-") as t:
         key = lock.need("alpine-signing-key")
         fetch(lock, key.id, Path(t, "etc/apk/keys", key.file), False, False)
@@ -447,9 +507,9 @@ def cmd_update_set(lock, a):
                         "--no-scripts", "--no-progress", "--initdb",
                         f"--keys-dir={t}/etc/apk/keys",
                         f"--repository={a.repo}/main", f"--repository={a.repo}/community",
-                        "add", *a.packages], stdout=sys.stderr)
+                        "add", *roots], stdout=sys.stderr)
         closure = installed(t)
-        missing = [p for p in a.packages if p not in closure]
+        missing = [p for p in roots if p not in closure]
         if missing:
             raise Fail(REFUSED, f"not resolvable: {missing}")
         repos = [(f"{a.repo}/{r}/x86_64", apk_index(f"{a.repo}/{r}/x86_64"))
@@ -463,10 +523,18 @@ def cmd_update_set(lock, a):
             dest = Path(a.cache, new.file)
             if not dest.exists():
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                download(new.url, f"{dest}.part")
+                try:
+                    download(new.url, f"{dest}.part")
+                except urllib.error.HTTPError as h:
+                    raise Fail(NETWORK, f"update-set {a.set}: cannot fetch {new.id}: "
+                                        f"{new.url}: HTTP {h.code}") from None
                 os.replace(f"{dest}.part", dest)
-            subprocess.run([str(tool), f"--keys-dir={t}/etc/apk/keys", "verify", str(dest)],
-                           check=True, stdout=subprocess.DEVNULL)
+            rc = subprocess.run([str(tool), f"--keys-dir={t}/etc/apk/keys", "verify", str(dest)],
+                                stdout=subprocess.DEVNULL).returncode
+            if rc:
+                raise Fail(REFUSED, f"update-set {a.set}: {new.id}: 'apk verify' does not accept "
+                                    f"the package (exit {rc})\n    file     {dest}\n"
+                                    "    remove it to download it again")
             new.sha, new.size = digest(dest)
             new.kv["origin"] = "held"
             new.kv["src"] = apk_db(index, "o:").get(name, name)
@@ -474,6 +542,8 @@ def cmd_update_set(lock, a):
                 del new.kv["src"]
             for k, v in (("sets", a.set), ("used_by", a.used_by), ("cache", a.record_cache)):
                 new.kv[k] = ",".join(sorted(set(new.many(k)) | {v}))
+            new.kv["root_of"] = ",".join(sorted(set(new.many("root_of")) - {a.set}
+                                                | ({a.set} if name in roots else set())))
             if not old or old.sha != new.sha:
                 changed.append({"id": new.id, "old": old and old.sha, "new": new.sha})
                 bumped[new.src] = new.version
@@ -483,6 +553,7 @@ def cmd_update_set(lock, a):
         if e.id.startswith("apk:") and e.id not in fresh:
             sets = [s for s in e.many("sets") if s != a.set]
             e.kv["sets"] = ",".join(sets)
+            e.kv["root_of"] = ",".join(s for s in e.many("root_of") if s != a.set)
             others += [e] if sets else []
     lock.items = [i for i in lock.items
                   if not (isinstance(i, Entry) and i.id.startswith("apk:"))]
@@ -496,8 +567,9 @@ def cmd_update_set(lock, a):
                    for s in e.many("sets")} - {a.set})
     if also:
         say(f"WARNING: run update-set for these sets too, they share what changed: {also}"
-            "\n    (their package lists are in the apk-add calls of their scripts)")
-    emit({"set": a.set, "packages": len(fresh), "changed": changed, "also_update": also})
+            "\n    (without a package list: their root packages are recorded)")
+    emit({"set": a.set, "roots": roots, "packages": len(fresh), "changed": changed,
+          "also_update": also})
 
 
 # ── verify / update / lint ──────────────────────────────────────────────────
@@ -543,7 +615,7 @@ def cmd_update(lock, a):
 
 
 def lint_lock(lock, root):
-    bad, ids, urls, built = [], set(), set(), {}
+    bad, ids, urls, built, rooted = [], set(), set(), {}, {}
     for e in lock.entries:
         def err(msg, e=e):
             bad.append(f"{lock.path.name}: {e.id}: {msg}")
@@ -578,6 +650,12 @@ def lint_lock(lock, root):
                 sets = sorted(set(e.many("sets")) | set(other.many("sets")))
                 err(f"version {e.version}, but {other.id} from the same source package "
                     f"is {other.version}: run update-set for each of {sets}")
+        extra = sorted(set(e.many("root_of")) - set(e.many("sets")))
+        if extra:
+            err(f"root_of names sets it is not in: {extra}")
+        if e.id.startswith("apk:"):
+            for s in e.many("sets"):
+                rooted[s] = rooted.get(s, False) or s in e.many("root_of")
         for need in ("used_by", "cache"):
             if not e.many(need):
                 err(f"missing {need}=")
@@ -587,7 +665,8 @@ def lint_lock(lock, root):
                 err(f"used_by names a missing script: {s}")
             elif "upstream-fetch.py" not in p.read_text():
                 err(f"used_by names a script that does not call the helper: {s}")
-    return bad
+    return bad + [f"{lock.path.name}: no root packages recorded for set '{s}'"
+                  for s, ok in sorted(rooted.items()) if not ok]
 
 
 # Heuristics for "this line downloads something", applied to logical lines
@@ -716,8 +795,8 @@ def main(argv=None):
     for opt in ("--used-by", "--cache"):
         uset.add_argument(opt, required=True)
     uset.add_argument("--repo", default=ALPINE, help="Alpine release directory")
-    for p in (add, uset):
-        p.add_argument("packages", nargs="+")
+    add.add_argument("packages", nargs="+")
+    uset.add_argument("packages", nargs="*")
     a = ap.parse_args(argv)
     if a.cmd == "update-set":
         home = str(Path.home())

@@ -263,7 +263,10 @@ case "${FIREFOX_PKG}" in
 esac
 if [ "${FORCE}" = true ] || \
    ( [ -n "${ALT_INSTALL_DIR}" ] && [ -d "${ALT_INSTALL_DIR}" ] ); then
-    rm -rf "${ROOTFS}"
+    # Under the lock that upstream-fetch.py apk-add takes: other worktrees use this
+    # rootfs too.  flock(1) says nothing while it waits, so say it here.
+    echo "[FF-MUSL] Emptying ${ROOTFS} (waits for ${ROOTFS}.lock while another build installs into it)"
+    flock "${ROOTFS}.lock" rm -rf "${ROOTFS}"
 fi
 
 # Sentinel for "package already installed in rootfs": the canonical binary file

@@ -826,9 +826,11 @@ if [ "${FIREFOX_DEBUG_MODE}" != off ] && \
    [ -f "${LIBXUL_STAGED}" ]; then
     MUSL_SYM_FLAGS="--musl"
     [ "${FORCE}" = true ] && MUSL_SYM_FLAGS="${MUSL_SYM_FLAGS} --force"
-    # A --latest browser has a Build ID the lock does not know.
-    case "${ALLOW_LATEST}" in 1|true) export ASTRYXOS_FETCH_ALLOW_UNPINNED=1 ;; esac
-    bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${MUSL_SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
+    # A --latest browser has a Build ID the lock does not know.  The escape is for
+    # this one command: every later step stays locked.
+    SYM_ENV=()
+    case "${ALLOW_LATEST}" in 1|true) SYM_ENV=(ASTRYXOS_FETCH_ALLOW_UNPINNED=1) ;; esac
+    env "${SYM_ENV[@]}" bash "${ROOT_DIR}/scripts/inject-libxul-symbols.sh" ${MUSL_SYM_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
         step_failed $? "[DATA-DISK] WARNING: inject-libxul-symbols.sh --musl failed — libxul.so will lack .symtab"
 elif [ "${FIREFOX_DEBUG_MODE}" != off ] && [ "${FIREFOX_PACKAGE}" = "firefox" ]; then
     echo "[DATA-DISK] Skipping Mozilla tecken libxul .symtab injection — firefox-dbg companion covers libxul attribution natively via .gnu_debuglink."

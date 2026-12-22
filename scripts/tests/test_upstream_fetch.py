@@ -6,6 +6,7 @@ loopback HTTP server started here.
 
     python3 -m unittest discover -s scripts/tests -v
 """
+import fcntl
 import functools
 import gzip
 import hashlib
@@ -19,6 +20,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -31,15 +33,22 @@ RAW_LINE = "cu" "rl -L -o out https://example.org/x\n"
 
 
 # Stands in for apk.static: "add" unpacks every package of the local repository
-# into the rootfs and lists it as installed; STUB_BREAK makes it do that badly.
+# into the rootfs and lists it as installed; STUB_BREAK makes it do that badly,
+# STUB_FAIL=index|verify makes that operation fail, and with STUB_HOLD=F an "add"
+# creates F.in and then waits for F.go before it touches the rootfs.
 STUB_APK = b"""#!/bin/sh
 for a; do case "$a" in
     --root=*) root=${a#--root=} ;;
     --repository=/*) repo=${a#--repository=}/x86_64 ;;
     add) add=1 ;;
+    index|verify) [ "$STUB_FAIL" != "$a" ] || { echo "stub: cannot $a" >&2; exit 1; } ;;
 esac; done
 [ "$add" ] || exit 0
 echo add >> "$STUB_LOG"
+if [ "$STUB_HOLD" ]; then
+    : > "$STUB_HOLD.in"
+    while [ ! -e "$STUB_HOLD.go" ]; do sleep 0.05; done
+fi
 mkdir -p "$root/lib/apk/db"
 if [ "$STUB_DB" ]; then printf "$STUB_DB" > "$root/lib/apk/db/installed"; exit; fi
 for f in "$repo"/*.apk; do
@@ -243,7 +252,8 @@ class FetchTest(unittest.TestCase):
         self.assertIn("V:1.0-r0\n", self.db.read_text())
 
     def test_apk_add_reuses_only_a_rootfs_that_matches_the_packages(self):
-        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s"), ("bar", "3-r0", "sets=s")))
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s root_of=s"),
+                                   ("bar", "3-r0", "sets=s")))
         self.assertAdded(self.apk_add(), 1)
         self.assertAdded(self.apk_add(), 1, "installed")
         (self.root / "etc/apk/keys").mkdir(parents=True)
@@ -265,7 +275,7 @@ class FetchTest(unittest.TestCase):
         self.assertTrue((self.root / "etc/apk/keys/k").exists())
 
     def test_apk_add_refuses_a_bad_package_before_installing(self):
-        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s")))
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s root_of=s")))
         (self.cache / "foo-1.0-r0.apk").write_bytes(EVIL)
         r = self.apk_add()
         self.assertEqual((r.returncode, self.adds), (3, 0))
@@ -274,32 +284,139 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.run_("get-set", "t", "--cache", str(self.cache)).returncode, 3)
 
     def test_apk_add_checks_what_was_installed(self):
-        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s")))
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s root_of=s")))
         for how, want in (("version", "locked 1.0-r0, installed 9-r9"),
                           ("content", "is not the packaged file")):
             r = self.apk_add(STUB_BREAK=how)
             self.assertEqual(r.returncode, 3, how)
             self.assertIn(want, r.stderr)
 
-    def test_update_set_reports_the_other_sets_it_breaks(self):
+    def update_set(self, *packages, **env):
+        return self.run_("update-set", "a", "--used-by", "x.sh", "--cache", str(self.cache),
+                         "--repo", self.base, *packages, env={
+            "STUB_DB": "P:lib\\nV:2-r0\\n\\nP:libnew\\nV:2-r0\\n\\n",
+            "STUB_LOG": "/dev/null", **env})
+
+    def publish_set_a(self):
+        """What test_update_set_* start from: the mirror moved set a to version 2."""
         self.write(f"alpine-signing-key {SHA} {len(GOOD)} {self.base}/good origin=held",
-                   *self.apk_lines(("lib", "1-r0", "sets=a,b"), ("tool", "1-r0", "src=lib sets=c"),
-                                   ("solo", "1-r0", "sets=d")))
+                   *self.apk_lines(("lib", "1-r0", "sets=a,b root_of=a,b"),
+                                   ("tool", "1-r0", "src=lib sets=c root_of=c"),
+                                   ("solo", "1-r0", "sets=a,d root_of=a,d")))
         for repo, index in (("main", b"P:lib\nV:2-r0\no:lib\n\nP:libnew\nV:2-r0\no:lib\n\n"),
                             ("community", b"")):
             (self.www / repo / "x86_64").mkdir(parents=True)
             targz(self.www / repo / "x86_64/APKINDEX.tar.gz", {"APKINDEX": index})
         for name in ("lib", "libnew"):
             targz(self.www / f"main/x86_64/{name}-2-r0.apk", {"x": b"new"})
-        r = self.run_("update-set", "a", "--used-by", "x.sh", "--cache", str(self.cache),
-                      "--repo", self.base, "lib", env={
-            "STUB_DB": "P:lib\\nV:2-r0\\n\\nP:libnew\\nV:2-r0\\n\\n", "STUB_LOG": "/dev/null"})
+
+    def test_update_set_reports_the_other_sets_it_breaks(self):
+        self.publish_set_a()
+        r = self.update_set("lib")
         self.assertEqual(r.returncode, 0, r.stderr)
         # b shares lib; c holds a package built from the same source; d neither.
         self.assertEqual(json.loads(r.stdout)["also_update"], ["b", "c"])
         self.assertIn("run update-set for these sets too", r.stderr)
         self.assertIn(f"{self.base}/main/x86_64/libnew-2-r0.apk origin=held src=lib",
                       self.lock.read_text())
+        self.assertIn("/solo-1-r0.apk origin=held sets=d root_of=d\n", self.lock.read_text())
+        # Without a list the recorded root packages are resolved; a list replaces them.
+        for names, roots in (((), "lib"), (("libnew",), "libnew"), ((), "libnew")):
+            r = self.update_set(*names)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["roots"], [roots])
+        self.assertRegex(self.lock.read_text(), r"/lib-2-r0.apk .* sets=a,b root_of=b ")
+
+    def assertRefusal(self, r, status, *wants):
+        self.assertEqual(r.returncode, status, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(r.stderr.count("ERROR:"), 1, r.stderr)
+        for want in wants:
+            self.assertIn(want, r.stderr)
+
+    def test_update_set_refuses_a_package_apk_does_not_verify(self):
+        self.publish_set_a()
+        before = self.lock.read_text()
+        self.assertRefusal(self.update_set("lib", STUB_FAIL="verify"), 3,
+                           "update-set a", "apk:lib", "apk verify", f"{self.cache}/lib-2-r0.apk")
+        self.assertEqual(self.lock.read_text(), before)
+
+    def test_update_set_names_a_package_it_cannot_fetch(self):
+        self.publish_set_a()
+        before = self.lock.read_text()
+        (self.www / "main/x86_64/lib-2-r0.apk").unlink()
+        self.assertRefusal(self.update_set("lib"), 4,
+                           "update-set a", "apk:lib", "/main/x86_64/lib-2-r0.apk", "HTTP 404")
+        self.assertEqual(self.lock.read_text(), before)
+
+    def test_update_set_names_an_index_it_cannot_fetch(self):
+        self.publish_set_a()
+        (self.www / "community/x86_64/APKINDEX.tar.gz").unlink()
+        self.assertRefusal(self.update_set("lib"), 4,
+                           "package index", "/community/x86_64/APKINDEX.tar.gz", "HTTP 404")
+
+    def test_apk_add_names_the_step_that_failed(self):
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s root_of=s")))
+        self.assertRefusal(self.apk_add(STUB_FAIL="index"), 3,
+                           "set s", "apk index", "stub: cannot index")
+        self.assertEqual(self.adds, 0)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every file")
+    def test_apk_add_refuses_a_rootfs_it_cannot_read(self):
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s root_of=s")))
+        self.assertAdded(self.apk_add(), 1)
+        self.so.chmod(0)
+        self.assertRefusal(self.apk_add(), 3, "foo: ", "lib/foo.so", "Permission denied")
+        self.assertEqual(self.adds, 1)
+        self.so.chmod(0o644)                # not emptied, not replaced
+        self.assertAdded(self.apk_add(), 1, "installed")
+
+    def test_apk_add_wants_exactly_the_recorded_roots(self):
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s,t root_of=s"),
+                                   ("bar", "3-r0", "sets=s,t root_of=t"), ("dep", "1-r0", "sets=s"),
+                                   ("old", "1-r0", "sets=u")))
+        for more in (("bar",), ("dep",), ("--set", "t"), ("--latest", "bar")):
+            r = self.apk_add(*more)         # always asks for foo as well
+            want = "bar foo" if "t" in more else "foo"
+            self.assertRefusal(r, 3, f"expected: {want}\n")
+            self.assertEqual((self.adds, self.root.exists()), (0, False))
+        self.assertRefusal(self.apk_add("--set", "u"), 3, "no root packages recorded for set 'u'")
+        self.assertAdded(self.apk_add("--set", "t", "bar"), 1)
+
+    def test_apk_add_holds_the_rootfs_lock(self):
+        # The first caller finds an altered file, so it empties and refills the
+        # rootfs; the second must neither see that nor install as well.  Killing
+        # the first does not let the second in while its apk is still writing.
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s root_of=s")))
+        self.assertAdded(self.apk_add(), 1)
+        cmd = [sys.executable, str(HELPER), "--lock", str(self.lock), "apk-add", "--set", "s",
+               "--root", str(self.root), "--cache", str(self.cache), "foo"]
+        for adds, kill in ((2, False), (3, True)):
+            self.so.write_text("TAMPERED")
+            hold = self.tmp / f"hold{adds}"
+            env = {**os.environ, "STUB_LOG": str(self.log), "TMPDIR": str(self.tmp)}
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  env={**env, "STUB_HOLD": str(hold)}) as first:
+                self.addCleanup(Path(f"{hold}.go").touch)       # lets a stub left behind end
+                while not Path(f"{hold}.in").exists():
+                    self.assertIsNone(first.poll())
+                    time.sleep(0.02)
+                with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, env=env) as second:
+                    said = second.stderr.readline()
+                    if kill:
+                        first.kill()
+                        first.wait()
+                        time.sleep(0.5)
+                    held = second.poll() is None and self.log.read_text().count("add") == adds
+                    Path(f"{hold}.go").touch()
+                    out, rest = second.communicate(timeout=60)
+            self.assertIn(f"waiting for {self.root}.lock", said)
+            self.assertTrue(held)
+            self.assertEqual((second.returncode, rest), (0, ""))
+            self.assertEqual(json.loads(out)["state"], "installed")
+            self.assertEqual(self.log.read_text().count("add"), adds)
+            self.assertEqual(self.so.read_text(), "foo-1.0-r0.apk")
 
     def test_verify_states_without_network(self):
         entry = f"{SHA} {len(GOOD)} {self.base}/%s origin=held cache={self.cache}"
@@ -366,12 +483,17 @@ class LintTest(unittest.TestCase):
         self.lock.write_text(f"{self.line}\n{self.line}\n")
         self.assertIn("duplicate id", self.problems())
         # Subpackages of one source depend on each other's exact version.
-        apk = f"apk:%s {SHA} 5 https://example.org/%s.apk origin=held used_by=a.sh cache=b sets=%s"
-        ssl = apk % ("ssl", "ssl-2-r0", "s,t")
-        self.lock.write_text(f"{ssl}\n{apk % ('libssl', 'libssl-2-r0', 's')} src=ssl\n")
+        apk = (f"apk:%s {SHA} 5 https://example.org/%s.apk origin=held used_by=a.sh cache=b "
+               "root_of=%s sets=%s")
+        ssl = apk % ("ssl", "ssl-2-r0", "s,t", "s,t")
+        self.lock.write_text(f"{ssl}\n{apk % ('libssl', 'libssl-2-r0', '', 's')} src=ssl\n")
         self.assertEqual(self.problems(), "")
-        self.lock.write_text(f"{ssl}\n{apk % ('libssl', 'libssl-1-r0', 'u')} src=ssl\n")
+        self.lock.write_text(f"{ssl}\n{apk % ('libssl', 'libssl-1-r0', 'u', 'u')} src=ssl\n")
         self.assertIn("run update-set for each of ['s', 't', 'u']", self.problems())
+        for roots, want in (("s", "no root packages recorded for set 't'"),
+                            ("s,t,x", "root_of names sets it is not in: ['x']")):
+            self.lock.write_text(apk % ("ssl", "ssl-2-r0", roots, "s,t") + "\n")
+            self.assertIn(want, self.problems())
 
     def test_ratchet(self):
         bad = self.root / "scripts/new.sh"
@@ -416,6 +538,17 @@ class CallerTest(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("ASTRYXOS_")}
         self.env["HOME"] = str(self.root)
 
+    def fake_caches(self):
+        # What the install scripts want to find before they call the helper.
+        for name in ("firefox-musl", "tls"):
+            cache = self.root / f".cache/astryxos-{name}"
+            (cache / "apk-tools/sbin").mkdir(parents=True)
+            (cache / "apk-tools/sbin/apk.static").write_text("#!/bin/sh\n")
+            (cache / "apk-tools/sbin/apk.static").chmod(0o755)
+            for d in ("etc/apk/keys", "lib/apk/db"):
+                (cache / "rootfs" / d).mkdir(parents=True)
+        return self.root / ".cache/astryxos-firefox-musl/rootfs"
+
     def test_data_disk_keeps_the_refused_status(self):
         script = self.root / "scripts/create-data-disk.sh"
         shutil.copy(REPO / "scripts/create-data-disk.sh", script)
@@ -445,12 +578,7 @@ class CallerTest(unittest.TestCase):
         (self.root / "scripts/upstream-fetch.py").write_text(
             "import os, sys\nopen(os.environ['LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
             "sys.exit(3)\n")
-        cache = self.root / ".cache/astryxos-firefox-musl"
-        (cache / "apk-tools/sbin").mkdir(parents=True)
-        (cache / "apk-tools/sbin/apk.static").write_text("#!/bin/sh\n")
-        (cache / "apk-tools/sbin/apk.static").chmod(0o755)
-        for d in ("etc/apk/keys", "lib/apk/db"):
-            (cache / "rootfs" / d).mkdir(parents=True)
+        self.fake_caches()
         log, allow = self.root / "log", "ASTRYXOS_FIREFOX_ALLOW_LATEST"
         for step, name, script, shares_rootfs in (
                 ("FIREFOX_DEBUG", "dbg-musl", "firefox-musl-debug", True),
@@ -473,6 +601,94 @@ class CallerTest(unittest.TestCase):
                     self.assertIn(f"--set {name} ", calls[0])
                     self.assertEqual("--latest" in calls[0].split(), latest and shares_rootfs)
             os.unlink(script)
+
+    def fake_helper(self):
+        # Logs its arguments; refuses to install, so that the caller stops there.
+        (self.root / "scripts/upstream-fetch.py").write_text(
+            "import json, os, sys\nopen(os.environ['LOG'], 'a').write("
+            "json.dumps(sys.argv[1:]) + '\\n')\nsys.exit(3 * (sys.argv[1] == 'apk-add'))\n")
+        return self.root / "log"
+
+    def test_every_script_passes_the_recorded_roots(self):
+        self.fake_caches()
+        log = self.fake_helper()
+        for tool in ("bin/busybox", "usr/bin/curl"):
+            tool = self.root / "build/disk" / tool
+            tool.parent.mkdir(parents=True)
+            tool.write_text("")
+            tool.chmod(0o755)
+        entries = [ln.split() for ln in (REPO / "scripts/upstream.lock").read_text().splitlines()
+                   if ln.startswith("apk:")]
+        def named(key, which):
+            return {(s, e[0][4:]) for e in entries for kv in e if kv.startswith(key + "=")
+                    for s in kv[len(key) + 1:].split(",") if s in which}
+        called = set()
+        for script, *args in (
+                ("firefox-musl",), ("firefox-musl", "--package=firefox"), ("firefox-musl-debug",),
+                ("firefox-musl-debug", "--musl-only"), ("firefox-musl-debug", "--package=firefox"),
+                ("xeyes",), ("busybox-cli",), ("sshd",), ("tls-stack",), ("pivot-e",),
+                ("pivot-e-tui",), ("pivot-e-git",)):
+            with self.subTest(script=script, args=args):
+                log.write_text("")
+                path = shutil.copy(REPO / f"scripts/install-{script}.sh", self.root / "scripts")
+                r = subprocess.run(["bash", path, *args], capture_output=True, text=True,
+                                   env={**self.env, "LOG": str(log)})
+                calls = [c for c in map(json.loads, log.read_text().splitlines())
+                         if c[0] == "apk-add"]
+                self.assertEqual(len(calls), 1, r.stdout + r.stderr)
+                words, sets, packages = iter(calls[0][1:]), set(), set()
+                for w in words:
+                    if w in ("--set", "--root", "--cache"):
+                        value = next(words)
+                        sets |= {value} if w == "--set" else set()
+                    elif not w.startswith("-"):
+                        packages.add(w)
+                self.assertEqual(packages, {p for _, p in named("root_of", sets)})
+                called |= sets
+        every = {s for e in entries for kv in e if kv.startswith("sets=")
+                 for s in kv[5:].split(",")}
+        self.assertEqual(called, every)     # no set is left unchecked
+
+    def test_forced_browser_install_empties_the_rootfs_under_its_lock(self):
+        root, log = self.fake_caches(), self.fake_helper()
+        script = shutil.copy(REPO / "scripts/install-firefox-musl.sh", self.root / "scripts")
+        with open(f"{root}.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(["bash", script, "--force"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True,
+                                  env={**self.env, "LOG": str(log)}) as p:
+                said = next((ln for ln in p.stdout if f"{root}.lock" in ln), None)
+                time.sleep(0.3)
+                kept = (root / "lib/apk/db").exists()
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                p.communicate(timeout=60)
+        self.assertTrue(said and kept)
+        self.assertFalse((root / "lib/apk/db").exists())
+
+    def test_the_symbol_escape_does_not_reach_later_steps(self):
+        shutil.copy(REPO / "scripts/create-data-disk.sh", self.root / "scripts")
+        lib = self.root / "build/disk/usr/lib/firefox-esr/libxul.so"
+        log, allow = self.root / "log", "ASTRYXOS_FETCH_ALLOW_UNPINNED"
+        steps = ("install-firefox-musl", "install-firefox-musl-debug", "inject-libxul-symbols",
+                 "install-xeyes", "install-busybox-cli", "install-sshd", "install-tls-stack")
+        for step in steps:
+            (self.root / f"scripts/{step}.sh").write_text(
+                f'mkdir -p "{lib.parent}"; : > "{lib}"\n'
+                f'echo "{step} ${{{allow}:-unset}}" >> "$LOG"\n'
+                f"exit {3 * (step == steps[-1])}\n")
+        for args, env, inject, others in (([], {}, "unset", "unset"),
+                                          (["--latest"], {}, "1", "unset"),
+                                          (["--latest"], {allow: "1"}, "1", "1")):
+            log.write_text("")
+            r = subprocess.run(
+                ["bash", str(self.root / "scripts/create-data-disk.sh"), "--force", *args],
+                capture_output=True, text=True, env={
+                    **self.env, **env, "LOG": str(log), "ASTRYXOS_FIREFOX_VARIANT": "musl",
+                    **{f"ASTRYXOS_{s}": "1" for s in ("FIREFOX_DEBUG", "XEYES", "BUSYBOX",
+                                                      "SSHD", "TLS")}})
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertEqual(log.read_text().splitlines(), [
+                f"{s} {inject if s.startswith('inject') else others}" for s in steps])
 
     def test_symbols_without_a_build_id_are_not_injected(self):
         # Any ELF file with a Build ID will do as the browser library.
