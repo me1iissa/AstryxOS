@@ -93,8 +93,8 @@ FIREFOX_VARIANT_EXPLICIT=false
 
 # Skip the Alpine package pins in scripts/upstream.lock and build
 # against whatever ${ALPINE_VERSION} (install-firefox-musl.sh) currently
-# serves.  Forwarded to install-firefox-musl.sh as --latest; off by default
-# so a plain rebuild is reproducible.  See scripts/upstream.lock.
+# serves.  Off by default so a plain rebuild is reproducible.  Exported below to
+# every script that installs into the Firefox rootfs.  See scripts/upstream.lock.
 ALLOW_LATEST="${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}"
 
 # When set (env or --xeyes flag), also stage the Alpine xeyes binary + its
@@ -245,6 +245,10 @@ for arg in "$@"; do
         [0-9]*) SIZE_MB="$arg" ;;
     esac
 done
+# The debug, xeyes, busybox and sshd steps share the Firefox rootfs, so they have
+# to make the same choice: a locked set would empty a --latest rootfs and stage
+# files that do not belong to the browser's libraries.
+case "${ALLOW_LATEST}" in 1|true) export ASTRYXOS_FIREFOX_ALLOW_LATEST=1 ;; esac
 
 # step_failed RC MESSAGE — an optional staging step failed.  Most failures (no
 # network, a missing host tool) only cost the image a feature.  Status 3 means

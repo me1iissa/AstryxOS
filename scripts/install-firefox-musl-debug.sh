@@ -120,6 +120,10 @@
 #
 #   ASTRYXOS_FIREFOX_DEBUG=1   set by create-data-disk.sh when the caller wants
 #                              the debug companions included in data.img.
+#   ASTRYXOS_FIREFOX_ALLOW_LATEST=1
+#                              set it when the browser was installed with
+#                              --latest (create-data-disk.sh does); otherwise the
+#                              shared rootfs is rebuilt at the locked versions.
 #
 # References (public)
 # -------------------

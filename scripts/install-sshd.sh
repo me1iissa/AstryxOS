@@ -112,9 +112,12 @@ DROPBEAR_BIN_ROOTFS="${ROOTFS}/usr/sbin/dropbear"
 DROPBEARKEY_BIN_ROOTFS="${ROOTFS}/usr/bin/dropbearkey"
 # Installs the locked package set (scripts/upstream.lock) from verified files;
 # does nothing when exactly those versions are already in the rootfs.
+# The rootfs is Firefox's: after a --latest build it is not locked either.
+LATEST=""
+case "${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}" in 1|true) LATEST="--latest" ;; esac
 python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
     --set sshd --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" --no-scripts \
-    $([ "${FORCE}" = true ] && echo --force --refresh) \
+    $([ "${FORCE}" = true ] && echo --force --refresh) ${LATEST} \
     dropbear 2>&1 | sed 's/^/[SSHD]   /'
 
 if [ ! -x "${DROPBEAR_BIN_ROOTFS}" ]; then

@@ -436,6 +436,44 @@ class CallerTest(unittest.TestCase):
                 self.assertFalse((self.root / "build/data.img").exists())
             stub.unlink()
 
+    def test_latest_reaches_every_user_of_the_firefox_rootfs(self):
+        # Real scripts, with a stand-in for the helper that logs and refuses.  A
+        # locked set in a --latest rootfs would empty it and stage files (debug
+        # files above all) for other library versions than the unlocked ones.
+        shutil.copy(REPO / "scripts/create-data-disk.sh", self.root / "scripts")
+        (self.root / "scripts/install-firefox-musl.sh").write_text("exit 0\n")
+        (self.root / "scripts/upstream-fetch.py").write_text(
+            "import os, sys\nopen(os.environ['LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(3)\n")
+        cache = self.root / ".cache/astryxos-firefox-musl"
+        (cache / "apk-tools/sbin").mkdir(parents=True)
+        (cache / "apk-tools/sbin/apk.static").write_text("#!/bin/sh\n")
+        (cache / "apk-tools/sbin/apk.static").chmod(0o755)
+        for d in ("etc/apk/keys", "lib/apk/db"):
+            (cache / "rootfs" / d).mkdir(parents=True)
+        log, allow = self.root / "log", "ASTRYXOS_FIREFOX_ALLOW_LATEST"
+        for step, name, script, shares_rootfs in (
+                ("FIREFOX_DEBUG", "dbg-musl", "firefox-musl-debug", True),
+                ("XEYES", "xeyes", "xeyes", True), ("SSHD", "sshd", "sshd", True),
+                ("BUSYBOX", "busybox-cli", "busybox-cli", True),
+                ("TLS", "tls", "tls-stack", False)):
+            script = shutil.copy(REPO / f"scripts/install-{script}.sh", self.root / "scripts")
+            for args, env, latest in (([], {}, False), (["--latest"], {}, True),
+                                      ([], {allow: "1"}, True), ([], {allow: "true"}, True)):
+                with self.subTest(set=name, args=args, env=env):
+                    log.write_text("")
+                    r = subprocess.run(
+                        ["bash", str(self.root / "scripts/create-data-disk.sh"), "--force", *args],
+                        capture_output=True, text=True, env={
+                            **self.env, **env, "LOG": str(log), f"ASTRYXOS_{step}": "1",
+                            "ASTRYXOS_FIREFOX_VARIANT": "musl"})
+                    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                    calls = [c for c in log.read_text().splitlines() if c.startswith("apk-add ")]
+                    self.assertEqual(len(calls), 1, r.stdout + r.stderr)
+                    self.assertIn(f"--set {name} ", calls[0])
+                    self.assertEqual("--latest" in calls[0].split(), latest and shares_rootfs)
+            os.unlink(script)
+
     def test_symbols_without_a_build_id_are_not_injected(self):
         # Any ELF file with a Build ID will do as the browser library.
         lib = self.root / "build/disk/usr/lib/firefox-esr/libxul.so"

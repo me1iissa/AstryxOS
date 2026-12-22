@@ -89,9 +89,12 @@ fi
 XEYES_BIN="${ROOTFS}/usr/bin/xeyes"
 # Installs the locked package set (scripts/upstream.lock) from verified files;
 # does nothing when exactly those versions are already in the rootfs.
+# The rootfs is Firefox's: after a --latest build it is not locked either.
+LATEST=""
+case "${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}" in 1|true) LATEST="--latest" ;; esac
 python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
     --set xeyes --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" --no-scripts \
-    $([ "${FORCE}" = true ] && echo --force --refresh) \
+    $([ "${FORCE}" = true ] && echo --force --refresh) ${LATEST} \
     xeyes 2>&1 | sed 's/^/[XEYES]   /'
 
 if [ ! -x "${XEYES_BIN}" ]; then
