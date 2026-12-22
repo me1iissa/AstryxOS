@@ -132,7 +132,7 @@ echo "[ORACLE] DT_NEEDED entries:"
 readelf -d "${ORACLE_BIN_CACHED}" 2>/dev/null \
     | awk -F'[][]' '/NEEDED/ {print "[ORACLE]   - "$2}'
 
-# Print the highest GLIBC_x.y symbol version required.  If the host glibc
+# Print the highest GLIBC_x.y symbol version required.  If the pinned glibc
 # staged by install-glibc.sh is older than this, the dynamic linker will
 # fail with "version `GLIBC_x.y' not found" before main() runs.
 MAX_GLIBC="$(objdump -p "${ORACLE_BIN_CACHED}" 2>/dev/null \
@@ -299,14 +299,16 @@ echo "[ORACLE] Created /var/lib/oracle and /var/log/oracle"
 # stages today.  The walker iterates each binary's NEEDED entries and copies
 # anything new under build/disk/lib/x86_64-linux-gnu/ until the closure
 # stabilises.  Skips base-glibc libs (libc, libm, libpthread, libdl, librt,
-# libresolv, libutil, ld-linux-x86-64) which install-glibc.sh owns.
+# libresolv, libutil, ld-linux-x86-64, libgcc_s, libstdc++) which
+# install-glibc.sh owns.
 mkdir -p "${DISK_GLIBC_LIB}"
 
 # Comma-separated list of NEEDED entries that install-glibc.sh stages.  We
 # skip these in the walker to avoid double-staging and to keep the boundary
-# clean between install-glibc.sh (base C runtime) and install-oracle.sh
-# (oracle-specific transitive closure).
-GLIBC_BASE_SKIP_RE='^(libc|libm|libpthread|libdl|librt|libresolv|libutil|ld-linux-x86-64)\.so'
+# clean between install-glibc.sh (base C runtime, with the compiler's libgcc_s
+# and libstdc++) and install-oracle.sh (oracle-specific transitive closure).
+# Staging one here would replace a pinned file with this machine's.
+GLIBC_BASE_SKIP_RE='^(libc|libm|libpthread|libdl|librt|libresolv|libutil|ld-linux-x86-64|libgcc_s|libstdc\+\+)\.so'
 
 declare -A VISITED=()
 declare -A STAGED=()
@@ -347,6 +349,7 @@ stage_one_lib() {
     local realname
     realname="$(basename "${realpath}")"
     cp -fL "${realpath}" "${DISK_GLIBC_LIB}/${realname}"
+    echo "${realname}" >> "${BUILD_DIR}/host-libs.txt"     # create-data-disk.sh reports these
     if [ "${realname}" != "${soname}" ]; then
         ( cd "${DISK_GLIBC_LIB}" && ln -sf "${realname}" "${soname}" )
     fi

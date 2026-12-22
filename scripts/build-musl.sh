@@ -19,6 +19,10 @@
 # Usage:
 #   ./scripts/build-musl.sh           # build only if not already built
 #   ./scripts/build-musl.sh --force   # always rebuild
+#   ./scripts/build-musl.sh --cflags FLAGS --source TARBALL --prefix DIR
+#         # only the static library, start files and headers, built from TARBALL
+#         # into DIR; build/ is not touched.  scripts/guest-libc.sh uses this and
+#         # verifies TARBALL first.
 #
 set -euo pipefail
 
@@ -32,8 +36,17 @@ MUSL_URL="https://musl.libc.org/releases/${MUSL_TARBALL}"
 MUSL_SRC="${BUILD_DIR}/musl-src/musl-${MUSL_VERSION}"
 MUSL_INSTALL="${BUILD_DIR}/musl-install"
 
-FORCE=0
-[[ "${1:-}" == "--force" ]] && FORCE=1
+# -march/-mtune: the guest has a baseline CPU, whatever this compiler defaults to.
+FORCE=0 CFLAGS="-O2 -fno-stack-protector -march=x86-64 -mtune=generic" SOURCE="" PREFIX=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --force)  FORCE=1; shift ;;
+        --cflags) CFLAGS="$2"; shift 2 ;;
+        --source) SOURCE="$2"; shift 2 ;;
+        --prefix) PREFIX="$2"; shift 2 ;;
+        *) echo "ERROR: unknown option '$1' (see the header of $0)" >&2; exit 2 ;;
+    esac
+done
 
 echo "=== AstryxOS musl libc build ==="
 
@@ -44,6 +57,27 @@ for tool in gcc make python3 tar; do
         exit 1
     fi
 done
+
+# configure_musl SRC PREFIX OPTION... — configure in the current directory
+configure_musl() {
+    local src="$1" prefix="$2"; shift 2
+    "${src}/configure" --prefix="${prefix}" --syslibdir="${prefix}/lib" \
+        --disable-debug --enable-static "$@" \
+        CC=gcc AR=ar RANLIB=ranlib CFLAGS="${CFLAGS}" 2>&1
+}
+
+if [[ -n "${PREFIX}" ]]; then
+    WORK="$(mktemp -d)"
+    trap 'rm -rf "${WORK}"' EXIT
+    mkdir "${WORK}/src" "${WORK}/build"
+    tar -xzf "${SOURCE}" -C "${WORK}/src" --strip-components=1
+    cd "${WORK}/build"
+    configure_musl "${WORK}/src" "${PREFIX}" --disable-shared --disable-wrapper \
+        > configure.log || { cat configure.log >&2; exit 1; }
+    make -s -j"$(nproc 2>/dev/null || echo 4)"
+    make -s install
+    exit 0
+fi
 
 # ── Skip if already built ─────────────────────────────────────────────────────
 if [[ $FORCE -eq 0 ]] && [[ -f "${DISK_DIR}/lib/libc.a" ]]; then
@@ -71,17 +105,7 @@ mkdir -p "${MUSL_BUILD}"
 echo "[musl] Configuring for x86_64 static + shared…"
 (
     cd "${MUSL_BUILD}"
-    "${MUSL_SRC}/configure"             \
-        --prefix="${MUSL_INSTALL}"      \
-        --syslibdir="${MUSL_INSTALL}/lib" \
-        --disable-debug                 \
-        --enable-static                 \
-        --enable-shared                 \
-        CC=gcc                          \
-        AR=ar                           \
-        RANLIB=ranlib                   \
-        CFLAGS="-O2 -fno-stack-protector" \
-        2>&1
+    configure_musl "${MUSL_SRC}" "${MUSL_INSTALL}" --enable-shared
 )
 
 # ── Build ──────────────────────────────────────────────────────────────────────
