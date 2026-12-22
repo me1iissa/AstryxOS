@@ -629,14 +629,51 @@ pub struct Resource {
 
 pub const MAX_RESOURCES: usize = 512;
 
+/// Most cursors one client may hold.
+pub const MAX_CURSORS: usize = 4096;
+/// Most colormaps one client may hold.
+pub const MAX_COLORMAPS: usize = 4096;
+
 pub struct ResourceTable {
     pub entries: [Option<Resource>; MAX_RESOURCES],
+    /// Ids of the client's cursors.  The server draws one pointer shape, so a
+    /// cursor has no contents to keep; holding the ids here rather than in
+    /// `entries` keeps a cursor theme from using up slots for drawables.
+    cursors: Vec<u32>,
+    /// Ids of the client's colormaps, which have no contents to keep either.
+    colormaps: Vec<u32>,
 }
 
 impl ResourceTable {
     pub const fn new() -> Self {
-        ResourceTable { entries: [const { None }; MAX_RESOURCES] }
+        ResourceTable { entries: [const { None }; MAX_RESOURCES], cursors: Vec::new(),
+                        colormaps: Vec::new() }
     }
+
+    /// Record a cursor.  Returns false when the client has too many.
+    pub fn insert_cursor(&mut self, id: u32) -> bool {
+        if self.cursors.len() >= MAX_CURSORS { return false; }
+        self.cursors.push(id);
+        true
+    }
+
+    pub fn has_cursor(&self, id: u32) -> bool { self.cursors.contains(&id) }
+
+    pub fn remove_cursor(&mut self, id: u32) -> bool {
+        match self.cursors.iter().position(|&c| c == id) {
+            Some(i) => { self.cursors.swap_remove(i); true }
+            None => false,
+        }
+    }
+
+    /// Record a colormap.  Returns false when the client has too many.
+    pub fn insert_colormap(&mut self, id: u32) -> bool {
+        if self.colormaps.len() >= MAX_COLORMAPS { return false; }
+        self.colormaps.push(id);
+        true
+    }
+
+    pub fn remove_colormap(&mut self, id: u32) { self.colormaps.retain(|&m| m != id); }
 
     /// Iterate over all resources (id, body) pairs.
     pub fn iter_all(&self) -> impl Iterator<Item = (u32, &ResourceBody)> {
@@ -783,7 +820,9 @@ impl ResourceTable {
         None
     }
 
+    /// Whether `id` names any resource of this client.
     pub fn has(&self, id: u32) -> bool {
-        self.entries.iter().any(|s| s.as_ref().map_or(false, |r| r.id == id))
+        self.has_cursor(id) || self.colormaps.contains(&id)
+            || self.entries.iter().any(|s| s.as_ref().map_or(false, |r| r.id == id))
     }
 }

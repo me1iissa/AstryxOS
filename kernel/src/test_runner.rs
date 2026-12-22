@@ -1565,6 +1565,35 @@ pub fn run() -> ! {
     total += 1;
     if test_x11_key_event() { passed += 1; }
 
+    // ── X11 input, identifiers, cursors, colours and atoms over the wire ──────
+
+    total += 1;
+    if test_x11_event_sequence_numbers() { passed += 1; }
+
+    total += 1;
+    if test_x11_keyboard_map() { passed += 1; }
+
+    total += 1;
+    if test_x11_modifier_state() { passed += 1; }
+
+    total += 1;
+    if test_x11_pointer_buttons() { passed += 1; }
+
+    total += 1;
+    if test_x11_extended_keys() { passed += 1; }
+
+    total += 1;
+    if test_x11_resource_ids() { passed += 1; }
+
+    total += 1;
+    if test_x11_cursors() { passed += 1; }
+
+    total += 1;
+    if test_x11_named_colors() { passed += 1; }
+
+    total += 1;
+    if test_x11_many_atoms() { passed += 1; }
+
     // ── Test 68: X11 RENDER extension — QueryExtension + QueryVersion ─────────
 
     total += 1;
@@ -27443,6 +27472,593 @@ fn test_x11_key_event() -> bool {
     true
 }
 
+// ── X11 — input, identifiers, cursors, colours, atoms over the wire ─────────
+//
+// These tests are X clients: they send raw protocol requests over the server's
+// socket and read back what a client library would read.
+
+/// A connection to the X server that counts its requests as a client library
+/// does and keeps events apart from replies.
+struct X11TestClient {
+    fd:     u64,
+    base:   u32,
+    mask:   u32,
+    seq:    u16,
+    events: alloc::vec::Vec<[u8; 32]>,
+}
+
+impl X11TestClient {
+    fn open() -> Option<Self> {
+        use crate::net::unix;
+        let creds = unix::PeerCreds { pid: 0, uid: 0, gid: 0 };
+        crate::x11::poll(); // let the server notice clients that have gone
+        let fd = unix::create(unix::SockKind::Stream, creds);
+        if fd == u64::MAX { return None; }
+        let mut c = X11TestClient { fd, base: 0, mask: 0, seq: 0, events: alloc::vec::Vec::new() };
+        if unix::connect(fd, b"/tmp/.X11-unix/X0\0", creds) < 0 { return None; }
+        unix::write(fd, &[0x6C, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        crate::x11::poll();
+        let mut setup = [0u8; 128];
+        if unix::read(fd, &mut setup) < 128 || setup[0] != 1 { return None; }
+        c.base = Self::u32_at(&setup, 12);
+        c.mask = Self::u32_at(&setup, 16);
+        Some(c)
+    }
+
+    fn u16_at(b: &[u8], o: usize) -> u16 { crate::x11::proto::read_u16le(b, o) }
+    fn u32_at(b: &[u8], o: usize) -> u32 { crate::x11::proto::read_u32le(b, o) }
+
+    /// Send one request (`body` follows the 4-byte header) and let the server
+    /// process it.  Returns the request's sequence number.
+    fn req(&mut self, opcode: u8, detail: u8, body: &[u8]) -> u16 {
+        let len = (4 + body.len() + 3) & !3;
+        let mut r = alloc::vec![0u8; len];
+        r[0] = opcode; r[1] = detail;
+        crate::x11::proto::write_u16le(&mut r, 2, (len / 4) as u16);
+        r[4..4 + body.len()].copy_from_slice(body);
+        crate::net::unix::write(self.fd, &r);
+        self.seq = self.seq.wrapping_add(1);
+        crate::x11::poll();
+        self.seq
+    }
+
+    /// `req` for a body made of 32-bit values.
+    fn req32(&mut self, opcode: u8, detail: u8, words: &[u32]) -> u16 {
+        let body: alloc::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.req(opcode, detail, &body)
+    }
+
+    /// `req` for a body of 32-bit values followed by a counted name.
+    fn req_name(&mut self, opcode: u8, words: &[u32], name: &[u8]) -> u16 {
+        let mut body: alloc::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        body.extend_from_slice(name);
+        self.req(opcode, 0, &body)
+    }
+
+    /// Next reply or error; events met on the way are kept in `events`.
+    fn answer(&mut self) -> Option<alloc::vec::Vec<u8>> {
+        loop {
+            let mut head = [0u8; 32];
+            if crate::net::unix::read(self.fd, &mut head) < 32 { return None; }
+            if head[0] > 1 { self.events.push(head); continue; }
+            let mut msg = head.to_vec();
+            if head[0] == 1 {
+                let extra = Self::u32_at(&head, 4) as usize * 4;
+                msg.resize(32 + extra, 0);
+                if extra > 0 && crate::net::unix::read(self.fd, &mut msg[32..]) < extra as i64 {
+                    return None;
+                }
+            }
+            return Some(msg);
+        }
+    }
+
+    /// Round trip with GetInputFocus.  Returns the errors that preceded its
+    /// reply, or a description of what went wrong with the numbering.
+    fn sync(&mut self) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, alloc::string::String> {
+        let want = self.req(43, 0, &[]);
+        let mut errors = alloc::vec::Vec::new();
+        loop {
+            let Some(m) = self.answer() else {
+                return Err(alloc::format!("no reply to request {}", want));
+            };
+            if m[0] == 0 { errors.push(m); continue; }
+            let got = Self::u16_at(&m, 2);
+            if got != want {
+                return Err(alloc::format!("reply to request {} carries number {}", want, got));
+            }
+            return Ok(errors);
+        }
+    }
+
+    /// Like `sync`, for a point where no error may have been sent.
+    fn sync_clean(&mut self) -> Result<(), alloc::string::String> {
+        match self.sync()?.first() {
+            None => Ok(()),
+            Some(e) => Err(alloc::format!("error code {} for request {} (opcode {}, value {:#x})",
+                e[1], Self::u16_at(e, 2), e[10], Self::u32_at(e, 4))),
+        }
+    }
+
+    /// `sync` where exactly one error with `code`, `opcode` and `value` must come.
+    fn sync_error(&mut self, code: u8, opcode: u8, value: u32) -> Result<(), alloc::string::String> {
+        let errors = self.sync()?;
+        match &errors[..] {
+            [e] if e[1] == code && e[10] == opcode && Self::u32_at(e, 4) == value => Ok(()),
+            _ => Err(alloc::format!("want one error {} for opcode {} value {:#x}, got {:x?}",
+                code, opcode, value, errors)),
+        }
+    }
+
+    /// Create a 40x40 window under the root with `event_mask`.
+    fn window(&mut self, id: u32, event_mask: u32) {
+        self.req32(1, 0, &[id, 1, 0, 40 | 40 << 16, 1 << 16, 0, 0x0800, event_mask]);
+    }
+
+    /// Create, map and focus a window.
+    fn focused_window(&mut self, id: u32, event_mask: u32) {
+        self.window(id, event_mask);
+        self.req32(8, 0, &[id]);
+        self.req32(42, 0, &[id, 0]);
+    }
+
+    /// Collect the events the server has sent, as (type, detail, state).
+    fn input_events(&mut self) -> Result<alloc::vec::Vec<(u8, u8, u16)>, alloc::string::String> {
+        self.sync()?;
+        Ok(self.events.drain(..).map(|e| (e[0], e[1], Self::u16_at(&e, 28))).collect())
+    }
+}
+
+impl Drop for X11TestClient {
+    fn drop(&mut self) {
+        crate::net::unix::close(self.fd);
+        crate::x11::poll();
+    }
+}
+
+type X11Check = Result<(), alloc::string::String>;
+
+fn x11_report(name: &'static str, r: X11Check) -> bool {
+    match r {
+        Ok(()) => { test_pass!(name); true }
+        Err(e) => { test_fail!(name, "{}", e); false }
+    }
+}
+
+macro_rules! x11_want {
+    ($cond:expr, $($arg:tt)*) => { if !$cond { return Err(alloc::format!($($arg)*)); } };
+}
+
+fn x11_open() -> Result<X11TestClient, alloc::string::String> {
+    X11TestClient::open().ok_or_else(|| alloc::string::String::from("connection set-up failed"))
+}
+
+/// KeyPress | KeyRelease | ButtonPress | ButtonRelease | PointerMotion.
+const X11_INPUT_MASK: u32 = 0x4F;
+
+/// An event carries the number of the last request the server received from the
+/// client and does not consume one (X protocol, section 1).
+fn test_x11_event_sequence_numbers() -> bool {
+    const NAME: &str = "X11 events carry the last request number and do not advance it";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::x11::proto;
+        let mut a = x11_open()?;
+        let win = a.base + 1;
+        a.focused_window(win, X11_INPUT_MASK);
+        for round in 0..3 {
+            let last = a.seq;
+            crate::x11::inject_key_event(38, true);
+            crate::x11::inject_key_event(38, false);
+            crate::x11::inject_mouse_event(5, 5, 1, 0);
+            crate::x11::inject_mouse_event(6, 6, 0, 1);
+            a.sync_clean()?;
+            x11_want!(a.events.len() == 6, "round {}: {} input events, want 6", round, a.events.len());
+            for e in a.events.drain(..) {
+                let got = X11TestClient::u16_at(&e, 2);
+                x11_want!(got == last, "event type {} carries number {}, last request was {}",
+                    e[0], got, last);
+            }
+        }
+        // Selection events: the "no owner" answer, then a request and a clear
+        // caused by another client, then a ClientMessage from that client.
+        let mut b = x11_open()?;
+        let sel = crate::x11::atoms::intern("_ASTRYX_TEST_SELECTION", false);
+        let mut expect = alloc::vec::Vec::new();
+        expect.push((proto::EVENT_SELECTION_NOTIFY,
+            a.req32(24, 0, &[sel, proto::ROOT_WINDOW_ID, 0, win, 0])));
+        let owned = a.req32(22, 0, &[win, sel, 0]);
+        b.req32(24, 0, &[sel, 31, 0, b.base + 2, 0]);
+        expect.push((proto::EVENT_SELECTION_REQUEST, owned));
+        b.req32(22, 0, &[b.base + 2, sel, 0]);
+        expect.push((proto::EVENT_SELECTION_CLEAR, owned));
+        b.req32(25, 0, &[win, 0, proto::EVENT_CLIENT_MESSAGE as u32 | 32 << 8, win, 31, 0, 0, 0, 0, 0]);
+        expect.push((proto::EVENT_CLIENT_MESSAGE | 0x80, owned));
+        a.sync_clean()?;
+        let got: alloc::vec::Vec<(u8, u16)> =
+            a.events.drain(..).map(|e| (e[0], X11TestClient::u16_at(&e, 2))).collect();
+        x11_want!(got == expect, "selection/client events (type, number): got {:?}, want {:?}",
+            got, expect);
+        b.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// GetKeyboardMapping and GetModifierMapping describe a whole PC keyboard.
+fn test_x11_keyboard_map() -> bool {
+    const NAME: &str = "X11 keyboard map covers a full PC keyboard and its modifiers";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        // (keycode, keysym, shifted keysym); 0 in the last place is "any".
+        const KEYS: &[(u8, u32, u32)] = &[
+            (38, 'a' as u32, 'A' as u32), (10, '1' as u32, '!' as u32),
+            (36, 0xFF0D, 0), (22, 0xFF08, 0), (23, 0xFF09, 0), (9, 0xFF1B, 0), (65, 0x20, 0),
+            (34, '[' as u32, '{' as u32), (35, ']' as u32, '}' as u32),
+            (47, ';' as u32, ':' as u32), (48, '\'' as u32, '"' as u32),
+            (49, '`' as u32, '~' as u32), (51, '\\' as u32, '|' as u32),
+            (59, ',' as u32, '<' as u32), (60, '.' as u32, '>' as u32),
+            (61, '/' as u32, '?' as u32),
+            (111, 0xFF52, 0), (116, 0xFF54, 0), (113, 0xFF51, 0), (114, 0xFF53, 0),
+            (110, 0xFF50, 0), (115, 0xFF57, 0), (112, 0xFF55, 0), (117, 0xFF56, 0),
+            (118, 0xFF63, 0), (119, 0xFFFF, 0),
+            (67, 0xFFBE, 0), (76, 0xFFC7, 0), (95, 0xFFC8, 0), (96, 0xFFC9, 0),
+            (79, 0xFF95, 0xFFB7), (90, 0xFF9E, 0xFFB0), (86, 0xFFAB, 0), (104, 0xFF8D, 0),
+        ];
+        // (keycode, keysym, row of the modifier map).
+        const MODIFIERS: &[(u8, u32, usize)] = &[
+            (50, 0xFFE1, 0), (62, 0xFFE2, 0), (66, 0xFFE5, 1), (37, 0xFFE3, 2), (105, 0xFFE4, 2),
+            (64, 0xFFE9, 3), (108, 0xFFEA, 3), (133, 0xFFEB, 6), (134, 0xFFEC, 6),
+        ];
+        let mut c = x11_open()?;
+        c.req(101, 0, &[8, 248]);
+        let map = c.answer().ok_or("no GetKeyboardMapping reply")?;
+        let per = map[1] as usize;
+        x11_want!(map[0] == 1 && map.len() == 32 + 248 * per * 4, "malformed keyboard map");
+        let sym = |kc: u8, level: usize|
+            X11TestClient::u32_at(&map, 32 + ((kc as usize - 8) * per + level) * 4);
+        let mut bad = alloc::vec::Vec::new();
+        for &(kc, lo, hi) in KEYS {
+            if sym(kc, 0) != lo || (hi != 0 && sym(kc, 1) != hi) { bad.push(kc); }
+        }
+        for &(kc, lo, _) in MODIFIERS { if sym(kc, 0) != lo { bad.push(kc); } }
+        x11_want!(bad.is_empty(), "keycodes with a missing or wrong keysym: {:?}", bad);
+
+        c.req(119, 0, &[]);
+        let mods = c.answer().ok_or("no GetModifierMapping reply")?;
+        let per = mods[1] as usize;
+        for &(kc, _, row) in MODIFIERS {
+            let rows: alloc::vec::Vec<usize> = (0..8)
+                .filter(|r| mods[32 + r * per..32 + (r + 1) * per].contains(&kc)).collect();
+            x11_want!(rows == [row], "keycode {} is in modifier rows {:?}, want [{}]", kc, rows, row);
+        }
+        // A range past the last keycode is a Value error.
+        c.req(101, 0, &[200, 100]);
+        c.sync_error(2, 101, 100)
+    }
+    x11_report(NAME, run())
+}
+
+/// `state` is the modifiers and buttons held just before the event.
+fn test_x11_modifier_state() -> bool {
+    const NAME: &str = "X11 key, button and motion events report the modifiers held before them";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const SHIFT: u16 = 1; const LOCK: u16 = 2; const CTRL: u16 = 4; const ALT: u16 = 8;
+        const B1: u16 = 0x100;
+        // (keycode, pressed, state in the event).
+        const KEYS: &[(u8, bool, u16)] = &[
+            (50, true, 0), (38, true, SHIFT), (38, false, SHIFT),
+            (62, true, SHIFT), (50, false, SHIFT), (38, true, SHIFT), (38, false, SHIFT),
+            (62, false, SHIFT), (38, true, 0), (38, false, 0),
+            (105, true, 0), (64, true, CTRL), (54, true, CTRL | ALT), (54, false, CTRL | ALT),
+            (64, false, CTRL | ALT), (105, false, CTRL),
+            (66, true, 0), (66, false, LOCK), (38, true, LOCK), (38, false, LOCK),
+            (66, true, LOCK), (66, false, 0), (38, true, 0), (38, false, 0),
+        ];
+        let mut c = x11_open()?;
+        c.focused_window(c.base + 1, X11_INPUT_MASK);
+        for &(kc, down, _) in KEYS { crate::x11::inject_key_event(kc, down); }
+        let got = c.input_events()?;
+        let want: alloc::vec::Vec<_> =
+            KEYS.iter().map(|&(kc, down, st)| (if down { 2u8 } else { 3 }, kc, st)).collect();
+        for (g, w) in got.iter().zip(want.iter()) {
+            x11_want!(g == w, "(type, keycode, state): got {:?}, want {:?}", g, w);
+        }
+        x11_want!(got.len() == want.len(), "{} key events, want {}", got.len(), want.len());
+
+        crate::x11::inject_key_event(37, true);
+        crate::x11::inject_mouse_event(5, 5, 1, 0);
+        crate::x11::inject_mouse_event(6, 6, 1, 1);
+        c.req32(38, 0, &[1]);
+        let qp = c.answer().ok_or("no QueryPointer reply")?;
+        crate::x11::inject_mouse_event(6, 6, 0, 1);
+        crate::x11::inject_key_event(37, false);
+        let got = c.input_events()?;
+        let want = [(2, 37, 0), (6, 0, CTRL), (4, 1, CTRL), (6, 0, CTRL | B1),
+                    (6, 0, CTRL | B1), (5, 1, CTRL | B1), (3, 37, CTRL)];
+        x11_want!(got == want, "pointer events: got {:?}, want {:?}", got, want);
+        let mask = X11TestClient::u16_at(&qp, 24);
+        x11_want!(mask == CTRL | B1, "QueryPointer mask {:#x}, want {:#x}", mask, CTRL | B1);
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// From the pointer driver to the client, the middle button is button 2 and the
+/// right button is button 3, in the event detail and in the state.
+fn test_x11_pointer_buttons() -> bool {
+    const NAME: &str = "X11 middle and right pointer buttons are buttons 2 and 3";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::drivers::mouse;
+        // (driver bit, X button, X state bit).
+        const BUTTONS: &[(u8, u8, u16)] = &[(0x02, 3, 0x400), (0x04, 2, 0x200)];
+        let mut c = x11_open()?;
+        c.focused_window(c.base + 1, X11_INPUT_MASK);
+        let (x, y) = mouse::position();
+        let pump = |buttons: u8| {
+            mouse::set_state(x, y, buttons);
+            crate::gui::input::pump_input();
+        };
+        pump(0); // settle whatever earlier tests left behind
+        c.input_events()?;
+        for &(bit, button, state) in BUTTONS {
+            pump(bit);
+            c.req32(38, 0, &[1]);
+            let qp = c.answer().ok_or("no QueryPointer reply")?;
+            pump(0);
+            let got = c.input_events()?;
+            let want = [(6, 0, 0), (4, button, 0), (6, 0, state), (5, button, state)];
+            x11_want!(got == want, "driver button bit {:#x}: got {:x?}, want {:x?}", bit, got, want);
+            let mask = X11TestClient::u16_at(&qp, 24);
+            x11_want!(mask == state, "QueryPointer mask {:#x}, want {:#x}", mask, state);
+        }
+        Ok(())
+    }
+    let result = run();
+    crate::drivers::mouse::set_state(
+        crate::drivers::mouse::position().0, crate::drivers::mouse::position().1, 0);
+    crate::gui::input::pump_input(); // leave no button held for later tests
+    x11_report(NAME, result)
+}
+
+/// Keys that send a prefix have their own keycodes and no stray transitions.
+fn test_x11_extended_keys() -> bool {
+    const NAME: &str = "X11 extended keys have their own keycodes, one press and one release";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        // Scan-code set 1 bytes of one press and release, and the keycode.
+        const KEYS: &[(&[u8], u8)] = &[
+            (&[0x1E, 0x9E], 38),
+            (&[0xE0, 0x48, 0xE0, 0xC8], 111), (&[0xE0, 0x50, 0xE0, 0xD0], 116),
+            (&[0xE0, 0x4B, 0xE0, 0xCB], 113), (&[0xE0, 0x4D, 0xE0, 0xCD], 114),
+            (&[0xE0, 0x47, 0xE0, 0xC7], 110), (&[0xE0, 0x53, 0xE0, 0xD3], 119),
+            (&[0xE0, 0x1D, 0xE0, 0x9D], 105), (&[0xE0, 0x38, 0xE0, 0xB8], 108),
+            (&[0xE0, 0x1C, 0xE0, 0x9C], 104), (&[0xE0, 0x5B, 0xE0, 0xDB], 133),
+            // With the shift codes a keyboard adds around some of these keys.
+            (&[0xE0, 0x2A, 0xE0, 0x37, 0xE0, 0xB7, 0xE0, 0xAA], 107),
+            // Pause sends press and release at once behind an E1 prefix.
+            (&[0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5], 127),
+            // The unprefixed code is the keypad key.
+            (&[0x48, 0xC8], 80),
+        ];
+        let mut c = x11_open()?;
+        c.focused_window(c.base + 1, X11_INPUT_MASK);
+        for &(bytes, kc) in KEYS {
+            crate::gui::input::test_feed_scancodes(bytes);
+            let got: alloc::vec::Vec<(u8, u8)> =
+                c.input_events()?.iter().map(|e| (e.0, e.1)).collect();
+            x11_want!(got == [(2, kc), (3, kc)],
+                "scan codes {:02x?}: got (type, keycode) {:?}, want a press and a release of {}",
+                bytes, got, kc);
+        }
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// Each connection has a range of resource ids to itself, and what a client
+/// created goes away with it.
+fn test_x11_resource_ids() -> bool {
+    const NAME: &str = "X11 clients get distinct resource-id ranges, checked and released";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const ID_CHOICE: u8 = 14;
+        let mut a = x11_open()?;
+        let mut b = x11_open()?;
+        x11_want!(a.base & a.mask == 0 && b.base & b.mask == 0 && a.mask == b.mask,
+            "base and mask overlap");
+        x11_want!(a.base != b.base, "both clients were given the id base {:#x}", a.base);
+        let (wa, wb) = (a.base + 1, b.base + 1);
+        a.focused_window(wa, X11_INPUT_MASK);
+        b.window(wb, X11_INPUT_MASK);
+        a.sync_clean()?; b.sync_clean()?;
+        crate::x11::inject_key_event(38, true);
+        crate::x11::inject_key_event(38, false);
+        let (na, nb) = (a.input_events()?.len(), b.input_events()?.len());
+        x11_want!((na, nb) == (2, 0), "a key for A's window gave A {} and B {} events", na, nb);
+
+        // Ids outside the client's range, for each kind of creating request.
+        let foreign = b.base + 0x50;
+        a.window(foreign, 0);                                       a.sync_error(ID_CHOICE, 1, foreign)?;
+        a.req32(53, 24, &[foreign, 1, 4 | 4 << 16]);                a.sync_error(ID_CHOICE, 53, foreign)?;
+        a.req32(55, 0, &[foreign, wa, 0]);                          a.sync_error(ID_CHOICE, 55, foreign)?;
+        a.req_name(45, &[foreign], b"fixed");                       a.sync_error(ID_CHOICE, 45, foreign)?;
+        a.req32(94, 0, &[foreign, 1, 1, 0, 0, 0, 0]);               a.sync_error(ID_CHOICE, 94, foreign)?;
+        a.req32(130, 1, &[foreign, 0, 0]);                          a.sync_error(ID_CHOICE, 130, foreign)?;
+        // An id that is already in use.
+        a.window(wa, 0);                                            a.sync_error(ID_CHOICE, 1, wa)?;
+        // The same for ids that are not in the drawable table: a colormap, a
+        // shared-memory segment and a GLX context.  Each is refused both to its
+        // own kind and to a window, and is free again once destroyed.
+        let shmid = crate::ipc::sysv_shm::shmget(crate::ipc::sysv_shm::IPC_PRIVATE, 4096,
+            crate::ipc::sysv_shm::IPC_CREAT | 0o600);
+        x11_want!(shmid >= 0, "shmget failed: {}", shmid);
+        let shm_check = (|| -> X11Check {
+            let (cmap, seg, ctx) = (a.base + 0x60, a.base + 0x61, a.base + 0x62);
+            let shm = crate::x11::proto::SHM_MAJOR_OPCODE;
+            let glx = crate::x11::proto::GLX_MAJOR_OPCODE;
+            let kinds: [(u32, u8, u8, [u32; 5], usize, u8, u8); 3] = [
+                (cmap, 78, 0, [cmap, 1, 0x21, 0, 0], 3, 79, 0),
+                (seg, shm, 1, [seg, shmid as u32, 0, 0, 0], 3, shm, 2),
+                (ctx, glx, 3, [ctx, 0x21, 0, 0, 1], 5, glx, 4),
+            ];
+            for (id, op, minor, body, words, free_op, free_minor) in kinds {
+                a.req32(op, minor, &body[..words]);                 a.sync_clean()?;
+                a.req32(op, minor, &body[..words]);                 a.sync_error(ID_CHOICE, op, id)?;
+                a.window(id, 0);                                    a.sync_error(ID_CHOICE, 1, id)?;
+                a.req32(free_op, free_minor, &[id]);
+                a.window(id, 0);                                    a.sync_clean()?;
+            }
+            Ok(())
+        })();
+        crate::ipc::sysv_shm::shmctl(shmid as u32, crate::ipc::sysv_shm::IPC_RMID, 0);
+        shm_check?;
+
+        // Selection ownership and the input focus end with the client, also for
+        // a selection that was given up and taken again before: the owner of
+        // long ago must not come back.
+        fn owner(c: &mut X11TestClient, sel: u32) -> Result<u32, alloc::string::String> {
+            c.req32(23, 0, &[sel]);
+            let r = c.answer().ok_or("no GetSelectionOwner reply")?;
+            Ok(X11TestClient::u32_at(&r, 8))
+        }
+        let sel = crate::x11::atoms::intern("_ASTRYX_TEST_SELECTION2", false);
+        for w in [wb, 0, wb] { b.req32(22, 0, &[w, sel, 0]); }
+        x11_want!(owner(&mut b, sel)? == wb, "a selection taken again has another owner");
+        a.req32(22, 0, &[wa, sel, 0]);
+        x11_want!(owner(&mut b, sel)? == wa, "a selection taken over has another owner");
+        drop(a);
+        let left = owner(&mut b, sel)?;
+        x11_want!(left == 0, "after its owner closed, a selection is owned by {:#x}", left);
+        b.req(43, 0, &[]);
+        let r = b.answer().ok_or("no GetInputFocus reply")?;
+        x11_want!(X11TestClient::u32_at(&r, 8) != wa, "the focus names a closed client's window");
+        // Its ids are free for the next client, which shares none with B.
+        let mut c = x11_open()?;
+        x11_want!(c.base != b.base, "a new client was given a live client's range");
+        c.window(c.base + 1, 0);
+        c.sync_clean()?;
+        b.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Cursors can be created, used, recoloured and freed.
+fn test_x11_cursors() -> bool {
+    const NAME: &str = "X11 cursors are created, accepted by windows and grabs, and freed";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (win, font, pix, glyph, bitmap) =
+            (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 5);
+        c.req_name(45, &[font], b"cursor");
+        c.req32(94, 0, &[glyph, font, font, 68 | 69 << 16, 0, 0xFFFF_0000, 0xFFFF_FFFF]);
+        c.sync_clean()?;
+        c.req32(53, 1, &[pix, 1, 16 | 16 << 16]);
+        c.req32(93, 0, &[bitmap, pix, pix, 0, 0xFFFF_0000, 0xFFFF_FFFF, 0]);
+        c.sync_clean()?;
+        c.req32(96, 0, &[glyph, 0, 0xFFFF_0000, 0xFFFF_FFFF]);              // RecolorCursor
+        c.req32(1, 0, &[win, 1, 0, 40 | 40 << 16, 1 << 16, 0, 0x4000, glyph]); // CWCursor
+        c.req32(2, 0, &[win, 0x4000, bitmap]);
+        c.sync_clean()?;
+        c.req32(26, 0, &[win, 1 << 16 | 0x4C, 0, glyph, 0]);                // GrabPointer
+        let r = c.answer().ok_or("no GrabPointer reply")?;
+        x11_want!(r[0] == 1 && r[1] == 0, "GrabPointer with a cursor: {:?}", &r[..12]);
+        c.req32(30, 0, &[bitmap, 0, 0x4C]);                                 // ChangeActivePointerGrab
+        c.req32(27, 0, &[0]);
+        c.sync_clean()?;
+        c.req32(94, 0, &[glyph, font, font, 0, 0, 0, 0]); // the id is taken
+        c.sync_error(14, 94, glyph)?;
+        c.req32(95, 0, &[glyph]);
+        c.req32(95, 0, &[bitmap]);
+        c.sync_clean()?;
+        c.req32(95, 0, &[glyph]); // no longer a cursor
+        c.sync_error(6, 95, glyph)?;
+        c.req32(96, 0, &[glyph, 0, 0, 0]);
+        c.sync_error(6, 96, glyph)?;
+        // Cursors made through RENDER are the same kind of resource.
+        c.req32(139, 27, &[glyph, pix, 0]);
+        c.req32(95, 0, &[glyph]);
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// AllocNamedColor and LookupColor resolve the usual names.
+fn test_x11_named_colors() -> bool {
+    const NAME: &str = "X11 named colours resolve through AllocNamedColor and LookupColor";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const COLORS: &[(&[u8], [u16; 3])] = &[
+            (b"red", [0xFFFF, 0, 0]), (b"Black", [0, 0, 0]), (b"WHITE", [0xFFFF, 0xFFFF, 0xFFFF]),
+            (b"light steel blue", [0xB0B0, 0xC4C4, 0xDEDE]), (b"LightSteelBlue", [0xB0B0, 0xC4C4, 0xDEDE]),
+            (b"cyan3", [0, 0xCDCD, 0xCDCD]), (b"gray90", [0xE5E5, 0xE5E5, 0xE5E5]),
+            (b"grey51", [0x8282, 0x8282, 0x8282]), (b"yellow green", [0x9A9A, 0xCDCD, 0x3232]),
+            (b"#f80", [0xF000, 0x8000, 0]), (b"#102030", [0x1000, 0x2000, 0x3000]),
+        ];
+        let mut c = x11_open()?;
+        let rgb = |r: &[u8], o: usize| [0, 2, 4].map(|i| X11TestClient::u16_at(r, o + i));
+        for &(name, want) in COLORS {
+            let s = core::str::from_utf8(name).unwrap_or("?");
+            c.req_name(85, &[1], name);
+            let r = c.answer().ok_or("no answer to AllocNamedColor")?;
+            x11_want!(r[0] == 1, "AllocNamedColor({}) gave error {}", s, r[1]);
+            let pixel = want.iter().fold(0u32, |p, &v| p << 8 | (v >> 8) as u32);
+            x11_want!(X11TestClient::u32_at(&r, 8) == pixel && rgb(&r, 12) == want,
+                "AllocNamedColor({}): pixel {:#x}, exact {:x?}", s, X11TestClient::u32_at(&r, 8), rgb(&r, 12));
+            c.req_name(92, &[1], name);
+            let r = c.answer().ok_or("no answer to LookupColor")?;
+            x11_want!(r[0] == 1 && rgb(&r, 8) == want, "LookupColor({}) wrong: {:x?}", s, &r[..20]);
+        }
+        c.req32(88, 0, &[1, 0, 0xFF0000]); // FreeColors
+        c.sync_clean()?;
+        for op in [85u8, 92] {
+            c.req_name(op, &[1], b"no such colour");
+            c.sync_error(15, op, 0)?;
+        }
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// The atom table holds what several toolkit programs intern.
+fn test_x11_many_atoms() -> bool {
+    const NAME: &str = "X11 InternAtom creates several hundred atoms";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const N: usize = 600;
+        fn intern(c: &mut X11TestClient, only_if_exists: u8, name: &str)
+            -> Result<u32, alloc::string::String> {
+            let mut body = (name.len() as u32).to_le_bytes().to_vec();
+            body.extend_from_slice(name.as_bytes());
+            c.req(16, only_if_exists, &body);
+            let r = c.answer().ok_or("no InternAtom reply")?;
+            x11_want!(r[0] == 1, "InternAtom({}) gave error {}", name, r[1]);
+            Ok(X11TestClient::u32_at(&r, 8))
+        }
+        let mut c = x11_open()?;
+        let mut ids = alloc::vec::Vec::new();
+        for i in 0..N {
+            let id = intern(&mut c, 0, &alloc::format!("_ASTRYX_TEST_ATOM_{}", i))?;
+            x11_want!(id != 0, "atom number {} was answered with None", i);
+            x11_want!(!ids.contains(&id), "atom number {} repeats id {}", i, id);
+            ids.push(id);
+        }
+        for i in [0, N / 2, N - 1] {
+            let name = alloc::format!("_ASTRYX_TEST_ATOM_{}", i);
+            x11_want!(intern(&mut c, 1, &name)? == ids[i], "{} changed its id", name);
+            c.req32(17, 0, &[ids[i]]);
+            let r = c.answer().ok_or("no GetAtomName reply")?;
+            x11_want!(r[0] == 1 && r[32..].starts_with(name.as_bytes()), "GetAtomName({})", ids[i]);
+        }
+        x11_want!(intern(&mut c, 1, "_ASTRYX_TEST_ATOM_NONE")? == 0, "only-if-exists made an atom");
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
 // ── Test 68: X11 RENDER — QueryExtension + QueryVersion + QueryPictFormats ───
 
 fn test_x11_render_query() -> bool {
@@ -27792,11 +28408,11 @@ fn test_x11_shm_put_image() -> bool {
     }
 
     // CreateWindow (8×8 region painted) + MapWindow.
-    const WID: u32 = 0x0080_0001;
+    const WID: u32 = 0x0074_0001;
     {
         let mut cw = [0u8; 40];
         cw[0] = 1; cw[2] = 10;
-        cw[4] = 0x01; cw[5] = 0x00; cw[6] = 0x80; // wid = 0x00800001
+        cw[4] = 0x01; cw[5] = 0x00; cw[6] = 0x74; // wid = 0x00740001
         cw[8] = 0x01;                              // parent = ROOT
         cw[16] = 16; cw[18] = 16;                  // width=16, height=16
         cw[22] = 1;                                // class = InputOutput
@@ -27804,7 +28420,7 @@ fn test_x11_shm_put_image() -> bool {
         crate::net::unix::write(client, &cw);
         let mut mw = [0u8; 8];
         mw[0] = 8; mw[2] = 2;
-        mw[4] = 0x01; mw[5] = 0x00; mw[6] = 0x80;
+        mw[4] = 0x01; mw[5] = 0x00; mw[6] = 0x74;
         crate::net::unix::write(client, &mw);
         crate::x11::poll();
         // Drain any Expose/Map events the server emitted.
@@ -27812,8 +28428,8 @@ fn test_x11_shm_put_image() -> bool {
         let _ = crate::net::unix::read(client, &mut drain);
     }
 
-    // ShmAttach: shmseg=0x00800100, shmid, read_only=0.
-    const SHMSEG: u32 = 0x0080_0100;
+    // ShmAttach: shmseg=0x00740100, shmid, read_only=0.
+    const SHMSEG: u32 = 0x0074_0100;
     {
         let mut req = [0u8; 16];
         req[0] = crate::x11::proto::SHM_MAJOR_OPCODE;
@@ -27942,26 +28558,26 @@ fn test_x11_shm_create_pixmap() -> bool {
     }
 
     // CreateWindow (16×16) + MapWindow.
-    const WID: u32 = 0x0081_0001;
+    const WID: u32 = 0x0075_0001;
     {
         let mut cw = [0u8; 40];
         cw[0] = 1; cw[2] = 10;
-        cw[4] = 0x01; cw[5] = 0x00; cw[6] = 0x81;
+        cw[4] = 0x01; cw[5] = 0x00; cw[6] = 0x75;
         cw[8] = 0x01;
         cw[16] = 16; cw[18] = 16;
         cw[22] = 1; cw[24] = 32;
         crate::net::unix::write(client, &cw);
         let mut mw = [0u8; 8];
         mw[0] = 8; mw[2] = 2;
-        mw[4] = 0x01; mw[5] = 0x00; mw[6] = 0x81;
+        mw[4] = 0x01; mw[5] = 0x00; mw[6] = 0x75;
         crate::net::unix::write(client, &mw);
         crate::x11::poll();
         let mut drain = [0u8; 256];
         let _ = crate::net::unix::read(client, &mut drain);
     }
 
-    // ShmAttach: shmseg=0x00810100.
-    const SHMSEG: u32 = 0x0081_0100;
+    // ShmAttach: shmseg=0x00750100.
+    const SHMSEG: u32 = 0x0075_0100;
     {
         let mut req = [0u8; 16];
         req[0] = crate::x11::proto::SHM_MAJOR_OPCODE;
@@ -27973,8 +28589,8 @@ fn test_x11_shm_create_pixmap() -> bool {
         crate::x11::poll();
     }
 
-    // ShmCreatePixmap: pixmap=0x00810200, drawable=WID, 8×8 depth-24, offset 0.
-    const PIXID: u32 = 0x0081_0200;
+    // ShmCreatePixmap: pixmap=0x00750200, drawable=WID, 8×8 depth-24, offset 0.
+    const PIXID: u32 = 0x0075_0200;
     {
         let mut req = [0u8; 28];
         req[0] = crate::x11::proto::SHM_MAJOR_OPCODE;
@@ -28363,10 +28979,10 @@ fn test_x11_render_draw() -> bool {
     test_println!("  setup ok ✓");
 
     // Resource IDs used in this test
-    const PIX_ID: u32 = 0x00800001; // pixmap
-    const PIC_ID: u32 = 0x00800002; // picture for the pixmap
-    const WIN_ID: u32 = 0x00800003; // window
-    const WPC_ID: u32 = 0x00800004; // picture for the window
+    const PIX_ID: u32 = 0x00760001; // pixmap
+    const PIC_ID: u32 = 0x00760002; // picture for the pixmap
+    const WIN_ID: u32 = 0x00760003; // window
+    const WPC_ID: u32 = 0x00760004; // picture for the window
 
     // ── CreateWindow (32x32 at (0,0)) ────────────────────────────────────────
     let mut cw = [0u8; 32];

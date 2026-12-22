@@ -16,7 +16,9 @@
 //! - GCs: CreateGC(55), ChangeGC(56), CopyGC(57), FreeGC(60).
 //! - Drawing: ClearArea(61), CopyArea(62), PolyFillRectangle(70), PutImage(72),
 //!   ImageText8(76), ImageText16(77).
-//! - Colormaps: CreateColormap(78), FreeColormap(79), AllocColor(84), QueryColors(91).
+//! - Colormaps: CreateColormap(78), FreeColormap(79), AllocColor(84), AllocNamedColor(85),
+//!   FreeColors(88), QueryColors(91), LookupColor(92).
+//! - Cursors: CreateCursor(93), CreateGlyphCursor(94), FreeCursor(95), RecolorCursor(96).
 //! - Extensions: QueryExtension(98), ListExtensions(99).
 //! - Keyboard: ChangeKeyboardMapping(100), GetKeyboardMapping(101),
 //!   ChangeKeyboardControl(102), Bell(104), SetModifierMapping(118), GetModifierMapping(119).
@@ -24,6 +26,8 @@
 //! - NoOperation(127).
 
 pub mod atoms;
+mod colors;
+pub mod keymap;
 pub mod proto;
 pub mod resource;
 pub mod event;
@@ -54,15 +58,23 @@ const MAX_CLIENTS:      usize = 32;
 /// See the X11 BIG-REQUESTS extension specification.
 const MAX_REQUEST_BYTES: usize = (proto::BIGREQ_MAX_REQUEST_LEN as usize) * 4;
 const SOCKET_PATH:      &[u8] = b"/tmp/.X11-unix/X0\0";
-const RESOURCE_ID_BASE: u32   = 0x0040_0000;
-const RESOURCE_ID_MASK: u32   = 0x001F_FFFF;
+/// Bits of a resource id the client chooses.  The bits above them identify the
+/// client, so no two connections can name each other's resources by accident (X
+/// protocol, section 8).  Ids are not reused (XC-MISC is not offered), so the
+/// range is generous; with MAX_CLIENTS slots every id stays below 2^29, as the
+/// protocol requires.
+const RESOURCE_ID_BITS: u32   = 22;
+const RESOURCE_ID_MASK: u32   = (1 << RESOURCE_ID_BITS) - 1;
 const FONT_ID_FIXED:    u32   = 0xF001;
 
 // ── Per-connection state ─────────────────────────────────────────────────────
 
 struct Client {
     fd:              u64,
+    /// Number of the last request received; events and errors carry it as is.
     seq:             u16,
+    /// First id of the range this client allocates its resources from.
+    id_base:         u32,
     setup_done:      bool,
     /// Per-client event mask selected on the root window (updated by
     /// ChangeWindowAttributes when the target is ROOT_WINDOW_ID).
@@ -82,13 +94,20 @@ struct Client {
 }
 
 impl Client {
-    fn new(fd: u64) -> Self {
+    /// `slot` is the client's index in the client table.
+    fn new(fd: u64, slot: usize) -> Self {
         Client { fd, seq: 0, setup_done: false,
+                 id_base: (slot as u32 + 1) << RESOURCE_ID_BITS,
                  root_event_mask: 0,
                  recv: alloc::vec::Vec::new(),
                  servicing: false,
                  resources: Box::new(ResourceTable::new()) }
     }
+    /// Whether `id` lies in the range assigned to this client.
+    fn owns_id(&self, id: u32) -> bool { id & !RESOURCE_ID_MASK == self.id_base }
+    /// Count a received request.  Only requests advance the number: an event or
+    /// error that did would make the client match later replies to the wrong
+    /// request (X protocol, section 1).
     fn next_seq(&mut self) -> u16 { self.seq = self.seq.wrapping_add(1); self.seq }
     fn send(&self, data: &[u8])   {
         #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
@@ -123,11 +142,21 @@ impl Client {
         }
         unix::write(self.fd, data);
     }
+    /// Send an event another client or an input device caused, stamped with
+    /// this client's own request number.
+    fn send_event(&self, mut ev: [u8; 32]) {
+        w16(&mut ev, 2, self.seq);
+        self.send(&ev);
+    }
     fn send_error(&self, code: u8, bad_id: u32, opcode: u8) {
+        self.send_error_minor(code, bad_id, 0, opcode);
+    }
+    fn send_error_minor(&self, code: u8, bad_id: u32, minor: u8, opcode: u8) {
         let mut p = [0u8; 32];
         p[0] = 0; p[1] = code;
         w16(&mut p, 2, self.seq);
         w32(&mut p, 4, bad_id);
+        w16(&mut p, 8, minor as u16);
         p[10] = opcode;
         self.send(&p);
     }
@@ -164,6 +193,9 @@ struct Server {
     /// focus is a server-wide resource, not per-connection.  All clients share
     /// this value; the last SetInputFocus request wins.
     focus_window:    u32,
+    /// Held keys, modifiers and pointer buttons.  One keyboard and one pointer
+    /// serve every client.
+    input:           keymap::InputState,
 }
 impl Server {
     const fn new() -> Self {
@@ -174,7 +206,22 @@ impl Server {
             root_properties: [const { None }; resource::MAX_PROPERTIES],
             selections:      [SelectionOwner::empty(); MAX_SELECTIONS],
             focus_window:    proto::ROOT_WINDOW_ID,
+            input:           keymap::InputState::new(),
         }
+    }
+
+    /// Drop the client in `slot` and everything it owned, and close its socket.
+    /// Its id range is handed to a later client, so nothing server-wide may go
+    /// on naming one of its windows: a selection it owned has no owner now, and
+    /// the focus falls back to the root.
+    fn remove_client(&mut self, slot: usize) {
+        let Some(c) = self.clients[slot].take() else { return };
+        for s in self.selections.iter_mut() {
+            if s.owner_fd == c.fd { *s = SelectionOwner::empty(); }
+        }
+        if c.owns_id(self.focus_window) { self.focus_window = proto::ROOT_WINDOW_ID; }
+        glx_release_client(c.fd);
+        unix::close(c.fd);
     }
 }
 unsafe impl Send for Server {}
@@ -380,11 +427,15 @@ pub fn init() {
 ///
 /// `keycode` is the X11 keycode (8–255).  Delivered to all connected clients
 /// whose focused window has selected `KeyPress` / `KeyRelease` events.
-/// Call from the PS/2 keyboard interrupt handler or test code.
+/// Call from the input pump or test code.
 pub fn inject_key_event(keycode: u8, pressed: bool) {
     let mut srv = SERVER.lock();
     if !srv.initialized { return; }
     let tick = crate::arch::x86_64::irq::get_ticks() as u32;
+    // `state` is the modifiers and buttons held just BEFORE this event (X
+    // protocol, KeyPress), so read it before recording the transition.
+    let state = srv.input.mask();
+    if !srv.input.key(keycode, pressed) { return; }
     let mask_needed = if pressed {
         proto::EVENT_MASK_KEY_PRESS
     } else {
@@ -406,11 +457,11 @@ pub fn inject_key_event(keycode: u8, pressed: bool) {
                     .unwrap_or(false)
             };
             if send_ev {
-                let seq = c.next_seq();
+                let seq = c.seq; // an event does not advance the count
                 let ev = if pressed {
-                    event::encode_key_press(seq, fw, keycode, 0, tick)
+                    event::encode_key_press(seq, fw, keycode, state, tick)
                 } else {
-                    event::encode_key_release(seq, fw, keycode, 0, tick)
+                    event::encode_key_release(seq, fw, keycode, state, tick)
                 };
                 unix::write(c.fd, &ev);
             }
@@ -455,7 +506,11 @@ pub fn inject_mouse_event(rx: i16, ry: i16, buttons: u8, prev_buttons: u8) {
     let mut srv = SERVER.lock();
     if !srv.initialized { return; }
     let tick = crate::arch::x86_64::irq::get_ticks() as u32;
-    let state = (buttons as u16) << 8;
+    // The motion comes first, then each button that changed; every event reports
+    // the modifiers and buttons held just before it (X protocol, ButtonPress).
+    srv.input.set_buttons(prev_buttons);
+    let state_before = srv.input.mask();
+    srv.input.set_buttons(buttons);
     // Focus is server-global; pointer events are delivered to the focused window.
     let fw = srv.focus_window;
     for slot in srv.clients.iter_mut() {
@@ -470,8 +525,9 @@ pub fn inject_mouse_event(rx: i16, ry: i16, buttons: u8, prev_buttons: u8) {
                     })
                     .unwrap_or(0)
             };
+            let seq = c.seq; // events do not advance the count
+            let mut state = state_before;
             if evmask & proto::EVENT_MASK_POINTER_MOTION != 0 {
-                let seq = c.next_seq();
                 unix::write(c.fd, &event::encode_motion_notify(seq, fw, rx, ry, state, tick));
             }
             for btn in 0u8..3 {
@@ -479,16 +535,17 @@ pub fn inject_mouse_event(rx: i16, ry: i16, buttons: u8, prev_buttons: u8) {
                 let btn_num = btn + 1;
                 if buttons & mask != 0 && prev_buttons & mask == 0 {
                     if evmask & proto::EVENT_MASK_BUTTON_PRESS != 0 {
-                        let seq = c.next_seq();
                         unix::write(c.fd, &event::encode_button_press(
                             seq, fw, btn_num, rx, ry, state, tick));
                     }
                 } else if buttons & mask == 0 && prev_buttons & mask != 0 {
                     if evmask & proto::EVENT_MASK_BUTTON_RELEASE != 0 {
-                        let seq = c.next_seq();
                         unix::write(c.fd, &event::encode_button_release(
                             seq, fw, btn_num, rx, ry, state, tick));
                     }
+                }
+                if (buttons ^ prev_buttons) & mask != 0 {
+                    state ^= (mask as u16) << keymap::BUTTON_SHIFT;
                 }
             }
         }
@@ -785,13 +842,27 @@ pub fn poll() {
     if !X11_INITIALIZED.load(Ordering::Acquire) { return; }
     let lfd = { SERVER.lock().listen_fd };
 
+    // Reap dead clients: if the peer (client) socket is Free, the client
+    // disconnected.  Done before accepting, so that a new connection can use
+    // the slot (and id range) of one that has just gone.
+    {
+        let mut srv = SERVER.lock();
+        for i in 0..MAX_CLIENTS {
+            let dead = srv.clients[i].as_ref().map_or(false, |c| {
+                let peer = unix::get_peer(c.fd);
+                peer == u64::MAX || unix::state(peer) == crate::net::unix::UnixState::Free
+            });
+            if dead { srv.remove_client(i); }
+        }
+    }
+
     while unix::has_pending(lfd) {
         let r = unix::accept(lfd);
         if r < 0 { break; }
         let nfd = r as u64;
         let mut srv = SERVER.lock();
-        let admitted = match srv.clients.iter_mut().find(|s| s.is_none()) {
-            Some(slot) => { *slot = Some(Client::new(nfd)); true }
+        let admitted = match srv.clients.iter().position(|s| s.is_none()) {
+            Some(slot) => { srv.clients[slot] = Some(Client::new(nfd, slot)); true }
             None => false,
         };
         drop(srv);
@@ -806,32 +877,6 @@ pub fn poll() {
             if !CLIENT_TABLE_FULL_LOGGED.swap(true, Ordering::Relaxed) {
                 crate::serial_println!("[X11] client table full ({} clients): refusing connection",
                     MAX_CLIENTS);
-            }
-        }
-    }
-
-    // Reap dead clients: if the peer (client) socket is Free, the client
-    // disconnected.  Close our server-side socket and free the slot.
-    {
-        let mut dead_fds = [u64::MAX; MAX_CLIENTS];
-        let mut dead_idx = [usize::MAX; MAX_CLIENTS];
-        {
-            let s = SERVER.lock();
-            for (i, sl) in s.clients.iter().enumerate() {
-                if let Some(c) = sl {
-                    let peer = unix::get_peer(c.fd);
-                    let peer_alive = peer != u64::MAX
-                        && unix::state(peer) != crate::net::unix::UnixState::Free;
-                    if !peer_alive { dead_fds[i] = c.fd; dead_idx[i] = i; }
-                }
-            }
-        }
-        let mut srv = SERVER.lock();
-        for i in 0..MAX_CLIENTS {
-            if dead_idx[i] != usize::MAX {
-                srv.clients[dead_idx[i]] = None;
-                glx_release_client(dead_fds[i]);
-                unix::close(dead_fds[i]);
             }
         }
     }
@@ -913,11 +958,7 @@ fn service_fd(fd: u64) {
         #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
         crate::serial_println!("[X11SVC] fd={} pending request exceeds max ({} bytes) — disconnecting",
             fd, MAX_REQUEST_BYTES);
-        let mut srv = SERVER.lock();
-        for slot in srv.clients.iter_mut() {
-            if let Some(c) = slot { if c.fd == fd { *slot = None; break; } }
-        }
-        unix::close(fd);
+        disconnect_client(fd);
         return; // `recv` (the local Vec) is dropped — client state is gone.
     }
 
@@ -970,8 +1011,7 @@ fn service_fd(fd: u64) {
                 let big = r32(data, off + 4) as usize;
                 if big < 2 {
                     // Malformed big request — cannot resync; drop the client.
-                    drop_servicing_client(fd);
-                    unix::close(fd);
+                    disconnect_client(fd);
                     return;
                 }
                 big
@@ -982,8 +1022,7 @@ fn service_fd(fd: u64) {
             // Sanity: a non-overflowing end that is still past what we have
             // buffered means the request is incomplete → retain and wait.
             if end <= off { // overflow / malformed length
-                drop_servicing_client(fd);
-                unix::close(fd);
+                disconnect_client(fd);
                 return;
             }
             if end > recv.len() { break; } // not fully buffered yet → wait
@@ -1028,12 +1067,11 @@ fn service_fd(fd: u64) {
     // If the client vanished (closed concurrently), `recv` is simply dropped.
 }
 
-/// Clear the `servicing` guard for a client that is about to be force-closed
-/// from inside the parse loop, so the slot is consistent before removal.
-fn drop_servicing_client(fd: u64) {
+/// Force-close a client that broke the protocol beyond recovery.
+fn disconnect_client(fd: u64) {
     let mut srv = SERVER.lock();
-    for slot in srv.clients.iter_mut() {
-        if let Some(c) = slot { if c.fd == fd { *slot = None; return; } }
+    if let Some(i) = srv.clients.iter().position(|s| s.as_ref().map_or(false, |c| c.fd == fd)) {
+        srv.remove_client(i);
     }
 }
 
@@ -1080,7 +1118,10 @@ fn handle_setup(fd: u64, data: &[u8]) {
         crate::serial_println!("[X11] setup: byte_order={:#x} maj={} min={} n_auth={} d_auth={} total_client={}",
             data[0], r16(data,2), r16(data,4), n_auth, d_auth, data.len());
     }
-    let reply = build_setup_ok();
+    let mut id_base = None;
+    with_client(fd, |c| id_base = Some(c.id_base));
+    let Some(id_base) = id_base else { return };
+    let reply = build_setup_ok(id_base);
     #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
     {
         crate::serial_println!("[X11] setup_ok len={} hdr={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x} additional_units={} n_screens={} n_formats={}",
@@ -1106,12 +1147,12 @@ fn send_fail(fd: u64, r: &[u8]) {
     unix::write(fd, &b[..8+pd]);
 }
 
-fn build_setup_ok() -> [u8; 128] {
+fn build_setup_ok(id_base: u32) -> [u8; 128] {
     let mut b = [0u8; 128];
     b[0]=1; w16(&mut b,2,11); w16(&mut b,6,30);
-    let p=8; w32(&mut b,p,1); w32(&mut b,p+4,RESOURCE_ID_BASE); w32(&mut b,p+8,RESOURCE_ID_MASK);
+    let p=8; w32(&mut b,p,1); w32(&mut b,p+4,id_base); w32(&mut b,p+8,RESOURCE_ID_MASK);
     w32(&mut b,p+12,256); w16(&mut b,p+16,7); w16(&mut b,p+18,0x7FFF);
-    b[p+20]=1; b[p+21]=1; b[p+24]=32; b[p+25]=32; b[p+26]=8; b[p+27]=255;
+    b[p+20]=1; b[p+21]=1; b[p+24]=32; b[p+25]=32; b[p+26]=keymap::MIN_KEYCODE; b[p+27]=keymap::MAX_KEYCODE;
     let q=p+32; b[q..q+7].copy_from_slice(b"Xastryx");
     let r2=q+8; b[r2]=proto::ROOT_DEPTH; b[r2+1]=32; b[r2+2]=32;
     let s=r2+8;
@@ -1129,6 +1170,43 @@ fn build_setup_ok() -> [u8; 128] {
 }
 
 // ── Request dispatch ──────────────────────────────────────────────────────────
+
+/// The id a request asks the server to give to a new resource, for every
+/// request that makes the server record one.  All of them carry it in the first
+/// word after the header.
+fn new_resource_id(data: &[u8]) -> Option<u32> {
+    use proto::*;
+    let creates = match data[0] {
+        OP_CREATE_WINDOW | OP_OPEN_FONT | OP_CREATE_PIXMAP | OP_CREATE_GC
+        | OP_CREATE_COLORMAP | OP_CREATE_CURSOR | OP_CREATE_GLYPH_CURSOR => true,
+        RENDER_MAJOR_OPCODE => matches!(data[1], RENDER_CREATE_PICTURE | RENDER_CREATE_GLYPH_SET
+            | RENDER_CREATE_CURSOR | RENDER_CREATE_ANIM_CURSOR),
+        SHM_MAJOR_OPCODE => matches!(data[1], SHM_ATTACH | SHM_CREATE_PIXMAP),
+        GLX_MAJOR_OPCODE => matches!(data[1], GLX_CREATE_CONTEXT | GLX_CREATE_NEW_CONTEXT
+            | GLX_CREATE_CONTEXT_ATTRIBS_ARB),
+        _ => false,
+    };
+    (creates && data.len() >= 8).then(|| r32(data, 4))
+}
+
+/// Refuse a new resource id that is outside the client's range or in use, with
+/// an IDChoice error (X protocol, section 4).
+fn new_id_refused(fd: u64, data: &[u8]) -> bool {
+    let Some(id) = new_resource_id(data) else { return false };
+    // These two tables are server-wide with locks of their own, so they are read
+    // before the client is locked.
+    let in_side_table = SHM_ATTACH.lock().iter().any(|a| a.shmseg == id)
+        || GLX_CONTEXTS.lock().iter().any(|x| x.xid == id);
+    let mut refused = false;
+    with_client(fd, |c| {
+        refused = !c.owns_id(id) || in_side_table || c.resources.has(id);
+        if refused {
+            let minor = if data[0] >= 128 { data[1] } else { 0 };
+            c.send_error_minor(proto::ERR_ID_CHOICE, id, minor, data[0]);
+        }
+    });
+    refused
+}
 
 fn handle_request(fd: u64, data: &[u8]) {
     if data.len() < 4 { return; }
@@ -1177,6 +1255,7 @@ fn handle_request(fd: u64, data: &[u8]) {
     let seq = { let mut srv = SERVER.lock();
         match srv.clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd) {
             Some(c) => c.next_seq(), None => return } };
+    if new_id_refused(fd, data) { return; }
     // Snapshot the compositor's damage-accounted counter: a handler that reports
     // fine per-rectangle damage (via `mark_window_damage`) advances it, which
     // suppresses the coarse full-surface fallback below.  Handlers we have not
@@ -1213,6 +1292,9 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_UNGRAB_POINTER        => {}
         proto::OP_GRAB_BUTTON           => {}
         proto::OP_UNGRAB_BUTTON         => {}
+        // The cursor argument of a grab, like CWCursor, is accepted and unused:
+        // the server draws one pointer shape.
+        proto::OP_CHANGE_ACTIVE_POINTER_GRAB => {}
         proto::OP_GRAB_KEYBOARD         => op_grab_reply(fd, seq),
         proto::OP_UNGRAB_KEYBOARD       => {}
         proto::OP_ALLOW_EVENTS          => {}
@@ -1225,7 +1307,7 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_GET_INPUT_FOCUS       => op_get_input_focus(fd, seq),
         proto::OP_QUERY_KEYMAP          => op_query_keymap(fd, seq),
         proto::OP_OPEN_FONT             => op_open_font(fd, data),
-        proto::OP_CLOSE_FONT            => {}
+        proto::OP_CLOSE_FONT            => op_free_gc(fd, data), // see op_open_font
         proto::OP_QUERY_FONT            => op_query_font(fd, seq),
         proto::OP_LIST_FONTS            => op_list_fonts(fd, seq),
         proto::OP_CREATE_PIXMAP         => op_create_pixmap(fd, data),
@@ -1265,10 +1347,16 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_PUT_IMAGE             => op_put_image(fd, data),
         proto::OP_IMAGE_TEXT8           => op_image_text8(fd, data),
         proto::OP_IMAGE_TEXT16          => {}
-        proto::OP_CREATE_COLORMAP       => {}
-        proto::OP_FREE_COLORMAP         => {}
+        proto::OP_CREATE_COLORMAP       => op_create_colormap(fd, data),
+        proto::OP_FREE_COLORMAP         => op_free_colormap(fd, data),
         proto::OP_ALLOC_COLOR           => op_alloc_color(fd, data, seq),
+        proto::OP_ALLOC_NAMED_COLOR     => op_named_color(fd, data, seq),
+        proto::OP_FREE_COLORS           => {} // TrueColor: no cells to free
         proto::OP_QUERY_COLORS          => op_query_colors(fd, data, seq),
+        proto::OP_LOOKUP_COLOR          => op_named_color(fd, data, seq),
+        proto::OP_CREATE_CURSOR | proto::OP_CREATE_GLYPH_CURSOR => op_create_cursor(fd, data, 32),
+        proto::OP_FREE_CURSOR           => op_free_cursor(fd, data),
+        proto::OP_RECOLOR_CURSOR        => op_recolor_cursor(fd, data),
         proto::OP_QUERY_EXTENSION       => op_query_extension(fd, data, seq),
         proto::OP_LIST_EXTENSIONS       => op_list_extensions(fd, seq),
         proto::OP_CHANGE_KEYBOARD_MAPPING => {}
@@ -2144,6 +2232,12 @@ fn op_intern_atom(fd: u64, data: &[u8], seq: u16) {
     if data.len() < 8 + nlen { return; }
     let name = core::str::from_utf8(&data[8..8+nlen]).unwrap_or("");
     let atom = atoms::intern(name, oie);
+    if atom == 0 && !oie {
+        // None means "no such atom", which is not an answer to a request that
+        // creates it.
+        with_client(fd, |c| c.send_error(proto::ERR_ALLOC, 0, proto::OP_INTERN_ATOM));
+        return;
+    }
     let mut b = [0u8; 32]; b[0]=1; w16(&mut b,2,seq); w32(&mut b,8,atom);
     with_client(fd, |c| c.send(&b));
     // Per-InternAtom-request decode line: redundant with the (now trace-gated)
@@ -2438,8 +2532,10 @@ fn op_set_selection_owner(fd: u64, data: &[u8], _seq: u16) {
     // Find existing entry for this selection atom.
     let mut old_owner_fd = u64::MAX;
     let mut old_owner_win = 0u32;
+    let mut found = false;
     for slot in srv.selections.iter_mut() {
         if slot.selection == selection {
+            found = true;
             old_owner_fd  = slot.owner_fd;
             old_owner_win = slot.owner;
             slot.owner     = owner_win;
@@ -2448,8 +2544,10 @@ fn op_set_selection_owner(fd: u64, data: &[u8], _seq: u16) {
             break;
         }
     }
-    // If no slot found, allocate a new one.
-    if old_owner_fd == u64::MAX && owner_win != 0 {
+    // If no slot found, allocate a new one.  A slot whose selection has no owner
+    // at present counts as found: a second one for the same atom would keep
+    // naming a former owner.
+    if !found && owner_win != 0 {
         for slot in srv.selections.iter_mut() {
             if slot.selection == 0 {
                 slot.selection = selection;
@@ -2467,7 +2565,9 @@ fn op_set_selection_owner(fd: u64, data: &[u8], _seq: u16) {
         w32(&mut ev, 4, ts);
         w32(&mut ev, 8, old_owner_win);
         w32(&mut ev, 12, selection);
-        unix::write(old_owner_fd, &ev);
+        if let Some(c) = srv.clients.iter().flatten().find(|c| c.fd == old_owner_fd) {
+            c.send_event(ev);
+        }
     }
 }
 
@@ -2509,7 +2609,7 @@ fn op_convert_selection(fd: u64, data: &[u8], _seq: u16) {
         w32(&mut ev, 12, selection);
         w32(&mut ev, 16, target);
         // property = 0 (None)
-        unix::write(fd, &ev);
+        with_client(fd, |c| c.send_event(ev));
     } else {
         // Owner exists — send SelectionRequest to owner.
         let mut ev = [0u8; 32];
@@ -2520,7 +2620,7 @@ fn op_convert_selection(fd: u64, data: &[u8], _seq: u16) {
         w32(&mut ev, 16, selection);
         w32(&mut ev, 20, target);
         w32(&mut ev, 24, property);
-        unix::write(owner_fd, &ev);
+        with_client(owner_fd, |c| c.send_event(ev));
     }
 }
 
@@ -2641,9 +2741,10 @@ fn op_query_pointer(fd: u64, seq: u16) {
     let mut b = [0u8;32]; b[0]=1; b[1]=1; // same-screen = True
     w16(&mut b,2,seq);
     w32(&mut b,8,proto::ROOT_WINDOW_ID);  // root window
-    // child=0, root_x/root_y=center, win_x/win_y=0, mask=0
+    // child=0, root_x/root_y=center, win_x/win_y=0
     w16(&mut b,20, proto::SCREEN_WIDTH/2);  // root-x
     w16(&mut b,22, proto::SCREEN_HEIGHT/2); // root-y
+    w16(&mut b,24, SERVER.lock().input.mask()); // modifiers and buttons held now
     with_client(fd, |c| c.send(&b));
 }
 
@@ -2810,6 +2911,7 @@ fn op_get_input_focus(fd: u64, seq: u16) {
 
 fn op_query_keymap(fd: u64, seq: u16) {
     let mut b = vec![0u8; 40]; b[0]=1; w16(&mut b,2,seq); w32(&mut b,4,2);
+    b[8..40].copy_from_slice(SERVER.lock().input.keys_down());
     with_client(fd, |c| c.send(&b));
 }
 
@@ -3506,6 +3608,85 @@ fn op_alloc_color(fd: u64, data: &[u8], seq: u16) {
     with_client(fd, |c| c.send(&b));
 }
 
+// ── AllocNamedColor (85), LookupColor (92) ───────────────────────────────────
+//
+// Both: [4..8]=colormap, [8..10]=name length, [12..]=name.  The replies hold the
+// exact colour and the one the visual can show; at 8 bits per component every
+// named colour is shown exactly.  AllocNamedColor puts the pixel in front.
+
+fn op_named_color(fd: u64, data: &[u8], seq: u16) {
+    let name = data.get(12..12 + r16(data, 8) as usize);
+    let color = name.and_then(colors::lookup);
+    with_client(fd, |c| {
+        let Some(rgb) = color else {
+            let code = if name.is_none() { proto::ERR_LENGTH } else { proto::ERR_NAME };
+            c.send_error(code, 0, data[0]);
+            return;
+        };
+        let mut b = [0u8; 32]; b[0] = 1; w16(&mut b, 2, seq);
+        let mut at = 8;
+        if data[0] == proto::OP_ALLOC_NAMED_COLOR {
+            w32(&mut b, 8, rgb.iter().fold(0, |px, &v| px << 8 | (v >> 8) as u32));
+            at = 12;
+        }
+        for (i, &v) in rgb.iter().chain(rgb.iter()).enumerate() { w16(&mut b, at + i * 2, v); }
+        c.send(&b);
+    });
+}
+
+// ── Colormaps (78, 79) ───────────────────────────────────────────────────────
+//
+// Every visual is TrueColor, so a colormap has no cells to keep: only its id is
+// recorded, which keeps it from being given to a second resource.
+
+fn op_create_colormap(fd: u64, data: &[u8]) {
+    with_client(fd, |c| {
+        if data.len() < 16 {
+            c.send_error(proto::ERR_LENGTH, 0, data[0]);
+        } else if !c.resources.insert_colormap(r32(data, 4)) {
+            c.send_error(proto::ERR_ALLOC, r32(data, 4), data[0]);
+        }
+    });
+}
+
+fn op_free_colormap(fd: u64, data: &[u8]) {
+    if data.len() < 8 { return; }
+    // Freeing the default colormap has no effect (X protocol, FreeColormap).
+    with_client(fd, |c| c.resources.remove_colormap(r32(data, 4)));
+}
+
+// ── Cursors (93-96, RENDER 27 and 31) ────────────────────────────────────────
+//
+// A cursor is a resource: created, named in window attributes and grabs, and
+// freed.  The server always draws its own pointer shape, so the image and the
+// colours are not kept and their source pixmap, font or picture is not checked.
+
+fn op_create_cursor(fd: u64, data: &[u8], min_len: usize) {
+    with_client(fd, |c| {
+        let id = r32(data, 4);
+        let minor = if data[0] >= 128 { data[1] } else { 0 };
+        if data.len() < min_len {
+            c.send_error_minor(proto::ERR_LENGTH, 0, minor, data[0]);
+        } else if !c.resources.insert_cursor(id) {
+            c.send_error_minor(proto::ERR_ALLOC, id, minor, data[0]);
+        }
+    });
+}
+
+fn op_free_cursor(fd: u64, data: &[u8]) {
+    let id = r32(data, 4);
+    with_client(fd, |c| {
+        if !c.resources.remove_cursor(id) { c.send_error(proto::ERR_CURSOR, id, data[0]); }
+    });
+}
+
+fn op_recolor_cursor(fd: u64, data: &[u8]) {
+    let id = r32(data, 4);
+    with_client(fd, |c| {
+        if !c.resources.has_cursor(id) { c.send_error(proto::ERR_CURSOR, id, data[0]); }
+    });
+}
+
 // ── QueryColors (91) ─────────────────────────────────────────────────────────
 
 fn op_query_colors(fd: u64, data: &[u8], seq: u16) {
@@ -3590,33 +3771,21 @@ fn op_list_extensions(fd: u64, seq: u16) {
 
 fn op_get_keyboard_mapping(fd: u64, data: &[u8], seq: u16) {
     if data.len() < 8 { return; }
-    let first = data[4] as usize; let cnt = data[5] as usize;
-    let kpm = 2usize; let bd = cnt*kpm*4;
-    let mut rep = vec![0u8; 32+bd];
-    rep[0]=1; rep[1]=kpm as u8; w16(&mut rep,2,seq); w32(&mut rep,4,(bd/4) as u32);
-    for i in 0..cnt {
-        let (u,s) = kc2ksym((first+i) as u8);
-        w32(&mut rep, 32+i*kpm*4,   u);
-        w32(&mut rep, 32+i*kpm*4+4, s);
+    let first = data[4]; let cnt = data[5] as usize;
+    // The whole range must lie within the announced keycodes.
+    let bad = if first < keymap::MIN_KEYCODE { Some(first as u32) }
+        else if first as usize + cnt > keymap::MAX_KEYCODE as usize + 1 { Some(cnt as u32) }
+        else { None };
+    if let Some(v) = bad {
+        with_client(fd, |c| c.send_error(proto::ERR_VALUE, v, proto::OP_GET_KEYBOARD_MAPPING));
+        return;
     }
+    let words = cnt * keymap::KEYSYMS_PER_KEYCODE;
+    let mut rep = vec![0u8; 32 + words * 4];
+    rep[0]=1; rep[1]=keymap::KEYSYMS_PER_KEYCODE as u8; w16(&mut rep,2,seq); w32(&mut rep,4,words as u32);
+    let syms = (0..cnt).flat_map(|i| keymap::keysyms(first + i as u8));
+    for (i, sym) in syms.enumerate() { w32(&mut rep, 32 + i * 4, sym); }
     with_client(fd, |c| c.send(&rep));
-}
-
-fn kc2ksym(kc: u8) -> (u32, u32) {
-    let c: (u8, u8) = match kc {
-        10=>(b'1',b'!'), 11=>(b'2',b'@'), 12=>(b'3',b'#'), 13=>(b'4',b'$'),
-        14=>(b'5',b'%'), 15=>(b'6',b'^'), 16=>(b'7',b'&'), 17=>(b'8',b'*'),
-        18=>(b'9',b'('), 19=>(b'0',b')'), 20=>(b'-',b'_'), 21=>(b'=',b'+'),
-        24=>(b'q',b'Q'), 25=>(b'w',b'W'), 26=>(b'e',b'E'), 27=>(b'r',b'R'),
-        28=>(b't',b'T'), 29=>(b'y',b'Y'), 30=>(b'u',b'U'), 31=>(b'i',b'I'),
-        32=>(b'o',b'O'), 33=>(b'p',b'P'), 38=>(b'a',b'A'), 39=>(b's',b'S'),
-        40=>(b'd',b'D'), 41=>(b'f',b'F'), 42=>(b'g',b'G'), 43=>(b'h',b'H'),
-        44=>(b'j',b'J'), 45=>(b'k',b'K'), 46=>(b'l',b'L'), 52=>(b'z',b'Z'),
-        53=>(b'x',b'X'), 54=>(b'c',b'C'), 55=>(b'v',b'V'), 56=>(b'b',b'B'),
-        57=>(b'n',b'N'), 58=>(b'm',b'M'), 65=>(b' ',b' '),
-        _=>(0,0),
-    };
-    (c.0 as u32, c.1 as u32)
 }
 
 // ── GetModifierMapping (119) ──────────────────────────────────────────────────
@@ -3625,8 +3794,7 @@ fn op_get_modifier_mapping(fd: u64, seq: u16) {
     let kpm = 2usize; let len = 8*kpm;
     let mut rep = vec![0u8; 32+len];
     rep[0]=1; rep[1]=kpm as u8; w16(&mut rep,2,seq); w32(&mut rep,4,(len/4) as u32);
-    let map: [[u8;2];8] = [[50,62],[66,0],[37,105],[64,108],[133,0],[0,0],[134,0],[0,0]];
-    for (i,row) in map.iter().enumerate() {
+    for (i,row) in keymap::MODIFIER_MAP.iter().enumerate() {
         for (j,&k) in row.iter().enumerate() { rep[32+i*kpm+j] = k; }
     }
     with_client(fd, |c| c.send(&rep));
@@ -3667,6 +3835,9 @@ fn op_render(fd: u64, data: &[u8], seq: u16) {
         proto::RENDER_CHANGE_PICTURE      => {} // no-op: we don't track picture attrs
         proto::RENDER_FREE_PICTURE        => op_render_free_picture(fd, data),
         proto::RENDER_COMPOSITE           => op_render_composite(fd, data),
+        // Recorded so that FreeCursor knows them.
+        proto::RENDER_CREATE_CURSOR       => op_create_cursor(fd, data, 16),
+        proto::RENDER_CREATE_ANIM_CURSOR  => op_create_cursor(fd, data, 8),
         proto::RENDER_CREATE_GLYPH_SET    => op_render_create_glyphset(fd, data),
         proto::RENDER_FREE_GLYPH_SET      => op_render_free_glyphset(fd, data),
         proto::RENDER_ADD_GLYPHS          => op_render_add_glyphs(fd, data),
