@@ -88,7 +88,6 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 36  | `getitimer` | 2 | Get value of interval timer | Used by bash, Python signal module |
 | 37  | `alarm` | 1 | Set SIGALRM delivery timer | Used by shells, test frameworks |
 | 38  | `setitimer` | 3 | Set interval timer (ITIMER_REAL → SIGALRM) | Used by shells, Python |
-| 58  | `vfork` | 0 | Create child that shares address space | Used by older libc, some shells |
 | 64  | `semget` | 3 | Get/create SysV semaphore set | Used by PostgreSQL, Apache |
 | 66  | `semctl` | 4 | SysV semaphore control | Needed with semget |
 | 68  | `msgget` | 2 | Get/create SysV message queue | Used by QEMU, some daemons |
@@ -97,7 +96,6 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 71  | `msgctl` | 3 | SysV message queue control | Needed with msgget |
 | 85  | `creat` | 2 | Create file (open with O_CREAT\|O_WRONLY\|O_TRUNC) | Legacy; trivially delegates to open |
 | 86  | `link` | 2 | Create hard link | Used by make, package managers |
-| 113 | `setreuid` | 2 | Set real and effective UIDs | Used by setuid programs, droppriv paths |
 | 132 | `utime` | 2 | Set file access/mod time (legacy) | Used by cp, tar |
 | 133 | `mknod` | 3 | Create special/regular file | Used by package managers, container setups |
 | 201 | `time` | 1 | Get current time as seconds (legacy) | Used by older binaries, Perl |
@@ -173,6 +171,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 55 | `getsockopt` | Partial; handles SO_TYPE, SO_RCVBUF, SO_SNDBUF, SO_ERROR, SO_PEERCRED |
 | 56 | `clone` | Full; CLONE_THREAD, CLONE_VM/VFORK, fork-style |
 | 57 | `fork` | Full |
+| 58 | `vfork` | Full; clone(56) with CLONE_VM, CLONE_VFORK and SIGCHLD on the caller's stack |
 | 59 | `execve` | Full; reads C-string path, delegates to exec subsystem |
 | 60 | `exit` | Full; exit_thread |
 | 61 | `wait4` | Full; delegates to sys_waitpid |
@@ -205,7 +204,9 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 118 | `getresuid` | Writes zeros; acceptable for single-user root system |
 | 120 | `getresgid` | Writes zeros |
 | 121 | `getpgid` | Full |
-| 122 | `getsid` | Full |
+| 122 | `setfsuid` | Returns the effective UID and changes nothing: there is no separate file-system UID |
+| 123 | `setfsgid` | Same for the GID |
+| 124 | `getsid` | Full |
 | 125 | `capget` | Full; reads cap_effective/permitted from PCB |
 | 126 | `capset` | Full; updates cap_effective/permitted |
 | 131 | `sigaltstack` | Silent stub — returns 0 without setting up alt stack |
@@ -215,8 +216,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 160 | `setrlimit` | Full; writes rlimits_soft |
 | 162 | `sync` | Full; calls vfs::sync_all |
 | 165 | `mount` | Full; delegates to vfs::sys_mount |
-| 166 | `umount` | Full; delegates to vfs::sys_umount (flags=0) |
-| 169 | `umount2` | Full; delegates to vfs::sys_umount with flags |
+| 166 | `umount2` | Full; delegates to vfs::sys_umount with flags |
 | 186 | `gettid` | Full |
 | 202 | `futex` | WAIT, WAKE, REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET, FUTEX_CLOCK_REALTIME (absolute deadline). WAKE_OP returns ENOSYS — glibc/musl fall back. Key shape is `(pid, uaddr)` — FUTEX_PRIVATE per `futex(2)`; FUTEX_PRIVATE_FLAG is treated as a hint (no separate key space). FUTEX_SHARED (`pthread_mutexattr_setpshared`, `pshared` semaphores, MAP_SHARED condvars) is NOT distinguished — same `(pid, uaddr)` key applies, which is correct only when both processes happen to map the shared region at the same VA. Cross-process MAP_SHARED futex synchronisation at differing VAs would miss; no upstream binary on the current demo path uses it (strace differential 2026-05-20: musl-FF uses FUTEX_PRIVATE only). Under `firefox-test` / `test-mode` a bounded broadcast-within-cluster wake compensation runs when `FUTEX_WAKE` finds 0 waiters (glibc BZ 25847 mitigation, runtime-gated via `kdb futex-set-cluster-wake`). |
 | 204 | `sched_getaffinity` | Full; writes per-CPU bitmask |
@@ -231,8 +231,9 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 233 | `epoll_ctl` | Full |
 | 234 | `tgkill` | Full; signal by tgid |
 | 247 | `waitid` | Full; fills siginfo_t |
-| 253 | `inotify_add_watch` | Full (stub impl but wired) |
-| 254 | `inotify_rm_watch` | Full (stub impl but wired) |
+| 253 | `inotify_init` | Full |
+| 254 | `inotify_add_watch` | Partial; does not check that the path exists, watches by path name |
+| 255 | `inotify_rm_watch` | Partial; queues no IN_IGNORED event |
 | 257 | `openat` | Full; AT_FDCWD + relative path resolution |
 | 262 | `newfstatat` | Full |
 | 266 | `symlinkat` | Partial; ignores dirfd (treated as absolute) |
@@ -250,7 +251,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 291 | `epoll_create1` | Full |
 | 292 | `dup3` | Full; dup2 + optional O_CLOEXEC |
 | 293 | `pipe2` | Full; O_CLOEXEC, O_NONBLOCK stored |
-| 294 | `inotify_init1` | Full (stub impl) |
+| 294 | `inotify_init1` | Full; IN_CLOEXEC, IN_NONBLOCK |
 | 302 | `prlimit64` | Full; GET + SET |
 | 309 | `getcpu` | Stub; writes 0 for cpu and node |
 | 316 | `renameat2` | Partial; ignores dirfds, ignores flags |
@@ -310,7 +311,8 @@ These arms exist but return incomplete or hardcoded results that may cause subtl
 | 100 | `times` | Returns zeroed struct; programs using this for profiling see no CPU time |
 | 105 | `setuid` | Always succeeds; privilege model ignores uid — fine for single-user but dangerous for setuid programs |
 | 106 | `setgid` | Same |
-| 114 | `setreuid` | Same |
+| 113 | `setreuid` | Same |
+| 114 | `setregid` | Same |
 | 116 | `setgroups` | Silent — supplemental group membership not tracked |
 | 117 | `setresuid` | Silent |
 | 119 | `setresgid` | Silent |

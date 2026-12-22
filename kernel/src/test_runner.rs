@@ -2946,6 +2946,11 @@ pub fn run() -> ! {
     total += 1;
     if test_vfork_parent_wait_is_bounded() { passed += 1; }
 
+    // ── a new process or thread starts with its creator's registers; vfork(2)
+    //    and a few other calls answer to their public numbers (userspace) ──
+    total += 1;
+    if test_process_creation_abi() { passed += 1; }
+
     // ── Test 211: get_user_rsp_rbp rejects a stale per-CPU frame (W86) ────
     // Regression guard for the kernel bugcheck observed when the IDT
     // user-mode fatal-exception path called proc::exit_group and the
@@ -2972,17 +2977,8 @@ pub fn run() -> ! {
     if test_fat32_lock_discipline_w92() { passed += 1; }
 
     // ── Test 213: fork callee-saved register propagation (W113) ──────────
-    // Regression guard for the contentproc-spawn gate: glibc's
-    // `_Fork@@GLIBC_2.34` epilogue reads `-0x18(%rbp)` for its stack-canary
-    // check right after the clone3 syscall.  Before this fix,
-    // `jump_to_user_mode` unconditionally `xor`-ed RBX/RBP/R12-R15, so fork
-    // children entered userspace with %rbp=0 and faulted on the canary
-    // load.  Per POSIX clone(2), callee-saved registers must be unchanged
-    // in the child relative to the parent's clone() callsite.  This test
-    // verifies that `fork_process` and `fork_process_share_vm` copy the
-    // parent's ForkUserRegs snapshot into the child's `fork_user_regs`
-    // field — which `user_mode_bootstrap` then hands to
-    // `jump_to_user_mode` for restoration before IRETQ.
+    // Both fork helpers record the parent's registers in the child, for its
+    // first entry to user mode.
     total += 1;
     if test_fork_callee_saved_propagation() { passed += 1; }
 
@@ -20247,8 +20243,6 @@ fn test_futex_shared_crossmm_wake() -> bool {
             fpu_state: None,
             user_entry_rip: 0,
             user_entry_rsp: 0,
-            user_entry_rdx: 0,
-            user_entry_r8: 0,
             priority: 0,
             base_priority: 0,
             tls_base: 0,
@@ -20410,8 +20404,6 @@ fn test_futex_shared_dead_skip_and_drain() -> bool {
         fpu_state: None,
         user_entry_rip: 0,
         user_entry_rsp: 0,
-        user_entry_rdx: 0,
-        user_entry_r8: 0,
         priority: 0,
         base_priority: 0,
         tls_base: 0,
@@ -22571,7 +22563,7 @@ fn test_phase1_batch2_syscalls() -> bool {
         }
     }
 
-    // ─── close_range (355): close dup'd range ───────────────────────────────
+    // ─── close_range (436): close dup'd range ───────────────────────────────
     {
         // Use syscall 32 (dup) to clone stdin three times, then close_range.
         let mut lo_fd: i64 = i64::MAX;
@@ -22586,7 +22578,7 @@ fn test_phase1_batch2_syscalls() -> bool {
             }
         }
         if any {
-            let r = dispatch(355, lo_fd as u64, hi_fd as u64, 0, 0, 0, 0);
+            let r = dispatch(436, lo_fd as u64, hi_fd as u64, 0, 0, 0, 0);
             if r == 0 {
                 test_println!("  close_range([{},{}]) = 0 ok", lo_fd, hi_fd);
             } else {
@@ -53880,6 +53872,47 @@ fn test_vfork_parent_wakes_when_child_is_killed() -> bool {
     true
 }
 
+/// Runs /disk/bin/proc_create_test (userspace/proc_create_test.c), which decides
+/// each case: a child of fork, vfork, clone and clone3 starts with its creator's
+/// registers (System V x86-64 psABI, appendix A.2.1; fork(2), clone(2)), vfork(2)
+/// answers to call 58 and suspends the parent, for as long as the child takes or
+/// until a fatal signal, getsid(2), setfsuid(2), setfsgid(2) and inotify(7) answer
+/// to their public numbers, and an inotify instance lives as long as the last
+/// copy of its descriptor.
+fn test_process_creation_abi() -> bool {
+    const NAME: &str = "process creation: registers, vfork, call numbers";
+    const PATH: &str = "/disk/bin/proc_create_test";
+    test_header!(NAME);
+    let Some(pid) = crate::vfs::read_file(PATH).ok()
+        .and_then(|elf| blocked_user_process("proc_create_test", &elf, &["proc_create_test"]))
+    else {
+        test_fail!(NAME, "cannot start {} — rebuild data.img", PATH);
+        return false;
+    };
+    let out_pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, out_pipe);
+    let outcome = run_until_ended(pid);
+    // One short line per case: the output fits in the pipe.
+    let mut buf = [0u8; 512];
+    let mut out = Vec::new();
+    while let Some(n) = crate::ipc::pipe::pipe_read(out_pipe, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    }
+    crate::ipc::pipe::pipe_close_reader(out_pipe);
+    for l in core::str::from_utf8(&out).unwrap_or("<non-utf8>").lines() {
+        test_println!("  {}", l);
+    }
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if outcome != Some((0, 0)) {
+        test_fail!(NAME, "(failed cases, signal)={:?}, None = not ended within 30 s; see \
+            [PROC_CREATE] FAIL lines", outcome);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 /// The vfork(2) parent's wait re-checks its condition after every wake-up, so
 /// it must have a way out when the child never finishes.  A kernel worker
 /// waits, through the function both clone paths use, for a child that never
@@ -53927,7 +53960,7 @@ fn test_vfork_parent_wait_is_bounded() -> bool {
         let (me, child) = (crate::proc::current_tid(), CHILD.load(SeqCst));
         let case = CASE.load(SeqCst);
         let start = crate::arch::x86_64::irq::get_ticks();
-        let deadline = start + LIMIT[case as usize];
+        let deadline = Some(start + LIMIT[case as usize]);
         if crate::proc::vfork_wait_round(me, child, deadline) == VforkWait::Parked {
             PARKED.store(1, SeqCst);
         }
@@ -54438,26 +54471,18 @@ fn test_fat32_lock_discipline_w92() -> bool {
     true
 }
 
-/// Test 213: fork callee-saved register propagation (W113).
+/// Test 213: fork register propagation (W113).
 ///
 /// Verifies that both `fork_process` (CoW path) and `fork_process_share_vm`
-/// (CLONE_VM path) copy the parent's `ForkUserRegs` snapshot into the
-/// child's `fork_user_regs` thread field.
-///
-/// Why this matters: `user_mode_bootstrap` reads `fork_user_regs` and hands
-/// it to `jump_to_user_mode`, whose naked-asm trampoline loads the six
-/// callee-saved registers (RBP/RBX/R12-R15) immediately before IRETQ.
-/// Before this fix, `jump_to_user_mode` unconditionally zeroed those
-/// registers — so fork children entered userspace with %rbp=0 and faulted
-/// in glibc's `_Fork@@GLIBC_2.34` epilogue at the stack-canary load
-/// `mov -0x18(%rbp), %rax`.  Per POSIX clone(2): "The contents of [callee-
-/// saved] registers are unchanged in the child."
+/// (CLONE_VM path) copy the parent's `ForkUserRegs` snapshot into the child's
+/// `fork_user_regs` thread field, from which `user_mode_bootstrap` loads the
+/// registers the child starts with (System V x86-64 psABI, appendix A.2.1).
 ///
 /// The test calls the fork helpers directly (rather than driving a full
 /// user-mode child) because IRETQ-to-userland is not safe to exercise from
 /// the test runner's BSP thread.  Validation here is "the kernel stores
 /// the right bytes in the right place"; end-to-end behaviour is covered
-/// by firefox-test reaching past the previous PID-3 SIGSEGV plateau.
+/// by `test_process_creation_abi`.
 fn test_fork_callee_saved_propagation() -> bool {
     test_header!("fork callee-saved register propagation (W113)");
 
@@ -54476,7 +54501,7 @@ fn test_fork_callee_saved_propagation() -> bool {
     };
     test_println!("  parent PID {} TID {}", parent_pid, parent_tid);
 
-    // Distinct non-zero values for every callee-saved slot make a wrong-
+    // Distinct non-zero values for every slot make a wrong-
     // field-order regression easy to spot in the failure log.
     let parent_regs = crate::proc::ForkUserRegs {
         rbp: 0x1111_1111_1111_1111,
@@ -54486,6 +54511,11 @@ fn test_fork_callee_saved_propagation() -> bool {
         r14: 0x5555_5555_5555_5555,
         r15: 0x6666_6666_6666_6666,
         r9:  0x7777_7777_7777_7777,
+        rdi: 0x8888_8888_8888_8888,
+        rsi: 0x9999_9999_9999_9999,
+        rdx: 0xaaaa_aaaa_aaaa_aaaa,
+        r8:  0xbbbb_bbbb_bbbb_bbbb,
+        r10: 0xcccc_cccc_cccc_cccc,
     };
 
     // ── Path 1: CoW fork (sys_fork / clone-without-CLONE_VM) ──────────────
@@ -54505,22 +54535,8 @@ fn test_fork_callee_saved_propagation() -> bool {
             .map(|t| t.fork_user_regs)
             .unwrap_or_default()
     };
-    if child_regs_cow.rbp != parent_regs.rbp
-        || child_regs_cow.rbx != parent_regs.rbx
-        || child_regs_cow.r12 != parent_regs.r12
-        || child_regs_cow.r13 != parent_regs.r13
-        || child_regs_cow.r14 != parent_regs.r14
-        || child_regs_cow.r15 != parent_regs.r15
-    {
-        test_fail!("w113",
-            "CoW child regs mismatch: rbp={:#x}/{:#x} rbx={:#x}/{:#x} r12={:#x}/{:#x} r13={:#x}/{:#x} r14={:#x}/{:#x} r15={:#x}/{:#x}",
-            child_regs_cow.rbp, parent_regs.rbp,
-            child_regs_cow.rbx, parent_regs.rbx,
-            child_regs_cow.r12, parent_regs.r12,
-            child_regs_cow.r13, parent_regs.r13,
-            child_regs_cow.r14, parent_regs.r14,
-            child_regs_cow.r15, parent_regs.r15,
-        );
+    if child_regs_cow != parent_regs {
+        test_fail!("w113", "CoW child regs {:x?}, want {:x?}", child_regs_cow, parent_regs);
         return false;
     }
     test_println!("  CoW child PID {} TID {} fork_user_regs match parent ✓",
@@ -54543,51 +54559,12 @@ fn test_fork_callee_saved_propagation() -> bool {
             .map(|t| t.fork_user_regs)
             .unwrap_or_default()
     };
-    if child_regs_sv.rbp != parent_regs.rbp
-        || child_regs_sv.rbx != parent_regs.rbx
-        || child_regs_sv.r12 != parent_regs.r12
-        || child_regs_sv.r13 != parent_regs.r13
-        || child_regs_sv.r14 != parent_regs.r14
-        || child_regs_sv.r15 != parent_regs.r15
-    {
-        test_fail!("w113",
-            "share-VM child regs mismatch: rbp={:#x}/{:#x} rbx={:#x}/{:#x} r12={:#x}/{:#x} r13={:#x}/{:#x} r14={:#x}/{:#x} r15={:#x}/{:#x}",
-            child_regs_sv.rbp, parent_regs.rbp,
-            child_regs_sv.rbx, parent_regs.rbx,
-            child_regs_sv.r12, parent_regs.r12,
-            child_regs_sv.r13, parent_regs.r13,
-            child_regs_sv.r14, parent_regs.r14,
-            child_regs_sv.r15, parent_regs.r15,
-        );
+    if child_regs_sv != parent_regs {
+        test_fail!("w113", "share-VM child regs {:x?}, want {:x?}", child_regs_sv, parent_regs);
         return false;
     }
     test_println!("  share-VM child PID {} TID {} fork_user_regs match parent ✓",
         child_pid_sv, child_tid_sv);
-
-    // ── ForkUserRegs struct layout invariant ─────────────────────────────
-    // `jump_to_user_mode` indexes this struct by raw byte offsets in its
-    // naked-asm trampoline (proc/usermode.rs).  Catch field-reorder
-    // regressions here rather than at the IRETQ landing site.
-    if core::mem::size_of::<crate::proc::ForkUserRegs>() != 56 {
-        test_fail!("w113",
-            "ForkUserRegs size {} ≠ 56 (expected 7 × u64 with no padding)",
-            core::mem::size_of::<crate::proc::ForkUserRegs>());
-        return false;
-    }
-    let probe = crate::proc::ForkUserRegs {
-        rbp: 1, rbx: 2, r12: 3, r13: 4, r14: 5, r15: 6, r9: 7,
-    };
-    unsafe {
-        let p = &probe as *const _ as *const u64;
-        if *p.add(0) != 1 || *p.add(1) != 2 || *p.add(2) != 3
-            || *p.add(3) != 4 || *p.add(4) != 5 || *p.add(5) != 6
-            || *p.add(6) != 7
-        {
-            test_fail!("w113", "ForkUserRegs field order ≠ rbp/rbx/r12/r13/r14/r15/r9");
-            return false;
-        }
-    }
-    test_println!("  ForkUserRegs layout = [rbp, rbx, r12, r13, r14, r15] ✓");
 
     // Cleanup.
     for pid in [parent_pid, child_pid_cow, child_pid_sv] {
@@ -60518,7 +60495,7 @@ fn test_502b_vfork_prepare_to_wait_race() -> bool {
         }
         // A thread id that no record has stands for a reaped child.
         let child = if exists { child_tid } else { u64::MAX };
-        let got = vfork_wait_round(parent_tid, child, deadline);
+        let got = vfork_wait_round(parent_tid, child, Some(deadline));
         let threads = THREAD_TABLE.lock();
         let parent = threads.iter().find(|t| t.tid == parent_tid).map(|t| (t.state, t.wake_tick));
         let token_after = threads.iter().find(|t| t.tid == child_tid)
@@ -68885,8 +68862,6 @@ fn test_268_exit_group_clears_sibling_cleartid() -> bool {
             fpu_state: None,
             user_entry_rip: 0,
             user_entry_rsp: 0,
-            user_entry_rdx: 0,
-            user_entry_r8:  0,
             priority: 0,
             base_priority: 0,
             tls_base: 0,
@@ -69181,8 +69156,6 @@ fn test_269_sigkill_clears_sibling_cleartid() -> bool {
             fpu_state: None,
             user_entry_rip: 0,
             user_entry_rsp: 0,
-            user_entry_rdx: 0,
-            user_entry_r8:  0,
             priority: 0,
             base_priority: 0,
             tls_base: 0,

@@ -1067,8 +1067,9 @@ pub fn scm_drain_receiver(receiver_id: u64) -> Vec<crate::vfs::FileDescriptor> {
 ///     (`vfs::pin_inode`); when that was the last reference to a deferred-
 ///     deleted (unlinked) memfd, the inode is freed by `unpin_inode`.  Without
 ///     this the pin (and thus the inode) would leak forever.
-///   * eventfd → drop one open-file-description reference
-///     (`ipc::eventfd::close`); the counter slot is freed on the last drop.
+///   * eventfd, inotify → drop one open-file-description reference
+///     (`ipc::eventfd::close`, `ipc::inotify::close`); the slot is freed on the
+///     last drop.
 ///   * other sentinel fds → no per-object refcount to balance.
 ///
 /// MUST be called with no unix `TABLE` / `PENDING_SCM` lock held — it re-enters
@@ -1095,6 +1096,8 @@ pub fn scm_drop_fds(fds: Vec<crate::vfs::FileDescriptor>) {
         } else if fd.file_type == crate::vfs::FileType::EventFd {
             // Balance the inc_ref taken at SCM enqueue time.
             crate::ipc::eventfd::close(fd.inode);
+        } else if fd.file_type == crate::vfs::FileType::InotifyFd {
+            crate::ipc::inotify::close(fd.inode); // as for an eventfd
         }
         // Other sentinel fds: no per-object refcount to drop.
     }
@@ -1592,7 +1595,8 @@ pub fn dispatch_aether(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg
 ///   RSP = user stack (UNCHANGED by SYSCALL instruction)
 ///   RAX = syscall number
 ///   RDI, RSI, RDX, R10, R8, R9 = arguments
-/// Read callee-saved registers from the current CPU's syscall entry frame.
+/// Read the registers a new process or thread starts with (see
+/// `proc::ForkUserRegs`) from the current CPU's syscall entry frame.
 /// syscall_entry stores kernel RSP (after all user-reg pushes) in per-CPU
 /// slot gs:[24] (PerCpuSyscallData::frame_rsp).
 ///
@@ -1639,10 +1643,12 @@ pub(crate) fn read_fork_user_regs() -> Option<crate::proc::ForkUserRegs> {
             r13: *p.add(8),
             r14: *p.add(7),
             r15: *p.add(6),
-            // R9 lives at frame slot 4 per the layout comment above.
-            // Captured so clone(CLONE_THREAD) children can preserve the
-            // entry-function pointer that musl's `__clone` stashes there.
+            r10: *p.add(5),
             r9:  *p.add(4),
+            r8:  *p.add(3),
+            rdx: *p.add(2),
+            rsi: *p.add(1),
+            rdi: *p,
         })
     }
 }
@@ -2755,7 +2761,7 @@ pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
     let parent_pid = crate::proc::current_pid_lockless();
     let parent_tid = crate::proc::current_tid();
 
-    // Capture parent's callee-saved regs from the syscall entry frame BEFORE
+    // Capture the parent's registers from the syscall entry frame BEFORE
     // fork_process() takes THREAD_TABLE lock (which changes the frame context).
     let parent_regs = match read_fork_user_regs() {
         Some(r) => r,
@@ -2768,9 +2774,6 @@ pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
     match crate::proc::fork_process(parent_pid, parent_tid, &parent_regs) {
         Some((child_pid, child_tid)) => {
             crate::serial_println!("[SYSCALL] fork: child PID {} created", child_pid);
-
-            // Parent callee-saved regs are now baked into the child's kernel stack
-            // by fork_process() → init_fork_child_stack().  No need for set_fork_user_regs.
 
             // CLONE_CHILD_SETTID: write child TID to child_tidptr in child's address space.
             // Since child shares physical pages with parent (CoW, not yet written), writing
@@ -5540,6 +5543,10 @@ pub(crate) fn sys_dup(old_fd: usize) -> i64 {
     if fd_clone.file_type == crate::vfs::FileType::EventFd {
         crate::ipc::eventfd::inc_ref(fd_clone.inode);
     }
+    // And inotify instances, for the same reason.
+    if fd_clone.file_type == crate::vfs::FileType::InotifyFd {
+        crate::ipc::inotify::inc_ref(fd_clone.inode);
+    }
 
     proc.file_descriptors[slot] = Some(fd_clone);
     slot as i64
@@ -5600,6 +5607,10 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
     // And eventfd slots (same open-file-description rule as sys_dup).
     if fd_clone.file_type == crate::vfs::FileType::EventFd {
         crate::ipc::eventfd::inc_ref(fd_clone.inode);
+    }
+    // And inotify instances, for the same reason.
+    if fd_clone.file_type == crate::vfs::FileType::InotifyFd {
+        crate::ipc::inotify::inc_ref(fd_clone.inode);
     }
 
     // Grow the table if needed

@@ -19,7 +19,8 @@ use core::arch::asm;
 ///
 /// Allocates a kernel stack, starts the thread at `user_mode_bootstrap`,
 /// which will IRETQ to `user_rip` with RSP = `user_rsp` and FS.base = `tls`
-/// (if `tls != 0`).
+/// (if `tls != 0`).  Every other register is the caller's at its clone(2) or
+/// clone3(2) call, see [`proc::ForkUserRegs`].
 ///
 /// Returns the new thread's TID on success.
 pub fn create_user_thread(
@@ -27,15 +28,9 @@ pub fn create_user_thread(
     user_rip: u64,
     user_rsp: u64,
     tls: u64,
-    entry_rdx: u64,
-    entry_r8: u64,
 ) -> Option<proc::Tid> {
     // Capture the parent's register snapshot from the syscall entry frame
     // before creating anything, so a missing frame fails the clone cleanly.
-    // The child of clone(CLONE_THREAD) must observe the same R9 (and
-    // callee-saves) the parent had at the syscall instruction so that musl's
-    // `__clone` epilogue can dispatch through R9 to the entry function.  See
-    // `crate::syscall::read_fork_user_regs` and the doc on `ForkUserRegs::r9`.
     let parent_regs = crate::syscall::read_fork_user_regs()?;
     #[cfg(feature = "test-mode")]
     proc::exit_test_hook::group_exit_at(proc::exit_test_hook::AT_CLONE_ENTRY);
@@ -73,8 +68,6 @@ pub fn create_user_thread(
             t.first_run      = true;
             t.user_entry_rip = user_rip;
             t.user_entry_rsp = user_rsp;
-            t.user_entry_rdx = entry_rdx;
-            t.user_entry_r8  = entry_r8;
             t.tls_base       = tls;
             t.context.cr3    = cr3;
             t.fork_user_regs = parent_regs;
@@ -96,7 +89,7 @@ pub fn create_user_thread(
     #[cfg(feature = "firefox-test-trace")]
     crate::serial_println!(
         "[USER] Created clone thread TID {} in PID {}: RIP={:#x} RSP={:#x} TLS={:#x} RDX={:#x} R8={:#x} R9={:#x}",
-        tid, pid, user_rip, user_rsp, tls, entry_rdx, entry_r8, parent_regs.r9
+        tid, pid, user_rip, user_rsp, tls, parent_regs.rdx, parent_regs.r8, parent_regs.r9
     );
     Some(tid)
 }
@@ -339,7 +332,7 @@ pub fn user_mode_bootstrap() {
         }
     }
 
-    let (entry_rip, entry_rsp, entry_rdx, entry_r8, kernel_stack_top, mut user_cr3, tls_base, gs_base, pid, fork_regs) = {
+    let (entry_rip, entry_rsp, kernel_stack_top, mut user_cr3, tls_base, gs_base, pid, fork_regs) = {
         let tid = proc::current_tid();
         let threads = THREAD_TABLE.lock();
         let thread = match threads.iter().find(|t| t.tid == tid) {
@@ -353,8 +346,6 @@ pub fn user_mode_bootstrap() {
         (
             thread.user_entry_rip,
             thread.user_entry_rsp,
-            thread.user_entry_rdx,
-            thread.user_entry_r8,
             thread.kernel_stack_base + thread.kernel_stack_size,
             thread.context.cr3,
             thread.tls_base,
@@ -397,7 +388,7 @@ pub fn user_mode_bootstrap() {
 
     crate::serial_println!(
         "[USER] Bootstrap tid={}: Ring 3 at RIP={:#x} RSP={:#x} CR3={:#x} RDX={:#x} R8={:#x}",
-        proc::current_tid(), entry_rip, entry_rsp, user_cr3, entry_rdx, entry_r8
+        proc::current_tid(), entry_rip, entry_rsp, user_cr3, fork_regs.rdx, fork_regs.r8
     );
 
     // Switch to the per-process page table.  From the process record, not from
@@ -454,105 +445,73 @@ pub fn user_mode_bootstrap() {
     // Jump to user mode via IRETQ. This never returns.
     //
     // `fork_regs` is `ForkUserRegs::default()` (all zeros) for every code path
-    // except fork/vfork/clone3 children — in those cases it holds the parent's
-    // callee-saved register snapshot (RBP/RBX/R12-R15) captured in the syscall
-    // entry frame.  Propagating them is required by POSIX clone(2): the child
-    // sees the same register state the parent had at the clone() callsite, so
-    // glibc's `_Fork` epilogue (which reads `-0x18(%rbp)` for its stack canary)
-    // does not fault on a NULL base pointer.
-    //
-    // Pass a pointer to the on-stack snapshot rather than the values directly
-    // — `jump_to_user_mode` is a 4-arg naked function and we already use all
-    // four argument registers (RDI/RSI/RDX/RCX) for RIP/RSP/RDX_val/R8_val.
+    // except fork/vfork/clone children, which start with their creator's
+    // registers (see `proc::ForkUserRegs`).
     crate::serial_println!(
         "[BOOT] jump_to_user_mode: rip={:#x} rsp={:#x} rdx={:#x} r8={:#x} fork_regs=[rbp={:#x} rbx={:#x} r12={:#x}]",
-        entry_rip, entry_rsp, entry_rdx, entry_r8,
+        entry_rip, entry_rsp, fork_regs.rdx, fork_regs.r8,
         fork_regs.rbp, fork_regs.rbx, fork_regs.r12);
-    unsafe { jump_to_user_mode(entry_rip, entry_rsp, entry_rdx, entry_r8, &fork_regs as *const _); }
+    unsafe { jump_to_user_mode(entry_rip, entry_rsp, &fork_regs); }
 }
 
 /// Transition to user mode (Ring 3) via IRETQ.
 ///
 /// Pushes an interrupt return frame onto the current stack and executes
-/// IRETQ to atomically switch to Ring 3 with the given RIP, RSP, RDX, and R8.
-///
-/// `fork_regs` carries the parent's callee-saved register snapshot for fork /
-/// vfork / clone3 children.  For brand-new processes / threads (initial exec,
-/// `create_user_thread`), the caller passes a pointer to an all-zero
-/// `ForkUserRegs` so the child enters userspace with cleared callee-saves —
-/// preserving the original kernel-data-leak protection.
-///
-/// # Arguments
-/// RDI = entry_rip, RSI = entry_rsp, RDX = entry_rdx, RCX = entry_r8,
-/// R8 (incoming, SysV arg 5) = pointer to ForkUserRegs
+/// IRETQ to atomically switch to Ring 3 at `entry_rip` with RSP = `entry_rsp`
+/// and the general registers of `regs`: the creator's for a fork / vfork /
+/// clone child, all zero for the first thread of a new program.  RAX is 0, the
+/// child's result of the call that created it; RCX and R11, which a system call
+/// destroys, are 0 too.  So every register has a defined value and none still
+/// holds kernel data.
 ///
 /// # Safety
 /// - `entry_rip` must point to valid, executable, Ring 3-accessible code.
 /// - `entry_rsp` must point to a valid, Ring 3-accessible stack.
-/// - `entry_rdx` / `entry_r8`: thread function and argument for glibc clone3 children
-///   (glibc 2.34+ passes `func` in RDX and `arg` in R8 through the clone3 syscall;
-///   set both to 0 for initial processes and clone2-style threads).
-/// - `fork_regs` must be a valid pointer to a `ForkUserRegs` (`#[repr(C)]`,
-///   6 × u64 in order rbp/rbx/r12/r13/r14/r15) that lives at least until iretq.
+/// - `regs` must stay valid until the IRETQ.
 /// - This function never returns.
 #[unsafe(naked)]
 pub unsafe extern "C" fn jump_to_user_mode(
     _entry_rip: u64,
     _entry_rsp: u64,
-    _entry_rdx: u64,
-    _entry_r8: u64,
-    _fork_regs: *const crate::proc::ForkUserRegs,
+    _regs: *const crate::proc::ForkUserRegs,
 ) -> ! {
+    use core::mem::offset_of;
+    use crate::proc::ForkUserRegs as Regs;
     core::arch::naked_asm!(
-        // Args (System V AMD64 ABI):
-        //   rdi = rip, rsi = rsp, rdx = rdx_val, rcx = r8_val, r8 = fork_regs ptr
-        //
-        // Strategy:
-        //   1. Build IRETQ frame from rdi/rsi (caller-saved by ABI, free to clobber).
-        //   2. Move r8_val into r8 — but r8 currently holds fork_regs.  Use r9 as
-        //      a scratch first: stash fork_regs in r9 (also caller-saved), then
-        //      mov r8 = rcx (r8_val), then load callee-saves from [r9 + offsets].
-        //   3. After loading all callee-saves and arg-pass regs, xor the caller-
-        //      saved scratch regs (rax/rcx/rdi/rsi/r9/r10/r11) and iretq.
-        //
-        // ForkUserRegs layout (#[repr(C)] — see proc/mod.rs):
-        //   +0  = rbp, +8  = rbx, +16 = r12, +24 = r13, +32 = r14, +40 = r15
-        //   +48 = r9 (parent's R9 at syscall site — musl __clone func pointer)
-        //
-        // Build IRETQ frame.
+        // Args (System V AMD64 ABI): rdi = rip, rsi = rsp, rdx = regs.
         "push 0x1B",        // SS = USER_DATA_SELECTOR
-        "push rsi",         // RSP = user stack pointer (arg2)
+        "push rsi",         // RSP
         "push 0x202",       // RFLAGS (IF set)
         "push 0x23",        // CS = USER_CODE_SELECTOR
-        "push rdi",         // RIP = entry point (arg1)
-        // Stash fork_regs pointer in r9 before clobbering r8.
-        "mov r9, r8",
-        // r8 = entry_r8 value (from arg4 / rcx).
-        "mov r8, rcx",
-        // Load callee-saved registers from the ForkUserRegs struct pointed to by r9.
-        // For fresh processes the caller passes an all-zero struct, so this is a
-        // no-op (and the protection of zeroing kernel data is preserved).
-        "mov rbp, [r9 + 0]",     // ForkUserRegs.rbp
-        "mov rbx, [r9 + 8]",     // ForkUserRegs.rbx
-        "mov r12, [r9 + 16]",    // ForkUserRegs.r12
-        "mov r13, [r9 + 24]",    // ForkUserRegs.r13
-        "mov r14, [r9 + 32]",    // ForkUserRegs.r14
-        "mov r15, [r9 + 40]",    // ForkUserRegs.r15
-        // R9 must be loaded LAST because it is also our pointer to ForkUserRegs.
-        // For brand-new processes the saved value is zero, preserving the old
-        // info-leak protection.  For clone(CLONE_THREAD) children this carries
-        // the parent's R9 = musl `__clone` entry-function pointer.
-        // See ForkUserRegs::r9 doc comment.
-        "mov r9, [r9 + 48]",     // ForkUserRegs.r9
-        // Zero the remaining caller-saved regs that might still hold kernel data.
-        // RDX, R8, and R9 already hold the values the child expects to see.
+        "push rdi",         // RIP
+        "mov rbp, [rdx + {rbp}]",
+        "mov rbx, [rdx + {rbx}]",
+        "mov r12, [rdx + {r12}]",
+        "mov r13, [rdx + {r13}]",
+        "mov r14, [rdx + {r14}]",
+        "mov r15, [rdx + {r15}]",
+        "mov rdi, [rdx + {rdi}]",
+        "mov rsi, [rdx + {rsi}]",
+        "mov r8,  [rdx + {r8}]",
+        "mov r9,  [rdx + {r9}]",
+        "mov r10, [rdx + {r10}]",
+        "mov rdx, [rdx + {rdx}]",   // last: it is the pointer
         "xor eax, eax",
-        "xor esi, esi",
-        "xor edi, edi",
         "xor ecx, ecx",
-        "xor r10d, r10d",
         "xor r11d, r11d",
         "iretq",
+        rbp = const offset_of!(Regs, rbp),
+        rbx = const offset_of!(Regs, rbx),
+        r12 = const offset_of!(Regs, r12),
+        r13 = const offset_of!(Regs, r13),
+        r14 = const offset_of!(Regs, r14),
+        r15 = const offset_of!(Regs, r15),
+        rdi = const offset_of!(Regs, rdi),
+        rsi = const offset_of!(Regs, rsi),
+        rdx = const offset_of!(Regs, rdx),
+        r8  = const offset_of!(Regs, r8),
+        r9  = const offset_of!(Regs, r9),
+        r10 = const offset_of!(Regs, r10),
     );
 }
 

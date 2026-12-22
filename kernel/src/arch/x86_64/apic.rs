@@ -1660,8 +1660,6 @@ pub extern "C" fn ap_rust_entry() -> ! {
             fpu_state: None,
             user_entry_rip: 0,
             user_entry_rsp: 0,
-            user_entry_rdx: 0,
-            user_entry_r8: 0,
             priority: PRIORITY_IDLE,
             base_priority: PRIORITY_IDLE,
             tls_base: 0,

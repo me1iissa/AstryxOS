@@ -121,6 +121,10 @@ struct WatchEntry {
 // ── InotifyInstance ───────────────────────────────────────────────────────────
 
 struct InotifyInstance {
+    /// Descriptors that refer to this instance, in any process's table or in
+    /// flight in an SCM_RIGHTS message.  fork(2) and dup(2) copies refer to the
+    /// same open file description, and close(2) releases it with the last one.
+    refs:    u32,
     watches: Vec<WatchEntry>,
     queue:   Vec<QueuedEvent>,
     /// True when an overflow event is already queued (avoid duplicates).
@@ -130,6 +134,7 @@ struct InotifyInstance {
 impl InotifyInstance {
     fn new() -> Self {
         InotifyInstance {
+            refs:    1,
             watches: Vec::new(),
             queue:   Vec::new(),
             overflow_queued: false,
@@ -219,7 +224,19 @@ pub fn rm_watch(id: u64, wd: i32) -> bool {
     inst.watches.len() < before
 }
 
-/// `read()` — drain queued events into caller-supplied buffer.
+/// [`read`] into user memory.  The events are taken off the queue under a
+/// spinlock, so into a kernel buffer first: the store to the caller's may fault
+/// and sleep.  One page holds several events of any size; the rest stay queued
+/// for the next read.  Also `Err(-14)` (EFAULT).
+pub fn read_to_user(id: u64, buf: u64, count: usize) -> Result<usize, i64> {
+    let mut events = alloc::vec![0u8; count.min(4096)];
+    let n = read(id, events.as_mut_ptr(), events.len())?;
+    crate::mm::uaccess::copy_out_user(buf, &events[..n]).map_err(|e| e.errno())?;
+    Ok(n)
+}
+
+/// Drain queued events into the caller's kernel buffer (it is filled with the
+/// instance table locked, so it must not be user memory: see [`read_to_user`]).
 ///
 /// Returns `Ok(bytes)` or:
 ///   `Err(-9)`  (EBADF)  — unknown instance id
@@ -265,12 +282,26 @@ pub fn is_readable(id: u64) -> bool {
     }
 }
 
-/// Free an inotify instance and all its watches.
-pub fn close(id: u64) {
-    let mut table = TABLE.lock();
-    if let Some(slot) = table.get_mut(id as usize) {
-        *slot = None;
+/// Count one more descriptor that refers to the instance: fork(2) without
+/// CLONE_FILES, dup(2), or a descriptor put into an SCM_RIGHTS message.
+pub fn inc_ref(id: u64) {
+    if let Some(inst) = TABLE.lock().get_mut(id as usize).and_then(|s| s.as_deref_mut()) {
+        inst.refs = inst.refs.saturating_add(1);
     }
+}
+
+/// Drop one descriptor's reference.  The last one frees the instance, its
+/// watches and its queued events (close(2), inotify(7)).
+pub fn close(id: u64) {
+    let last = {
+        let mut table = TABLE.lock();
+        let Some(slot) = table.get_mut(id as usize) else { return };
+        match slot {
+            Some(inst) if inst.refs > 1 => { inst.refs -= 1; None }
+            _ => slot.take(),
+        }
+    };
+    drop(last); // a full queue is large: free it with the table unlocked
 }
 
 // ── VFS notification entry point ─────────────────────────────────────────────
