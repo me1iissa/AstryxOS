@@ -33,9 +33,41 @@ pub fn disable_interrupts() {
 /// Enable interrupts.
 #[inline]
 pub fn enable_interrupts() {
+    #[cfg(feature = "test-mode")]
+    irq_opens::count();
     // SAFETY: STI enables interrupts. Called after IDT is set up.
     unsafe {
         core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// How often each CPU has opened an interrupt window: test builds only.
+///
+/// Reading RFLAGS.IF at two moments cannot show that interrupts were enabled
+/// and disabled again in between; a changed [`mark`](irq_opens::mark) can.
+#[cfg(feature = "test-mode")]
+pub(crate) mod irq_opens {
+    use crate::arch::x86_64::apic::{cpu_index, MAX_CPUS};
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static OPENS: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+    /// Called just before STI.  If interrupts are already enabled no window
+    /// opens.  Skipping that case also means the thread cannot move to another
+    /// CPU between the two steps below, so a slot only changes on its own CPU.
+    #[inline]
+    pub(super) fn count() {
+        if !super::interrupts_enabled() {
+            OPENS[cpu_index()].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// This CPU and its count.  Between two equal marks taken with interrupts
+    /// off, `enable_interrupts` opened no window.
+    #[inline]
+    pub(crate) fn mark() -> (usize, usize) {
+        let cpu = cpu_index();
+        (cpu, OPENS[cpu].load(Relaxed))
     }
 }
 
