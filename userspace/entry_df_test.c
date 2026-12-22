@@ -12,17 +12,21 @@
  * (section 3.2.1) requires DF clear on function entry, so every case here
  * sets it and clears it inside one asm statement, with no C code in between.
  */
+#define _GNU_SOURCE /* REG_EFL */
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define PG 4096UL
 #define DF (1UL << 10)
+#define NT "0x4000" /* nested task, bit 14 */
 
 /* Read RFLAGS into operand `out`, stepping over the red zone (psABI 3.2.2). */
 #define READ_FLAGS(out) \
@@ -218,35 +222,138 @@ static int case_spin(void)
     return err;
 }
 
-/* A fault with DF=1 delivered to a user handler.  The handler's first
- * instructions record DF and clear it, so this case holds whatever the
- * kernel does with the flag on handler entry; the value is only printed. */
-unsigned long handler_flags;
-static uint8_t *guarded;
-static volatile int handler_runs;
-void on_segv(int sig);
-__asm__(".text\n.globl on_segv\non_segv:\n\tpushfq\n\tpopq handler_flags(%rip)\n"
-        "\tcld\n\tjmp on_segv_body\n");
+/* Signals raised with DF=1.  A handler is entered as a function, so it must
+ * start with DF=0 (psABI 3.2.1), and returning from it must give the
+ * interrupted code its own flags back, DF=1 included (sigreturn(2)).
+ *
+ * The handler's first instructions pass RFLAGS to the C body as a fourth
+ * argument and clear DF, so the body is safe on a kernel that gets this wrong.
+ * Each signal is raised either by a store to a read-only page (delivered from
+ * the page fault) or by kill() to this process as a bare SYSCALL instruction
+ * right after STD (delivered on the way out of that call).  The kernel has no
+ * third point of delivery: a signal is not delivered on return from an
+ * interrupt.  A signal that was not raised with DF=1 cannot pass: the handler
+ * then does not run, or DF is clear after it returns. */
+enum { FAULT = SIGSEGV, CALL = SIGUSR1, CALL2 = SIGUSR2 };
+static struct {
+    volatile int runs;
+    int siginfo, nested, set_nt;      /* set by the test; nested: signal to raise, or 0 */
+    unsigned long entry[2], resumed;  /* RFLAGS: at each entry, after the nested signal */
+    int sig[2], bad_context, on_altstack, interrupted;
+} h;
+static uint8_t *guarded, *altstack;
+#define ALTSTACK (16 * PG)
 
-__attribute__((used)) void on_segv_body(int sig)
+void on_signal(int sig);
+__asm__(".text\n.globl on_signal\non_signal:\n\tpushfq\n\tpopq %rcx\n\tcld\n\tjmp on_signal_body\n");
+
+/* Raise `sig` with DF=1; returns RFLAGS as seen right after the handler. */
+static unsigned long raise_df(int sig)
 {
-    (void)sig;
-    if (++handler_runs > 1 || mprotect(guarded, PG, PROT_READ | PROT_WRITE)) _exit(101);
+    if (sig == FAULT) return store_df(guarded + 5, 0xEE);
+    unsigned long fl;
+    long ret = SYS_kill, pid = getpid();
+    __asm__ volatile("std\n\tsyscall\n\t" READ_FLAGS("%1") "cld"
+                     : "+a"(ret), "=&r"(fl) : "D"(pid), "S"((long)sig)
+                     : "rcx", "r11", "memory", "cc");
+    return ret == 0 ? fl : 0;
 }
 
-static int case_signal(void)
+__attribute__((used)) void on_signal_body(int sig, siginfo_t *si, void *uc, unsigned long flags)
+{
+    int n = h.runs++;
+    if (n > 1) _exit(101);
+    h.sig[n] = sig;
+    h.entry[n] = flags;
+    h.on_altstack = (uint8_t *)&n >= altstack && (uint8_t *)&n < altstack + ALTSTACK;
+    /* The context handed to the handler is the interrupted one: DF=1. */
+    if (h.siginfo && (si->si_signo != sig
+                      || !(((ucontext_t *)uc)->uc_mcontext.gregs[REG_EFL] & DF)))
+        h.bad_context = 1;
+    if (sig == FAULT && mprotect(guarded, PG, PROT_READ | PROT_WRITE)) _exit(101);
+    if (n == 0 && h.nested) {
+        h.resumed = raise_df(h.nested);
+        /* The second handler has already run, not merely been left pending. */
+        h.interrupted = h.runs == 2;
+    }
+    if (h.set_nt)
+        __asm__ volatile("lea -128(%%rsp), %%rsp\n\tpushfq\n\torq $" NT ", (%%rsp)\n\tpopfq\n\t"
+                         "lea 128(%%rsp), %%rsp" : : : "memory", "cc");
+}
+
+/* Reset the record, install the handler for all three signals and make the
+ * page read-only. */
+static int arm(int flags)
 {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_segv;
-    guarded = anon(PG, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    memset(&h, 0, sizeof h);
+    h.siginfo = flags & SA_SIGINFO;
+    sa.sa_handler = on_signal;
+    sa.sa_flags = flags;
+    if (!guarded) guarded = anon(PG, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    if (mprotect(guarded, PG, PROT_READ | PROT_WRITE)) return fail("mprotect");
     fill(guarded, 1);
-    if (sigaction(SIGSEGV, &sa, NULL) || mprotect(guarded, PG, PROT_READ)) return fail("setup");
-    unsigned long fl = store_df(guarded + 5, 0xEE);
-    printf("[ENTRY_DF] info: signal handler entered with DF=%d\n", !!(handler_flags & DF));
-    if (handler_runs != 1) return fail("the handler did not run once");
+    if (sigaction(FAULT, &sa, NULL) || sigaction(CALL, &sa, NULL)
+        || sigaction(CALL2, &sa, NULL) || mprotect(guarded, PG, PROT_READ))
+        return fail("setup");
+    return 0;
+}
+
+/* Every variant runs and prints what it saw, whether or not one failed. */
+static int case_signal(void)
+{
+    static const struct { const char *name; int sig, flags, nested; } v[] = {
+        { "fault", FAULT, 0, 0 },
+        { "fault siginfo", FAULT, SA_SIGINFO, 0 },
+        { "fault onstack", FAULT, SA_ONSTACK, 0 },
+        { "call", CALL, 0, 0 },
+        { "call siginfo", CALL, SA_SIGINFO, 0 },
+        { "call onstack", CALL, SA_ONSTACK, 0 },
+        { "call in call", CALL, SA_SIGINFO, CALL2 },
+        { "fault in call", CALL, SA_SIGINFO, FAULT },
+        { "call in fault", FAULT, SA_SIGINFO, CALL },
+    };
+    int bad = 0;
+    altstack = anon(ALTSTACK, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+    stack_t ss = { .ss_sp = altstack, .ss_size = ALTSTACK };
+    if (sigaltstack(&ss, NULL)) return fail("sigaltstack");
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
+        if (arm(v[i].flags)) return 1;
+        h.nested = v[i].nested;
+
+        unsigned long after = raise_df(v[i].sig);
+
+        int faulted = v[i].sig == FAULT || v[i].nested == FAULT, ok = 1;
+        ok &= h.runs == 1 + !!v[i].nested && h.sig[0] == v[i].sig && h.sig[1] == v[i].nested;
+        ok &= !(h.entry[0] & DF) && (after & DF) && !h.bad_context;
+        ok &= !v[i].nested || (h.interrupted && !(h.entry[1] & DF) && (h.resumed & DF));
+        ok &= guarded[5] == (faulted ? 0xEE : pat(0, 5)) && intact(guarded, 1, 5);
+        printf("[ENTRY_DF] %s %s: runs=%d DF entry=%d", ok ? "ok" : "BAD", v[i].name,
+               h.runs, !!(h.entry[0] & DF));
+        if (v[i].nested)
+            printf("/%d nested=%d resumed=%d", !!(h.entry[1] & DF), h.interrupted, !!(h.resumed & DF));
+        /* Reported, not required: sigaltstack(2) is a stub in this kernel.  Once
+         * it is implemented, h.on_altstack must become part of `ok`. */
+        printf(" after=%d%s%s\n", !!(after & DF), h.bad_context ? " bad context" : "",
+               v[i].flags & SA_ONSTACK && !h.on_altstack ? " (alternate stack not used)" : "");
+        bad += !ok;
+    }
+    return bad ? fail("wrong direction flag or data, see the BAD lines") : 0;
+}
+
+/* A handler for a fault returns with RFLAGS.NT set.  NT is not privileged, and
+ * SYSCALL clears only what IA32_FMASK names.  sigreturn(2) from a fault ends in
+ * IRETQ, which raises #GP in ring 0 if NT is still set (Intel SDM Vol. 2A,
+ * IRET, 64-bit mode exceptions), so a kernel that lets NT in stops here. */
+static int case_nt(void)
+{
+    if (arm(0)) return 1;
+    h.set_nt = 1;
+    unsigned long after = raise_df(FAULT);
+    if (h.runs != 1) return fail("the handler did not run once");
     if (guarded[5] != 0xEE || !intact(guarded, 1, 5)) return fail("wrong data after the handler");
-    if (!(fl & DF)) return fail("DF not restored by sigreturn");
+    if (!(after & DF)) return fail("DF not restored by sigreturn");
     return 0;
 }
 
@@ -254,7 +361,8 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; int (*run)(void); } cases[] = {
         { "int80", case_int80 }, { "int2e", case_int2e }, { "signal", case_signal },
-        { "zero", case_zero },   { "cow", case_cow },     { "spin", case_spin },
+        { "nt", case_nt },       { "zero", case_zero },   { "cow", case_cow },
+        { "spin", case_spin },
     };
     for (size_t i = 0; argc == 2 && i < sizeof cases / sizeof cases[0]; i++) {
         if (strcmp(argv[1], cases[i].name)) continue;
