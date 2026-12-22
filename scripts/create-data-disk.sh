@@ -252,10 +252,16 @@ done
 # never build an image after that.
 step_failed() {
     if [ "$1" = 3 ]; then
-        echo "[DATA-DISK] FATAL: an upstream artefact was refused (see above) — not building an image" >&2
+        echo "[DATA-DISK] REFUSED: an upstream artefact does not match scripts/upstream.lock (see above) — not building an image" >&2
         exit 3
     fi
     echo "$2"
+}
+# step_fatal RC SCRIPT — a step the caller asked for failed: always stop, with
+# status 3 for a refused artefact and 1 for anything else.
+step_fatal() {
+    step_failed "$1" "[DATA-DISK] FATAL: $2 failed"
+    exit 1
 }
 
 case "${FIREFOX_VARIANT}" in
@@ -762,7 +768,7 @@ if [ -f "${ROOT_DIR}/scripts/install-firefox-musl.sh" ]; then
     # picks firefox-esr vs firefox-132 layout uniformly across the pipeline.
     ASTRYXOS_FIREFOX_PACKAGE="${FIREFOX_PACKAGE}" \
         bash "${ROOT_DIR}/scripts/install-firefox-musl.sh" ${MUSL_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-        { echo "[DATA-DISK] FATAL: install-firefox-musl.sh failed"; exit 1; }
+        step_fatal $? install-firefox-musl.sh
 fi
 
 # ── Optional: stage Alpine -dbg debug companions ─────────────────────────────
@@ -875,7 +881,7 @@ if [ "${XEYES}" = "1" ] || [ "${XEYES}" = "true" ]; then
         XEYES_FLAGS=""
         [ "${FORCE}" = true ] && XEYES_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-xeyes.sh" ${XEYES_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-xeyes.sh failed"; exit 1; }
+            step_fatal $? install-xeyes.sh
     fi
 fi
 
@@ -889,7 +895,7 @@ if [ "${BUSYBOX_CLI}" = "1" ] || [ "${BUSYBOX_CLI}" = "true" ]; then
         BB_FLAGS=""
         [ "${FORCE}" = true ] && BB_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-busybox-cli.sh" ${BB_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-busybox-cli.sh failed"; exit 1; }
+            step_fatal $? install-busybox-cli.sh
     fi
 fi
 
@@ -900,14 +906,14 @@ if [ "${SSHD}" = "1" ] || [ "${SSHD}" = "true" ]; then
         BUSYBOX_CLI=1
         if [ -f "${ROOT_DIR}/scripts/install-busybox-cli.sh" ]; then
             bash "${ROOT_DIR}/scripts/install-busybox-cli.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
-                { echo "[DATA-DISK] FATAL: install-busybox-cli.sh failed (see lines above)"; exit 1; }
+                step_fatal $? install-busybox-cli.sh
         fi
     fi
     if [ -f "${ROOT_DIR}/scripts/install-sshd.sh" ]; then
         SSHD_FLAGS=""
         [ "${FORCE}" = true ] && SSHD_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-sshd.sh" ${SSHD_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-sshd.sh failed"; exit 1; }
+            step_fatal $? install-sshd.sh
     fi
 fi
 
@@ -917,7 +923,7 @@ if [ "${TLS_STACK}" = "1" ] || [ "${TLS_STACK}" = "true" ]; then
         TLS_FLAGS=""
         [ "${FORCE}" = true ] && TLS_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-tls-stack.sh" ${TLS_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-tls-stack.sh failed"; exit 1; }
+            step_fatal $? install-tls-stack.sh
     fi
 fi
 
@@ -961,7 +967,7 @@ if [ "${PIVOT_E}" = "1" ] || [ "${PIVOT_E}" = "true" ]; then
         elif [ -f "${ROOT_DIR}/scripts/install-busybox-cli.sh" ]; then
             echo "[DATA-DISK] NOTE: --pivot-e implies --busybox (Tier A surface) — auto-enabling."
             bash "${ROOT_DIR}/scripts/install-busybox-cli.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
-                { echo "[DATA-DISK] FATAL: install-busybox-cli.sh failed"; exit 1; }
+                step_fatal $? install-busybox-cli.sh
         fi
     fi
     # Tier B substrate (libssl/libcrypto).  Same pattern.
@@ -972,7 +978,7 @@ if [ "${PIVOT_E}" = "1" ] || [ "${PIVOT_E}" = "true" ]; then
         elif [ -f "${ROOT_DIR}/scripts/install-tls-stack.sh" ]; then
             echo "[DATA-DISK] NOTE: --pivot-e implies --tls (libssl/libcrypto for curl HTTPS) — auto-enabling."
             bash "${ROOT_DIR}/scripts/install-tls-stack.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
-                { echo "[DATA-DISK] FATAL: install-tls-stack.sh failed"; exit 1; }
+                step_fatal $? install-tls-stack.sh
         fi
     fi
     if [ -f "${ROOT_DIR}/scripts/install-pivot-e.sh" ]; then
@@ -983,7 +989,7 @@ if [ "${PIVOT_E}" = "1" ] || [ "${PIVOT_E}" = "true" ]; then
         PE_FLAGS=""
         [ "${FORCE}" = true ] && PE_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-pivot-e.sh" ${PE_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-pivot-e.sh failed"; exit 1; }
+            step_fatal $? install-pivot-e.sh
     fi
 fi
 
@@ -998,7 +1004,7 @@ if [ "${PIVOT_E_TUI}" = "1" ] || [ "${PIVOT_E_TUI}" = "true" ]; then
         PET_FLAGS=""
         [ "${FORCE}" = true ] && PET_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-pivot-e-tui.sh" ${PET_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-pivot-e-tui.sh failed"; exit 1; }
+            step_fatal $? install-pivot-e-tui.sh
     fi
 fi
 
@@ -1014,7 +1020,7 @@ if [ "${PIVOT_E_GIT}" = "1" ] || [ "${PIVOT_E_GIT}" = "true" ]; then
         PEG_FLAGS=""
         [ "${FORCE}" = true ] && PEG_FLAGS="--force"
         bash "${ROOT_DIR}/scripts/install-pivot-e-git.sh" ${PEG_FLAGS} 2>&1 | sed 's/^/[DATA-DISK] /' || \
-            { echo "[DATA-DISK] FATAL: install-pivot-e-git.sh failed"; exit 1; }
+            step_fatal $? install-pivot-e-git.sh
     fi
 fi
 

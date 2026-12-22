@@ -10,11 +10,13 @@ import functools
 import gzip
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -26,6 +28,39 @@ GOOD, EVIL = b"upstream bytes " * 5000, b"tampered bytes " * 5000
 SHA = hashlib.sha256(GOOD).hexdigest()
 # Assembled so that the ratchet does not match this file.
 RAW_LINE = "cu" "rl -L -o out https://example.org/x\n"
+
+
+# Stands in for apk.static: "add" unpacks every package of the local repository
+# into the rootfs and lists it as installed; STUB_BREAK makes it do that badly.
+STUB_APK = b"""#!/bin/sh
+for a; do case "$a" in
+    --root=*) root=${a#--root=} ;;
+    --repository=/*) repo=${a#--repository=}/x86_64 ;;
+    add) add=1 ;;
+esac; done
+[ "$add" ] || exit 0
+echo add >> "$STUB_LOG"
+mkdir -p "$root/lib/apk/db"
+if [ "$STUB_DB" ]; then printf "$STUB_DB" > "$root/lib/apk/db/installed"; exit; fi
+for f in "$repo"/*.apk; do
+    n=${f##*/}; n=${n%.apk}; v=${n#*-}
+    # Like the real one: a package that is listed already is left alone.
+    grep -qx "P:${n%%-*}" "$root/lib/apk/db/installed" 2>/dev/null && continue
+    tar -xzf "$f" -C "$root" --exclude=.PKGINFO
+    [ "$STUB_BREAK" = version ] && v=9-r9
+    [ "$STUB_BREAK" = content ] && echo evil > "$root/lib/${n%%-*}.so"
+    printf 'P:%s\\nV:%s\\n\\n' "${n%%-*}" "$v" >> "$root/lib/apk/db/installed"
+done
+exit 1      # as the real one does for an ordinary user
+"""
+
+
+def targz(path, files):
+    with tarfile.open(path, "w:gz") as t:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o755
+            t.addfile(info, io.BytesIO(data))
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -141,14 +176,22 @@ class FetchTest(unittest.TestCase):
         self.assertIn("too big to hold", r.stderr)
         self.assertEqual(self.get("art", "--allow-unpinned").returncode, 0)
 
+    def test_unlocked_compressed_url_is_decoded(self):
+        # What a --latest browser's symbol file is: gzipped and not in the lock.
+        (self.www / "sym").write_bytes(gzip.compress(GOOD))
+        (self.www / "cut").write_bytes(gzip.compress(GOOD)[:-20])
+        args = ("--allow-unpinned", "--unpack", "gzip")
+        self.assertEqual(self.get(f"{self.base}/sym", *args).returncode, 0)
+        self.assertEqual(self.dest.read_bytes(), GOOD)
+        self.dest.unlink()
+        for bad in ("cut", "evil"):
+            r = self.get(f"{self.base}/{bad}", *args)
+            self.assertEqual(r.returncode, 3)
+            self.assertIn("not a gzip stream", r.stderr)
+        self.assertFalse(self.dest.exists())
+
     def test_gone_names_package_and_current_version(self):
-        import io
-        import tarfile
-        index = b"P:foo\nV:2.0-r0\n\n"
-        with tarfile.open(self.www / "APKINDEX.tar.gz", "w:gz") as t:
-            info = tarfile.TarInfo("APKINDEX")
-            info.size = len(index)
-            t.addfile(info, io.BytesIO(index))
+        targz(self.www / "APKINDEX.tar.gz", {"APKINDEX": b"P:foo\nV:2.0-r0\n\n"})
         self.write(f"apk:foo {SHA} {len(GOOD)} {self.base}/foo-1.0-r0.apk origin=held sets=s")
         r = self.get("apk:foo")
         self.assertEqual(r.returncode, 3)
@@ -169,18 +212,94 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3)
         self.assertIn("ignored the byte range", r.stderr)
 
-    def test_apk_add_trusts_only_the_locked_versions(self):
-        root, db = self.tmp / "root", self.tmp / "root/lib/apk/db/installed"
-        db.parent.mkdir(parents=True)
-        self.write(f"apk:foo {SHA} {len(GOOD)} {self.base}/foo-1.0-r0.apk origin=held sets=s")
-        cmd = ("apk-add", "--set", "s", "--root", str(root), "--cache", str(self.cache), "foo")
-        db.write_text("P:foo\nV:1.0-r0\n\n")
-        r = self.run_(*cmd)
-        self.assertEqual(json.loads(r.stdout)["state"], "installed", r.stderr)
-        db.write_text("P:foo\nV:0.9-r0\n\n")      # left over from an older build
-        self.assertEqual(self.run_(*cmd).returncode, 3)     # no locked apk tool here
+    # ── Alpine sets ──
+
+    def apk_lines(self, *packages):
+        """Publish packages (name, version, kv) and the stub tool; lock lines."""
+        targz(self.www / "apk-tools-static.apk", {"sbin/apk.static": STUB_APK})
+        files, lines = [("apk-tools-static", "apk-tools-static.apk", "")], []
+        for name, version, kv in packages:
+            f = f"{name}-{version}.apk"
+            targz(self.www / f, {".PKGINFO": b"x", f"lib/{name}.so": f.encode()})
+            files.append((f"apk:{name}", f, kv))
+        for id_, f, kv in files:
+            data = (self.www / f).read_bytes()
+            lines.append(f"{id_} {hashlib.sha256(data).hexdigest()} {len(data)} "
+                         f"{self.base}/{f} origin=held {kv}".strip())
+        return lines
+
+    def apk_add(self, *args, **env):
+        self.root, self.log = self.tmp / "root", self.tmp / "stub.log"
+        self.db, self.so = self.root / "lib/apk/db/installed", self.root / "lib/foo.so"
+        r = self.run_("apk-add", "--set", "s", "--root", str(self.root), "--cache",
+                      str(self.cache), *args, "foo", env={"STUB_LOG": str(self.log), **env})
+        self.adds = self.log.read_text().count("add") if self.log.exists() else 0
+        return r
+
+    def assertAdded(self, r, adds, state="added"):
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((json.loads(r.stdout)["state"], self.adds), (state, adds))
+        self.assertEqual(self.so.read_text(), "foo-1.0-r0.apk")
+        self.assertIn("V:1.0-r0\n", self.db.read_text())
+
+    def test_apk_add_reuses_only_a_rootfs_that_matches_the_packages(self):
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s"), ("bar", "3-r0", "sets=s")))
+        self.assertAdded(self.apk_add(), 1)
+        self.assertAdded(self.apk_add(), 1, "installed")
+        (self.root / "etc/apk/keys").mkdir(parents=True)
+        (self.root / "etc/apk/keys/k").touch()
+        # An altered file is found also when the packages have to be fetched again.
+        self.so.write_text("TAMPERED")
+        shutil.rmtree(self.cache)
+        r = self.apk_add()
+        self.assertIn("foo: /lib/foo.so is not the packaged file", r.stderr)
+        self.assertAdded(r, 2)
+        self.so.unlink()
+        self.assertAdded(self.apk_add(), 3)
+        for other in ("0.9-r0", "2.0-r0"):      # left over from another lock
+            self.db.write_text(self.db.read_text().replace("V:1.0-r0", f"V:{other}"))
+            r = self.apk_add()
+            self.assertIn(f"locked 1.0-r0, installed {other}", r.stderr)
+            self.assertAdded(r, self.adds)
+        self.assertEqual(self.adds, 5)
+        self.assertTrue((self.root / "etc/apk/keys/k").exists())
+
+    def test_apk_add_refuses_a_bad_package_before_installing(self):
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s")))
+        (self.cache / "foo-1.0-r0.apk").write_bytes(EVIL)
+        r = self.apk_add()
+        self.assertEqual((r.returncode, self.adds), (3, 0))
+        self.assertIn(hashlib.sha256(EVIL).hexdigest(), r.stderr)
+        self.assertAdded(self.apk_add("--refresh"), 1)
         self.assertEqual(self.run_("get-set", "t", "--cache", str(self.cache)).returncode, 3)
-        self.assertEqual(Handler.hits, [])
+
+    def test_apk_add_checks_what_was_installed(self):
+        self.write(*self.apk_lines(("foo", "1.0-r0", "sets=s")))
+        for how, want in (("version", "locked 1.0-r0, installed 9-r9"),
+                          ("content", "is not the packaged file")):
+            r = self.apk_add(STUB_BREAK=how)
+            self.assertEqual(r.returncode, 3, how)
+            self.assertIn(want, r.stderr)
+
+    def test_update_set_reports_the_other_sets_it_breaks(self):
+        self.write(f"alpine-signing-key {SHA} {len(GOOD)} {self.base}/good origin=held",
+                   *self.apk_lines(("lib", "1-r0", "sets=a,b"), ("tool", "1-r0", "src=lib sets=c"),
+                                   ("solo", "1-r0", "sets=d")))
+        for repo, index in (("main", b"P:lib\nV:2-r0\no:lib\n\nP:libnew\nV:2-r0\no:lib\n\n"),
+                            ("community", b"")):
+            (self.www / repo / "x86_64").mkdir(parents=True)
+            targz(self.www / repo / "x86_64/APKINDEX.tar.gz", {"APKINDEX": index})
+        for name in ("lib", "libnew"):
+            targz(self.www / f"main/x86_64/{name}-2-r0.apk", {"x": b"new"})
+        r = self.run_("update-set", "a", "--used-by", "x.sh", "--cache", str(self.cache),
+                      "--repo", self.base, "lib", env={
+            "STUB_DB": "P:lib\\nV:2-r0\\n\\nP:libnew\\nV:2-r0\\n\\n", "STUB_LOG": "/dev/null"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # b shares lib; c holds a package built from the same source; d neither.
+        self.assertEqual(json.loads(r.stdout)["also_update"], ["b", "c"])
+        self.assertIn("run update-set for these sets too", r.stderr)
+        self.assertIn(f"{self.base}/main/x86_64/libnew-2-r0.apk origin=held src=lib",
+                      self.lock.read_text())
 
     def test_verify_states_without_network(self):
         entry = f"{SHA} {len(GOOD)} {self.base}/%s origin=held cache={self.cache}"
@@ -246,16 +365,35 @@ class LintTest(unittest.TestCase):
             self.assertIn(want, self.problems(), new)
         self.lock.write_text(f"{self.line}\n{self.line}\n")
         self.assertIn("duplicate id", self.problems())
+        # Subpackages of one source depend on each other's exact version.
+        apk = f"apk:%s {SHA} 5 https://example.org/%s.apk origin=held used_by=a.sh cache=b sets=%s"
+        ssl = apk % ("ssl", "ssl-2-r0", "s,t")
+        self.lock.write_text(f"{ssl}\n{apk % ('libssl', 'libssl-2-r0', 's')} src=ssl\n")
+        self.assertEqual(self.problems(), "")
+        self.lock.write_text(f"{ssl}\n{apk % ('libssl', 'libssl-1-r0', 'u')} src=ssl\n")
+        self.assertIn("run update-set for each of ['s', 't', 'u']", self.problems())
 
     def test_ratchet(self):
         bad = self.root / "scripts/new.sh"
         for text in (RAW_LINE, "if true; then wg" "et -O x \\\n  \"$URL\"; fi\n",
                      "/usr/bin/" + RAW_LINE, "( apt" "-get -o a=b down" "load foo )\n",
-                     '"${APK_' 'BIN}" --root r \\\n  add foo\n', "git" " clone https://x\n"):
+                     '"${APK_' 'BIN}" --root r \\\n  add foo\n', "git" " clone https://x\n",
+                     "git" " -C d clone https://x\n", "gh rel" "ease download v1\n",
+                     '"${CURL:-cu' 'rl}" -L x\n', "cu" "rl https://a # localhost mirror\n",
+                     "cu" "rl -o /srv/127.0.0.1/x https://a/x\n",
+                     "cu" "rl http://localhost.example.org/x\n",
+                     "http.client.HTTPS" "Connection('a')\n", "requests" ".post(u)\n",
+                     "requests" ".Session().get(u)\n", "opener" ".open(url)\n"):
             bad.write_text(text)
             self.assertIn("scripts/new.sh: raw download", self.problems(), text)
-        bad.write_text("# " + RAW_LINE + 'command -v cu' 'rl >/dev/null\necho "cu' 'rl missing"\n')
+        bad.write_text("# " + RAW_LINE + 'command -v cu' 'rl >/dev/null\necho "cu' 'rl missing"\n'
+                       "cu" "rl -s http://127.0.0.1:80/x\ncu" "rl localhost:80/x\n")
         self.assertEqual(self.problems(), "")
+        tool = self.root / "scripts/tool"       # no suffix: a script if it has a #! line
+        tool.write_text(RAW_LINE)
+        self.assertEqual(self.problems(), "")
+        tool.write_text("#!/bin/sh\n" + RAW_LINE)
+        self.assertIn("scripts/tool: raw download", self.problems())
 
     def test_ratchet_allow_list(self):
         script, rule = self.root / "scripts/old.sh", {"count": 1, "reason": "private URL"}
@@ -266,6 +404,57 @@ class LintTest(unittest.TestCase):
         self.assertIn("2 raw download commands", self.problems())
         script.unlink()                     # a stale line must go
         self.assertIn("no such script", self.problems())
+
+
+class CallerTest(unittest.TestCase):
+    """What the scripts do with the helper's verdict."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="upstream-caller-test-"))
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "scripts").mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("ASTRYXOS_")}
+        self.env["HOME"] = str(self.root)
+
+    def test_data_disk_keeps_the_refused_status(self):
+        script = self.root / "scripts/create-data-disk.sh"
+        shutil.copy(REPO / "scripts/create-data-disk.sh", script)
+        steps = {"install-firefox-musl": "", "install-xeyes": "XEYES",
+                 "install-busybox-cli": "BUSYBOX", "install-tls-stack": "TLS",
+                 "install-sshd": "SSHD", "install-pivot-e": "PIVOT_E",
+                 "install-pivot-e-tui": "PIVOT_E_TUI", "install-pivot-e-git": "PIVOT_E_GIT"}
+        for step, flag in steps.items():
+            stub = self.root / f"scripts/{step}.sh"
+            for rc, want in ((3, 3), (4, 1)):
+                stub.write_text(f"exit {rc}\n")
+                r = subprocess.run(["bash", str(script), "--force"], text=True,
+                                   capture_output=True, env={
+                    **self.env, "ASTRYXOS_FIREFOX_VARIANT": "musl",
+                    **({f"ASTRYXOS_{flag}": "1"} if flag else {})})
+                self.assertEqual(r.returncode, want, f"{step} {rc}: {r.stdout}{r.stderr}")
+                self.assertEqual("REFUSED:" in r.stderr, rc == 3)
+                self.assertFalse((self.root / "build/data.img").exists())
+            stub.unlink()
+
+    def test_symbols_without_a_build_id_are_not_injected(self):
+        # Any ELF file with a Build ID will do as the browser library.
+        lib = self.root / "build/disk/usr/lib/firefox-esr/libxul.so"
+        lib.parent.mkdir(parents=True)
+        shutil.copy(shutil.which("true"), lib)
+        notes = subprocess.run(["readelf", "-n", str(lib)], capture_output=True, text=True).stdout
+        b = bytes.fromhex(notes.split("Build ID:")[1].split()[0][:32])
+        guid = (b[3::-1] + b[5:3:-1] + b[7:5:-1] + b[8:]).hex().upper() + "0"
+        sym = self.root / f".cache/astryxos-firefox-musl/dbg-symbols/libxul-{guid}.sym"
+        sym.parent.mkdir(parents=True)
+        sym.write_bytes(gzip.compress(b"INFO CODE_ID x\n"))      # never decoded
+        before = lib.read_bytes()
+        r = subprocess.run(["bash", str(REPO / "scripts/inject-libxul-symbols.sh"), "--musl"],
+                           capture_output=True, text=True, env={
+            **self.env, "ASTRYXOS_BUILD_DIR": str(self.root / "build"),
+            "ASTRYXOS_FETCH_ALLOW_UNPINNED": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("does not match libxul BuildID", r.stderr)
+        self.assertEqual(lib.read_bytes(), before)
 
 
 if __name__ == "__main__":

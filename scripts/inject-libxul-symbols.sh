@@ -103,8 +103,9 @@ if [ "${MODE}" = "glibc" ]; then
 else
     # --musl
     LIBXUL="${BUILD_DIR}/disk/usr/lib/firefox-esr/libxul.so"
+    # SYM_FILE is named after the browser build (below), so symbols of a
+    # --latest browser never take the place of the locked ones.
     SYM_DIR="${HOME}/.cache/astryxos-firefox-musl/dbg-symbols"
-    SYM_FILE="${SYM_DIR}/libxul.so.sym"
 fi
 
 # ── Required-tools check (defensive: keep .text-SHA invariant probe intact) ──
@@ -189,12 +190,14 @@ print(g.hex().upper() + '0')
     echo "[INJECT-SYMS]   Breakpad GUID: ${GUID}"
 
     SYM_URL="https://symbols.mozilla.org/libxul.so/${GUID}/libxul.so.sym"
-
+    SYM_FILE="${SYM_DIR}/libxul-${GUID}.sym"
 fi
 
 # Downloaded, decompressed and verified (also when it was already cached).
+# --unpack only matters for a --latest browser, whose symbols (served gzipped)
+# have no line in the lock.
 python3 "${ROOT_DIR}/scripts/upstream-fetch.py" \
-    get "${SYM_URL}" --dest "${SYM_FILE}" $([ "${FORCE}" = true ] && echo --refresh)
+    get "${SYM_URL}" --dest "${SYM_FILE}" --unpack gzip $([ "${FORCE}" = true ] && echo --refresh)
 
 if [ "${MODE}" = "musl" ]; then
     # Sanity: the .sym file MUST carry the same Build ID we read from libxul.
@@ -204,8 +207,8 @@ if [ "${MODE}" = "musl" ]; then
     # hard-fail rather than warn.
     SYM_MODULE_LINE="$(head -2 "${SYM_FILE}")"
     SYM_CODE_ID="$(echo "${SYM_MODULE_LINE}" | awk '/^INFO CODE_ID/ {print tolower($3)}')"
-    if [ -n "${SYM_CODE_ID}" ] && [ "${SYM_CODE_ID}" != "${BUILD_ID}" ]; then
-        echo "[INJECT-SYMS] ERROR: .sym CODE_ID=${SYM_CODE_ID} does not match libxul BuildID=${BUILD_ID}" >&2
+    if [ "${SYM_CODE_ID}" != "${BUILD_ID}" ]; then
+        echo "[INJECT-SYMS] ERROR: .sym CODE_ID='${SYM_CODE_ID}' does not match libxul BuildID=${BUILD_ID}" >&2
         echo "[INJECT-SYMS]        GUID derivation or Mozilla index lookup is inconsistent." >&2
         echo "[INJECT-SYMS]        Refusing to inject — would produce wrong rip-trace attributions." >&2
         exit 1
