@@ -2,11 +2,12 @@
 //!
 //! X11 predefined atoms 1..68 are hardcoded here (matching the standard Xlib
 //! list). Clients that call `InternAtom` for a name from this list get back
-//! the standard ID. New (dynamic) atoms start at 69 and are stored in a
-//! simple fixed-size table.
+//! the standard ID. New (dynamic) atoms start at 72 and are stored in a table
+//! that grows as clients create them.
 
 extern crate alloc;
 use alloc::string::String;
+use alloc::vec::Vec;
 use spin::Mutex;
 
 // ── Built-in atoms (X11 specification, atoms 1–68) ───────────────────────────
@@ -135,81 +136,49 @@ const BUILTIN_NAMES: [(&str, u32); 71] = [
 
 // ── Dynamic atom storage ──────────────────────────────────────────────────────
 
-const MAX_DYNAMIC_ATOMS: usize = 128;
-const FIRST_DYNAMIC_ATOM: u32  = 72;
+const FIRST_DYNAMIC_ATOM: u32 = 72;
 
-struct AtomEntry {
-    id:   u32,
-    name: String,
-}
+/// Limits on what clients can make the table hold.  Atoms are never freed (X
+/// protocol: they live until the last connection closes) and any client can
+/// create them, so the table grows on demand but not without bound.
+const MAX_DYNAMIC_ATOMS: usize = 16384;
+const MAX_ATOM_NAME_BYTES: usize = 1 << 20;
 
 struct AtomTable {
-    entries: [Option<AtomEntry>; MAX_DYNAMIC_ATOMS],
-    next_id: u32,
+    /// Names in creation order: atom `FIRST_DYNAMIC_ATOM + i` is `names[i]`.
+    names: Vec<String>,
+    bytes: usize,
 }
 
-impl AtomTable {
-    const fn new() -> Self {
-        AtomTable {
-            entries:  [const { None }; MAX_DYNAMIC_ATOMS],
-            // next_id starts at 0 so this struct is BSS-eligible (zero-initialized).
-            // intern() lazily sets it to FIRST_DYNAMIC_ATOM on first use.
-            next_id: 0,
-        }
-    }
-}
-
-// SAFETY: AtomTable holds only integers + Strings; no raw pointers.
-unsafe impl Send for AtomTable {}
-
-static ATOMS: Mutex<AtomTable> = Mutex::new(AtomTable::new());
+static ATOMS: Mutex<AtomTable> = Mutex::new(AtomTable { names: Vec::new(), bytes: 0 });
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Look up or create an atom by name.  Returns the atom ID.
+/// Look up or create an atom by name.  Returns the atom ID, or 0 when the atom
+/// does not exist and either `only_if_exists` is set or the table is full.
 pub fn intern(name: &str, only_if_exists: bool) -> u32 {
-    // Check built-in atoms first.
-    for &(n, id) in BUILTIN_NAMES.iter() {
-        if n == name { return id; }
-    }
+    if let Some(&(_, id)) = BUILTIN_NAMES.iter().find(|(n, _)| *n == name) { return id; }
 
-    // Search dynamic table.
-    let mut guard = ATOMS.lock();
-    for slot in guard.entries.iter() {
-        if let Some(e) = slot {
-            if e.name == name { return e.id; }
-        }
+    let mut table = ATOMS.lock();
+    if let Some(i) = table.names.iter().position(|n| n == name) {
+        return FIRST_DYNAMIC_ATOM + i as u32;
     }
-
-    if only_if_exists { return 0; } // None
-
-    // Insert new atom.  Lazily initialize next_id on first use.
-    if guard.next_id == 0 {
-        guard.next_id = FIRST_DYNAMIC_ATOM;
+    if only_if_exists
+        || table.names.len() >= MAX_DYNAMIC_ATOMS
+        || table.bytes + name.len() > MAX_ATOM_NAME_BYTES
+    {
+        return 0;
     }
-    let id = guard.next_id;
-    guard.next_id += 1;
-    for slot in guard.entries.iter_mut() {
-        if slot.is_none() {
-            *slot = Some(AtomEntry { id, name: String::from(name) });
-            return id;
-        }
-    }
-    0 // table full
+    table.bytes += name.len();
+    table.names.push(String::from(name));
+    FIRST_DYNAMIC_ATOM + table.names.len() as u32 - 1
 }
 
 /// Return the name of an atom, or `None` if unknown.
 pub fn get_name(id: u32) -> Option<String> {
-    // Built-in
-    for &(n, bid) in BUILTIN_NAMES.iter() {
-        if bid == id { return Some(String::from(n)); }
+    if let Some(&(n, _)) = BUILTIN_NAMES.iter().find(|&&(_, bid)| bid == id) {
+        return Some(String::from(n));
     }
-    // Dynamic
-    let guard = ATOMS.lock();
-    for slot in guard.entries.iter() {
-        if let Some(e) = slot {
-            if e.id == id { return Some(e.name.clone()); }
-        }
-    }
-    None
+    let i = id.checked_sub(FIRST_DYNAMIC_ATOM)? as usize;
+    ATOMS.lock().names.get(i).cloned()
 }

@@ -24,30 +24,52 @@ use crate::wm::hittest::{self, HitTestResult};
 use crate::wm::window::{self, WindowHandle};
 use crate::wm::zorder;
 
-// ── PS/2 Set 1 → X11 keycode mapping ──────────────────────────────────────
-//
-// X11 keycodes follow the X.Org / evdev convention: keycode = AT scancode + 8.
-// For the PS/2 Set 1 make-codes the relationship is direct: most keys simply
-// add 8.  A small number of keys require an explicit entry because their Set 1
-// scancode differs from the corresponding AT scancode (e.g. extended E0-prefix
-// keys that the IRQ1 handler has already stripped to a single byte).
-//
-// Reference: X Window System Protocol §5 (keycodes 8–255); X.Org xf86-input-*
-// scancode tables (public spec); PC/AT keyboard controller specification.
+// ── Scan-code set 1 decoding ───────────────────────────────────────────────
 
-/// Translate a PS/2 Set 1 base scancode (break bit already cleared) to the
-/// corresponding X11 keycode.  Returns `None` for unrecognised scancodes that
-/// would produce a keycode outside the valid 8–255 range.
-fn ps2_to_x11_keycode(sc: u8) -> Option<u8> {
-    // The vast majority of Set 1 make-codes map directly: x11 = sc + 8.
-    // Verify with the test-runner constant: 'A' is Set 1 sc=0x1E → 0x1E+8=0x26,
-    // which matches KEYCODE_A=0x26 in test_runner.rs.
-    let kc = sc.saturating_add(8);
-    // Discard anything outside the valid X11 keycode range.
-    if kc < 8 {
-        return None;
+/// One key transition.  `extended` tells the keys sent with the E0 prefix from
+/// the keys that share their code (right Control from left Control, the arrows
+/// from the keypad).
+#[derive(Clone, Copy)]
+struct KeyTransition {
+    code:     u8,
+    extended: bool,
+    pressed:  bool,
+}
+
+/// Assembles the bytes of a prefixed scan code.  The keyboard sends one byte per
+/// interrupt, so a sequence can span two input ticks.
+#[derive(Clone, Copy, PartialEq)]
+enum ScanPrefix {
+    None,
+    /// E0 seen: the next byte is an extended key.
+    E0,
+    /// E1 seen: two more bytes follow (the Pause key, 1D 45 or 9D C5).
+    E1,
+    /// E1 and its first byte seen.
+    E1Last,
+}
+
+/// Scan code of Break (Control+Pause), also used for Pause itself: both are the
+/// one physical key.
+const SC_BREAK: u8 = 0x46;
+
+impl ScanPrefix {
+    /// Consume one byte; returns the key transition it completes, if any.
+    fn feed(&mut self, byte: u8) -> Option<KeyTransition> {
+        let prefix = core::mem::replace(self, ScanPrefix::None);
+        match (prefix, byte) {
+            (_, 0xE0) => { *self = ScanPrefix::E0; return None; }
+            (_, 0xE1) => { *self = ScanPrefix::E1; return None; }
+            (ScanPrefix::E1, _) => { *self = ScanPrefix::E1Last; return None; }
+            _ => {}
+        }
+        let (mut code, pressed) = (byte & 0x7F, byte & SC_RELEASE == 0);
+        // Keyboards wrap some extended keys in E0-prefixed shift codes.  They
+        // are not transitions of a real Shift key.
+        if prefix == ScanPrefix::E0 && matches!(code, SC_LSHIFT | SC_RSHIFT) { return None; }
+        if prefix == ScanPrefix::E1Last { code = SC_BREAK; }
+        Some(KeyTransition { code, extended: prefix != ScanPrefix::None, pressed })
     }
-    Some(kc)
 }
 
 // ── Win32 HT* constants ────────────────────────────────────────────────────
@@ -99,6 +121,7 @@ pub struct InputState {
     pub shift_held: bool,
     pub ctrl_held: bool,
     pub alt_held: bool,
+    scan_prefix: ScanPrefix,
 }
 
 impl InputState {
@@ -110,6 +133,7 @@ impl InputState {
             shift_held: false,
             ctrl_held: false,
             alt_held: false,
+            scan_prefix: ScanPrefix::None,
         }
     }
 }
@@ -129,6 +153,7 @@ pub fn init() {
     state.shift_held = false;
     state.ctrl_held = false;
     state.alt_held = false;
+    state.scan_prefix = ScanPrefix::None;
 }
 
 /// Main per-tick input pump.
@@ -178,7 +203,8 @@ pub fn pump_input() {
         // inject_mouse_event is a no-op when Xastryx is not yet initialised.
         let x11_x = mx.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
         let x11_y = my.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
-        crate::x11::inject_mouse_event(x11_x, x11_y, buttons, state.prev_buttons);
+        crate::x11::inject_mouse_event(
+            x11_x, x11_y, x11_buttons(buttons), x11_buttons(state.prev_buttons));
     }
 
     // Update previous mouse state *after* processing.
@@ -191,6 +217,12 @@ pub fn pump_input() {
 }
 
 // ── Mouse processing (internal) ────────────────────────────────────────────
+
+/// Reorder the driver's button bits (left, right, middle) into X button order,
+/// where button 2 is the middle button and button 3 the right one.
+const fn x11_buttons(buttons: u8) -> u8 {
+    (buttons & 0x01) | (buttons & 0x02) << 1 | (buttons & 0x04) >> 1
+}
 
 /// Build the `MK_*` wparam flags from raw button bits and modifier state.
 fn mouse_wparam(buttons: u8, state: &InputState) -> u64 {
@@ -313,36 +345,43 @@ fn process_keyboard(state: &mut InputState) {
             None => break,
         };
 
-        // Track modifier keys locally.
-        update_modifiers(state, scancode);
+        process_scancode(state, active_hwnd, scancode);
+    }
+}
 
-        // Determine press / release.
-        let pressed = scancode & SC_RELEASE == 0;
-        let base_sc = scancode & 0x7F;
+/// Feed raw scan-code bytes through the same path as the keyboard ring buffer.
+#[cfg(feature = "test-mode")]
+pub fn test_feed_scancodes(bytes: &[u8]) {
+    let mut state = INPUT_STATE.lock();
+    for &b in bytes { process_scancode(&mut state, 0, b); }
+}
 
-        // Translate to a WM_KEYDOWN / WM_KEYUP message.
-        if let Some(mut msg) = msg_input::translate_scancode(base_sc, pressed) {
-            // Route to the active (focused) window.
-            msg.hwnd = active_hwnd;
-            queue::post_message(msg.hwnd, msg.msg, msg.wparam, msg.lparam);
-        }
+/// Handle one byte from the keyboard.
+fn process_scancode(state: &mut InputState, active_hwnd: WindowHandle, scancode: u8) {
+    let Some(key) = state.scan_prefix.feed(scancode) else { return };
 
-        // ── X11 forwarding ────────────────────────────────────────────
-        // Translate PS/2 Set 1 scancode to X11 keycode and inject into
-        // Xastryx.  inject_key_event is a no-op when Xastryx is not yet
-        // initialised, so this is safe at any boot phase.
-        if let Some(x11_kc) = ps2_to_x11_keycode(base_sc) {
-            crate::x11::inject_key_event(x11_kc, pressed);
-        }
+    // Track modifier keys locally.
+    update_modifiers(state, key);
+
+    // Translate to a WM_KEYDOWN / WM_KEYUP message.
+    if let Some(mut msg) = msg_input::translate_scancode(key.code, key.pressed) {
+        // Route to the active (focused) window.
+        msg.hwnd = active_hwnd;
+        queue::post_message(msg.hwnd, msg.msg, msg.wparam, msg.lparam);
+    }
+
+    // ── X11 forwarding ────────────────────────────────────────────
+    // inject_key_event is a no-op when Xastryx is not yet initialised, so this
+    // is safe at any boot phase.
+    if let Some(keycode) = crate::x11::keymap::keycode_from_set1(key.code, key.extended) {
+        crate::x11::inject_key_event(keycode, key.pressed);
     }
 }
 
 /// Update the modifier tracking bits in `InputState`.
-fn update_modifiers(state: &mut InputState, scancode: u8) {
-    let pressed = scancode & SC_RELEASE == 0;
-    let base = scancode & 0x7F;
-
-    match base {
+fn update_modifiers(state: &mut InputState, key: KeyTransition) {
+    let pressed = key.pressed;
+    match key.code {
         SC_LSHIFT | SC_RSHIFT => state.shift_held = pressed,
         SC_LCTRL              => state.ctrl_held  = pressed,
         SC_LALT               => state.alt_held   = pressed,
