@@ -996,6 +996,11 @@ pub fn run() -> ! {
     total += 1;
     if test_signal_set_numbering() { passed += 1; }
 
+    // ── Test 18g: bad user pointers return EFAULT ───────────────────────
+
+    total += 1;
+    if test_bad_user_pointers() { passed += 1; }
+
     // ── Test 18f: ignored signals are discarded, not queued ─────────────
 
     total += 1;
@@ -10935,6 +10940,13 @@ fn test_vfs_path_cache_smp_race() -> bool {
 // Test 17: Linux Syscall Compatibility (musl stubs)
 // ============================================================================
 
+/// clock_gettime(2) into a kernel buffer of this thread: the call accepts a
+/// user address only, except under the in-kernel dispatch guard.
+fn clock_gettime_into(clk_id: u64, tp: u64) -> i64 {
+    let _g = crate::syscall::KernelDispatchGuard::new();
+    crate::syscall::sys_clock_gettime(clk_id, tp)
+}
+
 fn test_linux_syscall_compat() -> bool {
     test_header!("Linux Syscall Compatibility (musl stubs)");
 
@@ -10966,7 +10978,7 @@ fn test_linux_syscall_compat() -> bool {
     // 2. clock_gettime
     test_println!("  Testing clock_gettime...");
     let mut timespec = [0u8; 16];
-    let ret = crate::syscall::sys_clock_gettime(0, timespec.as_mut_ptr() as u64);
+    let ret = clock_gettime_into(0, timespec.as_mut_ptr() as u64);
     if ret != 0 {
         test_fail!("Linux syscall compat", "clock_gettime returned {}", ret);
         return false;
@@ -11218,6 +11230,135 @@ fn test_signal_set_abi_userspace() -> bool {
     if term_signal != 0 || exit_code != 0 || !text.contains("[SIGABI] done failures=0") {
         test_fail!(NAME, "{} failed case(s) (exit_code={}, term_signal={}) — see [SIGABI] lines",
             exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 18g: bad user pointers ─────────────────────────────────────────────
+//
+// A system call given an address it cannot use fails with EFAULT and the
+// process lives (POSIX.1-2017 XSH 2.3).  Two parts: the native system calls that
+// share a helper with a Linux one, which no Linux program can reach, and
+// /disk/bin/uaccess_test (userspace/uaccess_test.c) for everything else.
+
+/// The native uname, pipe and getrandom calls refuse a kernel address (this
+/// thread's own buffer, so a kernel that lacks the check does no damage) and an
+/// unmapped user one; a refused pipe leaves no pipe object.
+fn native_calls_refuse_bad_pointers(name: &str) -> bool {
+    const UNMAPPED: u64 = 0x0000_7000_0000_0000;
+    let mut ok = true;
+    let mut buf = [0xA5u8; 400];
+    let kernel = buf.as_mut_ptr() as u64;
+    let pipes = crate::ipc::pipe::pipe_count();
+    // The kernel address first: a kernel that fails there has no range check, and
+    // its unprotected access to the unmapped address would stop the machine.
+    for (kind, ptr) in [("kernel", kernel), ("unmapped", UNMAPPED)] {
+        for (what, nr, len) in [("uname", 25u64, 0u64), ("pipe", 24, 0), ("getrandom", 35, 16)] {
+            let r = crate::syscall::dispatch_aether(nr, ptr, len, 0, 0, 0, 0);
+            if r != -14 {
+                test_fail!(name, "native {}({} address) returned {}, want -14", what, kind, r);
+                ok = false;
+            }
+        }
+        if !ok { return false; }
+    }
+    // SAFETY: a live local; volatile because the calls above wrote it, if at
+    // all, through an integer address.
+    if (0..buf.len()).any(|i| unsafe { core::ptr::read_volatile(buf.as_ptr().add(i)) } != 0xA5) {
+        test_fail!(name, "a native call wrote to a kernel address it was given");
+        ok = false;
+    }
+    if crate::ipc::pipe::pipe_count() != pipes {
+        test_fail!(name, "a refused pipe call left a pipe behind");
+        ok = false;
+    }
+    ok
+}
+
+fn test_bad_user_pointers() -> bool {
+    const NAME: &str = "bad user pointers";
+    test_header!(NAME);
+
+    if !native_calls_refuse_bad_pointers(NAME) { return false; }
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/uaccess_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/uaccess_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "uaccess_test", &elf_data, &["uaccess_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => { test_fail!(NAME, "create_user_process_with_args_blocked: {:?}", e); return false; }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    // Log each line as it arrives, not at the end: a system call that stops the
+    // machine must leave the name of its row in the log.
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut logged = 0;
+    let mut buf = [0u8; 512];
+    let mut drain = || {
+        while let Some(n) = crate::ipc::pipe::pipe_read_and_wake(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
+        }
+        while let Some(len) = out[logged..].iter().position(|&b| b == b'\n') {
+            test_println!("  {}", core::str::from_utf8(&out[logged..logged + len]).unwrap_or("<non-utf8>"));
+            logged += len + 1;
+        }
+    };
+    let deadline = crate::arch::x86_64::irq::get_ticks() + 180 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain();
+        outcome = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+        if !matches!(outcome, Some((st, ..)) if st != crate::proc::ProcessState::Zombie) { break; }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    drain();
+
+    // Never leave a stuck program running into the rest of the suite.
+    let finished = matches!(outcome, Some((crate::proc::ProcessState::Zombie, ..)));
+    if !finished {
+        let _ = crate::signal::kill(user_pid, crate::signal::SIGKILL);
+        for _ in 0..20 { crate::sched::yield_cpu(); }
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (exit_code, term_signal, parent) = match outcome {
+        Some((_, code, sig, parent)) if finished => (code, sig, parent),
+        other => {
+            test_fail!(NAME, "uaccess_test did not finish within 180 s (state={:?})", other.map(|o| o.0));
+            return false;
+        }
+    };
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
+    let clean = text.lines().any(|l| l.starts_with("[UACCESS] done rows=") && l.ends_with(" failures=0"));
+    if term_signal != 0 || exit_code != 0 || !clean {
+        test_fail!(NAME, "exit_code={} term_signal={} — see the [UACCESS] FAIL lines", exit_code, term_signal);
         return false;
     }
     test_pass!(NAME);
@@ -18622,7 +18763,7 @@ fn test_futex_requeue() -> bool {
     // and returns ETIMEDOUT after the deadline elapses (not immediately,
     // not -EAGAIN).
     let mut now_ts: [u64; 2] = [0, 0];
-    let r = crate::syscall::sys_clock_gettime(0, now_ts.as_mut_ptr() as u64);
+    let r = clock_gettime_into(0, now_ts.as_mut_ptr() as u64);
     if r != 0 {
         test_fail!("futex_wait_clock_realtime_future", "clock_gettime returned {}", r);
         return false;
@@ -28601,7 +28742,7 @@ fn test_syscall_completeness() -> bool {
 fn test_clock_gettime_realtime() -> bool {
     test_header!("clock_gettime — CLOCK_REALTIME returns wall-clock time");
     let mut tp = [0u64; 2]; // { tv_sec, tv_nsec }
-    let ret = crate::syscall::sys_clock_gettime(0, tp.as_mut_ptr() as u64);
+    let ret = clock_gettime_into(0, tp.as_mut_ptr() as u64);
     if ret != 0 {
         test_fail!("clock_gettime", "returned {} (expected 0)", ret);
         return false;
@@ -28620,7 +28761,7 @@ fn test_clock_gettime_realtime() -> bool {
 
     // CLOCK_MONOTONIC should return PIT-based uptime (smaller than wall-clock)
     let mut tp2 = [0u64; 2];
-    let ret2 = crate::syscall::sys_clock_gettime(1, tp2.as_mut_ptr() as u64);
+    let ret2 = clock_gettime_into(1, tp2.as_mut_ptr() as u64);
     if ret2 != 0 {
         test_fail!("clock_gettime", "CLOCK_MONOTONIC returned {}", ret2);
         return false;
@@ -28944,11 +29085,11 @@ fn test_clock_realtime_futex_parity() -> bool {
     // the host RTC second-tick edge fell between the two calls.
     let mut tp_a = [0u64; 2];
     let mut tp_b = [0u64; 2];
-    if crate::syscall::sys_clock_gettime(0, tp_a.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, tp_a.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "first clock_gettime failed");
         return false;
     }
-    if crate::syscall::sys_clock_gettime(0, tp_b.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, tp_b.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "second clock_gettime failed");
         return false;
     }
@@ -28975,7 +29116,7 @@ fn test_clock_realtime_futex_parity() -> bool {
     // __vdso_clock_gettime would compute and compares.
     let mut tp = [0u64; 2];
     let pre_ticks  = TICK_COUNT.load(Ordering::Relaxed);
-    if crate::syscall::sys_clock_gettime(0, tp.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, tp.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "clock_gettime returned non-zero");
         return false;
     }
@@ -29028,7 +29169,7 @@ fn test_clock_realtime_futex_parity() -> bool {
     // plausible formula skew, so the AlreadyExpired arm remains
     // unreachable.
     let mut now_ts: [u64; 2] = [0, 0];
-    if crate::syscall::sys_clock_gettime(0, now_ts.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, now_ts.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "clock_gettime for deadline failed");
         return false;
     }
@@ -35185,6 +35326,32 @@ fn test_getrandom_fills_buffer() -> bool {
     }
 
     test_println!("  buf[0..4] = {:02X} {:02X} {:02X} {:02X} (non-zero ✓)", buf[0], buf[1], buf[2], buf[3]);
+    // The fallback PRNG's seed can be computed from its output, so it may hold
+    // only what the caller knows: the TSC and its own buffer address.  Two
+    // sources in the same state must also agree whatever kernel buffer they fill.
+    #[cfg(not(feature = "record-replay"))]
+    {
+        use crate::syscall::RandomSource;
+        const USER_BUF: u64 = 0x0000_1234_5678_9000;
+        // SAFETY: RDTSC has no side effects.
+        let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+        let before = tsc();
+        let state = RandomSource::new(USER_BUF).state;
+        let after = tsc();
+        if !(before..=after).contains(&(state ^ USER_BUF)) {
+            test_fail!("getrandom_fills_buffer", "fallback seed is not TSC ^ user address");
+            return false;
+        }
+        let mut out = [[0u8; 16]; 2];
+        for o in out.iter_mut() {
+            RandomSource { rdrand: false, state }.fill(o);
+        }
+        if out[0] != out[1] || out[0] == [0u8; 16] {
+            test_fail!("getrandom_fills_buffer", "fallback bytes depend on the kernel buffer's address");
+            return false;
+        }
+    }
+
     test_pass!("getrandom: 64 bytes, non-zero ✓");
     true
 }
@@ -35655,12 +35822,12 @@ fn test_sched_getaffinity_shows_all_cpus() -> bool {
         return false;
     }
 
-    // ── Sub-test 3: NULL buffer — preserve existing permissive behavior (0) ─
+    // ── Sub-test 3: NULL buffer → EFAULT (sched_getaffinity(2) ERRORS) ───────
     let r3 = crate::syscall::dispatch_linux_kernel(204, 0, 128, 0, 0, 0, 0);
     test_println!("  sched_getaffinity(NULL) = {}", r3);
-    if r3 != 0 {
+    if r3 != -14 {
         test_fail!("sched_getaffinity_shows_all_cpus",
-            "NULL buf returned {} (expected 0 — permissive)", r3);
+            "NULL buf returned {} (expected -14, EFAULT)", r3);
         return false;
     }
 
@@ -48895,7 +49062,7 @@ fn test_vdso_clock_gettime_subtick_ns() -> bool {
     const N: u32 = 128;
     for i in 0..N {
         let mut tp = [0u8; 16];
-        let r = crate::syscall::sys_clock_gettime(1 /*CLOCK_MONOTONIC*/,
+        let r = clock_gettime_into(1 /*CLOCK_MONOTONIC*/,
             tp.as_mut_ptr() as u64);
         if r != 0 {
             test_fail!("vdso_subtick_ns",
@@ -48978,7 +49145,7 @@ fn test_vdso_clock_gettime_progress_subms() -> bool {
 
     // Take the first reading.
     let mut tp_a = [0u8; 16];
-    let r = crate::syscall::sys_clock_gettime(1, tp_a.as_mut_ptr() as u64);
+    let r = clock_gettime_into(1, tp_a.as_mut_ptr() as u64);
     if r != 0 {
         test_fail!("vdso_subms_progress", "first clock_gettime returned {}", r);
         return false;
@@ -48995,7 +49162,7 @@ fn test_vdso_clock_gettime_progress_subms() -> bool {
     }
 
     let mut tp_b = [0u8; 16];
-    let r = crate::syscall::sys_clock_gettime(1, tp_b.as_mut_ptr() as u64);
+    let r = clock_gettime_into(1, tp_b.as_mut_ptr() as u64);
     if r != 0 {
         test_fail!("vdso_subms_progress", "second clock_gettime returned {}", r);
         return false;

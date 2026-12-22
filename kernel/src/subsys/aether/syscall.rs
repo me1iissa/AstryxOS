@@ -308,15 +308,11 @@ pub fn dispatch(
             // pipe(fds_out) -> 0 or -errno
             // pipe(2) ABI: writes int pipefd[2] = 8 bytes to fds_out.
             // pipe(2): https://man7.org/linux/man-pages/man2/pipe.2.html
-            // Defence-in-depth at the user/kernel boundary per CWE-119.
-            if !crate::syscall::validate_user_ptr(arg1, 8) {
-                return -14; // EFAULT
-            }
-            crate::syscall::sys_pipe(arg1 as *mut u32)
+            crate::syscall::sys_pipe(arg1)
         }
         SYS_UNAME => {
             // uname(buf) -> 0
-            crate::syscall::sys_uname(arg1 as *mut u8)
+            crate::syscall::sys_uname(arg1)
         }
         SYS_NANOSLEEP => {
             // nanosleep(milliseconds) -> 0
@@ -345,7 +341,7 @@ pub fn dispatch(
         }
         SYS_GETRANDOM => {
             // getrandom(buf, count, flags) -> count or -errno
-            crate::syscall::sys_getrandom(arg1 as *mut u8, arg2 as usize, arg3 as u32)
+            crate::syscall::sys_getrandom(arg1, arg2 as usize, arg3 as u32)
         }
         SYS_KILL => {
             // kill(pid, sig) -> 0 or -errno
