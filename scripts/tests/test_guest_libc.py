@@ -8,6 +8,7 @@ network, no image is written.
 
     python3 -m unittest discover -s scripts/tests -v
 """
+import importlib.util
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 CHECK = REPO / "scripts" / "check-isa.py"
@@ -386,8 +388,13 @@ class InstallGlibcTest(Tree):
 class DataDiskTest(Tree):
     """create-data-disk.sh must not build an image from what is refused."""
 
-    PROGRAMS = ("hello", "wait_test", "sigabi_test", "timerfd_poll_test", "syscall_state_test",
-                "mprotect_test", "exec_cloexec_test", "glibc_hello")
+    # The programs, from the script itself.  One that this pattern misses is still
+    # staged by the script, and test_every_staged_program_is_checked then fails.
+    MUSL, GLIBC = (re.findall(rf"^ *build_test_prog {libc} (\w+)",
+                              (REPO / "scripts/create-data-disk.sh").read_text(), re.M)
+                   for libc in ("musl", "glibc"))
+    # create-data-disk.sh's status for content it refuses; 3 is for protecting an image.
+    REFUSED = 5
 
     def setUp(self):
         super().setUp()
@@ -398,7 +405,7 @@ class DataDiskTest(Tree):
         self.reached = self.root / "reached"
         self.env.update(PATH=f"{self.root}/bin:{self.env['PATH']}", REACHED=str(self.reached))
         # Every source in the repository, so that a step for a program that is not
-        # in PROGRAMS runs here too; and compilers that work and are not to be used.
+        # in MUSL or GLIBC runs here too; and compilers that work and are not to be used.
         for src in (REPO / "userspace").glob("*.c"):
             self.script(f"userspace/{src.name}", "")
         for cc in ("cc", "gcc", "clang", "musl-gcc", "x86_64-linux-musl-gcc"):
@@ -435,22 +442,23 @@ while [ $# -gt 1 ] && [ "$1" != -o ]; do shift; done; [ $# = 1 ] || cp "$GOOD" "
                     + action + "\n")
 
     def test_every_program_is_made_from_the_pinned_libraries(self):
-        musl = [f"guest-libc cc musl {p}" for p in self.PROGRAMS[:-1]]
-        self.build(0, "ISA check: test programs: 8 files accepted",
+        musl = [f"guest-libc cc musl {p}" for p in self.MUSL]
+        glibc = [f"guest-libc cc glibc {p}" for p in self.GLIBC]
+        self.build(0, f"ISA check: test programs: {len(musl + glibc)} files accepted",
                    "ISA check: glibc C library: 18 files accepted", "18 scanned",
                    "no musl C library on this image")
         self.assertEqual(self.log.read_text().splitlines(), [
-            "install-glibc ", *musl, "guest-libc cc glibc glibc_hello", "install-glibc --check"])
+            "install-glibc ", *musl, *glibc, "install-glibc --check"])
         self.assertTrue((self.root / "build/disk/bin/glibc_hello").exists())
         # An image without a glibc does not need the glibc packages.
-        self.build(0, "ISA check: test programs: 7 files accepted", variant="musl")
+        self.build(0, f"ISA check: test programs: {len(musl)} files accepted", variant="musl")
         self.assertEqual(self.log.read_text().splitlines(), musl)
         self.assertFalse((self.root / "build/disk/bin/glibc_hello").exists())
 
     def test_every_staged_program_is_checked(self):
         for name in ("mmap_test", "vdso_probe"):        # committed as binaries
             shutil.copy(self.good, self.script(f"userspace/{name}", ""))
-        for variant, compiled in (("glibc", self.PROGRAMS), ("musl", self.PROGRAMS[:-1])):
+        for variant, compiled in (("glibc", self.MUSL + self.GLIBC), ("musl", self.MUSL)):
             self.build(0, variant=variant)
             staged = {p.name for p in (self.root / "build/disk/bin").iterdir()}
             self.assertEqual(staged, {*compiled, "mmap_test", "vdso_probe"})
@@ -464,19 +472,19 @@ while [ $# -gt 1 ] && [ "$1" != -o ]; do shift; done; [ $# = 1 ] || cp "$GOOD" "
 
     def test_a_refused_program_stops_the_image(self):
         self.compiler(f'cp {self.bad} "$3"')
-        self.build(3, "REFUSED:", "bin/hello: contains instructions outside the baseline: andn")
+        self.build(self.REFUSED, "REFUSED:", "bin/hello: contains instructions outside the baseline: andn")
 
     def test_a_refused_committed_binary_stops_the_image(self):
         shutil.copy(self.bad, self.script("userspace/mmap_test", ""))
-        self.build(3, "REFUSED:", "bin/mmap_test: contains", "andn", variant="musl")
+        self.build(self.REFUSED, "REFUSED:", "bin/mmap_test: contains", "andn", variant="musl")
 
     def test_a_refused_runtime_file_stops_the_image(self):
         for name in ("lib64/ld-linux-x86-64.so.2", "lib/x86_64-linux-gnu/libc.so.6"):
             lib = self.root / "build/disk" / name
             shutil.copy(self.bad, lib)
-            self.build(3, "REFUSED:", f"{name}: contains", "andn")
+            self.build(self.REFUSED, "REFUSED:", f"{name}: contains", "andn")
             lib.unlink()
-            self.build(3, "REFUSED:", f"{name}: No such file")
+            self.build(self.REFUSED, "REFUSED:", f"{name}: No such file")
             shutil.copy(self.good, lib)
         self.build(0)
         # musl has no code that it selects at run time, so nothing is tolerated.
@@ -485,7 +493,7 @@ while [ $# -gt 1 ] && [ "$1" != -o ]; do shift; done; [ $# = 1 ] || cp "$GOOD" "
                               ("lib/ld-musl-x86_64.so.1", "musl"), ("lib/libc.so", "musl")):
             lib = self.script(f"build/disk/{name}", "")
             shutil.copy(text, lib)
-            self.build(3, "REFUSED:", f"{name}: contains", "vmovdqa", variant=variant)
+            self.build(self.REFUSED, "REFUSED:", f"{name}: contains", "vmovdqa", variant=variant)
             shutil.copy(self.good, lib)
             self.build(0, "ISA check: musl C library: 1 files accepted", variant=variant)
             lib.unlink()
@@ -494,7 +502,7 @@ while [ $# -gt 1 ] && [ "$1" != -o ]; do shift; done; [ $# = 1 ] || cp "$GOOD" "
         # Compiled here: refused.
         for d in ("build/firefox-stubs", "build/disk/lib64"):
             shutil.copy(self.bad, self.script(f"{d}/libstub.so.1", ""))
-        self.build(3, "REFUSED:", "lib64/libstub.so.1: contains")
+        self.build(self.REFUSED, "REFUSED:", "lib64/libstub.so.1: contains")
         # Replaced by a real library: not a stub any more.
         shutil.copy(self.good, self.root / "build/disk/lib64/libstub.so.1")
         self.build(0, "no browser stub libraries")
@@ -507,16 +515,28 @@ while [ $# -gt 1 ] && [ "$1" != -o ]; do shift; done; [ $# = 1 ] || cp "$GOOD" "
 
     def test_an_unusable_c_library_stops_the_image(self):
         self.compiler("exit 3")
-        self.build(3, "REFUSED: compiling hello.c (musl)")
+        self.build(self.REFUSED, "REFUSED: compiling hello.c (musl)")
         self.compiler("exit 1")
         self.build(1, "FATAL: compiling hello.c (musl) failed")
         self.compiler(f'cp {self.good} "$3"')
         self.script("scripts/install-glibc.sh", '[ "$1" != --check ] || exit 3\n')
-        self.build(3, "REFUSED: install-glibc.sh --check")
+        self.build(self.REFUSED, "REFUSED: install-glibc.sh --check")
         self.script("scripts/install-glibc.sh", "exit 3\n")
-        self.build(3, "REFUSED: install-glibc.sh:")
+        self.build(self.REFUSED, "REFUSED: install-glibc.sh:")
         (self.root / "scripts/install-glibc.sh").unlink()
         self.build(1, "FATAL: install-glibc.sh failed")
+
+    def test_the_harness_reports_refused_content_as_a_failed_build(self):
+        # Status 3 makes the harness say "refused for safety, not a build failure".
+        self.compiler(f'cp {self.bad} "$3"')
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            spec = importlib.util.spec_from_file_location("qh", REPO / "scripts/qemu-harness.py")
+            harness = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(harness)
+            r = harness._regen_data_img(self.root)
+        self.assertEqual((r["ok"], r["refused"], r["rc"]), (False, False, self.REFUSED), r["tail"])
+        self.assertIn("REFUSED: a file for the guest needs more", r["tail"][-400:])
+        self.assertFalse(self.reached.exists())
 
     def test_later_steps_do_not_replace_the_pinned_files(self):
         # The oracle's library walk must leave to install-glibc.sh what that stages.

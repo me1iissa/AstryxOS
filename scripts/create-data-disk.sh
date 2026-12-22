@@ -29,6 +29,17 @@
 #                   the harness auto-regen never passes it).  Safe because the
 #                   atomic rename leaves existing readers on the old inode.
 #
+# Exit status:
+#   0  the image was built, or exists and --force was not given
+#   1  a step failed, a tool is missing, or an option is wrong
+#   3  REFUSED to protect an image (the two cases above).  Nothing is wrong with
+#      the build; qemu-harness.py reports it as "refused for safety".
+#   5  REFUSED content: an upstream artefact does not match scripts/upstream.lock,
+#      the pinned C library is not usable, or a file needs more than the x86-64
+#      baseline.  A failed build, and qemu-harness.py reports it as one.  (4 is
+#      upstream-fetch.py's network failure, which never leaves this script.)
+# With 1, 3 and 5 an existing image is left as it was.
+#
 # Isolated / alternate-image builds (additive — default behaviour unchanged):
 #   --output=PATH        Write the produced image to PATH instead of
 #                        build/data.img (env: ASTRYXOS_DATA_IMG).  Lets a
@@ -250,19 +261,25 @@ done
 # files that do not belong to the browser's libraries.
 case "${ALLOW_LATEST}" in 1|true) export ASTRYXOS_FIREFOX_ALLOW_LATEST=1 ;; esac
 
+# refuse_content REASON — never build an image from this.  Not status 3: see
+# "Exit status" at the top.
+refuse_content() {
+    echo "[DATA-DISK] REFUSED: $1 — not building an image" >&2
+    exit 5
+}
+
 # step_failed RC MESSAGE — an optional staging step failed.  Most failures (no
 # network, a missing host tool) only cost the image a feature.  Status 3 means
 # upstream-fetch.py refused a file that does not match scripts/upstream.lock:
 # never build an image after that.
 step_failed() {
     if [ "$1" = 3 ]; then
-        echo "[DATA-DISK] REFUSED: an upstream artefact does not match scripts/upstream.lock (see above) — not building an image" >&2
-        exit 3
+        refuse_content "an upstream artefact does not match scripts/upstream.lock (see above)"
     fi
     echo "$2"
 }
 # step_fatal RC SCRIPT — a step the caller asked for failed: always stop, with
-# status 3 for a refused artefact and 1 for anything else.
+# status 5 for a refused artefact and 1 for anything else.
 step_fatal() {
     step_failed "$1" "[DATA-DISK] FATAL: $2 failed"
     exit 1
@@ -272,8 +289,7 @@ step_fatal() {
 # from the pinned C libraries (status 3), or does not compile.  Always stop.
 guest_libc_failed() {
     if [ "$1" = 3 ]; then
-        echo "[DATA-DISK] REFUSED: $2: the pinned C library is not usable (see above) — not building an image" >&2
-        exit 3
+        refuse_content "$2: the pinned C library is not usable (see above)"
     fi
     step_fatal "$1" "$2"
 }
@@ -306,8 +322,7 @@ check_isa() {
         return
     fi
     if ! python3 "${ROOT_DIR}/scripts/check-isa.py" "${runtime[@]}" "$@" > "${report}"; then
-        echo "[DATA-DISK] REFUSED: a file for the guest needs more than the x86-64 baseline, or could not be checked (see above and ${report}) — not building an image" >&2
-        exit 3
+        refuse_content "a file for the guest needs more than the x86-64 baseline, or could not be checked (see above and ${report})"
     fi
     echo "[DATA-DISK] ISA check: ${what}: $# files accepted (how: ${report})"
 }
@@ -1100,7 +1115,9 @@ mkdir -p "${BUILD_DIR}"
 # handles them without PT_INTERP.  hello is also the child that test_sigchld and
 # test_ascension_init start; glibc_hello is the oracle for the glibc dynamic
 # linker, so only an image with a glibc has it.  scripts/guest-libc.sh says what
-# they are linked with.  To add one, add its line here: nothing else is needed.
+# they are linked with.  To add one, add its line here, with the name written out:
+# staging, the ISA check and the host tests take the names from these lines.  A
+# glibc one also goes on the `rm` line below.
 build_test_prog musl hello
 build_test_prog musl wait_test
 build_test_prog musl sigabi_test

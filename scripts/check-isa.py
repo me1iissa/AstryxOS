@@ -31,9 +31,10 @@ this script cannot prove that a CPUID test guards them.
 
 Limits: the disassembly is a linear sweep, so data placed between instructions can
 be misread; that normally refuses a good file, but could hide the instruction right
-after the data.  A scan finds what a file contains, not whether it runs.  "tzcnt" is not evidence: compilers
-write it for the baseline as `rep bsf`, which an older CPU runs as BSF; it is
-reported in "ambiguous".  Code generated or loaded at run time is not seen.
+after the data.  A scan finds what a file contains, not whether it runs.  "tzcnt"
+is not evidence: compilers write it for the baseline as `rep bsf`, which an older
+CPU runs as BSF; it is reported in "ambiguous".  Code generated or loaded at run
+time is not seen.
 
 Exit status: 0 every file is ok; 2 usage; 3 a file is refused or could not be
 checked (not ELF, truncated, no objdump/as).

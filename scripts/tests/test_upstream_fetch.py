@@ -549,7 +549,7 @@ class CallerTest(unittest.TestCase):
                 (cache / "rootfs" / d).mkdir(parents=True)
         return self.root / ".cache/astryxos-firefox-musl/rootfs"
 
-    def test_data_disk_keeps_the_refused_status(self):
+    def test_data_disk_reports_a_refused_artefact(self):
         script = self.root / "scripts/create-data-disk.sh"
         shutil.copy(REPO / "scripts/create-data-disk.sh", script)
         steps = {"install-firefox-musl": "", "install-xeyes": "XEYES",
@@ -558,7 +558,7 @@ class CallerTest(unittest.TestCase):
                  "install-pivot-e-tui": "PIVOT_E_TUI", "install-pivot-e-git": "PIVOT_E_GIT"}
         for step, flag in steps.items():
             stub = self.root / f"scripts/{step}.sh"
-            for rc, want in ((3, 3), (4, 1)):
+            for rc, want in ((3, 5), (4, 1)):
                 stub.write_text(f"exit {rc}\n")
                 r = subprocess.run(["bash", str(script), "--force"], text=True,
                                    capture_output=True, env={
@@ -595,7 +595,7 @@ class CallerTest(unittest.TestCase):
                         capture_output=True, text=True, env={
                             **self.env, **env, "LOG": str(log), f"ASTRYXOS_{step}": "1",
                             "ASTRYXOS_FIREFOX_VARIANT": "musl"})
-                    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                    self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
                     calls = [c for c in log.read_text().splitlines() if c.startswith("apk-add ")]
                     self.assertEqual(len(calls), 1, r.stdout + r.stderr)
                     self.assertIn(f"--set {name} ", calls[0])
@@ -686,7 +686,7 @@ class CallerTest(unittest.TestCase):
                     **self.env, **env, "LOG": str(log), "ASTRYXOS_FIREFOX_VARIANT": "musl",
                     **{f"ASTRYXOS_{s}": "1" for s in ("FIREFOX_DEBUG", "XEYES", "BUSYBOX",
                                                       "SSHD", "TLS")}})
-            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
             self.assertEqual(log.read_text().splitlines(), [
                 f"{s} {inject if s.startswith('inject') else others}" for s in steps])
 

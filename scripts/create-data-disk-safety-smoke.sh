@@ -83,7 +83,9 @@ mkroot() {
     printf 'printf x > "$3"\n' > "${r}/scripts/guest-libc.sh"
     printf 'print("{}")\n' > "${r}/scripts/check-isa.py"
     mkdir -p "${r}/userspace"
-    touch "${r}"/userspace/{hello,wait_test,sigabi_test,timerfd_poll_test,syscall_state_test,mprotect_test,exec_cloexec_test,glibc_hello}.c
+    # The programs, from the script itself; it stops if this misses one.
+    sed -nE 's/^ *build_test_prog (musl|glibc) (\w+).*/\2/p' "${CDD}" \
+        | while read -r p; do touch "${r}/userspace/${p}.c"; done
     printf 'VERSION=1\n' > "${r}/build/disk/marker.txt"
 }
 run_cdd() {  # run_cdd <root> <output-or-empty> <extra-args...>
