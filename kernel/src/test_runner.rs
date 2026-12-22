@@ -3151,6 +3151,15 @@ pub fn run() -> ! {
     total += 1;
     if test_security_user_ptr_validation_cwe823() { passed += 1; }
 
+    // ── read/write family: buffers and iovec segments outside user space ─
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_rw_buffer_range_efault() { passed += 1; }
+        total += 1;
+        if test_pipe_read_zero_length() { passed += 1; }
+    }
+
     // ── Test 220b: SMAP CR4 + UserGuard coherence (H1-SMAP) ──────────────
     // Verifies CR4.SMAP, CPUID, and smap::SMAP_ENABLED are mutually
     // consistent and that UserGuard's STAC/CLAC bracket actually toggles
@@ -22725,13 +22734,8 @@ fn test_kernel32_stubs() -> bool {
 
     // ─── Sub-test 2: WriteConsoleA in stub table ──────────────────────────────
     //
-    // `WriteConsoleA` internally calls `dispatch_linux(1, fd, buf, count, …)`
-    // which runs the `sys_write_linux` SMAP-bracketed user-pointer check
-    // (CWE-823 gate).  Real Ring-3 callers pass a user-VA buffer that passes
-    // `validate_user_ptr` and the SMAP `UserGuard` bracket; this test runs in
-    // kernel context with a static `.rodata` buffer (kernel VA), so we wrap
-    // the call in `KernelDispatchGuard` to set the per-CPU bypass flag — the
-    // same pattern documented for `dispatch_linux_kernel` in `syscall/mod.rs`.
+    // The stub's direct-call entry runs in the kernel's own mode, so a static
+    // `.rodata` buffer is a legitimate argument without any bypass.
     {
         let va = crate::nt::lookup_stub("kernel32.dll", "WriteConsoleA");
         test_println!("  [2] WriteConsoleA stub VA:     {:#x}", va);
@@ -22745,7 +22749,6 @@ fn test_kernel32_stubs() -> bool {
             static MSG: &[u8] = b"[TEST62] Hello from Win32 stubs\n";
             let mut written: u32 = 0;
             let r = unsafe {
-                let _g = crate::syscall::KernelDispatchGuard::new();
                 call_stub(va, 1, MSG.as_ptr() as u64, MSG.len() as u64,
                           &mut written as *mut u32 as u64, 0)
             };
@@ -23101,6 +23104,24 @@ fn test_nt_dispatch_previous_mode() -> bool {
         test_fail!(NAME, "user path wrote a kernel data buffer");
         ok = false;
     }
+
+    // The kernel path transfers kernel buffers with no test bypass in force:
+    // WriteFile then ReadFile on a file, and WriteConsoleW, which hands the
+    // Linux write path a kernel-resident ASCII copy in either mode.
+    use crate::nt::K32_WRITE_CONSOLE_W;
+    let fd = crate::syscall::sys_open_test("/tmp/nt_kernel_rw", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */) as u64;
+    let w = dispatch_nt_kernel(K32_WRITE_FILE, fd, b"kernel".as_ptr() as u64, 6, 0, 0);
+    crate::syscall::dispatch_linux_kernel(8 /* lseek */, fd, 0, 0, 0, 0, 0);
+    let r = dispatch_nt_kernel(K32_READ_FILE, fd, kb, 6, 0, 0);
+    let wide = [b'n' as u16, b't' as u16, b'\n' as u16];
+    let c = dispatch_nt_kernel(K32_WRITE_CONSOLE_W, fd, wide.as_ptr() as u64, 3, 0, 0);
+    let term = dispatch_nt_kernel(K32_WRITE_CONSOLE_W, 1, wide.as_ptr() as u64, 3, 0, 0);
+    let got = unsafe { core::ptr::read_volatile(kb as *const [u8; 6]) };
+    if (w, r, c, term) != (1, 1, 1, 1) || &got != b"kernel" {
+        test_fail!(NAME, "kernel path: WriteFile {} ReadFile {} WriteConsoleW {} (terminal {}), read back {:x?}", w, r, c, term, got);
+        ok = false;
+    }
+    crate::syscall::sys_close_test(fd as usize);
     if ok {
         test_pass!(NAME);
     }
@@ -53143,8 +53164,17 @@ fn test_security_user_ptr_validation_cwe823() -> bool {
     // false, so the arm's gate reduces to pure validate_user_ptr and must still
     // reject KBASE.  The under-bypass purity of validate_user_ptr is guarded by
     // the STRICT arms below (getrandom) and by sysinfo/getrusage (Tests 248/249).
-    let r_preadv  = crate::syscall::dispatch_linux(295, 0, KBASE, 1, 0, 0, 0);
-    let r_pwritev = crate::syscall::dispatch_linux(296, 1, KBASE, 1, 0, 0, 0);
+    // Unlike readv/writev, these two have no terminal behind descriptors 0-2,
+    // so they need a descriptor that is known to be open: on a closed one the
+    // right answer is EBADF.
+    let fd = crate::syscall::sys_open_test("/tmp/cwe823_positioned", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */);
+    if fd < 0 {
+        test_fail!("security_user_ptr_validation_cwe823", "open of a scratch file returned {}", fd);
+        return false;
+    }
+    let r_preadv  = crate::syscall::dispatch_linux(295, fd as u64, KBASE, 1, 0, 0, 0);
+    let r_pwritev = crate::syscall::dispatch_linux(296, fd as u64, KBASE, 1, 0, 0, 0);
+    crate::syscall::sys_close_test(fd as usize);
     test_println!("  preadv  = {}, pwritev = {}", r_preadv, r_pwritev);
     if r_preadv != EFAULT || r_pwritev != EFAULT {
         test_fail!("security_user_ptr_validation_cwe823",
@@ -53182,6 +53212,353 @@ fn test_security_user_ptr_validation_cwe823() -> bool {
 
     test_pass!("kernel-half pointers rejected with -EFAULT across writev/readv/preadv/pwritev/sendmsg/recvmsg/getrandom");
     true
+}
+
+// ── read/write family: a buffer outside user space is refused with EFAULT ────
+
+/// Descriptors shared by the rows of [`test_rw_buffer_range_efault`].
+#[cfg(feature = "test-mode")]
+struct RwFds { file: u64, pipe_r: u64, pipe_w: u64, unix: u64, unix_peer: u64, efd: u64, tfd: u64, zero: u64 }
+
+/// Everything a refused call must leave as it was.
+#[cfg(feature = "test-mode")]
+#[derive(PartialEq)]
+struct RwState { file_off: i64, file: [u8; 64], pipe_bytes: usize, unix_bytes: usize, efd: Option<u64>, timer_ready: bool }
+
+#[cfg(feature = "test-mode")]
+impl RwState {
+    /// Names of the properties that differ between `self` and `now`.
+    fn changes(&self, now: &Self) -> alloc::vec::Vec<&'static str> {
+        [("file offset moved", self.file_off != now.file_off),
+         ("file contents changed", self.file != now.file),
+         ("pipe bytes changed", self.pipe_bytes != now.pipe_bytes),
+         ("socket bytes consumed", self.unix_bytes != now.unix_bytes),
+         ("eventfd count changed", self.efd != now.efd),
+         ("timer expiry consumed", self.timer_ready != now.timer_ready)]
+            .iter().filter(|c| c.1).map(|c| c.0).collect()
+    }
+}
+
+#[cfg(feature = "test-mode")]
+impl RwFds {
+    /// `None` names a fixture that could not be built.
+    fn open() -> Result<Self, &'static str> {
+        use crate::syscall::dispatch_linux_kernel as k;
+        const NONBLOCK: u64 = 0x800;
+        let file = crate::syscall::sys_open_test("/tmp/rw_range_test", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */);
+        let zero = crate::syscall::sys_open_test("/dev/zero", 0);
+        let (mut p, mut u) = ([0u32; 2], [0u32; 2]);
+        if file < 0 || zero < 0 { return Err("open"); }
+        if k(293, p.as_mut_ptr() as u64, NONBLOCK, 0, 0, 0, 0) != 0 { return Err("pipe2"); }
+        if k(53, 1, 1 | NONBLOCK, 0, u.as_mut_ptr() as u64, 0, 0) != 0 { return Err("socketpair"); }
+        let efd = k(290, 5, NONBLOCK, 0, 0, 0, 0);
+        let tfd = k(283, 1, NONBLOCK, 0, 0, 0, 0);
+        if efd < 0 || tfd < 0 { return Err("eventfd2/timerfd_create"); }
+        let f = RwFds { file: file as u64, pipe_r: p[0] as u64, pipe_w: p[1] as u64, unix: u[0] as u64,
+                        unix_peer: u[1] as u64, efd: efd as u64, tfd: tfd as u64, zero: zero as u64 };
+        let data = [0x41u8; 64];
+        for fd in [f.file, f.pipe_w, f.unix_peer] {
+            if k(1, fd, data.as_ptr() as u64, 64, 0, 0, 0) != 64 { return Err("fill"); }
+        }
+        // File offset 4: distinct from 0, the offset every positioned row uses.
+        if k(8, f.file, 4, 0, 0, 0, 0) != 4 { return Err("lseek"); }
+        let once = [0u64, 0, 0, 1]; // one shot, 1 ns
+        if k(286, f.tfd, 0, once.as_ptr() as u64, 0, 0, 0) != 0 { return Err("timerfd_settime"); }
+        let start = crate::arch::x86_64::irq::get_ticks();
+        while !f.state().timer_ready {
+            if crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) > 100 { return Err("timer never expired"); }
+            core::hint::spin_loop();
+        }
+        Ok(f)
+    }
+
+    fn state(&self) -> RwState {
+        use crate::syscall::dispatch_linux_kernel as k;
+        let pid = crate::proc::current_pid_lockless();
+        let mut file = [0u8; 64];
+        k(17, self.file, file.as_mut_ptr() as u64, 64, 0, 0, 0);
+        let pipe = crate::syscall::get_pipe_id(pid, self.pipe_r as usize);
+        RwState {
+            file_off: k(8, self.file, 0, 1 /* SEEK_CUR */, 0, 0, 0),
+            file,
+            pipe_bytes: crate::ipc::pipe::pipe_capacity(pipe).unwrap_or(0) - crate::ipc::pipe::pipe_space(pipe),
+            unix_bytes: crate::net::unix::bytes_available(
+                crate::syscall::get_unix_socket_id(pid, self.unix as usize)),
+            efd: crate::ipc::eventfd::peek_counter(crate::syscall::get_eventfd_id(pid, self.efd as usize)),
+            timer_ready: crate::ipc::timerfd::is_readable(crate::syscall::get_timerfd_id(pid, self.tfd as usize)),
+        }
+    }
+
+    fn close(&self) {
+        for fd in [self.file, self.pipe_r, self.pipe_w, self.unix, self.unix_peer, self.efd, self.tfd, self.zero] {
+            crate::syscall::dispatch_linux_kernel(3, fd, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
+/// POSIX.1-2017 read(), write(), pread(), pwrite(), readv(), writev() and the
+/// preadv(2)/pwritev(2) man page: a buffer outside the caller's address space
+/// is EFAULT.  Every call is made through the real dispatcher WITHOUT the
+/// in-kernel bypass, so it takes the path a user program's call takes.
+///
+/// The first hostile address is a kernel buffer holding a known pattern: a
+/// kernel without the check reads or overwrites it harmlessly and visibly.
+/// Where the argument is the iovec array, that buffer is a well-formed array
+/// naming a good segment, so a kernel that reads it completes the transfer.
+/// The other addresses would fault such a kernel, so a row tries them only
+/// after it has refused the first one.
+#[cfg(feature = "test-mode")]
+fn test_rw_buffer_range_efault() -> bool {
+    const NAME: &str = "read/write family: out-of-range buffer is EFAULT with no side effect";
+    test_header!(NAME);
+    use crate::syscall::{dispatch_linux as sc, USER_VA_LIMIT};
+    use crate::mm::vmm::{self, PAGE_PRESENT, PAGE_WRITABLE, PAGE_NO_EXECUTE};
+    const EFAULT: i64 = -14;
+    const EBADF: i64 = -9;
+    const LEN: u64 = 16;
+    const CANARY: u8 = 0x5A;
+    /// What the hostile address is passed as.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Arg { Buffer, IovArray, SecondSegment }
+
+    // A user-half page (PML4[0], 256 GiB) in the kernel address space the
+    // suite runs on: iovec arrays, good segments and the positive controls.
+    const UVA: u64 = 0x0000_0040_0000_0000;
+    let cr3 = vmm::get_cr3() & vmm::ADDR_MASK;
+    if vmm::read_leaf(cr3, UVA).is_some() {
+        test_fail!(NAME, "test page {:#x} already mapped", UVA);
+        return false;
+    }
+    let Some(frame) = crate::mm::pmm::alloc_page() else { test_fail!(NAME, "alloc_page"); return false; };
+    if !vmm::map_page_in(cr3, UVA, frame, PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE) {
+        crate::mm::pmm::free_page(frame);
+        test_fail!(NAME, "map_page_in");
+        return false;
+    }
+    vmm::invlpg(UVA);
+    // The same page through the direct map.
+    let page = (0xFFFF_8000_0000_0000u64 + frame) as *mut u8;
+    // SAFETY (all accesses through `page`): the frame is owned by this test.
+    let user = |off: usize, n: usize| unsafe { core::slice::from_raw_parts(page.add(off) as *const u8, n) };
+    let fill = |off: usize, b: u8, n: usize| unsafe { core::ptr::write_bytes(page.add(off), b, n) };
+    // iovec array at UVA+0, segment buffers at UVA+0x100 and UVA+0x200.
+    let iov = |segs: [[u64; 2]; 2]| { unsafe { core::ptr::write_volatile(page as *mut [[u64; 2]; 2], segs) }; UVA };
+    const SEG0: u64 = UVA + 0x100;
+    const SEG1: u64 = UVA + 0x200;
+
+    let mut canary = alloc::boxed::Box::new([CANARY; 64]);
+    let kva = canary.as_mut_ptr();
+    let canary_ok = || (0..64).all(|i| unsafe { core::ptr::read_volatile(kva.add(i)) } == CANARY);
+    // The kernel-owned buffer of the iovec-array rows.  Nothing writes it.
+    let kiov = alloc::boxed::Box::new([[SEG0, 8u64], [0, 0]]);
+    let kiov_va = kiov.as_ptr() as u64;
+
+    let mut ok = true;
+    macro_rules! check {
+        ($c:expr, $($m:tt)*) => { if !$c { test_fail!(NAME, $($m)*); ok = false; } };
+    }
+
+    use Arg::*;
+    let kernel_buf = |arg: Arg| if arg == IovArray { kiov_va } else { kva as u64 };
+    let call = |nr: u64, fd: u64, arg: Arg, p: u64| match arg {
+        Buffer => sc(nr, fd, p, LEN, 0, 0, 0),
+        IovArray => sc(nr, fd, p, 1, 0, 0, 0),
+        SecondSegment => sc(nr, fd, iov([[SEG0, 8], [p, LEN]]), 2, 0, 0, 0),
+    };
+    // Every call of the family, with the descriptors it serves from the
+    // terminal when they have no file behind them.
+    let family: [(&str, u64, &[u64]); 8] = [
+        ("read", 0, &[0]), ("write", 1, &[1, 2]), ("pread64", 17, &[]), ("pwrite64", 18, &[]),
+        ("readv", 19, &[0]), ("writev", 20, &[1, 2]), ("preadv", 295, &[]), ("pwritev", 296, &[]),
+    ];
+
+    // Descriptors 0-2 with no file, and one that was never open.  Lift out
+    // whatever the suite left at 0-2 for each call.  One the call serves from
+    // the terminal is EFAULT; any other is EBADF, with a bad buffer and with a
+    // good one alike.
+    let pid = crate::proc::current_pid_lockless();
+    let swap_fd = |n: usize, new: Option<crate::vfs::FileDescriptor>| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let slot = procs.iter_mut().find(|p| p.pid == pid)?.file_descriptors.get_mut(n)?;
+        core::mem::replace(slot, new)
+    };
+    for (name, nr, tty_fds) in family {
+        for fd in [0u64, 1, 2, 4000] {
+            let tty = tty_fds.contains(&fd);
+            let want = if tty { EFAULT } else { EBADF };
+            for &arg in if nr <= 18 { &[Buffer][..] } else { &[IovArray, SecondSegment][..] } {
+                let saved = swap_fd(fd as usize, None);
+                let r = call(nr, fd, arg, kernel_buf(arg));
+                // Not made on the terminal, where it would transfer.
+                let good = if tty { want } else { call(nr, fd, arg, if arg == IovArray { iov([[SEG0, 8], [0, 0]]) } else { SEG1 }) };
+                swap_fd(fd as usize, saved);
+                check!(r == want && canary_ok(), "{}(fd {}, no file) {:?} = kernel buffer: returned {}, want {}", name, fd, arg, r, want);
+                check!(good == want, "{}(fd {}, no file) {:?} = user buffer: returned {}, want {}", name, fd, arg, good, want);
+                unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+            }
+        }
+    }
+
+    match RwFds::open() {
+        Err(what) => { check!(false, "fixture: {}", what); }
+        Ok(f) => {
+            let rows: [(&str, u64, u64, &[Arg]); 18] = [
+                ("read(file)", 0, f.file, &[Buffer]),
+                ("read(pipe)", 0, f.pipe_r, &[Buffer]),
+                ("read(unix)", 0, f.unix, &[Buffer]),
+                ("read(eventfd)", 0, f.efd, &[Buffer]),
+                ("read(timerfd)", 0, f.tfd, &[Buffer]),
+                ("read(/dev/zero)", 0, f.zero, &[Buffer]),
+                ("write(file)", 1, f.file, &[Buffer]),
+                ("write(pipe)", 1, f.pipe_w, &[Buffer]),
+                ("write(unix)", 1, f.unix, &[Buffer]),
+                ("write(eventfd)", 1, f.efd, &[Buffer]),
+                ("pread64(file)", 17, f.file, &[Buffer]),
+                ("pwrite64(file)", 18, f.file, &[Buffer]),
+                ("readv(file)", 19, f.file, &[IovArray, SecondSegment]),
+                ("readv(pipe)", 19, f.pipe_r, &[IovArray, SecondSegment]),
+                ("writev(file)", 20, f.file, &[IovArray, SecondSegment]),
+                ("writev(pipe)", 20, f.pipe_w, &[IovArray, SecondSegment]),
+                ("preadv(file)", 295, f.file, &[IovArray, SecondSegment]),
+                ("pwritev(file)", 296, f.file, &[IovArray, SecondSegment]),
+            ];
+            let hostile = [
+                ("kernel buffer", 0), // replaced by `kernel_buf(arg)`
+                ("non-canonical", 0x0000_9000_0000_0000),
+                ("straddles the user limit", USER_VA_LIMIT - 8),
+                ("address + length wraps", u64::MAX - 7),
+            ];
+            for (name, nr, fd, args) in rows {
+                for &arg in args {
+                    for (what, p) in hostile {
+                        let p = if p == 0 { kernel_buf(arg) } else { p };
+                        let before = f.state();
+                        fill(0x100, 0xEE, 8);
+                        let r = call(nr, fd, arg, p);
+                        let after = f.state();
+                        let mut bad = before.changes(&after);
+                        if !canary_ok() { bad.push("kernel buffer overwritten"); }
+                        if unsafe { core::ptr::read_volatile(&*kiov) } != [[SEG0, 8], [0, 0]] { bad.push("kernel iovec array overwritten"); }
+                        if user(0x100, 8) != [0xEE; 8] { bad.push("first segment transferred"); }
+                        check!(r == EFAULT && bad.is_empty(), "{} {:?} = {} {:#x}: returned {}, want {}; {:?}",
+                               name, arg, what, p, r, EFAULT, bad);
+                        unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+                        if r != EFAULT { break; } // the remaining addresses could fault this kernel
+                    }
+                }
+            }
+
+            // A zero-length transfer touches no memory and is not refused.
+            for (name, nr) in [("read", 0u64), ("write", 1), ("pread64", 17), ("pwrite64", 18)] {
+                let r = sc(nr, f.file, kva as u64, 0, 0, 0, 0);
+                check!(r == 0, "{}(file, kernel buffer, 0): returned {}, want 0", name, r);
+            }
+            // POSIX readv(): EINVAL if the iov_len sum overflows ssize_t.
+            for (name, nr) in [("readv", 19u64), ("preadv", 295)] {
+                let before = f.state();
+                let r = sc(nr, f.file, iov([[SEG0, 8], [SEG1, i64::MAX as u64]]), 2, 0, 0, 0);
+                check!(r == -22 && f.state() == before, "{}: length sum overflow returned {}, want -22", name, r);
+            }
+
+            // Positive controls: the same calls with user-half buffers.  They
+            // also show the refused calls above consumed nothing.
+            let good = |name: &str, r: i64, want: i64, off: usize, bytes: &[u8]| -> bool {
+                if r == want && user(off, bytes.len()) == bytes { return true; }
+                test_fail!(NAME, "control {}: returned {}, want {}; buffer {:x?}", name, r, want, user(off, bytes.len()));
+                false
+            };
+            fill(0x100, 0, 0x200);
+            if ok {
+                ok &= good("read(eventfd)", sc(0, f.efd, SEG0, 8, 0, 0, 0), 8, 0x100, &5u64.to_le_bytes());
+                ok &= good("read(timerfd)", sc(0, f.tfd, SEG0, 8, 0, 0, 0), 8, 0x100, &1u64.to_le_bytes());
+                ok &= good("read(pipe)", sc(0, f.pipe_r, SEG0, 32, 0, 0, 0), 32, 0x100, &[0x41; 32]);
+                ok &= good("read(unix)", sc(0, f.unix, SEG1, 100, 0, 0, 0), 64, 0x200, &[0x41; 64]);
+                fill(0x100, 0x42, 8);
+                fill(0x200, 0x43, 8);
+                let two = [[SEG0, 8], [SEG1, 8]];
+                check!(sc(1, f.file, SEG0, 8, 0, 0, 0) == 8, "control write(file)");              // 4..12  = B
+                check!(sc(20, f.file, iov(two), 2, 0, 0, 0) == 16, "control writev(file)");       // 12..28 = B C
+                check!(sc(18, f.file, SEG1, 4, 0, 0, 0) == 4, "control pwrite64(file)");          // 0..4   = C
+                check!(sc(296, f.file, iov(two), 2, 40, 0, 0) == 16, "control pwritev(file)");    // 40..56 = B C
+                let mut want = [0x41u8; 64];
+                want[..4].fill(0x43); want[4..20].fill(0x42); want[20..28].fill(0x43);
+                want[40..48].fill(0x42); want[48..56].fill(0x43);
+                let st = f.state();
+                check!(st.file == want && st.file_off == 28, "control writes: offset {} file {:x?}", st.file_off, st.file);
+                ok &= good("pread64(file)", sc(17, f.file, SEG0, 8, 0, 0, 0), 8, 0x100, &want[..8]);
+                ok &= good("preadv(file)", sc(295, f.file, iov(two), 2, 40, 0, 0), 16, 0x200, &want[48..56]);
+                ok &= good("readv(file)", sc(19, f.file, iov(two), 2, 0, 0, 0), 16, 0x200, &want[36..44]);
+                ok &= good("read(file)", sc(0, f.file, SEG0, 8, 0, 0, 0), 8, 0x100, &want[44..52]);
+                check!(sc(1, f.pipe_w, SEG0, 8, 0, 0, 0) == 8 && f.state().pipe_bytes == 40, "control write(pipe)");
+            }
+            f.close();
+            crate::syscall::dispatch_linux_kernel(87, b"/tmp/rw_range_test\0".as_ptr() as u64, 0, 0, 0, 0, 0);
+        }
+    }
+
+    vmm::unmap_page_in(cr3, UVA);
+    vmm::invlpg(UVA);
+    crate::mm::pmm::free_page(frame);
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+/// POSIX.1-2017 read(): with `nbyte` 0 the call returns 0.  On a pipe it must
+/// not wait for data, nor loop because the pipe already has some.
+///
+/// The wait is bounded by a signal left pending for the process during the
+/// calls on blocking descriptors: a handler that enters the pipe wait loop
+/// leaves it at once with EINTR (-4), and one on a non-blocking descriptor
+/// with EAGAIN (-11), so a regression is a wrong result, not a hang.
+#[cfg(feature = "test-mode")]
+fn test_pipe_read_zero_length() -> bool {
+    const NAME: &str = "read(pipe, buf, 0) returns 0 at once, with and without data";
+    test_header!(NAME);
+    use crate::syscall::dispatch_linux_kernel as k;
+    let pid = crate::proc::current_pid_lockless();
+    // Replace the process's signal state by one with SIGUSR1 pending; returns
+    // the previous state for the caller to put back.
+    let swap_signals = |new: Option<crate::signal::SignalState>| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid)?;
+        let hint = new.as_ref().map_or(0, |s| s.pending);
+        let old = core::mem::replace(&mut p.signal_state, new);
+        crate::proc::signal_pending_hint_set(pid, hint);
+        old
+    };
+    let mut ok = true;
+    for (flags, mode) in [(0u64, "blocking"), (0x800, "non-blocking")] {
+        for with_data in [false, true] {
+            let mut p = [0u32; 2];
+            if k(293, p.as_mut_ptr() as u64, flags, 0, 0, 0, 0) != 0 {
+                test_fail!(NAME, "pipe2");
+                return false;
+            }
+            let (r, w) = (p[0] as u64, p[1] as u64);
+            if with_data { k(1, w, b"abc".as_ptr() as u64, 3, 0, 0, 0); }
+            let mut buf = [0u8; 4];
+            let mut pending = crate::signal::SignalState::new();
+            pending.pending = crate::signal::sigbit(10 /* SIGUSR1 */);
+            let old = swap_signals(Some(pending));
+            let got = k(0, r, buf.as_mut_ptr() as u64, 0, 0, 0, 0);
+            swap_signals(old);
+            if got != 0 {
+                test_fail!(NAME, "{} pipe, data queued {}: read(.., 0) returned {}, want 0", mode, with_data, got);
+                ok = false;
+            }
+            if with_data {
+                let n = k(0, r, buf.as_mut_ptr() as u64, 4, 0, 0, 0);
+                if n != 3 || &buf[..3] != b"abc" {
+                    test_fail!(NAME, "{} pipe: queued bytes lost, next read returned {}", mode, n);
+                    ok = false;
+                }
+            }
+            k(3, r, 0, 0, 0, 0, 0);
+            k(3, w, 0, 0, 0, 0, 0);
+        }
+    }
+    if ok { test_pass!(NAME); }
+    ok
 }
 
 // ── Test 221: SMAP STAC/CLAC bracket regression ──────────────────────────────
