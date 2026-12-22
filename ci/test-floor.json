@@ -1,5 +1,5 @@
 {
-  "min_total": 542,
+  "min_total": 544,
   "doc": "Minimum number of tests a test-mode suite must report ('Test Results: P/T passed', T >= min_total) for scripts/ci_verdict.py to call the run a pass. Catches a suite that silently stops registering tests (a cfg change, an early return in test_runner::run). Ratchet it up when tests are added: set it to the T the required kernel-smoke job reports, minus a small margin. Lower it only together with the change that removes tests, and say why in that commit.",
-  "evidence": "Ratcheted 2026-12-22 at master 0af7664d (#793): both kernel-smoke jobs report T=548 on the hosted runners (one vCPU: 527/548 passed, 19 skipped; two vCPUs: 530/548 passed, 16 skipped; the same two allow-listed failures on each). Margin of 6 kept. The previous floor, 533, was set from T=539 at a448fdb3 (#786)."
+  "evidence": "Ratcheted 2026-12-22 at master 0af7664d (#793): both kernel-smoke jobs report T=548 on the hosted runners (one vCPU: 527/548 passed, 19 skipped; two vCPUs: 530/548 passed, 16 skipped; the same two allow-listed failures on each). Margin of 6 kept. Raised from 542 to 544 with the two terminal output-drain end-of-file tests (T=550). The floor before 542, 533, was set from T=539 at a448fdb3 (#786)."
 }
