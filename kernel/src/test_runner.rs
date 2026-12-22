@@ -1189,6 +1189,10 @@ pub fn run() -> ! {
     total += 1;
     if test_vfork_ranges_after_parent_death() { passed += 1; }
     total += 1;
+    if test_cpus_leave_dying_address_space() { passed += 1; }
+    total += 1;
+    if test_killed_vfork_parent_stops() { passed += 1; }
+    total += 1;
     if test_exit_release_before_wait() { passed += 1; }
 
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
@@ -4313,6 +4317,10 @@ pub fn run() -> ! {
     // failure marker and exit status, and keeps failed == T - P - S.
     total += 1;
     if test_page_cache_invariant_audit() { passed += 1; }
+
+    let (at_bound, loaded) = crate::proc::exit_test_hook::drain_counts();
+    test_println!("  whole suite: drain waits at their bound={} address spaces freed while loaded={}",
+        at_bound, loaded);
 
     let counts = LEDGER.close();
     test_println!();
@@ -16499,6 +16507,7 @@ fn test_exit_release_before_wait() -> bool {
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
     hook::count_lives(true);
+    let drains = hook::drain_counts();
     crate::proc::unblock_process(pid);
 
     let deadline = crate::arch::x86_64::irq::get_ticks()
@@ -16609,6 +16618,17 @@ fn test_exit_release_before_wait() -> bool {
     if kept != KEPT || in_use != 0 {
         test_fail!(NAME, "{} address spaces kept for a process still running on them, want {}; \
              {} freed under one", kept, KEPT, in_use);
+        return false;
+    }
+    // Not deterministic, unlike the test before this one: the bound is wall-clock
+    // time (~300 ms), so a killed sibling in one long stretch of kernel code, or
+    // a virtual CPU the host does not run for that long, also ends up here, with
+    // two CPUs or more.  The lines named below tell which it was.
+    if hook::drain_counts() != drains {
+        test_fail!(NAME, "page tables freed with a CPU on them: (waits at their bound, freed while \
+            loaded) {:?} -> {:?}; the '[PROC]   cpu=N still on CR3' lines above name the thread: a \
+            defect if it was waiting or in user mode, a slow run if it was busy in the kernel",
+            drains, hook::drain_counts());
         return false;
     }
     if late != 0 {
@@ -16801,6 +16821,7 @@ fn test_vfork_ranges_after_parent_death() -> bool {
         crate::ipc::pipe::pipe_close_reader(out);
         Some(before == (Some(true), true) && after == (Some(false), false))
     };
+    let drains = proc::exit_test_hook::drain_counts();
     let exec = run("borrow-exec", false, 123);
     let exit = run("borrow-exit", true, 3);
     let killed = end_from_outside();
@@ -16808,6 +16829,218 @@ fn test_vfork_ranges_after_parent_death() -> bool {
     if (exec, exit, killed) != (Some(true), Some(true), Some(true)) {
         test_fail!(NAME, "exec {:?}, exit {:?}, killed {:?} (None: could not set the case up)",
             exec, exit, killed);
+        return false;
+    }
+    let drains_now = proc::exit_test_hook::drain_counts();
+    if drains_now != drains {
+        test_fail!(NAME, "page tables freed with a CPU on them: (waits at their bound, freed while \
+            loaded) {:?} -> {:?}", drains, drains_now);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Every CPU leaves a dying address space before its page tables are freed
+/// (Intel SDM Vol. 3A, 4.10): a CPU that still has them in CR3 would walk frames
+/// that may already hold something else.
+///
+/// Each case first gets the other CPU onto the page tables of the process that
+/// is going to be ended, and ends it from this one only when it is recorded
+/// there: a thread waiting in read(2) with nothing else to run on its CPU, a
+/// thread running user code, a forked child doing so, and a vfork parent waiting
+/// for its child, which has died without waking it; all but the third also with
+/// the scheduler disabled, when a killed thread gets no help from it.  In the
+/// last case one of two threads is in the middle of its own exit(2), about to
+/// clear its thread id in user memory (clone(2), CLONE_CHILD_CLEARTID).
+/// Then the wait before the free must not have reached its bound, the space
+/// must not have been freed with a CPU recorded on it, and the other CPU, if a
+/// thread of the ended process is still current there, must be on the kernel's
+/// page tables.  On one CPU only the ending itself is exercised.
+fn test_cpus_leave_dying_address_space() -> bool {
+    use crate::mm::{tlb::active_cpu_mask, vmm::get_kernel_cr3};
+    use crate::proc::{self, exit_test_hook as hook, PROCESS_TABLE, THREAD_TABLE};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "every CPU leaves a dying address space before it is freed";
+    test_header!(NAME);
+    let elf = match crate::vfs::read_file("/disk/bin/exit_release_test") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "exit_release_test: {:?} — rebuild data.img", e); return false; }
+    };
+    let me = crate::arch::x86_64::apic::cpu_index() as usize;
+    let other = (crate::arch::x86_64::apic::cpu_count() > 1).then_some(1 - me.min(1));
+    let was_active = crate::sched::is_active();
+    let tids_of = |pid: u64| -> alloc::vec::Vec<u64> {
+        THREAD_TABLE.lock().iter().filter(|t| t.pid == pid).map(|t| t.tid).collect()
+    };
+
+    let run = |arg: &str, sched_off: bool, in_exit: bool| -> Option<bool> {
+        crate::sched::enable();
+        let out = crate::ipc::pipe::create_pipe();
+        let owner = blocked_user_process("dying_space", &elf, &["exit_release_test", arg])?;
+        proc::attach_stdout_pipe(owner, out);
+        proc::unblock_process(owner);
+        let mut b = [0u8; 1];
+        let up = yield_until_ticks(3_000, || crate::ipc::pipe::pipe_read(out, &mut b) == Some(1));
+        let vfork = arg == "borrow-exit";
+        // The process to end: the forked child, if there is one, but the parent
+        // of a vfork child.
+        let (pid, cr3, child, go) = {
+            let procs = PROCESS_TABLE.lock();
+            let child = procs.iter().find(|p| p.parent_pid == owner);
+            let p = child.filter(|_| !vfork).or_else(|| procs.iter().find(|p| p.pid == owner))?;
+            // The pipe the program made is its lowest one above stdio.
+            let go = p.file_descriptors.iter().skip(3).flatten()
+                .find(|f| f.file_type == crate::vfs::FileType::Pipe)?.inode;
+            (p.pid, p.cr3, child.map(|c| c.pid), go)
+        };
+        // Bring its threads to the other CPU, and wait until it is there.
+        let spins = arg == "hold-spin" || arg == "hold-fork";
+        let mut there = other.is_none();
+        if let Some(cpu) = other {
+            for t in THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) {
+                t.cpu_affinity = Some(cpu as u8);
+            }
+            let mut woken = 0;
+            there = yield_until_ticks(3_000, || {
+                // A waiting thread moves only once it runs again.
+                let now = crate::arch::x86_64::irq::get_ticks();
+                if !spins && now.wrapping_sub(woken) >= 20 {
+                    woken = now;
+                    crate::ipc::waitlist::wake_tids(&tids_of(pid));
+                }
+                let current = proc::current_tid_on_cpu(cpu);
+                // The one thread that does not sleep is the one in user mode.
+                active_cpu_mask(cr3) == 1 << cpu && if spins {
+                    THREAD_TABLE.lock().iter()
+                        .filter(|t| t.pid == pid && t.state != proc::ThreadState::Blocked)
+                        .all(|t| t.tid == current)
+                } else {
+                    hook::asleep(pid) && tids_of(pid).contains(&current)
+                }
+            });
+            if in_exit {
+                hook::arm_group_exit(hook::AT_CLEARTID, 0);
+                crate::ipc::pipe::pipe_write_atomic(go, b"x");
+                crate::ipc::pipe::wake_readers_all(go);
+                there &= yield_until_ticks(300, || hook::IN_CLEARTID.load(Ordering::SeqCst));
+            }
+        }
+        if vfork { proc::exit_group_pid(child?, 0); }
+        if sched_off { crate::sched::disable(); }
+        let before = hook::drain_counts();
+        let start = crate::arch::x86_64::irq::get_ticks();
+        let tids = tids_of(pid);
+        proc::exit_group_pid(pid, 0);
+        let waited = crate::arch::x86_64::irq::get_ticks() - start;
+        // The thread in exit(2) counts page tables taken from it when it goes on.
+        there &= yield_until_ticks(100, || !hook::IN_CLEARTID.load(Ordering::SeqCst));
+        let after = hook::drain_counts();
+        let released = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .map(|p| p.vm_space.is_none());
+        // Where the other CPU is, if one of the killed threads is still current.
+        let left = other.map_or(true, |cpu| !tids.contains(&proc::current_tid_on_cpu(cpu))
+            || active_cpu_mask(get_kernel_cr3()) >> cpu & 1 != 0);
+        crate::sched::enable();
+        if pid != owner {
+            let _ = proc::waitpid(owner, pid as i64);
+            proc::exit_group_pid(owner, 0);
+        }
+        let _ = proc::waitpid(0, owner as i64);
+        crate::ipc::pipe::pipe_close_reader(out);
+        test_println!("  {}{} (scheduler {}): started={} other CPU on it={} threads={} | released={:?} \
+            after {} ticks, (waits at their bound, freed while loaded) {:?} -> {:?}, other CPU left={}",
+            arg, if in_exit { ", one thread in exit(2)" } else { "" },
+            if sched_off { "off" } else { "on" }, up, there, tids.len(), released, waited,
+            before, after, left);
+        Some(up && there && released == Some(true) && before == after && left)
+    };
+    let mut bad = 0;
+    for (arg, sched_off, in_exit) in [
+        ("hold-read", false, false), ("hold-spin", false, false), ("hold-fork", false, false),
+        ("borrow-exit", false, false), ("hold-read", true, false), ("hold-spin", true, false),
+        ("borrow-exit", true, false), ("hold-read", false, true),
+    ] {
+        if run(arg, sched_off, in_exit) != Some(true) { bad += 1; }
+    }
+    if !was_active { crate::sched::disable(); }
+    if bad != 0 {
+        test_fail!(NAME, "{} of 8 cases; see the lines above", bad);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A vfork(2) parent that has been killed does not run on in its clone(2) or
+/// clone3(2), whose diagnostics read user memory (POSIX.1-2017 _exit(): all
+/// threads of the process are terminated).  It is killed at its first look at
+/// the child, at the next one (after a wake-up), and, with the scheduler
+/// disabled, just before it calls schedule(), which must not return to it.
+fn test_killed_vfork_parent_stops() -> bool {
+    use crate::proc::{self, exit_test_hook as hook, ProcessState, PROCESS_TABLE, THREAD_TABLE};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "a killed vfork parent does not run on";
+    test_header!(NAME);
+    let elf = match crate::vfs::read_file("/disk/bin/exit_release_test") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "exit_release_test: {:?} — rebuild data.img", e); return false; }
+    };
+    let was_active = crate::sched::is_active();
+    let run = |arg: &str, point: u64, woken: bool| -> Option<bool> {
+        crate::sched::enable();
+        let ran_on = hook::RAN_ON.load(Ordering::SeqCst);
+        let out = crate::ipc::pipe::create_pipe();
+        let parent = blocked_user_process("dying_vfork", &elf, &["exit_release_test", arg])?;
+        let tid = THREAD_TABLE.lock().iter().find(|t| t.pid == parent).map(|t| t.tid)?;
+        let cr3 = PROCESS_TABLE.lock().iter().find(|p| p.pid == parent).map(|p| p.cr3)?;
+        proc::attach_stdout_pipe(parent, out);
+        if !woken { hook::arm_group_exit(point, 7); }
+        proc::unblock_process(parent);
+        let mut b = [0u8; 1];
+        let mut up = yield_until_ticks(3_000, || crate::ipc::pipe::pipe_read(out, &mut b) == Some(1));
+        if woken {
+            up &= yield_until_ticks(300, || hook::asleep(parent));
+            hook::arm_group_exit(point, 7);
+            crate::ipc::waitlist::wake_tids(&[tid]);
+        }
+        let killed = yield_until_ticks(300, || !THREAD_TABLE.lock().iter()
+            .any(|t| t.tid == tid && t.state != proc::ThreadState::Dead));
+        // Time to run on, also once the scheduler is enabled again.
+        yield_until_ticks(10, || false);
+        hook::arm_group_exit(0, 0);
+        let ran_on = hook::RAN_ON.load(Ordering::SeqCst) - ran_on;
+        let (end, child) = {
+            let procs = PROCESS_TABLE.lock();
+            (procs.iter().find(|p| p.pid == parent).map(|p| (p.state, p.exit_code)),
+             procs.iter().find(|p| p.pid != parent && p.cr3 == cr3).map(|p| p.pid))
+        };
+        // At AT_VFORK_SCHEDULE only the thread was killed, not the process.
+        let want = if point == hook::AT_VFORK_ROUND { (ProcessState::Zombie, 7) }
+            else { (ProcessState::Active, 0) };
+        test_println!("  {}, killed at {}: started={} killed={} parent {:?} (want {:?}) ran on {} times",
+            arg, if point == hook::AT_VFORK_SCHEDULE { "schedule(), scheduler off" }
+                else if woken { "its second look" } else { "its first look" },
+            up, killed, end, want, ran_on);
+        if let Some(c) = child {
+            proc::exit_group_pid(c, 0);
+            let _ = proc::waitpid(parent, c as i64).or_else(|| proc::waitpid(1, c as i64));
+        }
+        proc::exit_group_pid(parent, 0);
+        let _ = proc::waitpid(0, parent as i64);
+        crate::ipc::pipe::pipe_close_reader(out);
+        Some(up && killed && child.is_some() && end == Some(want) && ran_on == 0)
+    };
+    let mut bad = 0;
+    for arg in ["borrow-exit", "borrow-clone3"] {
+        for (point, woken) in [(hook::AT_VFORK_ROUND, false), (hook::AT_VFORK_ROUND, true),
+                               (hook::AT_VFORK_SCHEDULE, false)] {
+            if run(arg, point, woken) != Some(true) { bad += 1; }
+        }
+    }
+    if !was_active { crate::sched::disable(); }
+    if bad != 0 {
+        test_fail!(NAME, "{} of 6 cases; see the lines above", bad);
         return false;
     }
     test_pass!(NAME);
@@ -50767,35 +51000,57 @@ fn test_gdi_png_screenshot() -> bool {
 
 // ── Test 204: serial write_str — 16550A FIFO + chunked IRQ window ────────────
 //
-// Verifies that the refactored serial path completes large writes in a
-// bounded TSC window.  The previous per-byte cli/sti design produced one
-// VM-exit per byte under KVM (~3× per byte from cli + outb + sti); the
-// current chunked design batches up to FIFO_DEPTH (16) bytes per cli/sti
-// pair so a 1 KiB write costs ~64 cli/sti pairs instead of ~1024.
+// The serial driver cuts a write into chunks that fit the 16550A's 16-byte
+// transmit FIFO and disables interrupts once per chunk: not once per byte
+// (one cli/sti pair and one LSR poll for every byte), and not once for the
+// whole write (a long line would then block interrupts from start to end).
 //
-// We measure three things:
-//   (a) 1024-byte write — the demo-gate baseline.  At KVM-typical exit
-//       costs the old path was ~3-7 ms (and pinned CPU 2 during firefox
-//       workloads); the chunked path should complete in a small number of
-//       milliseconds (well under 100 ms even under nested virt).
-//   (b) 4096-byte write — exercises the inner loop across many FIFO
-//       chunks.  Bounded at 5 seconds as a catastrophic-regression guard.
-//   (c) RFLAGS.IF is restored after the call.  We snapshot it on entry
-//       (must be set in normal kernel operation post-init) and assert
-//       it is still set on return.
+// That is a property of structure, so it is counted, not timed.  For a write
+// of known length the driver reports the bytes sent, the THRE polls, the
+// interrupts-off windows, the most bytes sent in one window, and any poll or
+// byte done with interrupts on.  The counts belong to the one call
+// (`WriteTrace` lives on the caller's stack), so output from other CPUs,
+// interrupt handlers or other threads cannot disturb them.  The limits come
+// from the hardware's FIFO size, not from the driver's own chunk constant.
 //
-// This is a "sanity" test, not a micro-benchmark — the exact cycle count
-// varies across KVM hosts and QEMU versions.  The 100 ms bound on (a) is
-// chosen so a regression that reintroduces per-byte cli/sti will trip it
-// on every supported host while a correctly-batched path passes with
-// orders-of-magnitude margin.
+// The one outside effect: an earlier test may have turned the scheduler off
+// while a thread on this CPU was part-way through a line.  The re-entry guard
+// then diverts the call past the chunked path and the trace says so.  The
+// scheduler is switched on for a moment so that thread can finish its line,
+// and the write is repeated.
+//
+// Elapsed time says nothing about the structure.  On real hardware a byte is
+// 10 bit times (start, 8 data, stop), 87 us at 115200 baud.  The emulated UART
+// this suite runs on does not pace output at the baud rate: THRE is always set
+// and the time is the cost of one port write per byte, measured at about 3 us
+// per byte on an emulated CPU and 81 us under nested KVM on a quiet host.  On a
+// loaded host the same write has cost up to 451 us per byte; the interval also
+// includes waiting for the port lock and being descheduled.  So time is only a
+// guard against a catastrophe (e.g. every THRE poll running to its spin
+// limit), at 11 times that slowest figure.
 fn test_serial_write_fifo_irq_window() -> bool {
+    use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+    use crate::drivers::serial::{serial_print_traced, write_bytes_com1_traced, WriteTrace};
     test_header!("serial write_str — 16550A FIFO + chunked IRQ window");
+
+    /// Transmit FIFO size of the 16550A (PC16550D data sheet).  Deliberately
+    /// not the driver's constant: changing that one must fail here.
+    const HW_TX_FIFO: usize = 16;
+    const LIMIT_US_PER_BYTE: u64 = 5_000;
 
     let tsc_per_tick = crate::arch::x86_64::irq::TSC_PER_TICK
         .load(core::sync::atomic::Ordering::Acquire);
     if tsc_per_tick == 0 {
         test_fail!("serial_fifo_irq", "TSC_PER_TICK = 0 — calibration not run");
+        return false;
+    }
+    if !crate::hal::interrupts_enabled() {
+        test_fail!("serial_fifo_irq", "interrupts are off on entry — nothing to measure");
+        return false;
+    }
+    // The counts below mean nothing if a window can open and close unseen.
+    if !WriteTrace::sees_brief_window() {
+        test_fail!("serial_fifo_irq", "the trace misses a window that closes again at once");
         return false;
     }
 
@@ -50808,108 +51063,76 @@ fn test_serial_write_fifo_irq_window() -> bool {
         ((hi as u64) << 32) | lo as u64
     };
 
-    // Build a 4096-byte string on the stack to write in one serial_println!
-    // call, measuring the TSC delta across the call.
-    //
-    // We use a fixed-pattern ASCII string (repeating 'A'–'Z') so the length
-    // is well-defined and the FIFO behaviour is exercised for many bytes.
-    // The newline at the end expands to \r\n, making the wire length 4097 B.
-    const BUF_LEN: usize = 4096;
-    let mut msg = [b'A'; BUF_LEN];
-    // Pattern: A-Z repeating.
-    for i in 0..BUF_LEN {
-        msg[i] = b'A' + (i % 26) as u8;
+    // 4096 letters, then a newline that only the raw writes include.
+    let mut msg = [b'\n'; 4097];
+    for (i, b) in msg[..4096].iter_mut().enumerate() {
+        *b = b'A' + (i % 26) as u8;
     }
-    // SAFETY: msg is pure ASCII (A–Z), so it is valid UTF-8.
-    let msg_str = unsafe { core::str::from_utf8_unchecked(&msg) };
 
-    // Helper: convert a TSC delta to (ms, tenths) using tsc_per_tick
-    // (cycles per 10 ms PIT tick, so a tenth of a ms is a hundredth of it).
-    let ms_pair = |dt: u64| -> (u64, u64) {
-        let ten_x = dt / (tsc_per_tick / 100).max(1);
-        (ten_x / 10, ten_x % 10)
+    // Run one write and check it.  `wire` is the number of bytes it must put
+    // on the wire and `max_windows` the most chunks the driver may cut it into.
+    let check = |what: &str, wire: usize, max_windows: usize,
+                 write: &dyn Fn() -> WriteTrace| -> bool {
+        let mut tries = 0;
+        let deadline = get_ticks() + 2 * TICK_HZ;
+        let (t, us) = loop {
+            let t0 = rdtsc();
+            let t = write();
+            let us = rdtsc().wrapping_sub(t0) / (tsc_per_tick / 10_000).max(1);
+            tries += 1;
+            if !t.reentered || get_ticks() >= deadline { break (t, us); }
+            let was_active = crate::sched::is_active();
+            if !was_active { crate::sched::enable(); }
+            crate::sched::yield_cpu();
+            if !was_active { crate::sched::disable(); }
+        };
+        let if_after = crate::hal::interrupts_enabled();
+        // Fewer windows than this cannot carry the bytes one FIFO at a time.
+        let min_windows = wire.div_ceil(HW_TX_FIFO);
+        let limit_us = wire as u64 * LIMIT_US_PER_BYTE;
+        test_println!(
+            "  {}: {} bytes, {} polls, {} windows (allowed {}..={}), largest {} \
+             (max {}), unmasked {}, tries {}, {} us (limit {}), IF after={}",
+            what, t.bytes, t.polls, t.windows, min_windows, max_windows,
+            t.largest_window, HW_TX_FIFO, t.unmasked, tries, us, limit_us, if_after);
+        let wrong = if t.reentered {
+            "every attempt was diverted by the re-entry guard"
+        } else if t.bytes != wire {
+            "wrong number of bytes sent"
+        } else if t.unmasked != 0 {
+            "bytes are sent with interrupts enabled"
+        } else if t.largest_window > HW_TX_FIFO || t.windows < min_windows {
+            "interrupts stay off for more than one FIFO's worth of bytes"
+        } else if t.windows > max_windows || t.polls > max_windows {
+            "more interrupt windows or THRE polls than the FIFO needs"
+        } else if !if_after {
+            "RFLAGS.IF not restored"
+        } else if us > limit_us {
+            "write took catastrophically long"
+        } else {
+            return true;
+        };
+        test_fail!("serial_fifo_irq", "{}: {}", what, wrong);
+        false
     };
 
-    // ── (a) 1024-byte demo-gate baseline ──────────────────────────────────────
-    // The chunked path should make this trivially fast (a handful of ms even
-    // under nested virt KVM).  The old per-byte path was ~3-7 ms on bare
-    // metal and worse under KVM — but the *VM-exit* count was where the
-    // demo-gate damage came from, not wall time on this test.  Using a
-    // 100 ms ceiling here is comfortably above the chunked-path expected
-    // cost on every supported host AND tight enough that a regression to
-    // the old per-byte design (or worse, FIFO disabled) would fail
-    // deterministically under TCG.
-    let small_str = unsafe { core::str::from_utf8_unchecked(&msg[..1024]) };
-    let t0 = rdtsc();
-    crate::serial_println!("{}", small_str);
-    let t1 = rdtsc();
-    let small_dt = t1.wrapping_sub(t0);
-    let (small_ms, small_ms_f) = ms_pair(small_dt);
-    test_println!(
-        "  1024-byte serial write: {} TSC cycles (~{}.{} ms)",
-        small_dt, small_ms, small_ms_f,
-    );
-    // 100 ms = 10 ticks worth of TSC cycles.
-    let small_limit = tsc_per_tick.saturating_mul(10);
-    if small_dt > small_limit {
-        test_fail!("serial_fifo_irq",
-            "1024-byte write took {} TSC cycles (>{}, ~100 ms) — \
-             chunked FIFO write path likely regressed to per-byte cli/sti",
-            small_dt, small_limit);
-        return false;
-    }
-
-    // ── (b) Measure TSC delta for the 4 KiB write ────────────────────────────
-    let t0 = rdtsc();
-    // This call goes through _serial_print → WriteAdapter → write_chunk
-    // (16-byte FIFO bursts), ~256 chunks for 4096 bytes.
-    crate::serial_println!("{}", msg_str);
-    let t1 = rdtsc();
-
-    let elapsed_tsc = t1.wrapping_sub(t0);
-    let (elapsed_ms, elapsed_ms_frac) = ms_pair(elapsed_tsc);
-
-    test_println!(
-        "  4096-byte serial write: {} TSC cycles (~{}.{} ms)",
-        elapsed_tsc, elapsed_ms, elapsed_ms_frac,
-    );
-
-    // Old approach (no FIFO, cli for full write): ~356 ms for 4096 bytes.
-    // Per-byte cli/sti approach: bounded only by KVM exit cost × byte-count.
-    // Chunked path: bounded by port-I/O burst cost across ~256 chunks.
-    // We bound at 5000 ms (5e9 cycles at 1 GHz) to catch catastrophic
-    // regressions (e.g. FIFO disabled + baud-rate spin inside cli).
-    //
-    // tsc_per_tick is cycles per 10 ms; 5000 ms = 500 ticks.
-    let limit_tsc = tsc_per_tick.saturating_mul(500); // 500 × 10ms = 5000ms
-    if elapsed_tsc > limit_tsc {
-        test_fail!("serial_fifo_irq",
-            "4096-byte write took {} TSC cycles (>{} limit) — \
-             FIFO or chunked IRQ window not working",
-            elapsed_tsc, limit_tsc);
-        return false;
-    }
-
-    // ── (b) Verify IF is restored after serial_println! ───────────────────────
-    // We need interrupts to have been enabled before the call (normal kernel
-    // operation after init).  Read RFLAGS after the timed write — they should
-    // still have IF set (bit 9).
-    let rflags_after: u64;
-    unsafe {
-        core::arch::asm!(
-            "pushfq; pop {rflags}",
-            rflags = out(reg) rflags_after,
-            options(nomem, nostack),
-        );
-    }
-    let if_after = rflags_after & (1 << 9) != 0;
-    test_println!("  RFLAGS.IF after write: {} (expected: true)", if_after);
-
-    if !if_after {
-        test_fail!("serial_fifo_irq",
-            "RFLAGS.IF is clear after serial_println! — \
-             per-byte IRQ restore is broken");
-        return false;
+    for len in [1024usize, 4096] {
+        // SAFETY: the slice is pure ASCII (A–Z), so it is valid UTF-8.
+        let text = unsafe { core::str::from_utf8_unchecked(&msg[..len]) };
+        // Formatted path: '\n' goes out as "\r\n".  To keep that pair together
+        // a chunk is closed once fewer than 2 slots are free, so every chunk
+        // holds at least HW_TX_FIFO - 1 bytes except the last one of each of
+        // the two formatted pieces (the text and the newline).
+        let wire = len + 2;
+        if !check("formatted", wire, wire / (HW_TX_FIFO - 1) + 2,
+                  &|| serial_print_traced(format_args!("{}\n", text))) {
+            return false;
+        }
+        // Raw path (log-ring drain): no newline expansion, every chunk full.
+        if !check("raw", len, len.div_ceil(HW_TX_FIFO),
+                  &|| write_bytes_com1_traced(&msg[msg.len() - len..])) {
+            return false;
+        }
     }
 
     test_pass!("serial write_str — 16550A FIFO + chunked IRQ window");

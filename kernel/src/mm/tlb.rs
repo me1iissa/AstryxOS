@@ -85,7 +85,11 @@
 //! holding any other kernel lock that another thread might acquire
 //! across a syscall.  All operations on it are either bare atomic
 //! ops on the per-CR3 mask or short critical sections that take the
-//! map mutex and immediately drop it after returning a snapshot.
+//! map mutex and immediately drop it after returning a snapshot.  The one
+//! exception is `PROCESS_TABLE`, held over a CR3 load and its bookkeeping
+//! (`proc::enter_process_address_space`) and over the check that no CPU is left
+//! on an address space about to be freed (`proc::free_process_memory`), which
+//! orders the two; nothing takes `PROCESS_TABLE` while holding this lock.
 //!
 //! `QUARANTINE.lock` is also a leaf lock for waiting acquirers.  It is
 //! acquired only from [`quarantine_free`] (called from PTE-teardown paths,
@@ -535,7 +539,7 @@ fn snapshot_active_mask(cr3: u64) -> u64 {
 /// CPU is excluded so a teardown thread never waits on itself.
 ///
 /// Acquires only the leaf `CR3_ACTIVE_CPUS` lock — the caller MUST NOT hold any
-/// other lock (e.g. `PROCESS_TABLE`) across this, per the module lock order.
+/// other lock than `PROCESS_TABLE` across this, per the module lock order.
 pub fn cr3_active_on_other_cpu(cr3: u64) -> bool {
     let self_mask = 1u64 << (apic::cpu_index() as u64);
     (snapshot_active_mask(cr3) & !self_mask) != 0

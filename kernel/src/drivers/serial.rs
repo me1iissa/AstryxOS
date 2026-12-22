@@ -156,6 +156,135 @@ static SERIAL: Mutex<SerialPort> = Mutex::new(SerialPort { base: COM1 });
 static PER_CPU_IN_SERIAL: [AtomicBool; crate::arch::x86_64::apic::MAX_CPUS] =
     [const { AtomicBool::new(false) }; crate::arch::x86_64::apic::MAX_CPUS];
 
+/// What one write call did to the port: test builds only, empty otherwise.
+///
+/// Lets a test assert the chunk structure (at most `FIFO_DEPTH` bytes per
+/// interrupts-off window) by counting instead of by timing.  The value lives
+/// on the writer's own stack and is returned to it, so nothing another CPU,
+/// an interrupt handler or a preempting thread prints can change it.
+///
+/// Everything is recorded at the port access itself (the LSR poll, the THR
+/// write).  An access belongs to a new window if interrupts were enabled since
+/// the previous one, which is known in two ways:
+///
+/// - `hal::enable_interrupts` was called on this CPU (`hal::irq_opens`).  This
+///   sees every such call, however soon interrupts are disabled again.  While
+///   they stay off nothing else runs on this CPU, so other output cannot
+///   change the count.
+/// - RFLAGS.IF read as set at a point between two bytes or after a chunk.  This
+///   is the only sign of a window opened by other means (a bare STI or POPF),
+///   and it misses one that is closed again before the next such point.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WriteTrace {
+    /// Bytes written to the THR.
+    #[cfg(feature = "test-mode")]
+    pub bytes: usize,
+    /// Completed waits for LSR.THRE.
+    #[cfg(feature = "test-mode")]
+    pub polls: usize,
+    /// Interrupts-off windows in which the port was polled or written.
+    #[cfg(feature = "test-mode")]
+    pub windows: usize,
+    /// Most bytes sent inside one such window.
+    #[cfg(feature = "test-mode")]
+    pub largest_window: usize,
+    /// Polls and THR writes done with interrupts enabled; must stay 0.
+    #[cfg(feature = "test-mode")]
+    pub unmasked: usize,
+    /// Bytes sent so far in the current window.
+    #[cfg(feature = "test-mode")]
+    in_window: usize,
+    /// The current window, as `hal::irq_opens::mark()`; `None` once it ended.
+    #[cfg(feature = "test-mode")]
+    window: Option<(usize, usize)>,
+    /// The call hit the same-CPU re-entry guard, so it did not take the
+    /// chunked path and the counts above are all zero.
+    #[cfg(feature = "test-mode")]
+    pub reentered: bool,
+}
+
+impl WriteTrace {
+    /// The port is being used: is this still the same interrupts-off window?
+    #[cfg(feature = "test-mode")]
+    fn port_used(&mut self) {
+        self.unmasked += hal::interrupts_enabled() as usize;
+        let now = Some(hal::irq_opens::mark());
+        if self.window != now {
+            self.window = now;
+            self.windows += 1;
+            self.in_window = 0;
+        }
+    }
+
+    /// A wait for LSR.THRE succeeded.
+    #[inline(always)]
+    fn polled(&mut self) {
+        #[cfg(feature = "test-mode")]
+        {
+            self.polls += 1;
+            self.port_used();
+        }
+    }
+
+    /// One byte was written to the THR.
+    #[inline(always)]
+    fn sent(&mut self) {
+        #[cfg(feature = "test-mode")]
+        {
+            self.bytes += 1;
+            self.port_used();
+            self.in_window += 1;
+            self.largest_window = self.largest_window.max(self.in_window);
+        }
+    }
+
+    /// A point where a window may have ended.  Believes RFLAGS.IF rather than
+    /// the caller: while interrupts are still off, the window is still open.
+    #[inline(always)]
+    fn window_end(&mut self) {
+        #[cfg(feature = "test-mode")]
+        if hal::interrupts_enabled() {
+            self.window = None;
+        }
+    }
+
+    /// Next byte of a burst.  Reads RFLAGS.IF between the bytes, so interrupts
+    /// left enabled by the loop body are seen however they were enabled.  A
+    /// window the body both opens and closes is not visible here; `port_used`
+    /// sees it, if it was opened with `hal::enable_interrupts`.
+    #[inline(always)]
+    fn next_byte(&mut self, burst: &mut core::slice::Iter<u8>) -> Option<u8> {
+        self.window_end();
+        burst.next().copied()
+    }
+
+    /// The write was diverted by the same-CPU re-entry guard.
+    #[inline(always)]
+    fn diverted(&mut self) {
+        #[cfg(feature = "test-mode")]
+        {
+            self.reentered = true;
+        }
+    }
+
+    /// Does the trace tell one window from two when interrupts are enabled only
+    /// for an instant between two bytes?  Touches no port.  Call with
+    /// interrupts enabled.
+    #[cfg(feature = "test-mode")]
+    pub(crate) fn sees_brief_window() -> bool {
+        let mut t = Self::default();
+        hal::disable_interrupts();
+        t.sent();
+        t.sent();
+        let before = t.windows;
+        hal::enable_interrupts();
+        hal::disable_interrupts();
+        t.sent();
+        hal::enable_interrupts();
+        before == 1 && t.windows == 2 && t.largest_window == 2
+    }
+}
+
 /// UART 16550 serial port driver.
 pub struct SerialPort {
     base: u16,
@@ -189,19 +318,33 @@ impl SerialPort {
     /// always exits on the first LSR read.  The bounded spin prevents an
     /// infinite hang if the UART is wedged.
     #[inline]
-    fn write_byte(&self, byte: u8) {
-        // SAFETY: Port I/O on the COM1 (0x3F8–0x3FF) range.  Spin is bounded.
-        unsafe {
-            let mut n = 0u32;
-            while hal::inb(self.base + LSR) & LSR_THRE == 0 {
-                core::hint::spin_loop();
-                n += 1;
-                if n >= THRE_SPIN_LIMIT {
-                    break; // Drop byte rather than hang forever
-                }
+    fn write_byte(&self, byte: u8, trace: &mut WriteTrace) {
+        self.wait_thre(trace);
+        self.send(byte, trace);
+    }
+
+    /// Wait for LSR.THRE.  False if the bounded spin ran out (UART wedged).
+    #[inline(always)]
+    fn wait_thre(&self, trace: &mut WriteTrace) -> bool {
+        let mut n = 0u32;
+        // SAFETY: LSR read in the COM1 (0x3F8–0x3FF) range, side-effect-free.
+        while unsafe { hal::inb(self.base + LSR) } & LSR_THRE == 0 {
+            core::hint::spin_loop();
+            n += 1;
+            if n >= THRE_SPIN_LIMIT {
+                return false;
             }
-            hal::outb(self.base, byte);
         }
+        trace.polled();
+        true
+    }
+
+    /// Write one byte to the THR; the caller has made sure there is room.
+    #[inline(always)]
+    fn send(&self, byte: u8, trace: &mut WriteTrace) {
+        // SAFETY: port write to the THR in the COM1 (0x3F8–0x3FF) range.
+        unsafe { hal::outb(self.base, byte) };
+        trace.sent();
     }
 
     /// Push up to `FIFO_DEPTH` bytes into the TX FIFO with a single LSR poll.
@@ -217,23 +360,16 @@ impl SerialPort {
     /// hypervisor can coalesce into a tight outb sequence).  Net cost is
     /// ~one LSR read + N outb's per chunk instead of N × (LSR + outb).
     #[inline]
-    fn write_chunk(&self, bytes: &[u8]) {
+    fn write_chunk(&self, bytes: &[u8], trace: &mut WriteTrace) {
         debug_assert!(bytes.len() <= FIFO_DEPTH);
-        // SAFETY: Port I/O on the COM1 (0x3F8–0x3FF) range.  Spin is
-        // bounded.  Burst writes are safe because we polled THRE just
-        // above and chunk size ≤ FIFO_DEPTH ≤ TX-FIFO capacity.
-        unsafe {
-            let mut n = 0u32;
-            while hal::inb(self.base + LSR) & LSR_THRE == 0 {
-                core::hint::spin_loop();
-                n += 1;
-                if n >= THRE_SPIN_LIMIT {
-                    return; // UART wedged — drop the chunk rather than hang
-                }
-            }
-            for &b in bytes {
-                hal::outb(self.base, b);
-            }
+        if !self.wait_thre(trace) {
+            return; // UART wedged — drop the chunk rather than hang
+        }
+        // THRE was just seen set and chunk size ≤ FIFO_DEPTH, so the whole
+        // burst fits in the transmit FIFO.
+        let mut burst = bytes.iter();
+        while let Some(b) = trace.next_byte(&mut burst) {
+            self.send(b, trace);
         }
     }
 
@@ -257,11 +393,12 @@ impl SerialPort {
 
 impl fmt::Write for SerialPort {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        let trace = &mut WriteTrace::default();
         for byte in s.bytes() {
             if byte == b'\n' {
-                self.write_byte(b'\r');
+                self.write_byte(b'\r', trace);
             }
-            self.write_byte(byte);
+            self.write_byte(byte, trace);
         }
         Ok(())
     }
@@ -366,7 +503,14 @@ pub fn stop() {
 /// the recursion guard never drops emergency output.
 #[doc(hidden)]
 pub fn _serial_print(args: fmt::Arguments) {
+    let _ = serial_print_traced(args);
+}
+
+/// Body of [`_serial_print`]; also reports what the call did to the port.
+#[inline]
+pub(crate) fn serial_print_traced(args: fmt::Arguments) -> WriteTrace {
     use fmt::Write;
+    let mut trace = WriteTrace::default();
 
     // Snapshot RFLAGS.IF once; restore it between chunks.
     // SAFETY: pushfq/pop is a pure register read with no memory side effects.
@@ -433,7 +577,8 @@ pub fn _serial_print(args: fmt::Arguments) {
         if if_was_set {
             crate::hal::enable_interrupts();
         }
-        return;
+        trace.diverted();
+        return trace;
     }
     let mut port = SERIAL.lock();
 
@@ -445,6 +590,7 @@ pub fn _serial_print(args: fmt::Arguments) {
     struct WriteAdapter<'a> {
         port: &'a mut SerialPort,
         if_was_set: bool,
+        trace: &'a mut WriteTrace,
     }
 
     impl<'a> WriteAdapter<'a> {
@@ -456,11 +602,12 @@ pub fn _serial_print(args: fmt::Arguments) {
                 return;
             }
             crate::hal::disable_interrupts();
-            self.port.write_chunk(chunk);
+            self.port.write_chunk(chunk, self.trace);
             // SAFETY: restoring IF to exactly what the caller had on entry.
             if self.if_was_set {
                 crate::hal::enable_interrupts();
             }
+            self.trace.window_end();
         }
     }
 
@@ -495,7 +642,7 @@ pub fn _serial_print(args: fmt::Arguments) {
         }
     }
 
-    WriteAdapter { port: &mut *port, if_was_set }.write_fmt(args).ok();
+    WriteAdapter { port: &mut *port, if_was_set, trace: &mut trace }.write_fmt(args).ok();
 
     // Clear the per-CPU re-entry flag under cli, so the slot transitions
     // false→true→false strictly inside an IRQ-off window.  An ISR that
@@ -517,6 +664,7 @@ pub fn _serial_print(args: fmt::Arguments) {
         crate::hal::enable_interrupts();
     }
     // (If IF was off on entry it remains off here — correct behaviour.)
+    trace
 }
 
 /// High-volume ("fast path") log entry.
@@ -580,8 +728,15 @@ pub fn log_fast(args: fmt::Arguments) {
 /// expand `'\n'` to `"\r\n"` — the payload already carries its own line
 /// terminator, and the ring stores raw producer bytes.
 pub fn write_bytes_com1(bytes: &[u8]) {
+    let _ = write_bytes_com1_traced(bytes);
+}
+
+/// Body of [`write_bytes_com1`]; also reports what the call did to the port.
+#[inline]
+pub(crate) fn write_bytes_com1_traced(bytes: &[u8]) -> WriteTrace {
+    let mut trace = WriteTrace::default();
     if bytes.is_empty() {
-        return;
+        return trace;
     }
     let rflags: u64;
     // SAFETY: pushfq/pop is a pure register read with no memory side effects.
@@ -603,7 +758,8 @@ pub fn write_bytes_com1(bytes: &[u8]) {
         if if_was_set {
             crate::hal::enable_interrupts();
         }
-        return;
+        trace.diverted();
+        return trace;
     }
     let mut port = SERIAL.lock();
     // Push FIFO_DEPTH-sized chunks under per-chunk cli, mirroring _serial_print
@@ -612,10 +768,11 @@ pub fn write_bytes_com1(bytes: &[u8]) {
     while off < bytes.len() {
         let end = core::cmp::min(off + FIFO_DEPTH, bytes.len());
         crate::hal::disable_interrupts();
-        port.write_chunk(&bytes[off..end]);
+        port.write_chunk(&bytes[off..end], &mut trace);
         if if_was_set {
             crate::hal::enable_interrupts();
         }
+        trace.window_end();
         off = end;
     }
     drop(port);
@@ -624,6 +781,7 @@ pub fn write_bytes_com1(bytes: &[u8]) {
     if if_was_set {
         crate::hal::enable_interrupts();
     }
+    trace
 }
 
 /// Direct-to-UART fallback writer used when `_serial_print` detects
