@@ -1682,6 +1682,7 @@ pub extern "C" fn ap_rust_entry() -> ! {
             robust_list_len: 0,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            vfork_teardown_pending: false,
             idle_role: IdleRole::Ap,
         };
         THREAD_TABLE.lock().push(ap_thread);

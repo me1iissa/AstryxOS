@@ -379,6 +379,11 @@ pub struct Thread {
     /// field records the range so the kernel can unmap it at
     /// `execve(2)` / vfork-child exit.  `None` for every non-vfork path.
     pub vfork_isolated_tls: Option<VforkRange>,
+    /// Set on a vfork child by the thread that ends its process, in the hold
+    /// that marks the child `Dead`, and cleared once the child's ranges are
+    /// unmapped and the process is a Zombie.  Meanwhile the record is not
+    /// reaped and the vfork parent is not woken (`complete_vfork`).
+    pub vfork_teardown_pending: bool,
     /// Per-CPU idle role (see [`IdleRole`]).  Set only by the two idle-thread
     /// constructors; every other constructor uses `IdleRole::None`.
     pub idle_role: IdleRole,
@@ -405,9 +410,10 @@ impl Thread {
 
     /// True if this thread may be reaped (removed from THREAD_TABLE and its
     /// kernel stack freed).  Excludes the per-CPU idle threads, which are
-    /// permanent fixtures; any other Dead thread is reapable whatever its ID.
+    /// permanent fixtures; any other Dead thread is reapable whatever its ID,
+    /// a killed vfork child only after its process has been torn down.
     pub fn is_reapable(&self) -> bool {
-        self.state == ThreadState::Dead && !self.is_idle()
+        self.state == ThreadState::Dead && !self.is_idle() && !self.vfork_teardown_pending
     }
 
     fn has_vfork_ranges(&self) -> bool {
@@ -462,6 +468,7 @@ impl Thread {
             robust_list_len: 0,
             vfork_isolated_stack: None,
             vfork_isolated_tls: None,
+            vfork_teardown_pending: false,
             idle_role: IdleRole::None,
         }
     }
@@ -1936,6 +1943,7 @@ pub fn init() -> u64 {
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: IdleRole::Boot,
     };
 
@@ -2407,6 +2415,7 @@ fn create_kernel_process_inner(name: &str, entry_point: u64, initial_state: Thre
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: IdleRole::None,
     };
 
@@ -2480,6 +2489,7 @@ pub fn create_thread(pid: Pid, name: &str, entry_point: u64) -> Option<Tid> {
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: IdleRole::None,
     };
 
@@ -2557,6 +2567,7 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: IdleRole::None,
     };
 
@@ -3126,6 +3137,23 @@ pub mod exit_test_hook {
     static GROUP_EXIT_AT: AtomicU64 = AtomicU64::new(0);
     /// Threads left able to run in a process that had begun to terminate.
     pub static LATE_THREADS: AtomicU64 = AtomicU64::new(0);
+    /// Group exits of a vfork child whose parent was waiting, and how many of
+    /// them found the completion token gone before they were done, i.e. the
+    /// parent already woken.
+    pub static VFORK_TORN_DOWN: AtomicU64 = AtomicU64::new(0);
+    pub static VFORK_WOKEN_EARLY: AtomicU64 = AtomicU64::new(0);
+
+    /// The group exit of the vfork child `pid` has unmapped its ranges, released
+    /// its memory and published it.  Nothing may have woken the parent so far;
+    /// checked at this last point, so a wake at any earlier one is seen.
+    pub(super) fn vfork_child_torn_down(pid: super::Pid) {
+        let waiting = super::THREAD_TABLE.lock().iter()
+            .any(|t| t.pid == pid && t.vfork_parent_tid.is_some());
+        VFORK_TORN_DOWN.fetch_add(1, Ordering::SeqCst);
+        if !waiting {
+            VFORK_WOKEN_EARLY.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     /// Thread whose next kernel-stack allocation fails, once (`u64::MAX` = none).
     static STACK_FAIL_TID: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -3243,6 +3271,8 @@ pub mod exit_test_hook {
         if on {
             for c in &LIFE { c.store(0, Ordering::SeqCst); }
             LATE_THREADS.store(0, Ordering::SeqCst);
+            VFORK_TORN_DOWN.store(0, Ordering::SeqCst);
+            VFORK_WOKEN_EARLY.store(0, Ordering::SeqCst);
         }
         COUNTING.store(on, Ordering::SeqCst);
     }
@@ -3463,11 +3493,9 @@ pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64
 ///
 /// vfork(2) sets no limit, and resuming a parent whose child still runs in
 /// its address space is unsafe, so this is a last resort.  It is kept because
-/// the wait does not look at signals and has a single waker, the child
-/// thread's own execve or exit: a child thread that another thread marks
-/// `Dead` never signals completion, and without the limit its parent could be
-/// neither resumed nor killed.  Reaching it is always logged, also when that
-/// child's record has been reaped by then.
+/// the wait does not look at signals: while a child neither execs nor ends, its
+/// parent could be neither resumed nor killed without the limit.  Reaching it
+/// is always logged, also when the child's record has been reaped by then.
 pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
 
 /// What one look at a vfork(2) parent's wait condition decided.
@@ -3482,6 +3510,81 @@ pub enum VforkWait {
     TimedOut,
     /// Another thread marked the parent `Dead`; it must not wait or run on.
     Killed,
+}
+
+/// Per CPU: the last killed thread that found nothing else to run here.  It is
+/// still the CPU's current thread, but on the kernel page tables and for good.
+/// Thread ids are not reused, so an entry never needs to be cleared.
+static LEFT_USER_SPACE_TID: [AtomicU64; crate::arch::x86_64::apic::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::arch::x86_64::apic::MAX_CPUS];
+
+/// Record that the Dead current thread `tid` has left its user address space
+/// for good.  A test that is not really dead takes this back with tid 0.
+pub fn note_left_user_space(tid: Tid) {
+    LEFT_USER_SPACE_TID[cpu_index()].store(tid, Ordering::Release);
+}
+
+/// Whether a killed thread of process `pid` may still run in its address space:
+/// it is on a CPU, in user mode or in a system call, and gives that up only at
+/// its next reschedule.  In the caller's THREAD_TABLE hold.
+fn killed_thread_still_runs(threads: &[Thread], pid: Pid) -> bool {
+    threads.iter().any(|t| t.pid == pid && t.state == ThreadState::Dead
+        && (is_tid_current_on_any_cpu(t.tid) || is_tid_on_stack_any_cpu(t.tid))
+        && !LEFT_USER_SPACE_TID.iter().any(|left| left.load(Ordering::Acquire) == t.tid))
+}
+
+/// Whether the reaper must keep the Dead thread `t`: its vfork parent still has
+/// to be woken, and another thread of its process may run in the parent's memory.
+pub fn owes_vfork_wake(threads: &[Thread], t: &Thread) -> bool {
+    t.vfork_parent_tid.is_some() && killed_thread_still_runs(threads, t.pid)
+}
+
+/// Report the vfork child `child_tid` as done: take its completion token and
+/// make the parent runnable, in the caller's THREAD_TABLE hold.  Whoever takes
+/// the token wakes the parent, so it is woken once; a parent whose time limit
+/// passed has withdrawn the token and is not woken out of a later wait.
+/// Returns the parent's tid if there was a token to take.
+///
+/// The parent may reuse the address space at once, so the child must be done
+/// with it.  Three places call this:
+/// * the child itself, from its execve(2) or at the end of its exit
+///   (`syscall::wake_vfork_parent`);
+/// * for a child ended by another thread, which runs none of that, the reaper,
+///   when it removes the child's record;
+/// * or `schedule()` (`complete_killed_vfork`), when a thread of such a child is
+///   still current on a CPU with nothing else to run: the reaper would have to
+///   wait for other work to arrive.
+/// For a killed (`Dead`) child this does nothing while the thread that ended it
+/// has yet to unmap its ranges (`vfork_teardown_pending`), or while any thread
+/// of its process may still run in the address space; a later pass of one of
+/// the last two completes it.
+///
+/// Limit: a live child that reports for itself vouches for its own thread only.
+/// If its exit_group(2) kills threads of its own, one of them can still be
+/// running on another CPU, until its next reschedule, when the parent resumes.
+pub fn complete_vfork(threads: &mut [Thread], child_tid: Tid) -> Option<Tid> {
+    let child = threads.iter().find(|t| t.tid == child_tid)?;
+    let (pid, killed) = (child.pid, child.state == ThreadState::Dead);
+    if child.vfork_teardown_pending || (killed && killed_thread_still_runs(threads, pid)) {
+        return None;
+    }
+    let parent_tid = threads.iter_mut().find(|t| t.tid == child_tid)?.vfork_parent_tid.take()?;
+    if let Some(p) = threads.iter_mut().find(|t| t.tid == parent_tid) {
+        if p.state == ThreadState::Blocked {
+            p.state = ThreadState::Ready;
+        }
+    }
+    Some(parent_tid)
+}
+
+/// For `schedule()`, with the Dead current thread `tid` off its user address
+/// space and nothing else to run: complete the killed vfork child of its
+/// process, which is this thread or another one.  Returns the woken parent.
+pub fn complete_killed_vfork(threads: &mut [Thread], tid: Tid) -> Option<Tid> {
+    let pid = threads.iter().find(|t| t.tid == tid)?.pid;
+    let child = threads.iter().find(|t| t.pid == pid && t.state == ThreadState::Dead
+        && t.vfork_parent_tid.is_some())?.tid;
+    complete_vfork(threads, child)
 }
 
 /// Commit the park decision of a vfork(2) parent `t` (the calling thread),
@@ -3507,16 +3610,15 @@ pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline:
 /// Check whether the vfork child `child_tid` of the calling thread
 /// `parent_tid` is done, and park the parent (`Blocked` until `deadline`, an
 /// absolute tick) if it is not.  The completion token is the child's
-/// `vfork_parent_tid`, which `wake_vfork_parent` clears before it wakes the
+/// `vfork_parent_tid`, which `complete_vfork` clears before it wakes the
 /// parent, under THREAD_TABLE: check and park are one critical section here,
 /// so a completion between them cannot be missed.  Takes THREAD_TABLE only.
 ///
 /// A missing child record means the child is off every CPU, so resuming is
-/// safe, but not that it reported completion: a killed child is reaped with
-/// its token still set.  Before the deadline that counts as `Completed`; from
-/// the deadline on it is `TimedOut`, so that a wait that took the whole limit
-/// is never silent.  (A child that completed and was reaped just before the
-/// deadline can be logged this way too; the parent resumes in either case.)
+/// safe.  Before the deadline that counts as `Completed`; from the deadline on
+/// it is `TimedOut`, so that a wait that took the whole limit is never silent.
+/// (A child that completed and was reaped just before the deadline can be
+/// logged this way too; the parent resumes in either case.)
 pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
     #[cfg(feature = "test-mode")]
     exit_test_hook::group_exit_at(exit_test_hook::AT_VFORK_ROUND);
@@ -4192,11 +4294,12 @@ fn exit_group_with(exit_code: i64, term_signal: u8) -> ! {
     if claim_exit(pid, exit_code, term_signal) {
         exit_group_inner(pid, tid, exit_code, /* yield_self = */ true);
     } else if let Some(t) = THREAD_TABLE.lock().iter_mut()
-        .find(|t| t.tid == tid && !t.has_vfork_ranges())
+        .find(|t| t.tid == tid && !t.has_vfork_ranges() && t.vfork_parent_tid.is_none())
     {
         // Another thread owns the exit; this one only ends itself.  Not if it
-        // still has vfork ranges: the owner has yet to collect them, and marks
-        // it Dead in that same hold.  Dead before, it could be reaped with them.
+        // still has vfork ranges or a waiting vfork parent: the owner has yet to
+        // see to them, and marks it Dead in that same hold.  Dead before, it
+        // could be reaped with the ranges, or its parent woken too early.
         t.state = ThreadState::Dead;
         t.exit_code = exit_code;
         t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
@@ -4300,9 +4403,16 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // which need not be the one that ends the process.  Collect them in the
     // same hold: a Dead thread can be reaped, record and all, at any moment.
     let mut vfork_ranges = Vec::new();
+    #[cfg(feature = "test-mode")]
+    let mut parent_waits = false;
     {
         let mut threads = THREAD_TABLE.lock();
         for t in threads.iter_mut().filter(|t| t.pid == pid) {
+            #[cfg(feature = "test-mode")]
+            { parent_waits |= t.vfork_parent_tid.is_some(); }
+            // The caller, if it is a vfork child, wakes its parent itself.
+            t.vfork_teardown_pending = t.tid != calling_tid
+                && (t.has_vfork_ranges() || t.vfork_parent_tid.is_some());
             if t.has_vfork_ranges() {
                 vfork_ranges.push(t.take_vfork_ranges());
             }
@@ -4483,6 +4593,10 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // Everything is released: let a wait see the process.  Must precede every
     // wake of the parent below.
     let parent_pid = publish_zombie(pid);
+    #[cfg(feature = "test-mode")]
+    if parent_waits {
+        exit_test_hook::vfork_child_torn_down(pid);
+    }
 
     // vfork completion: if the caller is a vfork child fatal-faulting mid-
     // execve (e.g. a synchronous fatal CPU exception routed here from
@@ -4496,6 +4610,9 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // and futex_drain_pid / PROCESS_TABLE / FILE_LOCKS sections have all
     // completed).  Out-of-band callers (yield_self == false) skip this:
     // they are healthy threads in a different process — not a vfork child.
+    // A vfork child other than the caller may still be on a CPU: its parent is
+    // woken when all of its threads have left (`complete_vfork`), which the hold
+    // below permits.
     if yield_self {
         crate::syscall::wake_vfork_parent();
     }
@@ -4507,6 +4624,9 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
         for t in threads.iter_mut() {
             if t.pid == parent_pid && t.state == ThreadState::Blocked && t.wake_tick == u64::MAX - 1 {
                 t.state = ThreadState::Ready;
+            }
+            if t.pid == pid {
+                t.vfork_teardown_pending = false;
             }
         }
         if yield_self {
@@ -5209,6 +5329,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: IdleRole::None,
     };
 
@@ -5503,6 +5624,7 @@ pub fn fork_process_share_vm(
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: IdleRole::None,
     };
 
@@ -6290,6 +6412,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         robust_list_len: 0,
         vfork_isolated_stack: None,
         vfork_isolated_tls: None,
+        vfork_teardown_pending: false,
         idle_role: IdleRole::None,
     };
 
