@@ -280,6 +280,15 @@ pub(crate) fn validate_user_or_kdispatch_ptr(ptr: u64, len: usize) -> bool {
     user_ptr_check_bypassed() || validate_user_ptr(ptr, len)
 }
 
+/// [`validate_user_or_kdispatch_ptr`] for a buffer whose length may be zero: an
+/// empty transfer touches no memory, so its address is not looked at.  NULL
+/// with a non-zero length is refused, under the test bypass too; a call that
+/// documents its pointer as optional tests for NULL first.
+#[inline]
+pub(crate) fn user_buf_ok(ptr: u64, len: usize) -> bool {
+    len == 0 || (ptr != 0 && validate_user_or_kdispatch_ptr(ptr, len))
+}
+
 /// Snapshot a user buffer into a kernel-resident `Vec<u8>` under one
 /// SMAP bracket.
 ///
@@ -1341,7 +1350,7 @@ pub fn get_user_caller_rip() -> u64 {
     // Sanity bounds: must be in a plausible user-space range and 8-byte
     // aligned.  Anything else is a corrupted frame; return 0 rather than
     // fault.
-    if user_rsp < 0x1000 || user_rsp >= astryx_shared::KERNEL_VIRT_BASE { return 0; }
+    if user_rsp < 0x1000 || !validate_user_ptr(user_rsp, 8) { return 0; }
     if user_rsp & 0x7 != 0 { return 0; }
     // Fault-safe deref: walk the current process's page table.  A raw
     // *(user_rsp) deref hangs the syscall handler if user_rsp is in an
@@ -3796,6 +3805,12 @@ pub(crate) fn sys_pty_master_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) ->
         Winsize,
     };
 
+    let arg_len = match request {
+        TIOCGPTN | TIOCSPTLCK | TIOCGPTLCK => 4,
+        _ => crate::drivers::tty::ioctl_arg_len(request),
+    };
+    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
+
     // SMAP bracket — arg_ptr is a user-VA from the syscall arg.
     // Bracketing once at the top covers all match arms.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
@@ -3880,6 +3895,9 @@ pub(crate) fn sys_pty_slave_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) -> 
         Winsize,
     };
 
+    if !user_buf_ok(arg_ptr as u64, crate::drivers::tty::ioctl_arg_len(request)) {
+        return -14; // EFAULT — ioctl(2)
+    }
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
     match request {
         TCGETS => pty_tcgets(pty_n, arg_ptr),
@@ -3974,6 +3992,14 @@ pub(crate) fn sys_fbdev_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     let bpp:    u32 = 32;
     let line_length: u32 = pitch * (bpp / 8); // bytes per line
 
+    let arg_len = match request {
+        FBIOGET_VSCREENINFO => 160,
+        FBIOPUT_VSCREENINFO => 8, // only xres and yres are read
+        FBIOGET_FSCREENINFO => 80,
+        _ => 0,
+    };
+    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
+
     // SMAP bracket — arg_ptr is a user-VA for the syscall arg.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
     match request {
@@ -4058,6 +4084,14 @@ pub(crate) fn sys_input_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     // We just check bits 0-23 (type + nr, ignore size).
     let req_lo = request & 0x0000_FFFF; // direction+type+nr stripped of size
 
+    let arg_len = match request {
+        EVIOCGVERSION => 4,
+        EVIOCGID => 8,
+        _ if req_lo == 0x4506 => 1, // EVIOCGNAME stores only the terminating NUL
+        _ => 0,
+    };
+    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
+
     // SMAP bracket — arg_ptr is a user-VA.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
     match request {
@@ -4111,6 +4145,15 @@ pub(crate) fn sys_dsp_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     const SNDCTL_DSP_CHANNELS: u64 = 0xC004_5006;
     // AFMT_S16_LE format tag
     const AFMT_S16_LE: i32 = 0x0000_0010;
+
+    let arg_len = match request {
+        SNDCTL_DSP_SPEED | SNDCTL_DSP_SETFMT | SNDCTL_DSP_CHANNELS => 4,
+        _ => 0,
+    };
+    // NULL keeps its EINVAL below.
+    if !arg_ptr.is_null() && !user_buf_ok(arg_ptr as u64, arg_len) {
+        return -14; // EFAULT — ioctl(2)
+    }
 
     // SMAP bracket — arg_ptr is a user-VA.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
@@ -6844,13 +6887,17 @@ pub fn sys_close_test(fd_num: usize) -> i64 {
 }
 
 /// Issue an ioctl on `fd_num`.  arg_ptr may point into kernel memory.
+#[cfg(feature = "test-mode")]
 pub fn sys_ioctl_test(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
+    let _g = KernelDispatchGuard::new();
     sys_ioctl(fd_num, request, arg_ptr)
 }
 
 /// Call the /dev/dsp ioctl handler directly (no fd lookup required).
 /// Used by tests when AC97 is absent and a real fd cannot be opened.
+#[cfg(feature = "test-mode")]
 pub fn dsp_ioctl_test(request: u64, arg_ptr: *mut u8) -> i64 {
+    let _g = KernelDispatchGuard::new();
     sys_dsp_ioctl(request, arg_ptr)
 }
 

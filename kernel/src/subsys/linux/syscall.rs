@@ -707,8 +707,11 @@ fn read_user_argv_bounded(
         let _g = crate::arch::x86_64::smap::UserGuard::new();
         for i in 0..valid_count {
             let src = ptrs[i] as *const u8;
+            // Each pointer is below the limit (checked above); stop there.
+            let scan_max = string_scan_max
+                .min((crate::syscall::USER_VA_LIMIT - ptrs[i]) as usize);
             let mut len = 0usize;
-            while len < string_scan_max {
+            while len < scan_max {
                 if *src.add(len) == 0 {
                     break;
                 }
@@ -1264,6 +1267,22 @@ pub(crate) fn dispatch_body_addr() -> *const u8 {
     dispatch_body as *const u8
 }
 
+/// Range check of the addresses clone(2) / clone3(2) will use, given `flags`:
+/// the thread-ID words (NULL is skipped, as before) and the TLS base, which is
+/// loaded into IA32_FS_BASE and must be a canonical user address (Intel SDM
+/// Vol. 3A §3.4.4.1).  Done before the child exists.
+fn clone_user_ptrs_ok(flags: u64, parent_tid: u64, child_tid: u64, tls: u64) -> bool {
+    const CLONE_SETTLS:         u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID:  u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID:   u64 = 0x0100_0000;
+    let ok = |used: u64, ptr: u64, len: usize|
+        flags & used == 0 || ptr == 0 || crate::syscall::user_buf_ok(ptr, len);
+    ok(CLONE_PARENT_SETTID, parent_tid, 4)
+        && ok(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID, child_tid, 4)
+        && ok(CLONE_SETTLS, tls, 1)
+}
+
 /// Inner body of Linux syscall dispatch.  Isolated from the public
 /// `dispatch()` wrapper so an early `return` inside any match arm still
 /// falls through to the exit hooks (ring::end(), [SC-RET]) rather than
@@ -1277,6 +1296,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
     const CLONE_SIGHAND:       u64 = 0x00000800;
     const CLONE_VFORK:         u64 = 0x00004000;
     const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+    // sizeof(struct sockaddr_un), unix(7): the longest socket address read.
+    const SOCKADDR_UN_LEN: usize = 110;
 
     match num {
         // 0: read(fd, buf, count)
@@ -1437,8 +1458,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let pid  = crate::proc::current_pid_lockless();
             let timeout_ms = arg3 as i64; // -1 = block; 0 = no wait
 
-            if nfds <= 0 || arg1 == 0 {
+            if nfds <= 0 {
                 return 0;
+            }
+            if !crate::syscall::user_buf_ok(arg1, (nfds as usize).saturating_mul(8)) {
+                return -14; // EFAULT — poll(2)
             }
 
             // Poll entry logging disabled — deep call stack + serial formatting
@@ -1716,6 +1740,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen = arg3 as usize;
             if addrlen < 2 || addr_ptr == 0 { return -22; }
+            if !crate::syscall::user_buf_ok(addr_ptr, addrlen.min(SOCKADDR_UN_LEN)) { return -14; }
             // SMAP bracket — the family read derefs a user pointer.
             let family = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -1955,6 +1980,27 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 (sock.local_port, fd_nb)
             };
 
+            // Check where the peer address goes before a connection is taken
+            // off the queue: a refused call leaves it pending.  POSIX permits
+            // both `addr` and `addrlen` to be NULL when the caller does not
+            // care about the peer name.  When `addr` is given, `*addrlen` is
+            // the input capacity (max bytes to write into `addr`).
+            //
+            // sockaddr_in: u16 sin_family + u16 sin_port (be) + 4-byte sin_addr + 8 pad = 16.
+            const SOCKADDR_IN_LEN: usize = 16;
+            let write_bytes = if addr_ptr != 0 {
+                if !crate::syscall::user_buf_ok(addrlen_ptr, 4) { return -14; } // EFAULT
+                let cap = unsafe {
+                    let _g = crate::arch::x86_64::smap::UserGuard::new();
+                    core::ptr::read_unaligned(addrlen_ptr as *const u32) as usize
+                };
+                let n = cap.min(SOCKADDR_IN_LEN);
+                if !crate::syscall::user_buf_ok(addr_ptr, n) { return -14; } // EFAULT
+                n
+            } else {
+                0
+            };
+
             // Dequeue one accept-pending child TCB on this listener's
             // local port.  When the pending queue is empty either
             // block (BLOCKing socket) until the NIC RX path drives a
@@ -2003,39 +2049,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let child_id = crate::net::socket::socket_create_accepted(
                 listener_port, peer_ip, peer_port);
 
-            // Write the peer address back to user space if requested.
-            // POSIX permits both `addr` and `addrlen` to be NULL when
-            // the caller does not care about the peer name.  When
-            // `addrlen` is non-NULL, treat it as input capacity (max
-            // bytes to write into `addr`) and overwrite it with the
-            // actual sockaddr size produced.
-            //
-            // SMAP (Intel SDM Vol 3A §4.6): all user-page accesses
-            // performed under AC=1 via UserGuard.  Range-validate
-            // first so a kernel-VA addr_ptr cannot direct supervisor
-            // writes at arbitrary kernel memory (CWE-823) — SMAP's
-            // AC=1 guard catches user-page misses but does not catch
-            // kernel-VA dereferences.
+            // Write the peer address back to user space if requested, at most
+            // `write_bytes` of it (both pointers were range-checked above), and
+            // set `*addrlen` to the actual sockaddr size produced.
             if addr_ptr != 0 {
-                if addrlen_ptr == 0
-                    || !crate::syscall::validate_user_ptr(addrlen_ptr, 4)
-                {
-                    crate::net::socket::socket_close(child_id);
-                    return -14; // EFAULT
-                }
-                let cap = unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::read_unaligned(addrlen_ptr as *const u32) as usize
-                };
-                // sockaddr_in: u16 sin_family + u16 sin_port (be) + 4-byte sin_addr + 8 pad = 16.
-                const SOCKADDR_IN_LEN: usize = 16;
-                let write_bytes = cap.min(SOCKADDR_IN_LEN);
-                if write_bytes > 0
-                    && !crate::syscall::validate_user_ptr(addr_ptr, write_bytes)
-                {
-                    crate::net::socket::socket_close(child_id);
-                    return -14; // EFAULT
-                }
                 // Build the sockaddr_in locally then copy.  AF_INET = 2,
                 // sin_port network-byte-order, sin_addr is the raw 4-byte
                 // big-endian IPv4 address per RFC 791 §3.1.
@@ -2066,6 +2083,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let fd = arg1 as usize;
             let buf_ptr = arg2 as *const u8;
             let len = arg3 as usize;
+            if !crate::syscall::user_buf_ok(arg2, len) { return -14; } // EFAULT
             // SMAP bracket — slice materialised under AC=1 because every
             // path below copies (unix::write / socket_send / socket_sendto)
             // reads through `data`.  The downstream net code is kernel-only
@@ -2086,6 +2104,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let addr_ptr = arg5;
                 let addrlen = arg6 as usize;
                 if addr_ptr != 0 && addrlen >= 16 {
+                    if !crate::syscall::user_buf_ok(addr_ptr, 16) { return -14; } // EFAULT
                     let mut bytes = [0u8; 16];
                     unsafe {
                         let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -2155,6 +2174,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addrlen_ptr  = arg6 as *mut u32;
             if crate::syscall::is_unix_socket_fd(pid, fd) {
                 let unix_id = crate::syscall::get_unix_socket_id(pid, fd);
+                if !crate::syscall::user_buf_ok(arg2, len) { return -14; } // EFAULT
                 // SMAP bracket — `buf` is a user slice; unix::read writes
                 // into it.  Bracket spans the call so the writes inside
                 // unix::read run with AC=1.
@@ -2164,6 +2184,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             } else {
                 if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
+                // Every result address is checked before the wait and before
+                // anything is dequeued: a refused call loses no data.  The
+                // capacity in `*addrlen` is read here, once, and that value
+                // bounds the address copy after the wait.
+                if !crate::syscall::user_buf_ok(arg2, len) { return -14; } // EFAULT
+                let addr_cap = if addr_ptr != 0 {
+                    if !crate::syscall::user_buf_ok(arg6, 4) { return -14; } // EFAULT
+                    let cap = unsafe {
+                        let _g = crate::arch::x86_64::smap::UserGuard::new();
+                        core::ptr::read_unaligned(addrlen_ptr)
+                    } as usize;
+                    if !crate::syscall::user_buf_ok(addr_ptr, cap.min(16)) { return -14; } // EFAULT
+                    cap
+                } else {
+                    0
+                };
                 // O_NONBLOCK on the fd makes the call non-blocking even
                 // without MSG_DONTWAIT.  Per IEEE 1003.1 §recvfrom the
                 // two flag sources are independent and either disables
@@ -2272,13 +2308,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // the contents of the sockaddr buffer are
                         // unspecified when no message was received.
                         if n > 0 && addr_ptr != 0 && !addrlen_ptr.is_null() {
-                            let cap = unsafe {
-                                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                                core::ptr::read(addrlen_ptr)
-                            } as usize;
                             // write_sockaddr_in opens its own UserGuard
                             // for the marshalled writes.
-                            write_sockaddr_in(addr_ptr, addrlen_ptr, src_ip, src_port, cap);
+                            write_sockaddr_in(addr_ptr, addrlen_ptr, src_ip, src_port, addr_cap);
                         }
                         n as i64
                     }
@@ -2315,6 +2347,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iov_len as usize).to_vec()
             };
+            // One bad segment refuses the whole call, before any descriptor or
+            // byte is queued.
+            if iovecs_owned.iter().any(|v| !crate::syscall::user_buf_ok(v[0], v[1] as usize)) {
+                return -14; // EFAULT
+            }
             // SCM_RIGHTS first-byte bind: capture the peer's recv-stream
             // position BEFORE any data iovec of this frame is pushed, so a
             // queued ancillary fd batch binds to the FIRST byte of the frame
@@ -2699,6 +2736,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let bytes_read: i64;
             if crate::syscall::is_unix_socket_fd(pid, fd) {
                 let unix_id = crate::syscall::get_unix_socket_id(pid, fd);
+                if !crate::syscall::user_buf_ok(dst as u64, cap) { return -14; } // EFAULT
                 // Blocking recvmsg(2) on AF_UNIX: an empty receive queue on a
                 // *blocking* socket must wait for a message, never return
                 // -EAGAIN.  Per IEEE 1003.1 §recvmsg, EAGAIN/EWOULDBLOCK is
@@ -2986,6 +3024,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             } else {
                 if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
+                if !crate::syscall::user_buf_ok(dst as u64, cap) { return -14; } // EFAULT
                 // msghdr.msg_name / msg_namelen (x86_64 ABI): msg_name is the
                 // first 8-byte word (offset 0), msg_namelen is the socklen_t at
                 // offset 8 (low 32 bits of the second word).  recvmsg(2): on a
@@ -2998,6 +3037,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                      core::ptr::read_unaligned(msghdr_ptr.add(1)) as u32 as usize)
                 };
                 if crate::net::socket::socket_is_udp(socket_id) {
+                    if name_ptr != 0 && !crate::syscall::user_buf_ok(name_ptr, name_cap.min(16)) {
+                        return -14; // EFAULT — before the datagram is dequeued
+                    }
                     // Datagram path.  Use the source-address-bearing receive so
                     // the reply's origin can be marshalled into msg_name — this
                     // is REQUIRED by userspace DNS resolvers (RFC 1035 §4.2.1,
@@ -3103,6 +3145,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen = arg3 as usize;
             if addrlen < 2 || addr_ptr == 0 { return -22; }
+            if !crate::syscall::user_buf_ok(addr_ptr, addrlen.min(SOCKADDR_UN_LEN)) { return -14; }
             // SMAP bracket family read.
             let family = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -3195,6 +3238,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen_ptr = arg3 as *mut u32;
             if addr_ptr == 0 || addrlen_ptr.is_null() { return -22; }
+            if !crate::syscall::user_buf_ok(arg3, 4) { return -14; } // EFAULT
             let cap = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::ptr::read(addrlen_ptr)
@@ -3209,6 +3253,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let mut tmp = [0u8; 110];
                 tmp[0] = 1; // AF_UNIX
                 let n = cap.min(want);
+                if !crate::syscall::user_buf_ok(addr_ptr, n) { return -14; } // EFAULT
                 unsafe {
                     let _g = crate::arch::x86_64::smap::UserGuard::new();
                     core::ptr::copy_nonoverlapping(tmp.as_ptr(), addr_ptr as *mut u8, n);
@@ -3219,6 +3264,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
             let socket_id = crate::syscall::get_socket_id(pid, fd);
             let (ip, port) = crate::net::socket::socket_local_addr(socket_id);
+            if !crate::syscall::user_buf_ok(addr_ptr, cap.min(16)) { return -14; } // EFAULT
             write_sockaddr_in(addr_ptr, addrlen_ptr, ip, port, cap);
             0
         }
@@ -3234,6 +3280,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen_ptr = arg3 as *mut u32;
             if addr_ptr == 0 || addrlen_ptr.is_null() { return -22; }
+            if !crate::syscall::user_buf_ok(arg3, 4) { return -14; } // EFAULT
             let cap = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::ptr::read(addrlen_ptr)
@@ -3251,6 +3298,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let mut tmp = [0u8; 110];
                 tmp[0] = 1;
                 let n = cap.min(want);
+                if !crate::syscall::user_buf_ok(addr_ptr, n) { return -14; } // EFAULT
                 unsafe {
                     let _g = crate::arch::x86_64::smap::UserGuard::new();
                     core::ptr::copy_nonoverlapping(tmp.as_ptr(), addr_ptr as *mut u8, n);
@@ -3262,6 +3310,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let socket_id = crate::syscall::get_socket_id(pid, fd);
             match crate::net::socket::socket_peer_addr(socket_id) {
                 Some((ip, port)) => {
+                    if !crate::syscall::user_buf_ok(addr_ptr, cap.min(16)) { return -14; } // EFAULT
                     write_sockaddr_in(addr_ptr, addrlen_ptr, ip, port, cap);
                     0
                 }
@@ -3304,6 +3353,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 5 => crate::net::unix::SockKind::SeqPacket,
                 _ => return -93, // EPROTONOSUPPORT
             };
+            if !crate::syscall::user_buf_ok(arg4, 8) { return -14; } // EFAULT
             // Reject any unknown bits in `type` (Linux ignores them, but
             // surfacing rather than silently dropping aids debugging; the
             // common known bits are SOCK_CLOEXEC and SOCK_NONBLOCK only).
@@ -3355,6 +3405,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let fd    = arg1 as usize;
             let level = arg2;
             let opt   = arg3;
+            if arg4 != 0 && !crate::syscall::user_buf_ok(arg4, 4) { return -14; } // EFAULT
             let val   = if arg4 != 0 { unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::ptr::read_unaligned(arg4 as *const u32)
@@ -3375,6 +3426,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let opt    = arg3;
             let optval = arg4 as *mut u32;
             let optlen = arg5 as *mut u32;
+            // getsockopt(2): optval may be NULL when no value is wanted; optlen
+            // may not.
+            if (arg4 != 0 && !crate::syscall::user_buf_ok(arg4, 4))
+                || !crate::syscall::user_buf_ok(arg5, 4)
+            {
+                return -14; // EFAULT
+            }
             // Check AF_UNIX FIRST — unix socket fds also have the
             // 0x4000_0000 socket flag set, so is_socket_fd returns true
             // for them.  But TCP/UDP socket_getsockopt returns 0 when the
@@ -3466,6 +3524,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             const CLONE_THREAD: u64 = 0x00010000;
             const CLONE_VM:     u64 = 0x00000100;
             const CLONE_SETTLS: u64 = 0x00080000;
+            if !clone_user_ptrs_ok(flags, arg3, arg4, tls) { return -14; } // EFAULT
             if flags & CLONE_THREAD != 0 && flags & CLONE_VM != 0 {
                 // pthread_create-style clone: new thread in same address space.
                 let user_rip = unsafe { crate::syscall::get_user_rip() };
@@ -4648,6 +4707,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // CLONE_ARGS_SIZE_VER0 = 64 bytes (covers flags..tls).  Anything
             // smaller cannot supply a tls offset; reject per clone(2).
             if arg2 < 64 || arg1 == 0 { return -22i64; } // EINVAL: struct too small
+            if !crate::syscall::user_buf_ok(arg1, 64) { return -14; } // EFAULT
             // SMAP bracket the struct clone_args reads.
             let (clone_flags, stack_ptr, stack_size, tls, child_tidptr, parent_tidptr) = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -4658,6 +4718,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                  *((arg1 + 16) as *const u64),
                  *((arg1 + 24) as *const u64))
             };
+            if !clone_user_ptrs_ok(clone_flags, parent_tidptr, child_tidptr, tls) {
+                return -14; // EFAULT
+            }
             // Test-only: park here, after the clone_args read, as a demand
             // fault on a file-backed clone_args page would.
             #[cfg(feature = "test-mode")]
@@ -6066,6 +6129,12 @@ fn sys_select_linux(
 ) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let nfds = nfds.min(1024) as usize;
+    // A set is optional; one that is given spans the bytes that hold `nfds` bits.
+    for set in [readfds, writefds] {
+        if set != 0 && !crate::syscall::user_buf_ok(set, nfds.div_ceil(8)) {
+            return -14; // EFAULT
+        }
+    }
     let mut ready = 0i64;
 
     // When called from kernel-test dispatch (dispatch_linux_kernel / KernelDispatchGuard),
@@ -11534,7 +11603,10 @@ fn sys_epoll_ctl(epfd: usize, op: u64, fd: usize, event_ptr: u64) -> i64 {
     let pid = crate::proc::current_pid_lockless();
 
     // Read the caller's epoll_event (only needed for ADD / MOD).
-    let (events, data) = if event_ptr != 0 && op != EPOLL_CTL_DEL {
+    let (events, data) = if matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_MOD) {
+        if !crate::syscall::user_buf_ok(event_ptr, core::mem::size_of::<EpollEvent>()) {
+            return -14; // EFAULT
+        }
         let ev = unsafe {
             let _g = crate::arch::x86_64::smap::UserGuard::new();
             core::ptr::read_unaligned(event_ptr as *const EpollEvent)
@@ -11634,6 +11706,13 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
             (w.fd, w.events, w.data, w.last_ready, w.et_rise, evfd_slot)
         }).collect()
     }; // lock released here
+
+    // At most one event per watch is stored.  Checked before the wait and before
+    // any edge is consumed: a refused call leaves every event pending.
+    let max_out = maxevents.min(watches_snap.len());
+    if !crate::syscall::user_buf_ok(events_ptr, max_out * core::mem::size_of::<EpollEvent>()) {
+        return -14; // EFAULT — epoll_wait(2)
+    }
 
     use crate::ipc::epoll::{EPOLLET, EPOLLIN};
 
