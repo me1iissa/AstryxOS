@@ -1128,6 +1128,7 @@ build_test_prog musl mprotect_test
 build_test_prog musl exec_cloexec_test
 build_test_prog musl exit_release_test -pthread
 build_test_prog musl entry_df_test
+build_test_prog musl vfork_wait_test
 if [ "${FIREFOX_VARIANT}" = glibc ]; then
     build_test_prog glibc glibc_hello
 else
@@ -1327,35 +1328,6 @@ if [ "${FIREFOX_VARIANT}" = glibc ] && [ -s "${HOST_LIBS}" ]; then
             2>&1 > "${BUILD_DIR}/isa-host-libs.json" \
             | sed 's/REFUSED:/above the baseline:/; s/^/[DATA-DISK]   /'; then
         echo "[DATA-DISK] WARNING: the files named above may need more than the x86-64 baseline; unless they select that code at run time, a program that uses them dies in the guest with an invalid-opcode fault (${BUILD_DIR}/isa-host-libs.json)" >&2
-    fi
-fi
-
-# ── vfork_wait_test (static musl): compile and stage ────────────────────────
-# Checks that a CLONE_VFORK parent, through clone(2) and clone3(2), stays
-# suspended until its child calls execve(2) or _exit(2).  Run by the kernel
-# test runner as /disk/bin/vfork_wait_test.  Self-contained block, like
-# mprotect_test above.
-VFORK_WAIT_SRC="${ROOT_DIR}/userspace/vfork_wait_test.c"
-VFORK_WAIT_BIN="${BUILD_DIR}/vfork_wait_test"
-if [ -f "${VFORK_WAIT_SRC}" ]; then
-    if [ ! -f "${VFORK_WAIT_BIN}" ] || [ "${FORCE}" = true ] || \
-       [ "${VFORK_WAIT_SRC}" -nt "${VFORK_WAIT_BIN}" ]; then
-        MUSL_CC=""
-        if command -v x86_64-linux-musl-gcc &>/dev/null; then
-            MUSL_CC="x86_64-linux-musl-gcc"
-        elif command -v musl-gcc &>/dev/null; then
-            MUSL_CC="musl-gcc"
-        fi
-        if [ -n "${MUSL_CC}" ]; then
-            "${MUSL_CC}" -static -no-pie -O2 -o "${VFORK_WAIT_BIN}" "${VFORK_WAIT_SRC}"
-            echo "[DATA-DISK] Compiled vfork_wait_test (musl static ELF, $(stat -c%s "${VFORK_WAIT_BIN}") bytes)"
-        else
-            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/vfork_wait_test will be absent"
-        fi
-    fi
-    if [ -f "${VFORK_WAIT_BIN}" ]; then
-        cp -f "${VFORK_WAIT_BIN}" "${STAGING_TREE}/bin/vfork_wait_test"
-        echo "[DATA-DISK] Staged vfork_wait_test to /bin/vfork_wait_test"
     fi
 fi
 
