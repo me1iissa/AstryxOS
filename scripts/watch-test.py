@@ -31,7 +31,9 @@ Exit codes:
     5  — BUILD_FAIL  build failed
     6  — INCOMPLETE  run ended without complete end-of-suite evidence
                      (bugcheck exit, QEMU exit before/mid suite, end marker
-                     inconsistent with the results line or exit status)
+                     inconsistent with the results line or exit status),
+                     or the log is not from the kernel named by
+                     --expect-commit / --expect-feature
 
 The verdict is printed as one '[CI-VERDICT] {json}' line and, with
 --verdict-json PATH, also written to PATH.
@@ -448,6 +450,7 @@ def main():
                              "on it fails the run; a listed skip that did not "
                              "occur is a warning (default: "
                              "ci/expected-skip.json)")
+    ci_verdict.add_identity_arguments(parser)
     args = parser.parse_args()
 
     # Validate the allow regex and floor up front, before any build or boot.
@@ -461,6 +464,12 @@ def main():
                      else args.min_total)
     except ValueError as e:
         print(_c(RED, f"[WATCH] test-count floor: {e}"))
+        sys.exit(1)
+    try:
+        if args.expect_commit is not None:
+            ci_verdict.check_expected_commit(args.expect_commit)
+    except ValueError as e:
+        print(_c(RED, f"[WATCH] --expect-commit: {e}"))
         sys.exit(1)
     if min_total < 0:
         print(_c(RED, "[WATCH] --min-total must be >= 0"))
@@ -518,7 +527,9 @@ def main():
     verdict = ci_verdict.decide(
         ci_verdict.read_log_text(SERIAL_LOG), qemu_rc, watcher_class,
         allow_re, min_total=min_total, elapsed_s=elapsed,
-        expected_skips=expected_skips)
+        expected_skips=expected_skips,
+        expect_commit=args.expect_commit,
+        expect_features=args.expect_features)
     exit_code = verdict["exit_code"]
 
     print()

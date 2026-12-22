@@ -4,8 +4,11 @@
 # calibrate jobs in .github/workflows/build.yml.
 #
 #   scripts/ci-kernel-smoke.sh --attempts N --allow-fail REGEX --out-dir DIR \
-#                              [--expected-skip PATH] [--label TEXT]
+#                              [--expected-skip PATH] [--label TEXT] \
+#                              [--expect-commit HASH] [--expect-feature NAME]...
 #
+# --expect-commit / --expect-feature are passed to the watcher: a log from any
+# other kernel is incomplete (rc=6), never a pass or a test failure.
 # --expected-skip (default ci/expected-skip.json) is passed to the watcher: a
 # [SKIP] whose name is not on the list fails the attempt (rc=1); a listed
 # skip that did not occur is reported as a '::warning::' annotation.
@@ -26,6 +29,7 @@ set -uo pipefail
 
 ATTEMPTS=1 ALLOW="" OUT="build/ci-smoke" LABEL="kernel smoke"
 SKIPS="ci/expected-skip.json"
+IDENT=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --attempts)   ATTEMPTS="$2"; shift 2 ;;
@@ -33,7 +37,8 @@ while [ $# -gt 0 ]; do
     --out-dir)    OUT="$2"; shift 2 ;;
     --label)      LABEL="$2"; shift 2 ;;
     --expected-skip) SKIPS="$2"; shift 2 ;;
-    *) echo "usage: $0 --attempts N --allow-fail REGEX --out-dir DIR [--expected-skip PATH] [--label TEXT]" >&2
+    --expect-commit|--expect-feature) IDENT+=("$1" "$2"); shift 2 ;;
+    *) echo "usage: $0 --attempts N --allow-fail REGEX --out-dir DIR [--expected-skip PATH] [--label TEXT] [--expect-commit HASH] [--expect-feature NAME]..." >&2
        exit 64 ;;
   esac
 done
@@ -59,7 +64,8 @@ for a in $(seq 1 "$ATTEMPTS"); do
   vj="$OUT/attempt$a.verdict.json"
   rm -f "$vj" build/test-serial.log
   python3 scripts/watch-test.py --no-build --hard-timeout 900 \
-    --allow-fail "$ALLOW" --expected-skip "$SKIPS" --verdict-json "$vj"
+    --allow-fail "$ALLOW" --expected-skip "$SKIPS" --verdict-json "$vj" \
+    ${IDENT[@]+"${IDENT[@]}"}
   rc=$?
   [ -f build/test-serial.log ] && cp build/test-serial.log "$OUT/attempt$a.serial.log"
 
