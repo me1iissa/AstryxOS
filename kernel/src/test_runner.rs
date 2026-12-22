@@ -996,6 +996,16 @@ pub fn run() -> ! {
     total += 1;
     if test_signal_set_numbering() { passed += 1; }
 
+    // ── Waiting on descriptors and signals, userspace ───────────────────
+    total += 1;
+    if test_select_userspace() { passed += 1; }
+    total += 1;
+    if test_fstat_objects_userspace() { passed += 1; }
+    total += 1;
+    if test_dupfd_minimum_userspace() { passed += 1; }
+    total += 1;
+    if test_signal_waits_userspace() { passed += 1; }
+
     // ── Test 18g: bad user pointers return EFAULT ───────────────────────
 
     total += 1;
@@ -11214,21 +11224,54 @@ fn test_signal_subsystem() -> bool {
 // exit status is the number of failed cases.
 
 fn test_signal_set_abi_userspace() -> bool {
-    const NAME: &str = "signal set numbering (userspace)";
-    test_header!(NAME);
+    run_case_program("signal set numbering (userspace)", &["sigabi_test"], "SIGABI")
+}
 
-    let elf_data = match crate::vfs::read_file("/disk/bin/sigabi_test") {
+// ── Waiting on descriptors and signals (userspace) ──────────────────────────
+//
+// Runs /disk/bin/fd_wait_test (userspace/fd_wait_test.c) once per section, each
+// a test of its own so that a call that never returns hides no other section.
+
+fn test_select_userspace() -> bool {
+    run_case_program("select and pselect6 keep their descriptor sets (userspace)",
+        &["fd_wait_test", "select"], "FDWAIT")
+}
+
+fn test_fstat_objects_userspace() -> bool {
+    run_case_program("fstat on pipes, sockets and ptys (userspace)",
+        &["fd_wait_test", "fstat"], "FDWAIT")
+}
+
+fn test_dupfd_minimum_userspace() -> bool {
+    run_case_program("fcntl F_DUPFD honours its minimum (userspace)",
+        &["fd_wait_test", "dupfd"], "FDWAIT")
+}
+
+fn test_signal_waits_userspace() -> bool {
+    run_case_program("pause, sigsuspend and sigtimedwait wait (userspace)",
+        &["fd_wait_test", "sigwait"], "FDWAIT")
+}
+
+/// Run `/disk/bin/<argv[0]>` with `argv`, a program that prints one
+/// "[TAG] PASS|FAIL <case>" line per case and "[TAG] done failures=<n>" last,
+/// and exits with the number of failed cases.  At most 60 s.
+fn run_case_program(name: &str, argv: &[&str], tag: &str) -> bool {
+    test_header!(name);
+
+    let prog = argv[0];
+    let path = alloc::format!("/disk/bin/{}", prog);
+    let elf_data = match crate::vfs::read_file(&path) {
         Ok(d) => d,
         Err(e) => {
-            test_fail!(NAME, "Cannot read /disk/bin/sigabi_test: {:?} — rebuild data.img", e);
+            test_fail!(name, "Cannot read {}: {:?} — rebuild data.img", path, e);
             return false;
         }
     };
     let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
-        "sigabi_test", &elf_data, &["sigabi_test"], &[],
+        prog, &elf_data, argv, &[],
     ) {
         Ok(pid) => pid,
-        Err(e) => { test_fail!(NAME, "create_user_process_with_args_blocked: {:?}", e); return false; }
+        Err(e) => { test_fail!(name, "create_user_process_with_args_blocked: {:?}", e); return false; }
     };
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
@@ -11278,17 +11321,17 @@ fn test_signal_set_abi_userspace() -> bool {
     let (exit_code, term_signal, parent) = match outcome {
         Some((_, code, sig, parent)) if finished => (code, sig, parent),
         other => {
-            test_fail!(NAME, "sigabi_test did not finish within 60 s (state={:?})", other.map(|o| o.0));
+            test_fail!(name, "{} did not finish within 60 s (state={:?})", prog, other.map(|o| o.0));
             return false;
         }
     };
     let _ = crate::proc::waitpid(parent, user_pid as i64);
-    if term_signal != 0 || exit_code != 0 || !text.contains("[SIGABI] done failures=0") {
-        test_fail!(NAME, "{} failed case(s) (exit_code={}, term_signal={}) — see [SIGABI] lines",
-            exit_code, exit_code, term_signal);
+    if term_signal != 0 || exit_code != 0 || !text.contains(&alloc::format!("[{}] done failures=0", tag)) {
+        test_fail!(name, "{} failed case(s) (exit_code={}, term_signal={}) — see [{}] lines",
+            exit_code, exit_code, term_signal, tag);
         return false;
     }
-    test_pass!(NAME);
+    test_pass!(name);
     true
 }
 

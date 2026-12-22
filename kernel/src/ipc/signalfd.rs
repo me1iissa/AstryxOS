@@ -9,7 +9,7 @@ extern crate alloc;
 
 use spin::Mutex;
 
-use crate::signal::{lowest_signal, sigbit, UNBLOCKABLE_SIGNALS};
+use crate::signal::UNBLOCKABLE_SIGNALS;
 
 /// Max concurrent signalfd instances.
 const MAX_SIGNALFDS: usize = 32;
@@ -57,7 +57,7 @@ pub struct SignalFdEntry {
     pub in_use:  bool,
     /// PID of the process that created this signalfd.
     pub pid:     u64,
-    /// Set of signals this fd monitors (see [`sigbit`]).  Never contains
+    /// Set of signals this fd monitors (see [`crate::signal::sigbit`]).  Never contains
     /// SIGKILL or SIGSTOP, which signalfd(2) silently ignores.
     pub sigmask: u64,
 }
@@ -138,13 +138,9 @@ pub fn read(id: u64, buf: *mut u8, count: usize) -> Result<usize, i64> {
                     let ss = match p.signal_state.as_mut() {
                         Some(s) => s, None => break,
                     };
-                    let sig = match lowest_signal(ss.pending & entry.sigmask) {
-                        Some(s) => s, None => break,
-                    };
-                    ss.pending &= !sigbit(sig);
-                    // Keep the fast-path hint coherent after direct pending mutation.
-                    crate::proc::signal_pending_hint_set(p.pid, ss.pending);
-                    sig as u32
+                    match ss.take_from_set(entry.sigmask, p.pid) {
+                        Some(sig) => sig as u32, None => break,
+                    }
                 }
             }
         };

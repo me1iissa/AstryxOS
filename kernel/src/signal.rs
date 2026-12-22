@@ -362,6 +362,16 @@ pub enum SigAction {
     Handler { addr: u64, restorer: u64 },
 }
 
+/// A signal taken off the pending set by a call that waits for one, to be
+/// delivered to that thread when the call returns (see [`claim_signal`]).
+struct ClaimedSignal {
+    tid: u64,
+    sig: u8,
+    /// The blocked set the thread waited with.  Its handler starts with this
+    /// set; the return from the handler goes back to the process's own.
+    wait_mask: u64,
+}
+
 /// Per-process signal state.
 pub struct SignalState {
     /// Set of pending signals (see [`sigbit`]).  Never holds a signal that is
@@ -392,6 +402,9 @@ pub struct SignalState {
     /// and cleared by [`crate::proc::wait_child`].  It belongs to this process
     /// alone: a fork child starts with `None`.
     pub child_event: Option<crate::proc::ChildEvent>,
+    /// At most one entry per thread, removed when that thread returns to user
+    /// mode; empty unless a thread is between the two.
+    claimed: alloc::vec::Vec<ClaimedSignal>,
 }
 
 impl SignalState {
@@ -403,6 +416,7 @@ impl SignalState {
             action_flags: [0u64; MAX_SIGNAL as usize],
             action_mask:  [0u64; MAX_SIGNAL as usize],
             child_event: None,
+            claimed: alloc::vec::Vec::new(),
         }
     }
 
@@ -417,6 +431,7 @@ impl SignalState {
             action_flags: self.action_flags,
             action_mask: self.action_mask,
             child_event: None,
+            claimed: alloc::vec::Vec::new(),
         }
     }
 
@@ -469,10 +484,18 @@ impl SignalState {
         self.pending |= sigbit(sig);
     }
 
+    /// Publish the fast-path hint for `pid`: non-zero while a signal is pending
+    /// or claimed, so that a return to user mode looks for it.  Bit 63 stands
+    /// for a claimed one; no signal is ever pending there (see `send`).
+    pub fn publish_hint(&self, pid: u64) {
+        let claimed = if self.claimed.is_empty() { 0 } else { 1 << 63 };
+        crate::proc::signal_pending_hint_set(pid, self.pending | claimed);
+    }
+
     /// Generate a signal and update the fast-path hint for `pid`.
     pub fn send_for_pid(&mut self, sig: u8, pid: u64) {
         self.send(sig);
-        crate::proc::signal_pending_hint_set(pid, self.pending);
+        self.publish_hint(pid);
     }
 
     /// Install the action for `sig` and update the fast-path hint for `pid`.
@@ -483,7 +506,7 @@ impl SignalState {
         if self.is_ignored(sig) {
             self.pending &= !sigbit(sig);
         }
-        crate::proc::signal_pending_hint_set(pid, self.pending);
+        self.publish_hint(pid);
     }
 
     /// Dequeue the highest-priority deliverable signal.
@@ -498,7 +521,7 @@ impl SignalState {
     pub fn dequeue_for_pid(&mut self, pid: u64) -> Option<u8> {
         let sig = lowest_signal(self.pending & !self.blocked)?;
         self.pending &= !sigbit(sig);
-        crate::proc::signal_pending_hint_set(pid, self.pending);
+        self.publish_hint(pid);
         Some(sig)
     }
 
@@ -520,16 +543,33 @@ impl SignalState {
     /// [`SignalState::set_blocked`], updating the fast-path hint for `pid`.
     pub fn set_blocked_for_pid(&mut self, set: u64, pid: u64) {
         self.set_blocked(set);
-        crate::proc::signal_pending_hint_set(pid, self.pending);
+        self.publish_hint(pid);
     }
 
-    /// Block what must stay blocked while the handler for `sig` runs: `sig`
-    /// itself and the `sa_mask` it was installed with (sigaction(2)).  The
-    /// caller has already saved the previous set in the signal frame, from
-    /// which sigreturn restores it.  SA_NODEFER is not honoured yet: `sig` is
-    /// always blocked.
-    fn block_for_handler(&mut self, sig: u8) {
-        self.set_blocked(self.blocked | self.action_mask[sig as usize] | sigbit(sig));
+    /// Block what must stay blocked while the handler for `sig` runs: the set
+    /// `mask` in effect when it was delivered, `sig` itself and the `sa_mask`
+    /// it was installed with (sigaction(2)).  The caller has already saved the
+    /// set to go back to in the signal frame, from which sigreturn restores
+    /// it.  SA_NODEFER is not honoured yet: `sig` is always blocked.
+    fn block_for_handler(&mut self, mask: u64, sig: u8) {
+        self.set_blocked(mask | self.action_mask[sig as usize] | sigbit(sig));
+    }
+
+    /// Take the signal thread `tid` claimed, with the set it waited with.
+    fn take_claimed(&mut self, tid: u64, pid: u64) -> Option<(u8, u64)> {
+        let i = self.claimed.iter().position(|c| c.tid == tid)?;
+        let c = self.claimed.swap_remove(i);
+        self.publish_hint(pid);
+        Some((c.sig, c.wait_mask))
+    }
+
+    /// Take the lowest pending signal in `set`, blocked or not, without
+    /// running its action (sigwaitinfo(2), signalfd(2)).
+    pub fn take_from_set(&mut self, set: u64, pid: u64) -> Option<u8> {
+        let sig = lowest_signal(self.pending & set)?;
+        self.pending &= !sigbit(sig);
+        self.publish_hint(pid);
+        Some(sig)
     }
 
     /// Check if any signal is pending and not blocked.
@@ -778,6 +818,81 @@ fn ring_signal_bell() {
     crate::ipc::waitlist::BELL_RINGS_BY_SOURCE
         [crate::ipc::waitlist::PollBellSource::Signalfd as usize]
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+// ── Waiting for a signal ────────────────────────────────────────────────────
+//
+// pause(), sigsuspend() and pselect() end when a signal is delivered that runs
+// a handler or ends the process (POSIX.1-2017), and the last two wait with a
+// signal mask of their own.  That mask belongs to one thread, while
+// `SignalState::blocked` is shared by the process, so it is not installed while
+// the thread waits: the thread tests `pending` against it and, under the same
+// lock hold, claims the signal that ends its wait.  Nothing sent between the
+// test and the sleep is lost, because posting a signal rings the poll bell and
+// the test is repeated under the bell's lock (`waitlist::wait_poll_event`).
+//
+// The handler does run under that mask, and there the shared set shows: from its
+// start until sigreturn the mask, with `sa_mask` and the signal itself, is the
+// blocked set of every thread.  If the handlers of two waiting threads overlap,
+// the second frame saves the first one's temporary set, and the process may be
+// left with it.  Only a blocked set per thread can cure that.
+
+/// The lowest signal pending in `proc` and not in `mask` whose delivery runs a
+/// handler or ends the process.  A lower one that does neither (a stop signal)
+/// has its action applied here, as on the way back to user mode.
+fn next_interrupting_signal(proc: &mut crate::proc::Process, mask: u64) -> Option<u8> {
+    let pid = proc.pid;
+    loop {
+        let ss = proc.signal_state.as_mut()?;
+        let sig = lowest_signal(ss.pending & !mask)?;
+        let default = SignalState::default_action(sig);
+        let inert = match ss.actions[sig as usize] {
+            _ if sig == SIGKILL => false,
+            SigAction::Handler { .. } => false,
+            SigAction::Ignore => true,
+            SigAction::Default => !matches!(default, SigDefault::Terminate | SigDefault::CoreDump),
+        };
+        if !inert { return Some(sig); }
+        let stops = matches!(ss.actions[sig as usize], SigAction::Default)
+            && default == SigDefault::Stop;
+        ss.take_from_set(sigbit(sig), pid);
+        if stops && !proc.state.is_terminating() {
+            proc.state = crate::proc::ProcessState::Waiting;
+        }
+    }
+}
+
+/// If a signal would end a wait of the calling thread, take it, to be delivered
+/// when the current system call returns, and return true; the call must then
+/// return EINTR.  `wait_mask` is the blocked set of the wait, or `None` for the
+/// process's own.
+pub fn claim_signal(pid: u64, wait_mask: Option<u64>) -> bool {
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) else { return false };
+    let Some(blocked) = proc.signal_state.as_ref().map(|ss| ss.blocked) else { return false };
+    let wait_mask = wait_mask.map_or(blocked, |m| m & !UNBLOCKABLE_SIGNALS);
+    let Some(sig) = next_interrupting_signal(proc, wait_mask) else { return false };
+    let tid = crate::proc::current_tid();
+    if let Some(ss) = proc.signal_state.as_mut() {
+        ss.pending &= !sigbit(sig);
+        ss.claimed.retain(|c| c.tid != tid);
+        ss.claimed.push(ClaimedSignal { tid, sig, wait_mask });
+        ss.publish_hint(pid);
+    }
+    true
+}
+
+/// One look of sigtimedwait(2): `Ok(sig)` takes a pending signal of `set`,
+/// `Err(true)` says that another signal's action ends the wait.
+pub fn take_or_interrupted(pid: u64, set: u64) -> Result<u8, bool> {
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) else { return Err(true) };
+    let Some(ss) = proc.signal_state.as_mut() else { return Err(false) };
+    if let Some(sig) = ss.take_from_set(set & !UNBLOCKABLE_SIGNALS, pid) {
+        return Ok(sig);
+    }
+    let blocked = ss.blocked;
+    Err(next_interrupting_signal(proc, blocked).is_some())
 }
 
 /// Check and deliver pending signals for the current process.
@@ -1030,9 +1145,15 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         None => return 0,
     };
 
-    let sig = match sig_state.dequeue_for_pid(pid) {
-        Some(s) => s,
-        None => return 0,
+    // A signal this thread's own wait ended with comes first, and is delivered
+    // under the set it waited with.
+    let blocked = sig_state.blocked;
+    let (sig, mask) = match sig_state.take_claimed(crate::proc::current_tid(), pid) {
+        Some(claimed) => claimed,
+        None => match sig_state.dequeue_for_pid(pid) {
+            Some(s) => (s, blocked),
+            None => return 0,
+        },
     };
 
     // SIGKILL — terminate immediately.
@@ -1308,7 +1429,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 *frame.add(17) = entry_rflags; // RFLAGS → handler RFLAGS
             }
 
-            sig_state.block_for_handler(sig);
+            sig_state.block_for_handler(mask, sig);
 
             crate::serial_println!(
                 "[SIGNAL] Delivering signal {} to PID {} handler={:#x} frame={:#x} siginfo={}",
@@ -1678,7 +1799,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
         *p_rdx = ucontext_ptr as u64;   // RDX = &ucontext_t (arg3, SA_SIGINFO only)
     }
 
-    sig_state.block_for_handler(signo);
+    sig_state.block_for_handler(saved_mask, signo);
 
     // Drop PROCESS_TABLE before the serial writes — COM1 is slow and should
     // never block other CPUs from looking up their own process entry.

@@ -1694,11 +1694,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
             ret
         }
-        // 34: pause() — sleep until signal (stub: yield)
-        34 => {
-            crate::sched::yield_cpu();
-            -4 // EINTR
-        }
+        // 34: pause()
+        34 => wait_for_signal(None),
         // 35: nanosleep(req, rem) — struct timespec { tv_sec: i64, tv_nsec: i64 }
         35 => sys_clock_nanosleep(1, 0, arg1, arg2),
         // 40: sendfile(out_fd, in_fd, offset_ptr, count)
@@ -5464,13 +5461,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         }
         // 127: rt_sigpending(set, sigsetsize)
         127 => sys_rt_sigpending_linux(arg1, arg2),
-        // 128: rt_sigtimedwait(set, info, timeout, sigsetsize) — stub EINTR
-        128 => -4, // EINTR
-        // 130: rt_sigsuspend(mask, sigsetsize) — yield + EINTR
-        130 => {
-            crate::sched::yield_cpu();
-            -4 // EINTR
-        }
+        // 128: rt_sigtimedwait(set, info, timeout, sigsetsize)
+        128 => sys_rt_sigtimedwait(arg1, arg2, arg3, arg4),
+        // 130: rt_sigsuspend(mask, sigsetsize)
+        130 => match sigset_in(arg1, arg2) {
+            Ok(mask) => wait_for_signal(Some(mask)),
+            Err(e) => e,
+        },
         // 161: chroot(path) — per-task VFS root pivot not yet implemented.
         // Silent success was a security hazard: sandboxes believed they were jailed.
         // Return ENOSYS until per-task root tracking is added to task_struct.
@@ -5559,7 +5556,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             wall_secs
         }
         // 270: pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask)
-        270 => sys_select_linux(arg1, arg2, arg3, arg4, arg5),
+        270 => sys_pselect6(arg1, arg2, arg3, arg4, arg5, arg6),
         // 285: fallocate(fd, mode, offset, len)
         //
         // Per fallocate(2) / posix_fallocate(3): with the default mode (0),
@@ -5923,239 +5920,193 @@ fn set_soft_rlimit(resource: usize, soft: u64) {
     }
 }
 
-/// select(nfds, readfds, writefds, exceptfds, timeout_tv)
-///
-/// fd_set is a bitmask: bit `n` set means fd `n` is of interest.
-/// On return, unready bits are cleared.  Returns total ready fd count.
-/// Non-blocking for regular files (always ready); single yield for sockets/pipes.
-fn sys_select_linux(
-    nfds: u64, readfds: u64, writefds: u64, _exceptfds: u64, timeout: u64,
-) -> i64 {
+/// Tick at which a wait of `sec` seconds and `nsec` nanoseconds that starts now
+/// is over.  Rounded up to whole ticks, plus one for the tick already begun: a
+/// wait may end late but not early (POSIX.1-2017 pselect(), sigtimedwait()).
+fn deadline_after(sec: i64, nsec: i64) -> u64 {
+    const NS_PER_TICK: u64 = 1_000_000_000 / TICKS_PER_SEC;
+    let now = crate::arch::x86_64::irq::get_ticks();
+    if sec == 0 && nsec == 0 { return now; }
+    now.saturating_add((sec as u64).saturating_mul(TICKS_PER_SEC))
+        .saturating_add((nsec as u64).div_ceil(NS_PER_TICK) + 1)
+}
+
+/// Read a `struct timespec` timeout and turn it into a deadline; NULL waits for
+/// ever.  EFAULT, or EINVAL for a negative or denormal time.
+fn timespec_deadline(ptr: u64) -> Result<u64, i64> {
+    if ptr == 0 { return Ok(u64::MAX); }
+    let [sec, nsec] = get_longs(ptr).map_err(|e| e.errno())?;
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) { return Err(-22); }
+    Ok(deadline_after(sec, nsec))
+}
+
+/// Read the 8-byte `sigset_t` at `ptr`, of which the caller says it has `size`
+/// bytes: EINVAL for another size, EFAULT.
+fn sigset_in(ptr: u64, size: u64) -> Result<u64, i64> {
+    if size != 8 { return Err(-22); }
+    let [set] = get_longs(ptr).map_err(|e| e.errno())?;
+    Ok(set as u64)
+}
+
+/// Sleep until `ready` returns true (true) or the tick `deadline` has come
+/// (false).  `serve` runs before the last look of every round, for work that
+/// only happens when somebody calls it.  `ready` is also called with the poll
+/// bell's lock held (see `wait_poll_event`), so whatever makes it true must ring
+/// the bell; posting a signal does.  An alarm(2) that falls due ends the sleep
+/// too, for no other code posts SIGALRM while the process sleeps.
+fn wait_until(pid: u64, deadline: u64, serve: impl Fn(), mut ready: impl FnMut() -> bool) -> bool {
+    loop {
+        if ready() { return true; }
+        check_and_deliver_alarm(pid);
+        serve();
+        if ready() { return true; }
+        if crate::arch::x86_64::irq::get_ticks() >= deadline { return false; }
+        let alarm = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .map_or(0, |p| p.alarm_deadline_ticks);
+        let until = if alarm == 0 { deadline } else { deadline.min(alarm) };
+        if crate::ipc::waitlist::wait_poll_event(until, &mut ready) { return true; }
+    }
+}
+
+/// pause(2), and rt_sigsuspend(2) with the mask to wait with: sleep until a
+/// signal is delivered that runs a handler or ends the process.  Always EINTR.
+/// The handler runs with `mask` in effect, and its return puts the old mask back
+/// (POSIX.1-2017 sigsuspend()); see `signal::claim_signal`.
+fn wait_for_signal(mask: Option<u64>) -> i64 {
     let pid = crate::proc::current_pid_lockless();
-    let nfds = nfds.min(1024) as usize;
-    // A set is optional; one that is given spans the bytes that hold `nfds` bits.
-    for set in [readfds, writefds] {
-        if set != 0 && !crate::syscall::user_buf_ok(set, nfds.div_ceil(8)) {
-            return -14; // EFAULT
+    wait_until(pid, u64::MAX, || {}, || crate::signal::claim_signal(pid, mask));
+    -4 // EINTR
+}
+
+/// rt_sigtimedwait(set, info, timeout, sigsetsize): take a pending signal of
+/// `set`, or wait for one.  Returns its number; EAGAIN when the time is up, EINTR
+/// when a handler for another signal is to run.
+fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, sigsetsize: u64) -> i64 {
+    let set = match sigset_in(set, sigsetsize) { Ok(s) => s, Err(e) => return e };
+    let deadline = match timespec_deadline(timeout) { Ok(d) => d, Err(e) => return e };
+    let pid = crate::proc::current_pid_lockless();
+    let mut result = -11; // EAGAIN
+    wait_until(pid, deadline, || {}, || {
+        match crate::signal::take_or_interrupted(pid, set) {
+            Ok(sig) => { result = sig as i64; true }
+            Err(true) => { result = -4; true } // EINTR
+            Err(false) => false,
+        }
+    });
+    if result > 0 && info != 0 {
+        // The kernel keeps no sender with a signal: si_code is SI_USER (0) and
+        // the rest is zero, as in the siginfo_t a handler gets.
+        let mut si = [0u8; 128];
+        si[0..4].copy_from_slice(&(result as i32).to_le_bytes());
+        if let Err(e) = copy_out_user(info, &si) { return e.errno(); }
+    }
+    result
+}
+
+/// Descriptors a select(2) set can name: {FD_SETSIZE}.
+const FD_SETSIZE: usize = 1024;
+
+/// select(2) and pselect6.  `deadline` is a tick; `wait_mask` is the blocked set
+/// for the wait, or `None` to keep the process's own.
+///
+/// The sets name the descriptors for the whole call (POSIX.1-2017 pselect()):
+/// they are copied in once, every look tests the copies, and the caller's are
+/// written only with the result; on an error they keep their contents.  There are
+/// no exceptional conditions to report, so that set always comes back empty.
+#[inline(never)]
+fn do_select(
+    nfds: u64, readfds: u64, writefds: u64, exceptfds: u64,
+    deadline: u64, wait_mask: Option<u64>,
+) -> i64 {
+    const POLLIN: u16 = 0x0001;
+    const POLLOUT: u16 = 0x0004;
+    const POLLHUP: u16 = 0x0010;
+    if (nfds as i32) < 0 { return -22; } // EINVAL
+    let nfds = (nfds as u32 as usize).min(FD_SETSIZE);
+    let len = nfds.div_ceil(8);
+
+    let mut want = [[0u8; FD_SETSIZE / 8]; 3];
+    for (set, ptr) in want.iter_mut().zip([readfds, writefds, exceptfds]) {
+        if ptr != 0 {
+            if let Err(e) = copy_in_user(&mut set[..len], ptr) { return e.errno(); }
         }
     }
-    if timeout != 0 && !crate::syscall::user_buf_ok(timeout, 16) {
-        return -14; // EFAULT — not an endless wait
-    }
+
+    let pid = crate::proc::current_pid_lockless();
+    let mut found = [[0u8; FD_SETSIZE / 8]; 3];
     let mut ready = 0i64;
-
-    // When called from kernel-test dispatch (dispatch_linux_kernel / KernelDispatchGuard),
-    // the fd_set pointers may be kernel-resident stack/heap addresses that fail
-    // validate_user_ptr's user-range check (ptr < KERNEL_VIRT_BASE).  In that case
-    // we skip both the range check and the SMAP guard — we are already in ring-0
-    // with full kernel-VA access.  Real user-mode calls always arrive without the
-    // bypass flag and get the full SMAP discipline.
-    //
-    // Intel SDM Vol. 3A §4.6.1: STAC/CLAC (SMAP) guards are only needed when
-    // ring-0 accesses user-mode (below KERNEL_VIRT_BASE) virtual addresses.
-    // Accesses to kernel-mode addresses never require STAC.
-    let kernel_dispatch = crate::syscall::user_ptr_check_bypassed();
-
-    // Read one bit from an fd_set pointer.  Handles both the user-pointer path
-    // (validate + SMAP guard) and the kernel-dispatch bypass path (direct read).
-    // Safety: caller ensures `ptr` is non-null and `ptr + byte_off` is readable.
-    #[inline(always)]
-    fn fdset_read_bit(ptr: u64, byte_off: u64, bit: u8, kernel_dispatch: bool) -> bool {
-        if kernel_dispatch {
-            // Kernel address — no SMAP guard needed; no user-range check.
-            unsafe { *((ptr + byte_off) as *const u8) & bit != 0 }
-        } else {
-            crate::syscall::validate_user_ptr(ptr + byte_off, 1)
-                && unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    *((ptr + byte_off) as *const u8) & bit != 0
-                }
-        }
-    }
-
-    // Clear one bit in an fd_set pointer.
-    // Safety: caller ensures `ptr` is non-null and `ptr + byte_off` is writable.
-    #[inline(always)]
-    fn fdset_clear_bit(ptr: u64, byte_off: u64, bit: u8, kernel_dispatch: bool) {
-        if kernel_dispatch {
-            unsafe { *((ptr + byte_off) as *mut u8) &= !bit; }
-        } else {
-            unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                *((ptr + byte_off) as *mut u8) &= !bit;
-            }
-        }
-    }
-
-    for fd in 0..nfds {
-        let byte_off = (fd / 8) as u64;
-        let bit      = 1u8 << (fd % 8);
-
-        let r_req = readfds  != 0 && fdset_read_bit(readfds,  byte_off, bit, kernel_dispatch);
-        let w_req = writefds != 0 && fdset_read_bit(writefds, byte_off, bit, kernel_dispatch);
-
-        if !r_req && !w_req { continue; }
-
-        // Determine readiness (mirrors poll logic)
-        let can_read = if fd <= 1 {
-            fd == 0 // stdin always readable; stdout/stderr not
-        } else if crate::syscall::is_eventfd_fd(pid, fd) {
-            crate::ipc::eventfd::is_readable(crate::syscall::get_eventfd_id(pid, fd))
-        } else if crate::syscall::is_pipe_fd(pid, fd) {
-            // Per POSIX `select(2)`: a pipe read-end whose writer has
-            // closed must be reported readable so the userspace `read()`
-            // can return 0 (EOF).  Otherwise glibc / Firefox would block
-            // forever waiting for data that can never arrive.
-            let pid_id = crate::syscall::get_pipe_id(pid, fd);
-            crate::ipc::pipe::pipe_has_data(pid_id)
-                || crate::ipc::pipe::pipe_writer_closed(pid_id)
-        } else if crate::syscall::is_unix_socket_fd(pid, fd) {
-            let uid = crate::syscall::get_unix_socket_id(pid, fd);
-            // A reached SCM_RIGHTS batch (control-only fd handoff, iov_len==0)
-            // is a readable message per recvmsg(2) / unix(7) / POSIX.1-2017,
-            // even with zero data bytes — surface it as select(2) readable.
-            crate::net::unix::has_data(uid)
-                || crate::net::unix::has_pending(uid)
-                || crate::syscall::has_scm_deliverable(
-                    uid, crate::net::unix::recv_consumed(uid))
-        } else if crate::syscall::is_socket_fd(pid, fd) {
-            // data-OR-EOF: a peer-FINned TCP connection (CLOSE-WAIT) with an
-            // empty buffer is select(2)-readable so the next recv returns 0
-            // (EOF) rather than the caller blocking (RFC 9293 §3.5;
-            // `man 2 select`).  Matches the authoritative `poll_revents`
-            // rescan below.
-            crate::net::socket::socket_read_ready(crate::syscall::get_socket_id(pid, fd))
-        } else if crate::syscall::is_timerfd_fd(pid, fd) {
-            crate::ipc::timerfd::is_readable(crate::syscall::get_timerfd_id(pid, fd))
-        } else if crate::syscall::is_signalfd_fd(pid, fd) {
-            crate::ipc::signalfd::is_readable(crate::syscall::get_signalfd_id(pid, fd))
-        } else if crate::syscall::is_inotify_fd(pid, fd) {
-            crate::ipc::inotify::is_readable(crate::syscall::get_inotify_id(pid, fd))
-        } else {
-            true // regular file: always ready
-        };
-        let can_write = fd != 0; // stdin (fd=0) not writable; stdout/stderr/others are
-
-        if r_req {
-            if can_read { ready += 1; }
-            else {
-                // Clear unready bit
-                fdset_clear_bit(readfds, byte_off, bit, kernel_dispatch);
-            }
-        }
-        if w_req {
-            if can_write { ready += 1; }
-            else {
-                fdset_clear_bit(writefds, byte_off, bit, kernel_dispatch);
-            }
-        }
-    }
-
-    // Read-only readiness probe: returns true if any still-requested fd is
-    // currently ready, WITHOUT clearing any fd_set bits.  Used as the
-    // recheck-under-lock predicate for `wait_poll_event` so the
-    // check-and-park lost-wakeup window is closed without destructively
-    // mutating the caller's fd_set during the recheck (the authoritative
-    // bit-clearing `do_rescan` runs only after we decide to return).
-    let probe_ready = || -> bool {
+    let mut scan = || -> i64 {
+        ready = 0;
         for fd in 0..nfds {
-            let byte_off = (fd / 8) as u64;
-            let bit      = 1u8 << (fd % 8);
-            let r_req = readfds  != 0 && fdset_read_bit(readfds,  byte_off, bit, kernel_dispatch);
-            let w_req = writefds != 0 && fdset_read_bit(writefds, byte_off, bit, kernel_dispatch);
-            if !r_req && !w_req { continue; }
-            let revents = crate::syscall::poll_revents(pid, fd, if r_req { 0x0001 } else { 0x0004 });
-            const READABLE_MASK: u16 = 0x0001 | 0x0010;
-            if r_req && revents & READABLE_MASK != 0 { return true; }
-            if w_req && revents & 0x0004 != 0 { return true; }
+            let (byte, bit) = (fd / 8, 1u8 << (fd % 8));
+            let (r, w) = (want[0][byte] & bit != 0, want[1][byte] & bit != 0);
+            if !r && !w { continue; }
+            let events = if r { POLLIN } else { 0 } | if w { POLLOUT } else { 0 };
+            let revents = crate::syscall::poll_revents(pid, fd, events);
+            // A hung-up descriptor is ready both ways: neither read() nor write()
+            // would block, whether or not it would transfer data.
+            if r && revents & (POLLIN | POLLHUP) != 0 {
+                found[0][byte] |= bit;
+                ready += 1;
+            }
+            // poll_revents never reports an eventfd as writable; a write to one
+            // blocks only at the counter's maximum (eventfd(2)).
+            if w && (revents & (POLLOUT | POLLHUP) != 0 || crate::syscall::is_eventfd_fd(pid, fd)) {
+                found[1][byte] |= bit;
+                ready += 1;
+            }
         }
-        false
+        ready
     };
 
-    let do_rescan = |ready: &mut i64| {
-        *ready = 0;
-        for fd in 0..nfds {
-            let byte_off = (fd / 8) as u64;
-            let bit      = 1u8 << (fd % 8);
-            let r_req = readfds  != 0 && fdset_read_bit(readfds,  byte_off, bit, kernel_dispatch);
-            let w_req = writefds != 0 && fdset_read_bit(writefds, byte_off, bit, kernel_dispatch);
-            if !r_req && !w_req { continue; }
-            let revents = crate::syscall::poll_revents(pid, fd, if r_req { 0x0001 } else { 0x0004 });
-            // Per POSIX `select(2)`: a hung-up pipe read-end is reported
-            // readable so the userspace `read()` returns 0 (EOF).  POLLHUP
-            // (0x0010) here therefore counts as a readable signal in
-            // addition to POLLIN (0x0001).
-            const READABLE_MASK: u16 = 0x0001 | 0x0010;
-            if r_req && revents & READABLE_MASK != 0 { *ready += 1; }
-            else if r_req {
-                fdset_clear_bit(readfds, byte_off, bit, kernel_dispatch);
-            }
-            if w_req && revents & 0x0004 != 0 { *ready += 1; }
-            else if w_req {
-                fdset_clear_bit(writefds, byte_off, bit, kernel_dispatch);
-            }
-        }
-    };
+    // A ready descriptor is reported before a signal, which then stays pending.
+    // As in poll(2), X11 clients and the network are served while the call waits.
+    let mut interrupted = false;
+    wait_until(pid, deadline, || { crate::x11::poll(); crate::net::poll(); }, || {
+        if scan() > 0 { return true; }
+        interrupted = crate::signal::claim_signal(pid, wait_mask);
+        interrupted
+    });
+    if interrupted { return -4; } // EINTR
 
-    if ready == 0 {
-        // Per `man 2 select`: NULL timeout blocks indefinitely; a timeval of
-        // {0,0} returns immediately; otherwise block bounded by the timeval.
-        // Returning 0 early (the previous "yield 64 times" behaviour) caused
-        // applications using the canonical self-pipe-wakeup pattern to
-        // busy-loop instead of blocking until the peer thread wrote.
-        crate::x11::poll();
-        let timeout_ms: i64 = if timeout == 0 {
-            -1 // NULL → infinite
-        } else {
-            // struct timeval { tv_sec: i64, tv_usec: i64 } on x86_64.
-            let (tv_sec, tv_usec) = unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                (core::ptr::read_unaligned(timeout as *const i64),
-                 core::ptr::read_unaligned((timeout + 8) as *const i64))
-            };
-            if tv_sec == 0 && tv_usec == 0 {
-                0
-            } else {
-                let ms = tv_sec.saturating_mul(1000)
-                    .saturating_add(tv_usec / 1000);
-                ms.max(1)
-            }
-        };
-
-        if timeout_ms != 0 {
-            let deadline_tick = if timeout_ms < 0 {
-                u64::MAX
-            } else {
-                let now = crate::arch::x86_64::irq::get_ticks();
-                now.saturating_add(((timeout_ms as u64) / 10).max(1))
-            };
-            loop {
-                // Park on the global poll bell — see the matching change
-                // in sys_poll for why this replaces the prior 10 ms tick
-                // sleep.  The bell wakes us when any pipe/eventfd state
-                // change occurs; the scheduler tick wakes us at the
-                // deadline.  Either path drops back into the rescan.
-                //
-                // `probe_ready` is re-run under the POLL_BELL lock before
-                // committing to park (prepare-to-wait), closing the
-                // check-and-park lost-wakeup window; it is read-only so the
-                // authoritative bit-clearing `do_rescan` below stays the
-                // single fd_set mutator.
-                let ready_in_window =
-                    crate::ipc::waitlist::wait_poll_event(
-                        deadline_tick, &probe_ready);
-                if !ready_in_window {
-                    crate::x11::poll();
-                }
-                do_rescan(&mut ready);
-                if ready > 0 { break; }
-                if signal_pending(pid) { return -4; } // EINTR
-                let now = crate::arch::x86_64::irq::get_ticks();
-                if now >= deadline_tick { break; }
-            }
+    for (set, ptr) in found.iter().zip([readfds, writefds, exceptfds]) {
+        if ptr != 0 {
+            if let Err(e) = copy_out_user(ptr, &set[..len]) { return e.errno(); }
         }
     }
     ready
+}
+
+/// select(nfds, readfds, writefds, exceptfds, struct timeval *timeout)
+fn sys_select_linux(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeout: u64) -> i64 {
+    let deadline = if timeout == 0 { u64::MAX } else {
+        match get_longs(timeout) {
+            Ok([sec, usec]) if sec >= 0 && usec >= 0 =>
+                deadline_after(sec.saturating_add(usec / 1_000_000), usec % 1_000_000 * 1000),
+            Ok(_) => return -22, // EINVAL
+            Err(e) => return e.errno(),
+        }
+    };
+    do_select(nfds, readfds, writefds, exceptfds, deadline, None)
+}
+
+/// pselect6(nfds, readfds, writefds, exceptfds, const struct timespec *timeout,
+/// const struct { const sigset_t *set; size_t size; } *mask)
+fn sys_pselect6(
+    nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeout: u64, mask: u64,
+) -> i64 {
+    let deadline = match timespec_deadline(timeout) { Ok(d) => d, Err(e) => return e };
+    let wait_mask = if mask == 0 { None } else {
+        match get_longs(mask) {
+            Ok([0, _]) => None,
+            Ok([set, size]) => match sigset_in(set as u64, size as u64) {
+                Ok(set) => Some(set),
+                Err(e) => return e,
+            },
+            Err(e) => return e.errno(),
+        }
+    };
+    do_select(nfds, readfds, writefds, exceptfds, deadline, wait_mask)
 }
 
 /// madvise(addr, len, advice) — memory usage hint.
@@ -7671,6 +7622,10 @@ fn sys_fstat_linux(fd_num: usize, stat_buf: u64) -> i64 {
         drop(procs); // the page-fault handler needs it
         return put_linux_stat(stat_buf, &st);
     }
+    if let Some(object) = fd.object_stat() {
+        drop(procs);
+        return put_linux_stat_on(stat_buf, &object.stat, object.dev, object.rdev);
+    }
 
     let mount_idx = fd.mount_idx;
     let inode = fd.inode;
@@ -7840,11 +7795,16 @@ fn sys_unlink_linux(pathname: u64) -> i64 {
 ///   mtime_nsec:u64(96), ctime_sec:u64(104), ctime_nsec:u64(112), unused[3]:i64
 const LINUX_STAT_SIZE: usize = 144;
 
-#[inline(never)] // keeps its buffer out of the frame the file-system call runs in
 fn put_linux_stat(buf: u64, st: &crate::vfs::FileStat) -> i64 {
+    put_linux_stat_on(buf, st, 1, 0)
+}
+
+/// [`put_linux_stat`] with `st_dev` and `st_rdev` given.
+#[inline(never)] // keeps its buffer out of the frame the file-system call runs in
+fn put_linux_stat_on(buf: u64, st: &crate::vfs::FileStat, dev: u64, rdev: u64) -> i64 {
     let mut out = [0u8; LINUX_STAT_SIZE];
     // dev (offset 0)
-    out[0..8].copy_from_slice(&1u64.to_le_bytes());
+    out[0..8].copy_from_slice(&dev.to_le_bytes());
     // ino (offset 8)
     out[8..16].copy_from_slice(&st.inode.to_le_bytes());
     // nlink (offset 16)
@@ -7865,7 +7825,8 @@ fn put_linux_stat(buf: u64, st: &crate::vfs::FileStat) -> i64 {
     };
     out[24..28].copy_from_slice(&mode.to_le_bytes());
     // uid (offset 28), gid (offset 32): 0
-    // rdev (offset 40): 0
+    // rdev (offset 40)
+    out[40..48].copy_from_slice(&rdev.to_le_bytes());
     // size (offset 48)
     out[48..56].copy_from_slice(&(st.size as i64).to_le_bytes());
     // blksize (offset 56)
@@ -8571,19 +8532,9 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             });
             0
         }
-        F_DUPFD => crate::syscall::sys_dup(fd as usize),
-        F_DUPFD_CLOEXEC => {
-            let newfd = crate::syscall::sys_dup(fd as usize);
-            if newfd >= 0 {
-                let mut procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-                    if let Some(Some(f)) = proc.file_descriptors.get_mut(newfd as usize) {
-                        f.cloexec = true;
-                    }
-                }
-            }
-            newfd
-        }
+        // The argument is a C int: a negative one is above every limit.
+        F_DUPFD | F_DUPFD_CLOEXEC =>
+            crate::syscall::dup_from(fd as usize, arg as u32 as usize, cmd == F_DUPFD_CLOEXEC),
         F_GETFD => {
             let procs = crate::proc::PROCESS_TABLE.lock();
             if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
