@@ -194,6 +194,24 @@ pub fn copy_in_user(dst: &mut [u8], src: u64) -> Result<(), UserAccessError> {
     })))
 }
 
+/// Copy `len` bytes from user address `src` to user address `dst`, without a
+/// kernel buffer, from the lowest address up.  The error does not tell which of
+/// the two ranges could not be accessed.  Neither mapping is held in place: if
+/// another thread unmaps or protects either one meanwhile, the copy stops there
+/// and reports a fault like any other.
+pub fn copy_user_to_user(dst: u64, src: u64, len: usize) -> Result<(), UserAccessError> {
+    if len == 0 {
+        return Ok(());
+    }
+    check(dst, len)?;
+    check(src, len)?;
+    // SAFETY: both ranges were checked, and both the load and the store of the
+    // routine have exception-table entries, so a fault on either is recovered.
+    done(nest_safe(|| transfer_with_retry(len, |off| unsafe {
+        raw::astryx_uaccess_copy((dst + off as u64) as *mut u8, (src + off as u64) as *const u8, len - off)
+    })))
+}
+
 /// Zero `len` bytes at user address `dst`.
 pub fn zero_user(dst: u64, len: usize) -> Result<(), UserAccessError> {
     if len == 0 {

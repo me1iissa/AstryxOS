@@ -5179,36 +5179,35 @@ pub(crate) fn sys_umask(new_mask: u32) -> i64 {
 
 // ===== VFS syscalls =========================================================
 
+/// getcwd(buf, size) → length of the path, without its NUL.
+///
+/// getcwd(3): EINVAL for a zero `size`, ERANGE if the path and its NUL do not
+/// fit, EFAULT for a bad `buf` (NULL included).
 pub(crate) fn sys_getcwd(buf: *mut u8, size: usize) -> i64 {
-    if buf.is_null() || size == 0 {
+    if size == 0 {
         return -22; // EINVAL
     }
 
-    // Pointer validation is done at the user/kernel boundary (Linux
-    // dispatch_body arm 79; Aether dispatch).  Kernel-internal callers
-    // bypass — see sys_open_linux for the rationale.
-
+    // Snapshot the path: the page-fault handler needs PROCESS_TABLE, so it must
+    // not be held across the store.
     let pid = crate::proc::current_pid_lockless();
-    let procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3,
+    let mut cwd = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        match procs.iter().find(|p| p.pid == pid) {
+            Some(p) if p.cwd.len() >= size => return -34, // ERANGE
+            Some(p) => {
+                let mut v = alloc::vec::Vec::with_capacity(p.cwd.len() + 1);
+                v.extend_from_slice(p.cwd.as_bytes());
+                v
+            }
+            None => return -3,
+        }
     };
-
-    let cwd = proc.cwd.as_bytes();
-    if cwd.len() >= size {
-        return -34; // ERANGE
+    cwd.push(0);
+    match crate::mm::uaccess::copy_out_user(buf as u64, &cwd) {
+        Ok(()) => cwd.len() as i64 - 1,
+        Err(e) => e.errno(),
     }
-
-    // SMAP-bracketed write to the user buffer.  The pointer was checked
-    // for null above; full range validation happens at the dispatch arm.
-    unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::ptr::copy_nonoverlapping(cwd.as_ptr(), buf, cwd.len());
-        *buf.add(cwd.len()) = 0; // null-terminate
-    }
-
-    cwd.len() as i64
 }
 
 pub(crate) fn sys_chdir(path_ptr: *const u8, path_len: usize) -> i64 {
@@ -5287,18 +5286,10 @@ pub(crate) fn sys_rmdir(path_ptr: *const u8, path_len: usize) -> i64 {
 ///  40..64: padding
 const STAT_BUF_SIZE: usize = 64;
 
-pub(crate) fn fill_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) {
-    // SMAP bracket — the writes through `out` all hit user memory when
-    // `buf` is a user-VA (the common case from sys_stat / sys_fstat /
-    // sys_lstat).  Kernel-internal callers (test_runner) pass kernel
-    // buffers, for which SMAP is silent.  Bracketing here covers all
-    // sites that pass the buffer through fill_stat_buf.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, STAT_BUF_SIZE) };
-    // Zero everything first
-    for b in out.iter_mut() {
-        *b = 0;
-    }
+/// Store that structure at user address `buf`: 0, or `-EFAULT`.
+#[inline(never)] // keeps its buffer out of the frame the file-system call runs in
+fn put_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) -> i64 {
+    let mut out = [0u8; STAT_BUF_SIZE];
     let ino = st.inode.to_le_bytes();
     out[0..8].copy_from_slice(&ino);
 
@@ -5318,6 +5309,10 @@ pub(crate) fn fill_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) {
     out[8..12].copy_from_slice(&ft.to_le_bytes());
     out[12..16].copy_from_slice(&st.permissions.to_le_bytes());
     out[16..24].copy_from_slice(&st.size.to_le_bytes());
+    match crate::mm::uaccess::copy_out_user(buf as u64, &out) {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
 }
 
 pub(crate) fn sys_stat(path_ptr: *const u8, path_len: usize, stat_buf: *mut u8) -> i64 {
@@ -5330,10 +5325,7 @@ pub(crate) fn sys_stat(path_ptr: *const u8, path_len: usize, stat_buf: *mut u8) 
         }
     };
     match crate::vfs::stat(path_owned.as_str()) {
-        Ok(st) => {
-            fill_stat_buf(&st, stat_buf);
-            0
-        }
+        Ok(st) => put_stat_buf(&st, stat_buf),
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
@@ -5362,8 +5354,8 @@ pub(crate) fn sys_fstat(fd_num: usize, stat_buf: *mut u8) -> i64 {
             modified: 0,
             accessed: 0,
         };
-        fill_stat_buf(&st, stat_buf);
-        return 0;
+        drop(procs); // the page-fault handler needs it
+        return put_stat_buf(&st, stat_buf);
     }
 
     let mount_idx = fd.mount_idx;
@@ -5378,10 +5370,7 @@ pub(crate) fn sys_fstat(fd_num: usize, stat_buf: *mut u8) -> i64 {
     // non-reentrant kernel lock across a potentially blocking I/O operation.
     match crate::vfs::fs_at(mount_idx) {
         Some((fs, _)) => match fs.stat(inode) {
-            Ok(st) => {
-                fill_stat_buf(&st, stat_buf);
-                0
-            }
+            Ok(st) => put_stat_buf(&st, stat_buf),
             Err(e) => crate::subsys::linux::errno::vfs_err(e),
         },
         None => -9,

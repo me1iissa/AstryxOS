@@ -11249,17 +11249,30 @@ fn native_calls_refuse_bad_pointers(name: &str) -> bool {
     let mut buf = [0xA5u8; 400];
     let kernel = buf.as_mut_ptr() as u64;
     let pipes = crate::ipc::pipe::pipe_count();
-    // The kernel address first: a kernel that fails there has no range check, and
-    // its unprotected access to the unmapped address would stop the machine.
-    for (kind, ptr) in [("kernel", kernel), ("unmapped", UNMAPPED)] {
-        for (what, nr, len) in [("uname", 25u64, 0u64), ("pipe", 24, 0), ("getrandom", 35, 16)] {
-            let r = crate::syscall::dispatch_aether(nr, ptr, len, 0, 0, 0, 0);
+    // stat and fstat are called below the dispatcher, which would refuse the
+    // kernel-resident path before it looks at the buffer.
+    const PATH: &str = "/tmp";
+    let fd = crate::syscall::sys_open_test(PATH, 0);
+    let native = |nr: u64, a: u64, b: u64| crate::syscall::dispatch_aether(nr, a, b, 0, 0, 0, 0);
+    let calls: [(&str, &dyn Fn(u64) -> i64); 6] = [
+        ("uname", &|p| native(25, p, 0)),
+        ("pipe", &|p| native(24, p, 0)),
+        ("getrandom", &|p| native(35, p, 16)),
+        ("getcwd", &|p| native(15, p, 300)),
+        ("stat", &|p| crate::syscall::sys_stat(PATH.as_ptr(), PATH.len(), p as *mut u8)),
+        ("fstat", &|p| crate::syscall::sys_fstat(fd as usize, p as *mut u8)),
+    ];
+    for (what, call) in calls {
+        // The kernel address first: a call that fails there has no range check, and
+        // its unprotected access to the unmapped address would stop the machine.
+        for (kind, ptr) in [("kernel", kernel), ("null", 0), ("unmapped", UNMAPPED)] {
+            let r = call(ptr);
             if r != -14 {
                 test_fail!(name, "native {}({} address) returned {}, want -14", what, kind, r);
                 ok = false;
+                break;
             }
         }
-        if !ok { return false; }
     }
     // SAFETY: a live local; volatile because the calls above wrote it, if at
     // all, through an integer address.
@@ -11271,6 +11284,34 @@ fn native_calls_refuse_bad_pointers(name: &str) -> bool {
         test_fail!(name, "a refused pipe call left a pipe behind");
         ok = false;
     }
+
+    // The same calls with a good buffer: the structures are whole and nothing
+    // is written past them.
+    {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `buf` is kernel-resident
+        for (what, call) in &calls[4..] {
+            buf.fill(0xA5);
+            let r = call(buf.as_mut_ptr() as u64);
+            // 1 = directory, in the native structure.
+            if r != 0 || buf[8..12] != [1, 0, 0, 0] || buf[24..64] != [0; 40] || buf[64] != 0xA5 {
+                test_fail!(name, "native {} of {} returned {}, {:x?}", what, PATH, r, &buf[..65]);
+                ok = false;
+            }
+        }
+        // getcwd: an exact fit, a buffer one byte short, and a zero size.
+        buf.fill(0xA5);
+        let len = native(15, buf.as_mut_ptr() as u64, 300);
+        let fits = len > 0 && buf[len as usize..][..2] == [0, 0xA5];
+        let short = native(15, buf.as_mut_ptr() as u64, len as u64);
+        let exact = native(15, buf.as_mut_ptr() as u64, len as u64 + 1);
+        let zero = native(15, buf.as_mut_ptr() as u64, 0);
+        if !fits || short != -34 || exact != len || zero != -22 {
+            test_fail!(name, "native getcwd returned {}, one byte short {}, exact {}, size 0 {}",
+                len, short, exact, zero);
+            ok = false;
+        }
+    }
+    let _ = crate::syscall::sys_close_test(fd as usize);
     ok
 }
 
@@ -11278,12 +11319,19 @@ fn test_bad_user_pointers() -> bool {
     const NAME: &str = "bad user pointers";
     test_header!(NAME);
 
-    if !native_calls_refuse_bad_pointers(NAME) { return false; }
+    // Both parts always run, so that a failure of the first does not hide the second.
+    let native = native_calls_refuse_bad_pointers(NAME);
+    let linux = linux_calls_refuse_bad_pointers(NAME);
+    if native && linux { test_pass!(NAME); }
+    native && linux
+}
 
+/// The Linux half of the test: run the table of userspace/uaccess_test.c.
+fn linux_calls_refuse_bad_pointers(name: &str) -> bool {
     let elf_data = match crate::vfs::read_file("/disk/bin/uaccess_test") {
         Ok(d) => d,
         Err(e) => {
-            test_fail!(NAME, "Cannot read /disk/bin/uaccess_test: {:?} — rebuild data.img", e);
+            test_fail!(name, "Cannot read /disk/bin/uaccess_test: {:?} — rebuild data.img", e);
             return false;
         }
     };
@@ -11291,7 +11339,7 @@ fn test_bad_user_pointers() -> bool {
         "uaccess_test", &elf_data, &["uaccess_test"], &[],
     ) {
         Ok(pid) => pid,
-        Err(e) => { test_fail!(NAME, "create_user_process_with_args_blocked: {:?}", e); return false; }
+        Err(e) => { test_fail!(name, "create_user_process_with_args_blocked: {:?}", e); return false; }
     };
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
@@ -11347,7 +11395,7 @@ fn test_bad_user_pointers() -> bool {
     let (exit_code, term_signal, parent) = match outcome {
         Some((_, code, sig, parent)) if finished => (code, sig, parent),
         other => {
-            test_fail!(NAME, "uaccess_test did not finish within 180 s (state={:?})", other.map(|o| o.0));
+            test_fail!(name, "uaccess_test did not finish within 180 s (state={:?})", other.map(|o| o.0));
             return false;
         }
     };
@@ -11355,10 +11403,9 @@ fn test_bad_user_pointers() -> bool {
     let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
     let clean = text.lines().any(|l| l.starts_with("[UACCESS] done rows=") && l.ends_with(" failures=0"));
     if term_signal != 0 || exit_code != 0 || !clean {
-        test_fail!(NAME, "exit_code={} term_signal={} — see the [UACCESS] FAIL lines", exit_code, term_signal);
+        test_fail!(name, "exit_code={} term_signal={} — see the [UACCESS] FAIL lines", exit_code, term_signal);
         return false;
     }
-    test_pass!(NAME);
     true
 }
 
@@ -29033,16 +29080,17 @@ fn test_sysv_shm() -> bool {
 
     // shmget with same key should return same id (key != IPC_PRIVATE)
     let key: i32 = 0x4142_4344;
-    let id2 = crate::ipc::sysv_shm::shmget(key, 8192, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
+    const SIZE: u64 = 5000; // not whole pages: IPC_STAT must report it unrounded
+    let id2 = crate::ipc::sysv_shm::shmget(key, SIZE, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
     if id2 < 0 {
         test_fail!("sysv_shm", "shmget(keyed) returned {}", id2);
         ok = false;
     } else {
-        test_println!("  shmget(key={:#x}, 8192) → id={} ✓", key, id2);
+        test_println!("  shmget(key={:#x}, {}) → id={} ✓", key, SIZE, id2);
     }
 
     // shmget same key without IPC_CREAT should return same id
-    let id3 = crate::ipc::sysv_shm::shmget(key, 8192, 0);
+    let id3 = crate::ipc::sysv_shm::shmget(key, SIZE, 0);
     if id3 != id2 {
         test_fail!("sysv_shm", "shmget(key, no-creat) returned {} != {}", id3, id2);
         ok = false;
@@ -29050,13 +29098,21 @@ fn test_sysv_shm() -> bool {
         test_println!("  shmget(key, no-creat) → same id {} ✓", id3);
     }
 
-    // shmctl IPC_STAT returns 0
-    let stat_res = crate::ipc::sysv_shm::shmctl(shmid as u32, crate::ipc::sysv_shm::IPC_STAT, 0);
-    if stat_res != 0 {
-        test_fail!("sysv_shm", "shmctl IPC_STAT returned {}", stat_res);
+    // shmctl IPC_STAT: the key at offset 0, the size at 48, no attach at 88.
+    let mut ds = [0xA5u8; 120];
+    let stat_res = {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `ds` is kernel-resident
+        crate::ipc::sysv_shm::shmctl(id2 as u32, crate::ipc::sysv_shm::IPC_STAT, ds.as_mut_ptr() as u64)
+    };
+    let mut want = [0u8; 120];
+    want[0..4].copy_from_slice(&key.to_le_bytes());
+    want[48..56].copy_from_slice(&SIZE.to_le_bytes());
+    want[112..].fill(0xA5);
+    if stat_res != 0 || ds != want {
+        test_fail!("sysv_shm", "shmctl IPC_STAT returned {}: {:x?}", stat_res, ds);
         ok = false;
     } else {
-        test_println!("  shmctl(IPC_STAT) → 0 ✓");
+        test_println!("  shmctl(IPC_STAT) → 0, structure correct ✓");
     }
 
     // shmctl IPC_RMID on both segments
@@ -29067,6 +29123,13 @@ fn test_sysv_shm() -> bool {
         ok = false;
     } else {
         test_println!("  shmctl(IPC_RMID) × 2 → 0 ✓");
+    }
+
+    // The segment is gone, so its identifier is not valid: EINVAL, shmctl(2).
+    let gone = crate::ipc::sysv_shm::shmctl(id2 as u32, crate::ipc::sysv_shm::IPC_STAT, 0);
+    if gone != -22 {
+        test_fail!("sysv_shm", "shmctl IPC_STAT of a removed segment returned {}, want -22", gone);
+        ok = false;
     }
 
     if ok { test_pass!("SysV SHM — shmget / shmat / shmdt / shmctl"); }
@@ -37882,9 +37945,11 @@ fn test_syscall_number_alignment_shm_family() -> bool {
     }
 
     // syscall 31 (shmctl IPC_STAT on segment) — UAPI 31 = shmctl
-    // IPC_STAT = 2; pass a zeroed buf pointer — implementation accepts null for IPC_STAT
+    // IPC_STAT = 2.
     let ipc_stat: u64 = 2;
-    let shmctl_ret = crate::subsys::linux::syscall::dispatch(31, shmid as u64, ipc_stat, 0, 0, 0, 0);
+    let mut ds = [0u8; 112]; // struct shmid_ds
+    let shmctl_ret = crate::syscall::dispatch_linux_kernel(
+        31, shmid as u64, ipc_stat, ds.as_mut_ptr() as u64, 0, 0, 0);
     if shmctl_ret != 0 {
         test_fail!("syscall_align_shm",
             "syscall 31 (shmctl IPC_STAT) expected 0, got {} — was it routing to shmdt?",
@@ -58646,7 +58711,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         ("mprotect own text R+X", MPROTECT, [CODE, 0x1000, RX, 0, 0, 0], 0),
         ("madvise last user page", MADVISE, [LIMIT - 0x1000, 0x1000, MADV_DONTNEED, 0, 0, 0], 0),
         ("mremap same size", MREMAP, [CODE, 0x1000, 0x1000, 0, 0, 0], SAME),
-        ("mincore own text", MINCORE, [CODE, 0x1000, 0, 0, 0, 0], 0),
+        ("mincore own text, null vector (range accepted, then EFAULT)", MINCORE, [CODE, 0x1000, 0, 0, 0, 0], EFAULT),
         ("mlock own text", MLOCK, [CODE, 0x1000, 0, 0, 0, 0], 0),
         ("msync own text (no writeback: ENOSYS)", MSYNC, [CODE, 0x1000, MS_SYNC, 0, 0, 0], ENOSYS),
     ];
@@ -69945,7 +70010,10 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
     // Call sys_fstat (Aether path, crate::syscall::sys_fstat).
     // This is the handler PR #476 amend converts from MOUNTS.lock() to fs_at().
     let mut stat_buf = [0u8; 64];
-    let fstat_ret = crate::syscall::sys_fstat(rfd as usize, stat_buf.as_mut_ptr());
+    let fstat_ret = {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `stat_buf` is kernel-resident
+        crate::syscall::sys_fstat(rfd as usize, stat_buf.as_mut_ptr())
+    };
     if fstat_ret != 0 {
         test_fail!("VFS MOUNTS-lock deadlock regression",
             "sys_fstat(fd={}) returned {} (expected 0)", rfd, fstat_ret);
