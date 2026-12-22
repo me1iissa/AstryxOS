@@ -1439,6 +1439,8 @@ pub struct ConnSnap {
     pub recv_len:    usize,
     /// Bytes queued in the send buffer (not yet on the wire).
     pub send_len:    usize,
+    /// SND.NXT, from the same instant as `send_len`.
+    pub send_next:   u32,
 }
 
 /// Return a snapshot of every connection in the TCP table.  Caller-owned
@@ -1453,6 +1455,7 @@ pub fn snapshot_connections() -> alloc::vec::Vec<ConnSnap> {
         state:       c.state,
         recv_len:    c.recv_buffer.len(),
         send_len:    c.send_buffer.len(),
+        send_next:   c.send_next,
     }).collect()
 }
 

@@ -42266,6 +42266,10 @@ fn send_order_cleanup(client_port: u16, server_port: u16) {
 /// either below SND.NXT or in `send_buffer`; and if it took the buffer below
 /// SO_SNDBUF it rang the write-space bell, since the timer will not see that
 /// crossing.
+///
+/// Another thread may call `net::poll()` at any point and move segments out of
+/// the queue.  Every check therefore holds however many segments it moves, as
+/// long as a tail is left when the later data is sent.
 #[cfg(feature = "test-mode")]
 fn test_tcp_send_follows_queued_tail() -> bool {
     test_header!("TCP send behind a queued tail — bytes and FIN leave in order (loopback)");
@@ -42278,7 +42282,10 @@ fn test_tcp_send_follows_queued_tail() -> bool {
     const SERVER_PORT: u16 = 17382;
     const LB_IP: [u8; 4] = [127, 0, 0, 1];
     const M: usize = tcp::MSS as usize;
-    const FIRST: usize = 6 * M + 100;
+    const FIRST: usize = 12 * M + 100;
+    // Send-buffer mark: the first send leaves more than this queued, and the
+    // two segments that the opened window admits take the buffer below it.
+    const MARK: usize = 10 * M;
     // A few bytes, more than the open window, one byte.
     const LATER: [usize; 3] = [10, 2 * M + 7, 1];
     const TOTAL: usize = FIRST + LATER[0] + LATER[1] + LATER[2];
@@ -42298,28 +42305,31 @@ fn test_tcp_send_follows_queued_tail() -> bool {
         }
     };
     poll_tcp_established(client, SERVER_PORT);
-    let queued = || tcp::snapshot_connections().iter()
-        .find(|c| c.local_port == client).map_or(0, |c| c.send_len);
     let inet_tx = &BELL_RINGS_BY_SOURCE[PollBellSource::InetTx as usize];
 
     let ok = (|| {
         let base = tcp::get_send_next(client);
-        let sent = || tcp::get_send_next(client).wrapping_sub(base) as usize;
+        // Bytes (sent, queued), read under one lock: a segment that moves
+        // from one to the other between two reads would be missed.
+        let progress = || tcp::snapshot_connections().iter()
+            .find(|c| c.local_port == client)
+            .map_or((0, 0), |c| (c.send_next.wrapping_sub(base) as usize, c.send_len));
 
-        // One MSS fits the initial congestion window; the rest is queued,
-        // which is over this send-buffer mark.
-        tcp::set_option(client, None, None, None, Some(4 * M as u32));
+        // One MSS fits the initial congestion window; the rest is queued.
+        // Whoever then takes the buffer below the mark has to ring the bell.
+        tcp::set_option(client, None, None, None, Some(MARK as u32));
+        let rings = inet_tx.load(Ordering::Relaxed);
         if let Err(e) = tcp::send_data_to(client, LB_IP, SERVER_PORT, &stream[..FIRST]) {
             test_fail!(NAME, "first send failed: {}", e);
             return false;
         }
-        if queued() < 4 * M {
-            test_fail!(NAME, "precondition: only {} B queued after the first send", queued());
+        let (_, tail) = progress();
+        if tail <= 2 * M {
+            test_fail!(NAME, "precondition: only {} B queued after the first send", tail);
             return false;
         }
 
         // Acknowledge everything sent: slow start opens the window to 2 MSS.
-        let rings = inet_tx.load(Ordering::Relaxed);
         tcp::inject_ack(client, tcp::get_send_next(client), 65535);
 
         let mut off = FIRST;
@@ -42330,10 +42340,14 @@ fn test_tcp_send_follows_queued_tail() -> bool {
                 return false;
             }
             off += n;
-            if i == 0 { after_send = (sent(), queued()); }
+            if i == 0 { after_send = progress(); }
         }
-        let rang = inet_tx.load(Ordering::Relaxed) != rings;
-        let counted = sent() + queued();
+        let (sent, queued) = progress();
+        let counted = sent + queued;
+        // The bell is rung after the lock is dropped, so another thread that
+        // made the crossing may not have rung it yet.  Do not poll here: the
+        // timer could ring for a later crossing and hide a missing bell.
+        let rang = tick_wait(10, || inet_tx.load(Ordering::Relaxed) != rings).met();
         if let Err(e) = tcp::close_connection(client, LB_IP, SERVER_PORT) {
             test_fail!(NAME, "close failed: {}", e);
             return false;
