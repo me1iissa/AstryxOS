@@ -307,12 +307,12 @@ pub fn leave_syscall(pid: Pid) {
 /// it and then leaves it alone.  Also clears the current syscall, because an
 /// exiting thread never reaches [`leave_syscall`] through the dispatcher.
 ///
-/// Called at the end of the exit paths rather than when the process turns
-/// Zombie, so that a teardown that hangs is not reported as finished: it shows
-/// as `STUCK_IN_NR` when the process ended itself with a system call, and counts
-/// as `quiet=` when a signal ended it on the way back to user mode.  A process
-/// killed while sibling threads live on stays unmarked until the last of them
-/// exits.  Wait-free, takes no locks.
+/// Called where the process becomes a Zombie, under `PROCESS_TABLE`, so the
+/// report never shows a process as live that wait(2) can already return.  Its
+/// memory has been released by then: a teardown that hangs is not reported as
+/// finished, but shows as `STUCK_IN_NR` when the process ended itself with a
+/// system call, and counts as `quiet=` when a signal ended it on the way back to
+/// user mode.  Wait-free, takes no locks.
 pub fn mark_exited(pid: Pid) {
     if let Some(m) = lookup(pid) {
         m.last_sc_nr.store(-1, Ordering::Relaxed);

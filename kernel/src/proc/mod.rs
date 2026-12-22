@@ -2706,6 +2706,9 @@ fn publish_zombie(pid: Pid) -> Pid {
     let p = &mut procs[i];
     p.parent_pid = parent;
     p.state = ProcessState::Zombie;
+    // In this hold, so that the metrics report never shows a process as live
+    // that a wait can already return.
+    proc_metrics::mark_exited(pid);
     #[cfg(feature = "test-mode")]
     exit_test_hook::life(pid, exit_test_hook::ZOMBIE);
     parent
@@ -2929,21 +2932,6 @@ pub fn exit_thread(exit_code: i64) -> ! {
         #[cfg(feature = "test-mode")]
         exit_test_hook::life(pid, exit_test_hook::SIGCHLD);
         let _ = crate::signal::kill(parent_pid, crate::signal::SIGCHLD);
-    }
-
-    // ── Metrics: mark the process exited (and clear its last-syscall slot)
-    //               when this thread's exit completes the teardown ────────
-    //
-    // Same rationale as in `exit_group_inner`: exit_thread is `-> !`, so
-    // `proc_metrics::leave_syscall` is never invoked from the normal
-    // syscall-return path.  Without this clear, the dump would report
-    // `STUCK_IN_NR=60@<N>t` (exit) for the now-zombie process every interval
-    // until it is reaped.  Only clear when this thread's exit transitioned
-    // the process to Zombie (`ends_process`); other threads in the same process
-    // may still be alive and their syscall activity will overwrite the slot
-    // normally.
-    if ends_process {
-        proc_metrics::mark_exited(pid);
     }
 
     park_exited_thread();
@@ -4291,24 +4279,6 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
         exit_test_hook::life(pid, exit_test_hook::SIGCHLD);
         let _ = crate::signal::kill(parent_pid, crate::signal::SIGCHLD);
     }
-
-    // ── Metrics: mark the process exited, clear its last-syscall slot ───────
-    //
-    // `proc_metrics::leave_syscall` is normally called at the tail of the
-    // syscall dispatcher after the match returns.  exit_group(231) never
-    // returns to the dispatcher (the caller is marked Dead and yields to
-    // `schedule()` below, which never comes back), so the slot's
-    // `last_sc_nr` would remain pinned at 231 long after teardown is
-    // complete.  The periodic dump then reports `STUCK_IN_NR=231@<N>t`
-    // for the exited process every interval until the parent reaps it
-    // (via `waitpid` → `unregister`) — and forever if no one reaps.
-    //
-    // Clear it explicitly here so the diagnostic correctly reflects the
-    // truth: teardown is done; the process is a zombie awaiting reap, not
-    // a thread stuck in a syscall.  `proc_metrics::mark_exited` is wait-free
-    // and takes no locks, so it is safe to invoke even immediately before
-    // `schedule()` switches us off-CPU permanently.
-    proc_metrics::mark_exited(pid);
 
     // The calling thread (yield_self) is now Dead: `exit_group` parks it via
     // `park_exited_thread`, which never returns.  Out-of-band callers
