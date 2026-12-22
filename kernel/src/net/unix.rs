@@ -347,6 +347,11 @@ static FAIL_RING_ALLOC: core::sync::atomic::AtomicBool =
 #[cfg(feature = "test-mode")]
 pub fn set_fail_ring_alloc(fail: bool) { FAIL_RING_ALLOC.store(fail, Ordering::Relaxed); }
 
+/// `close` calls that found the slot already `Free`: a reference was dropped
+/// twice, and had the slot been reused, someone else's socket would have closed.
+#[cfg(feature = "test-mode")]
+pub static CLOSED_FREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// Allocate one zeroed receive ring on the heap (never on the stack: 32 KiB
 /// would not fit a kernel stack).  `None` if the heap cannot satisfy it.
 fn new_recv_buf() -> Option<Box<[u8]>> {
@@ -1013,7 +1018,11 @@ pub fn close(id: u64) {
     if id as usize >= MAX_UNIX_SOCKETS { return; }
     let mut t = TABLE.lock();
     let s = &mut t.0[id as usize];
-    if s.state == UnixState::Free { return; }
+    if s.state == UnixState::Free {
+        #[cfg(feature = "test-mode")]
+        CLOSED_FREE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     // Catch double-close or close-without-inc_ref in debug builds.
     // ref_count==0 here means a slot is being closed more times than it
     // was acquired, which is a kernel bookkeeping bug — not a user error.

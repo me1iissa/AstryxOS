@@ -2833,18 +2833,21 @@ pub fn exit_thread(exit_code: i64) -> ! {
         }
     }
 
-    // Switch to the kernel page tables before the user ones can be freed, by this
-    // thread below or by another one that waits for this CPU to leave them.
-    // Nothing after this point may use them.
+    // Switch to the kernel page tables before the user ones can be freed by
+    // another thread that waits for this CPU to leave them.  Nothing after this
+    // point may use them.  A sleep below brings them back; `free_process_memory`
+    // leaves them again before it frees them.
     leave_user_address_space();
     #[cfg(feature = "test-mode")]
     if !ends_process {
         exit_test_hook::hold(pid);
+        leave_user_address_space(); // the hold may have slept
     }
 
     // Release the address space before the process becomes a Zombie, so that a
     // parent that has collected the status finds the memory free.  No locks held.
     if ends_process {
+        release_descriptors(pid);
         free_process_memory(pid);
     }
 
@@ -2877,7 +2880,14 @@ pub fn exit_thread(exit_code: i64) -> ! {
             last
         };
         if last && claim_exit(pid, exit_code, 0) {
+            #[cfg(feature = "test-mode")]
+            exit_test_hook::life(pid, exit_test_hook::LATE_CLAIM);
+            // In this order, unlike above: a waiting vfork(2) parent has been
+            // woken by now.  Closing descriptors can sleep, and a thread that
+            // wakes up loads its process's page tables, so withdraw them
+            // first: from here on this thread needs no user page tables.
             free_process_memory(pid);
+            release_descriptors(pid);
             parent_pid = publish_zombie(pid);
             ends_process = true;
         }
@@ -3016,7 +3026,8 @@ pub fn leave_user_address_space() {
 ///
 /// A CPU has the page tables of a dying process loaded only while one of its
 /// threads is current there, and it leaves them
-/// * in `free_process_memory`'s callers, for the thread that ends the process;
+/// * in `free_process_memory` at the latest, for the thread that ends the
+///   process; its callers leave earlier, so that no other CPU waits for this one;
 /// * in `schedule()`, for a killed thread: when another thread is picked, or,
 ///   if there is none, before the CPU waits for one;
 /// * in `park_if_killed`, for a killed thread about to return to user mode.
@@ -3103,6 +3114,11 @@ pub mod exit_test_hook {
     pub const DISCARDED: u64 = 1 << 31;
     /// The address space was left alone: another process still ran on it.
     pub const KEPT: u64 = 1 << 32;
+    /// Ended by a thread that found itself the last one only at the second look
+    /// in `exit_thread`; and its descriptors were then released at a point where
+    /// a sleep is harmless (`after_release`).  Always both or neither.
+    pub const LATE_CLAIM: u64 = 1 << 38;
+    pub const LATE_RELEASE: u64 = 1 << 44;
     /// Indexed by pid modulo the length (pids only grow; the test uses ~150).
     pub static LIFE: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
     /// Address spaces about to be freed while a live process had their CR3.
@@ -3112,9 +3128,13 @@ pub mod exit_test_hook {
     /// bound (one `[PROC] WARN free_process_memory` line each).
     pub static DRAIN_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
     /// Address spaces about to be freed, by an exit or an execve(2), while
-    /// another CPU was recorded as having their page tables loaded, or while a
-    /// thread held in `before_cleartid` was using them.
+    /// another CPU was recorded as having their page tables loaded, while the
+    /// CPU that frees them had, or while a thread held in `before_cleartid` was
+    /// using them.
     pub static FREED_LOADED: AtomicU32 = AtomicU32::new(0);
+    /// Those of them that the CPU that frees them had loaded.  Unlike the rest
+    /// this does not depend on timing: it must be 0 at the end of the suite.
+    pub static FREED_LOADED_HERE: AtomicU32 = AtomicU32::new(0);
     /// (`DRAIN_TIMEOUTS`, `FREED_LOADED`), for a test to compare over its run.
     pub fn drain_counts() -> (u32, u32) {
         (DRAIN_TIMEOUTS.load(Ordering::SeqCst), FREED_LOADED.load(Ordering::SeqCst))
@@ -3133,6 +3153,10 @@ pub mod exit_test_hook {
     /// Points of `die_with_scheduler_off` and `before_cleartid`.
     pub const AT_VFORK_SCHEDULE: u64 = 8;
     pub const AT_CLEARTID: u64 = 9;
+    /// An object exists and is about to be opened as a descriptor.
+    pub const AT_FD_INSTALL: u64 = 10;
+    /// recvmsg(2) has opened descriptors and may have others to put back.
+    pub const AT_SCM_REQUEUE: u64 = 11;
     /// (point << 8 | exit status) of the one group exit to run, 0 = none.
     static GROUP_EXIT_AT: AtomicU64 = AtomicU64::new(0);
     /// Threads left able to run in a process that had begun to terminate.
@@ -3289,17 +3313,28 @@ pub mod exit_test_hook {
         }
     }
 
-    /// The page tables `cr3` (not the kernel's) are about to be freed.
-    pub(super) fn note_if_loaded(cr3: u64) {
+    /// The teardown of the address space `cr3` (not the kernel's) begins.
+    pub(super) fn note_if_loaded_elsewhere(cr3: u64) {
         if crate::mm::tlb::cr3_active_on_other_cpu(cr3) {
             FREED_LOADED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The page tables `cr3` (not the kernel's) are freed now: nothing between
+    /// this call and the free can sleep.
+    pub(super) fn note_if_loaded_here(cr3: u64) {
+        if crate::mm::vmm::get_cr3() == cr3 {
+            crate::serial_println!(
+                "[EXIT_RELEASE] page tables {:#x} freed while loaded on the CPU that frees them", cr3);
+            FREED_LOADED.fetch_add(1, Ordering::SeqCst);
+            FREED_LOADED_HERE.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     /// `pid`'s page tables `cr3` are about to be freed; no lock held.
     pub(super) fn freeing(pid: super::Pid, cr3: u64) {
         if cr3 != crate::mm::vmm::get_kernel_cr3() {
-            note_if_loaded(cr3);
+            note_if_loaded_elsewhere(cr3);
         }
         let user = super::PROCESS_TABLE.lock().iter()
             .find(|p| p.pid != pid && p.cr3 == cr3 && p.state != super::ProcessState::Zombie)
@@ -3315,15 +3350,73 @@ pub mod exit_test_hook {
     /// Called with no lock held just before `pid`'s address space is released,
     /// and when a thread that is not its process's last has begun to exit:
     /// while a hold is on, sleep a few ticks so that the parent polls, or the
-    /// other thread exits, inside this window even on one CPU.
+    /// other thread exits, inside this window even on one CPU.  The thread can
+    /// be back on the process's page tables afterwards, as after any sleep.
     pub(super) fn hold(pid: super::Pid) {
         if HOLD.load(Ordering::SeqCst)
             && super::current_pid_lockless() == pid
             && !super::current_is_dead(super::current_tid())
         {
             super::sleep_ticks(HOLD_TICKS);
-            // schedule() reloaded the process's CR3 when it resumed us.
-            super::leave_user_address_space();
+        }
+    }
+
+    /// Process whose exit is to sleep in `after_release` (0 = none), and two
+    /// others that it then ends.
+    static SLEEP_PID: AtomicU64 = AtomicU64::new(0);
+    static VICTIMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Exits that were back on user page tables after that sleep, and victims
+    /// whose end took the page tables of the thread that ended them away.
+    pub static BACK_ON_USER_SPACE: AtomicU32 = AtomicU32::new(0);
+    pub static LOST_OWN_SPACE: AtomicU32 = AtomicU32::new(0);
+
+    /// `pid` 0 disarms; an exit that already sleeps may then find no victims.
+    pub fn arm_sleep_after_release(pid: super::Pid, victims: [super::Pid; 2]) {
+        SLEEP_PID.store(0, Ordering::SeqCst);
+        for (v, pid) in VICTIMS.iter().zip(victims) { v.store(pid, Ordering::SeqCst); }
+        SLEEP_PID.store(pid, Ordering::SeqCst);
+    }
+
+    /// `pid`'s exit has dropped its descriptors; no lock held.  If armed, sleep
+    /// as the last close of a file can (disk I/O), and deliberately stay on the
+    /// page tables the thread wakes up with.
+    ///
+    /// At a `LATE_CLAIM`, check instead what could happen in such a sleep.  The
+    /// shell's `kill` must not end the thread, which still has to publish the
+    /// Zombie (if it does, the thread stays in here for good and the process
+    /// never becomes waitable), and the wake-up must not load user page tables.
+    pub(super) fn after_release(pid: super::Pid) {
+        if COUNTING.load(Ordering::SeqCst)
+            && LIFE[pid as usize % LIFE.len()].load(Ordering::SeqCst) & LATE_CLAIM != 0
+        {
+            super::kill_thread(super::current_tid());
+            super::enter_process_address_space(pid);
+            if crate::mm::vmm::get_cr3() == crate::mm::vmm::get_kernel_cr3() {
+                life(pid, LATE_RELEASE);
+            }
+            return;
+        }
+        if super::current_pid_lockless() != pid
+            || SLEEP_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst).is_err()
+        {
+            return;
+        }
+        super::sleep_ticks(1);
+        // schedule() did this if it switched to another thread meanwhile; do
+        // the same if there was none.
+        super::enter_process_address_space(pid);
+        let own = crate::mm::vmm::get_cr3();
+        if own != crate::mm::vmm::get_kernel_cr3() {
+            BACK_ON_USER_SPACE.fetch_add(1, Ordering::SeqCst);
+        }
+        for victim in &VICTIMS {
+            let victim = victim.swap(0, Ordering::SeqCst);
+            if victim == 0 { continue; } // disarmed meanwhile; 0 is the idle process
+            super::exit_group_pid(victim, 0);
+            if crate::mm::vmm::get_cr3() != own {
+                LOST_OWN_SPACE.fetch_add(1, Ordering::SeqCst);
+                super::enter_process_address_space(pid);
+            }
         }
     }
 
@@ -3453,15 +3546,20 @@ pub(crate) fn kill_unstarted_thread(tid: Tid) {
 /// Kill the thread `tid` from outside (the shell's `kill`).  A thread that runs
 /// user code takes its whole process with it, as SIGKILL does (signal(7)); the
 /// process releases its memory and becomes waitable.  A thread of a kernel
-/// process only becomes Dead.  Returns whether the thread exists.  Call with no
-/// lock held.
+/// process only becomes Dead.  Nothing happens if the exit of the process has
+/// begun: the thread may be the one that has yet to complete it.  Returns whether
+/// the thread exists.  Call with no lock held.
 pub fn kill_thread(tid: Tid) -> bool {
     let Some(pid) = THREAD_TABLE.lock().iter().find(|t| t.tid == tid).map(|t| t.pid) else {
         return false;
     };
     let kernel_cr3 = crate::mm::vmm::get_kernel_cr3();
-    let is_user = PROCESS_TABLE.lock().iter()
-        .any(|p| p.pid == pid && (p.vm_space.is_some() || (p.cr3 != 0 && p.cr3 != kernel_cr3)));
+    let (exiting, is_user) = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .map_or((false, false), |p| (p.state == ProcessState::Exiting,
+            p.vm_space.is_some() || (p.cr3 != 0 && p.cr3 != kernel_cr3)));
+    if exiting {
+        return true;
+    }
     if is_user && pid != current_pid_lockless() {
         let sig = crate::signal::SIGKILL;
         exit_group_pid_signaled(pid, sig, -(sig as i64));
@@ -3922,6 +4020,17 @@ pub fn free_process_memory(pid: Pid) {
             if give_up || p.vm_space.is_none() || p.cr3 == vmm::get_kernel_cr3()
                 || !crate::mm::tlb::cr3_active_on_other_cpu(p.cr3)
             {
+                // That was about the other CPUs.  The caller has usually left
+                // the page tables too, but schedule() loads them again whenever
+                // it resumes a thread that slept since.  From here to `cr3 = 0`
+                // nothing sleeps, and after it nothing loads them.  A caller
+                // from another process stays on its own page tables, also when
+                // `pid` only borrows those (clone(2), CLONE_VM).
+                if vmm::get_cr3() == p.cr3
+                    && (p.vm_space.is_some() || current_pid_lockless() == pid)
+                {
+                    leave_user_address_space();
+                }
                 p.cr3 = 0;
                 break p.vm_space.take();
             }
@@ -4077,7 +4186,7 @@ pub fn free_vm_space(vm_space: crate::mm::vma::VmSpace) {
         return;
     }
     #[cfg(feature = "test-mode")]
-    exit_test_hook::note_if_loaded(cr3);
+    exit_test_hook::note_if_loaded_elsewhere(cr3);
 
     // W216 mm_sem write-lock: see matching commentary in
     // `free_process_memory`.  The exec teardown path is at lower risk than
@@ -4173,6 +4282,8 @@ fn free_user_page_tables(cr3: u64) {
     // Guard: don't free kernel CR3 or a zero/already-freed CR3.
     let kernel_cr3 = crate::mm::vmm::get_kernel_cr3();
     if cr3 == 0 || cr3 == kernel_cr3 { return; }
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::note_if_loaded_here(cr3);
 
     // Drop the per-CR3 active-CPU tracking entry — no CPU should be
     // running on this address space any more (the caller has switched
@@ -4439,9 +4550,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
 
     // Close pipe and socket fds before releasing memory so peers see EOF / peer-close
     // promptly.  Only the last reference tears an object down (POSIX close()).
-    for fd in detach_counted_fds(pid) {
-        release_detached_fd(&fd);
-    }
+    release_descriptors(pid);
 
     // Release POSIX file locks held by this process (C1).
     crate::vfs::FILE_LOCKS.lock().retain(|l| l.pid != pid);
@@ -4550,8 +4659,8 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     }
 
     // Switch to the kernel page tables BEFORE freeing user page tables.
-    // Only relevant when the caller is on the user CR3 of the dying process —
-    // out-of-band callers (yield_self == false) are already on the kernel CR3.
+    // Only for a thread of the dying process: any other caller (yield_self ==
+    // false) stays on the page tables of its own.
     if yield_self {
         leave_user_address_space();
     }
@@ -5075,6 +5184,61 @@ fn detach_counted_fds(pid: Pid) -> Vec<crate::vfs::FileDescriptor> {
     PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)
         .map(|p| p.file_descriptors.iter_mut().filter_map(take_if_counted).collect())
         .unwrap_or_default()
+}
+
+/// Drop the counted references in `pid`'s descriptor table.  Both ways to end a
+/// process do this once, after `claim_exit`: a group exit, and the exit(2) of
+/// its last thread (POSIX.1-2017 `_exit()`: all open descriptors are closed).
+/// Call with no lock held.  May sleep (the last close of a socket can free
+/// files queued on it), after which this CPU has `pid`'s page tables loaded
+/// again, even if the caller had left them, unless `free_process_memory` has
+/// withdrawn them.
+fn release_descriptors(pid: Pid) {
+    for fd in detach_counted_fds(pid) {
+        release_detached_fd(&fd);
+    }
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::after_release(pid);
+}
+
+/// `pid`'s entry, for opening a descriptor in it.  `None` if the process is gone
+/// or its exit has begun: `release_descriptors` runs once, so what is opened
+/// later would never be closed.  Claiming the exit, emptying the table and
+/// opening a descriptor are ordered by `PROCESS_TABLE`: open it in the same
+/// hold as this check.
+pub fn process_for_open(procs: &mut [Process], pid: Pid) -> Option<&mut Process> {
+    procs.iter_mut().find(|p| p.pid == pid && !p.state.is_terminating())
+}
+
+/// Open `fds` in `pid` at the lowest free descriptor numbers, which are
+/// returned in order: all of them, or none.  On an error the caller still owns
+/// the objects behind them and releases them: EMFILE if there is no room, ESRCH
+/// if the process is gone or ending (`process_for_open`).  A thread that gets
+/// ESRCH may still run in user mode for a moment, until the exit marks it Dead.
+pub fn install_fds<const N: usize>(
+    pid: Pid, fds: [crate::vfs::FileDescriptor; N],
+) -> Result<[usize; N], i64> {
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::group_exit_at(exit_test_hook::AT_FD_INSTALL);
+    let mut procs = PROCESS_TABLE.lock();
+    let table = &mut process_for_open(&mut procs, pid).ok_or(-3i64)?.file_descriptors; // ESRCH
+    let mut nums = [0; N];
+    let mut free = (0..table.len().max(crate::vfs::MAX_FDS_PER_PROCESS))
+        .filter(|&i| table.get(i).map_or(true, |f| f.is_none()));
+    for n in &mut nums {
+        *n = free.next().ok_or(-24i64)?; // EMFILE
+    }
+    drop(free);
+    for (&n, fd) in nums.iter().zip(fds) {
+        // Lowest first, so a number past the end is the next one.
+        if n == table.len() { table.push(Some(fd)); } else { table[n] = Some(fd); }
+    }
+    Ok(nums)
+}
+
+/// `install_fds` for one descriptor: its number, or a negative errno.
+pub fn install_fd(pid: Pid, fd: crate::vfs::FileDescriptor) -> i64 {
+    install_fds(pid, [fd]).map_or_else(|errno| errno, |[n]| n as i64)
 }
 
 /// Fork a process: create a child that is a copy of the parent.
