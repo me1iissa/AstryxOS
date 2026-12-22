@@ -348,9 +348,10 @@ pub fn relative_ns_to_wake_tick(ns: u64) -> u64 {
     // ns → TSC cycles: cycles = ns * tsc_per_tick / 10_000_000  (10 ms/tick).
     // Use u128 for the intermediate product so a multi-second timeout cannot
     // overflow before the divide (tsc_per_tick is ~10^7 on a 1 GHz part, ns
-    // can be up to ~10^18 for the legal tv_sec range).
-    let ns_cycles =
-        ((ns as u128).saturating_mul(tsc_per_tick as u128) / 10_000_000u128) as u64;
+    // can be up to ~10^18 for the legal tv_sec range).  A result beyond u64
+    // saturates: cut to its low bits it would be some early deadline.
+    let ns_cycles = u64::try_from((ns as u128) * (tsc_per_tick as u128) / 10_000_000u128)
+        .unwrap_or(u64::MAX);
 
     let tsc_at_boot = TSC_AT_BOOT.load(Ordering::Acquire);
     let elapsed_now = rdtsc().wrapping_sub(tsc_at_boot);

@@ -829,11 +829,96 @@ where
             } else {
                 t.state = crate::proc::ThreadState::Blocked;
                 t.wake_tick = wake_tick;
+                t.wait_class = crate::proc::WaitClass::Uninterruptible;
             }
         }
     }
 
     FutexWaitOutcome::Enqueued
+}
+
+/// Why a futex waiter that runs again may stop waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FutexWaitEnd {
+    /// Its queue entry is gone: a wake-up was spent on it.
+    Woken,
+    /// The entry was still there at the deadline, and has been removed.
+    TimedOut,
+}
+
+/// Times a futex waiter was made runnable with its queue entry still there and
+/// its deadline still ahead, and went back to waiting.  Shown by the kdb
+/// `bell-stats` op (`futex_stray_wakes`) and at the end of a browser run.
+pub static FUTEX_STRAY_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Decide, after `schedule()` has returned to the futex waiter `tid`, whether
+/// its wait is over.  `None`: it is not, and the thread is parked again.
+///
+/// Running again proves nothing by itself: a wake-up meant for an earlier wait
+/// of this thread can arrive now.  futex(2) has ETIMEDOUT only for a time-out
+/// that was given and has expired.  What does prove something is the queue
+/// entry, which every wake removes.
+///
+/// The thread parks again in place.  Its entry keeps its position in the queue,
+/// and the futex word is not read again: it is compared once, to decide whether
+/// the wait begins.  Check and park are one FUTEX_WAITERS hold, like the first
+/// park, so a wake cannot fall between them.
+///
+/// The entry may have been moved by FUTEX_REQUEUE.  The record that says where
+/// to is only read while the wait goes on, and dropped when it ends.  It is kept
+/// under the pid of the process that requeued.  For a PROCESS_SHARED futex that
+/// can be another process, which may even have exited since and taken its records
+/// along; such a waiter looks for its entry in every queue before it takes the
+/// entry for gone.
+///
+/// Lock order: FUTEX_WAITERS → FUTEX_REQUEUE_DEST, FUTEX_WAITERS → THREAD_TABLE.
+pub(crate) fn futex_wait_end_or_repark(
+    pid: u64, wait_key: FutexKey, tid: u64, wake_tick: u64,
+) -> Option<FutexWaitEnd> {
+    use core::sync::atomic::Ordering;
+    let mut waiters = FUTEX_WAITERS.lock();
+    let mut key = FUTEX_REQUEUE_DEST.lock().get(&(pid, tid)).copied().unwrap_or(wait_key);
+    let mut listed = waiters.get(&key).is_some_and(|list| list.contains(&tid));
+    // Only waiters on the queue of a shared word can be moved by another process.
+    let shared = wait_key.0 == FUTEX_SHARED_NS || key.0 == FUTEX_SHARED_NS;
+    if !listed && shared {
+        if let Some((&found, _)) = waiters.iter().find(|(_, list)| list.contains(&tid)) {
+            key = found;
+            listed = true;
+        }
+    }
+    let timed_out = listed && crate::arch::x86_64::irq::get_ticks() >= wake_tick;
+    if listed && !timed_out {
+        let mut threads = crate::proc::THREAD_TABLE.lock();
+        if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
+            // As in `proc::sleep_ticks`: a peer CPU that sees a wake before our
+            // `schedule()` has saved this context must not use a stale RSP.
+            t.ctx_rsp_valid.store(false, Ordering::Release);
+            if crate::proc::enter_wait_unless_dead(t, crate::proc::ThreadState::Blocked,
+                wake_tick, crate::proc::WaitClass::Uninterruptible)
+            {
+                FUTEX_STRAY_WAKES.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+        // Killed meanwhile: leave the queue; the thread does not get back to
+        // user mode.
+    }
+    if shared {
+        // Thread ids are unique in the system: every record of `tid` is ours.
+        FUTEX_REQUEUE_DEST.lock().retain(|&(_, t), _| t != tid);
+    } else {
+        FUTEX_REQUEUE_DEST.lock().remove(&(pid, tid));
+    }
+    if listed {
+        if let Some(list) = waiters.get_mut(&key) {
+            list.retain(|&t| t != tid);
+            if list.is_empty() {
+                waiters.remove(&key);
+            }
+        }
+    }
+    Some(if timed_out { FutexWaitEnd::TimedOut } else { FutexWaitEnd::Woken })
 }
 
 /// SCM_RIGHTS pending fd transfers.
@@ -3514,7 +3599,8 @@ fn set_child_wait_park(tid: crate::proc::Tid, park: bool) {
     let mut threads = crate::proc::THREAD_TABLE.lock();
     if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
         if park {
-            crate::proc::enter_wait_unless_dead(t, ThreadState::Blocked, WAIT_CHILD_SENTINEL);
+            crate::proc::enter_wait_unless_dead(
+                t, ThreadState::Blocked, WAIT_CHILD_SENTINEL, crate::proc::WaitClass::Uninterruptible);
         } else if t.wake_tick == WAIT_CHILD_SENTINEL {
             if t.state == ThreadState::Blocked {
                 t.state = ThreadState::Ready;
@@ -6171,7 +6257,7 @@ pub(crate) fn sys_nanosleep(milliseconds: u64) -> i64 {
 
     // Convert milliseconds to timer ticks (assuming ~1000 Hz PIT).
     let ticks = if milliseconds == 0 { 1 } else { milliseconds };
-    crate::proc::sleep_ticks(ticks);
+    crate::proc::sleep_until(crate::arch::x86_64::irq::get_ticks().saturating_add(ticks));
     0
 }
 

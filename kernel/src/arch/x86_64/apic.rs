@@ -1648,6 +1648,7 @@ pub extern "C" fn ap_rust_entry() -> ! {
             kernel_stack_base: 0,
             kernel_stack_size: 0,
             wake_tick: 0,
+            wait_class: crate::proc::WaitClass::Uninterruptible,
             name: {
                 let mut name = [0u8; 32];
                 let prefix = b"ap_idle_";

@@ -2174,6 +2174,8 @@ user_pref("security.sandbox.content.level", 0);
                 ff_out_png::emit_out_png();
             }
 
+            serial_println!("[FUTEX] stray wake-ups of waiters: {}",
+                syscall::FUTEX_STRAY_WAKES.load(core::sync::atomic::Ordering::Relaxed));
             serial_println!("[FFTEST] DONE");
 
             // Brief pause for QMP screendump, then exit.

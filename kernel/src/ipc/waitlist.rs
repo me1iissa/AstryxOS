@@ -22,6 +22,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use crate::proc::WaitClass;
 
 /// A list of thread IDs parked on a single wake condition.
 ///
@@ -57,7 +58,7 @@ impl WaitList {
 
     /// Enqueue `tid` on the wait list, then mark the matching thread
     /// `Blocked` with the supplied `wake_tick` deadline (use `u64::MAX`
-    /// for an indefinite block).  The caller MUST hold the outer wait-list
+    /// for an indefinite block) and wait class.  The caller MUST hold the outer wait-list
     /// lock for the duration of this call; this function additionally
     /// acquires `proc::THREAD_TABLE` while still holding it (lock order:
     /// `WaitList parent` -> `THREAD_TABLE`, identical to the futex
@@ -66,7 +67,7 @@ impl WaitList {
     ///
     /// The caller invokes `crate::sched::schedule()` after the outer lock
     /// has been dropped.
-    pub fn enqueue_self_blocked(&mut self, tid: u64, wake_tick: u64) {
+    pub fn enqueue_self_blocked(&mut self, tid: u64, wake_tick: u64, class: WaitClass) {
         self.tids.push(tid);
         let mut threads = crate::proc::THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
@@ -76,7 +77,7 @@ impl WaitList {
             // scheduler tick or an explicit `wake_all`) cannot load a
             // stale RSP between the state write and our schedule().
             t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
-            crate::proc::enter_wait_unless_dead(t, crate::proc::ThreadState::Blocked, wake_tick);
+            crate::proc::enter_wait_unless_dead(t, crate::proc::ThreadState::Blocked, wake_tick, class);
         }
     }
 
@@ -653,7 +654,7 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
         drop(bell);
         return true;
     }
-    bell.enqueue_self_blocked(tid, wake_tick);
+    bell.enqueue_self_blocked(tid, wake_tick, WaitClass::Uninterruptible);
     // Drop the bell AFTER enqueue but BEFORE schedule(): a wake that
     // arrives between here and schedule() finds us already on the list
     // and flips us Blocked→Ready, so the schedule() (or the scheduler
