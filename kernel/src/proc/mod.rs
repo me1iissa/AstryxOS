@@ -2704,8 +2704,8 @@ pub fn exit_thread(exit_code: i64) -> ! {
         let _ = crate::signal::kill(parent_pid, crate::signal::SIGCHLD);
     }
 
-    // ── Metrics: clear last-syscall slot when this thread's exit completes
-    //               the process's teardown ────────────────────────────────
+    // ── Metrics: mark the process exited (and clear its last-syscall slot)
+    //               when this thread's exit completes the teardown ────────
     //
     // Same rationale as in `exit_group_inner`: exit_thread is `-> !`, so
     // `proc_metrics::leave_syscall` is never invoked from the normal
@@ -2716,7 +2716,7 @@ pub fn exit_thread(exit_code: i64) -> ! {
     // may still be alive and their syscall activity will overwrite the slot
     // normally.
     if all_dead {
-        proc_metrics::leave_syscall(pid);
+        proc_metrics::mark_exited(pid);
     }
 
     park_exited_thread();
@@ -3834,7 +3834,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
         let _ = crate::signal::kill(parent_pid, crate::signal::SIGCHLD);
     }
 
-    // ── Metrics: clear the dying process's last-syscall slot ────────────────
+    // ── Metrics: mark the process exited, clear its last-syscall slot ───────
     //
     // `proc_metrics::leave_syscall` is normally called at the tail of the
     // syscall dispatcher after the match returns.  exit_group(231) never
@@ -3847,11 +3847,10 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     //
     // Clear it explicitly here so the diagnostic correctly reflects the
     // truth: teardown is done; the process is a zombie awaiting reap, not
-    // a thread stuck in a syscall.  Symmetric with `leave_syscall` from
-    // the normal return path.  `proc_metrics::leave_syscall` is wait-free
-    // and takes no locks (one atomic store), so it is safe to invoke even
-    // immediately before `schedule()` switches us off-CPU permanently.
-    proc_metrics::leave_syscall(pid);
+    // a thread stuck in a syscall.  `proc_metrics::mark_exited` is wait-free
+    // and takes no locks, so it is safe to invoke even immediately before
+    // `schedule()` switches us off-CPU permanently.
+    proc_metrics::mark_exited(pid);
 
     // The calling thread (yield_self) is now Dead: `exit_group` parks it via
     // `park_exited_thread`, which never returns.  Out-of-band callers

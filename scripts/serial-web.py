@@ -369,20 +369,28 @@ def read_context(path, line, ctx):
 # ── Guest metrics: latest [PROC-METRICS] per pid + global [HB] ────────────────
 # [PROC-METRICS] tick=306000 pid=5 name=… sc=2184 (vm=1254 file=690 net=7 sync=38
 #   proc=70 sig=40 other=85) pf=10076 disk=R1801216/W0 rreq=2174 net=R0/W100
-#   STUCK_IN_NR=7@190912t      (older logs) / cur_nr=5@25t (newer)
+#   STUCK_IN_NR=7@190912t      (older logs) / cur_nr=5@25t (newer) / exited=1
+# A process is printed when its counters moved or it is inside a system call, and
+# once more after it exited; one that is missing from a report is unchanged.
 _PM_RE = re.compile(
     r"\[PROC-METRICS\] tick=(?P<tick>\d+) pid=(?P<pid>\d+) name=(?P<name>\S+) "
     r"sc=(?P<sc>\d+) \((?P<bd>[^)]*)\) pf=(?P<pf>\d+) "
     r"disk=R(?P<dr>\d+)/W(?P<dw>\d+) rreq=(?P<rreq>\d+) "
     r"net=R(?P<nr>\d+)/W(?P<nw>\d+)"
+    r"(?P<exited> exited=1)?"
     r"(?:.*?(?:STUCK_IN_NR|cur_nr)=(?P<stuck>\d+)@(?P<stuckt>\d+)t)?"
 )
+# The kernel's own lines for a process leaving the process table.
+_REAPED_RE = re.compile(r"\[PROC\] (?:waitpid: reaped|auto-reaped orphan zombie) PID (\d+)")
+# path -> (size at last scan, {pid: record}): an unchanged process is not printed
+# again, so its last line can scroll out of the tail window while it still holds.
+_pm_seen = {}
 _HB_RE = re.compile(r"\[HB\] tick=(\d+) cpu=(\d+) pf=(\d+) sc=(\d+)")
 
 
 def scan_metrics(path, size):
     """Latest guest-metrics sample: the most-recent [PROC-METRICS] line for each
-    pid (within the tail window) + the most-recent [HB] global heartbeat. Returns
+    pid (remembered across calls; the first call sees the tail window) + the most-recent [HB] global heartbeat. Returns
     raw counters; the client derives rates from successive polls (it keeps the
     rolling buffer). 'mem' is a pf-pressure PROXY against 2 GiB — there is no
     exact used-bytes counter in the serial log."""
@@ -398,9 +406,13 @@ def scan_metrics(path, size):
         hb = {"tick": int(m.group(1)), "cpu": int(m.group(2)),
               "pf": int(m.group(3)), "sc": int(m.group(4))}
     # latest PROC-METRICS per pid (keep order of last-seen tick)
-    pids = {}
+    prev_size, seen = _pm_seen.get(path, (0, {}))
+    pids = dict(seen) if size >= prev_size else {}   # a shorter log is a new boot
     for m in _PM_RE.finditer(text):
         pid = int(m.group("pid"))
+        name = m.group("name").rsplit("/", 1)[-1][:28]
+        if name == "?" and pid in pids:     # process table was busy just then
+            name = pids[pid]["name"]
         bd = {}
         for part in m.group("bd").split():
             if "=" in part:
@@ -412,7 +424,7 @@ def scan_metrics(path, size):
         pids[pid] = {
             "pid": pid,
             "tick": int(m.group("tick")),
-            "name": m.group("name").rsplit("/", 1)[-1][:28],
+            "name": name,
             "sc": int(m.group("sc")),
             "bd": bd,
             "pf": int(m.group("pf")),
@@ -422,7 +434,11 @@ def scan_metrics(path, size):
             "net_r": int(m.group("nr")),
             "net_w": int(m.group("nw")),
             "stuck_nr": int(m.group("stuck")) if m.group("stuck") else None,
+            "exited": bool(m.group("exited")),
         }
+    for m in _REAPED_RE.finditer(text):     # PIDs are never reused within a boot
+        pids.pop(int(m.group(1)), None)
+    _pm_seen[path] = (size, pids)
     plist = sorted(pids.values(), key=lambda p: p["pid"])
     # aggregate totals across pids (for the top-line IO/IOPS gauges)
     agg = {"sc": 0, "pf": 0, "disk_r": 0, "disk_w": 0,

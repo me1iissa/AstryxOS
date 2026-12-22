@@ -682,6 +682,12 @@ pub fn run() -> ! {
     total += 1;
     if test_700_proc_metrics_emit_no_alloc() { passed += 1; }
 
+    // ── proc_metrics: the periodic report is bounded and says only what is new ──
+    total += 1;
+    if test_proc_metrics_report_only_news() { passed += 1; }
+    total += 1;
+    if test_proc_metrics_report_cap() { passed += 1; }
+
     // ── Test 0c: virtio-serial / /dev/vport0p0 (Phase QGA-1) ─────────────
     #[cfg(feature = "qga")]
     {
@@ -3331,6 +3337,10 @@ pub fn run() -> ! {
     {
         total += 1;
         if test_228_auto_reap_orphan_zombies() { passed += 1; }
+
+    // ── Every way out of a process ends its periodic metrics lines ───────
+    total += 1;
+    if test_proc_metrics_exit_paths_go_silent() { passed += 1; }
     }
 
     // ── Test 502: waitpid prepare-to-wait lost-wakeup close ──────────────
@@ -45371,8 +45381,31 @@ fn test_700_proc_metrics_emit_no_alloc() -> bool {
         true
     } else {
         test_fail!("proc_metrics/emit",
-                   "emit_periodic allocated from the ISR path (heap-alloc counter advanced)");
+                   "emit_periodic allocated from the ISR path (heap-alloc counter advanced), \
+                    or did not print the stuck, exited and summary lines");
         false
+    }
+}
+
+// ── proc_metrics: what the periodic report prints ───────────────────────────
+//
+// The report runs in the timer interrupt and writes to the UART, so its length
+// is time stolen from whatever the CPU was doing.  It must not repeat finished
+// or unchanged processes, must keep repeating a process that is inside a
+// system call, and must stay under its line cap without hiding a stuck one.
+fn test_proc_metrics_report_only_news() -> bool {
+    test_header!("proc_metrics report prints only what is new");
+    match crate::proc::proc_metrics::report_only_news_selftest() {
+        Ok(()) => { test_pass!("proc_metrics report prints only what is new"); true }
+        Err(e) => { test_fail!("proc_metrics/report-news", "{}", e); false }
+    }
+}
+
+fn test_proc_metrics_report_cap() -> bool {
+    test_header!("proc_metrics report is capped, stuck processes first");
+    match crate::proc::proc_metrics::report_cap_selftest() {
+        Ok(()) => { test_pass!("proc_metrics report is capped, stuck processes first"); true }
+        Err(e) => { test_fail!("proc_metrics/report-cap", "{}", e); false }
     }
 }
 
@@ -48760,9 +48793,9 @@ fn test_serial_write_fifo_irq_window() -> bool {
     let msg_str = unsafe { core::str::from_utf8_unchecked(&msg) };
 
     // Helper: convert a TSC delta to (ms, tenths) using tsc_per_tick
-    // (cycles per 10 ms PIT tick).
+    // (cycles per 10 ms PIT tick, so a tenth of a ms is a hundredth of it).
     let ms_pair = |dt: u64| -> (u64, u64) {
-        let ten_x = dt / (tsc_per_tick / 10).max(1);
+        let ten_x = dt / (tsc_per_tick / 100).max(1);
         (ten_x / 10, ten_x % 10)
     };
 
@@ -55912,6 +55945,72 @@ fn test_228_auto_reap_orphan_zombies() -> bool {
     test_println!("  child threads cleared from THREAD_TABLE ✓");
 
     test_pass!("exit_group auto-reaps doubly-orphaned zombie children");
+    true
+}
+
+/// Each way a process can end tells the periodic metrics report, which then
+/// prints one final line for the (unreaped) process and no more:
+///   * a group exit (`exit_group_pid`),
+///   * the exit of its last thread (`exit_thread`),
+///   * a fatal signal to a process without signal state (`signal::kill`).
+fn test_proc_metrics_exit_paths_go_silent() -> bool {
+    use crate::proc::{proc_metrics, PROCESS_TABLE};
+
+    test_header!("proc_metrics: an exited process gets one final line");
+
+    fn exits_at_once() {
+        crate::hal::enable_interrupts();
+        crate::proc::exit_thread(0);
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let hold = proc_metrics::HoldReports::new();
+
+    let by_group = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "pm_exit_group", &crate::proc::hello_elf::HELLO_ELF, &["pm_exit_group"], &[]
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            if !was_active { crate::sched::disable(); }
+            test_fail!("proc_metrics/exit-paths", "create_user_process: {:?}", e);
+            return false;
+        }
+    };
+    let entry = exits_at_once as *const () as u64;
+    let by_signal = crate::proc::create_kernel_process_suspended("pm_kill", entry);
+    let by_thread = crate::proc::create_kernel_process("pm_exit_thread", entry);
+    let pids = [by_group, by_signal, by_thread];
+    for p in pids { proc_metrics::bump_page_fault(p); }
+
+    crate::proc::exit_group_pid(by_group, 0);
+    let killed = crate::signal::kill(by_signal, crate::signal::SIGKILL);
+    let exited = tick_wait(300, || pids.iter().all(|&p| proc_metrics::has_exited(p)));
+
+    let tick = crate::arch::x86_64::irq::get_ticks();
+    let first = hold.count_lines(tick, proc_metrics::REPORTS_TO_DRAIN, &pids);
+    for p in pids { proc_metrics::bump_page_fault(p); }
+    let second = hold.count_lines(tick, proc_metrics::REPORTS_TO_DRAIN, &pids);
+    drop(hold);
+
+    for p in pids {
+        let parent = PROCESS_TABLE.lock().iter().find(|q| q.pid == p).map(|q| q.parent_pid);
+        if let Some(parent) = parent { let _ = crate::proc::waitpid(parent, p as i64); }
+    }
+    if !was_active { crate::sched::disable(); }
+
+    if killed != 0 || !exited.met() {
+        test_fail!("proc_metrics/exit-paths",
+            "kill returned {}; {:?} not all marked exited ({})", killed, pids, exited.why());
+        return false;
+    }
+    if first != [1, 1, 1] || second != [0, 0, 0] {
+        test_fail!("proc_metrics/exit-paths",
+            "lines per process [group exit, signal, last thread]: {:?}, then {:?}; \
+             expected one final line each, then none", first, second);
+        return false;
+    }
+    test_pass!("proc_metrics: an exited process gets one final line");
     true
 }
 
