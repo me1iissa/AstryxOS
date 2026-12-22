@@ -687,6 +687,9 @@ pub fn run() -> ! {
     if test_proc_metrics_report_only_news() { passed += 1; }
     total += 1;
     if test_proc_metrics_report_cap() { passed += 1; }
+    // Early in the suite on purpose: it needs new PIDs that the metrics table covers.
+    total += 1;
+    if test_proc_metrics_exit_paths_go_silent() { passed += 1; }
 
     // ── Test 0c: virtio-serial / /dev/vport0p0 (Phase QGA-1) ─────────────
     #[cfg(feature = "qga")]
@@ -3337,10 +3340,6 @@ pub fn run() -> ! {
     {
         total += 1;
         if test_228_auto_reap_orphan_zombies() { passed += 1; }
-
-    // ── Every way out of a process ends its periodic metrics lines ───────
-    total += 1;
-    if test_proc_metrics_exit_paths_go_silent() { passed += 1; }
     }
 
     // ── Test 502: waitpid prepare-to-wait lost-wakeup close ──────────────
@@ -55999,6 +55998,12 @@ fn test_proc_metrics_exit_paths_go_silent() -> bool {
     }
     if !was_active { crate::sched::disable(); }
 
+    if let Some(p) = pids.iter().find(|&&p| p as usize >= proc_metrics::METRICS_TABLE_SIZE) {
+        test_fail!("proc_metrics/exit-paths",
+            "new PID {} is outside the metrics table ({} slots); run this test earlier",
+            p, proc_metrics::METRICS_TABLE_SIZE);
+        return false;
+    }
     if killed != 0 || !exited.met() {
         test_fail!("proc_metrics/exit-paths",
             "kill returned {}; {:?} not all marked exited ({})", killed, pids, exited.why());

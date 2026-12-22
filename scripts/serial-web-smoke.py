@@ -561,7 +561,7 @@ def main():
 
     # metrics — both STUCK_IN_NR and cur_nr variants parse
     size = os.path.getsize(log)
-    mt = sw.scan_metrics(log, size)
+    mt = sw.scan_metrics(log)
     check("metrics hb parsed", mt.get("hb") and mt["hb"]["sc"] == 1500, mt.get("hb"))
     pids = {p["pid"]: p for p in mt.get("pids", [])}
     check("metrics pid1 latest sc", pids.get(1, {}).get("sc") == 900, pids.get(1, {}).get("sc"))

@@ -41,10 +41,15 @@
 //! The report runs in the timer interrupt, so it prints only what is new and
 //! at most [`MAX_REPORT_LINES`] processes: one that is inside a system call
 //! (every interval, with its `cur_nr=`/`STUCK_IN_NR=` tag), one whose counters
-//! moved since its last line, and one final `exited=1` line for a process that
-//! has exited.  A process missing from a report is therefore unchanged, not
-//! gone; its last line still holds.  If the cap leaves processes out, a last
-//! line says how many (`omitted=`).
+//! moved or that left its tagged call since its last line, and one final
+//! `exited=1` line for a process that has exited.
+//!
+//! A last line counts who is missing.  `omitted=` processes had something to
+//! say but did not fit.  `quiet=` processes are alive, outside a system call as
+//! far as their slot knows, and unchanged: their last line still holds.  A hung
+//! process that is not in a call shows up there, and so does one with a thread
+//! parked in a call after a sibling thread returned from another, because
+//! `last_sc_nr` is shared by all threads of the process.
 
 extern crate alloc;
 
@@ -103,6 +108,9 @@ pub struct ProcessMetrics {
     /// [`activity`](Self::activity) as of the last report line printed for
     /// this process; 0 = none yet.  Written only by the periodic report.
     reported: AtomicU64,
+    /// That line carried a `cur_nr=`/`STUCK_IN_NR=` tag.  Leaving a call moves
+    /// no counter, so without this nothing would ever take the tag back.
+    reported_in_call: AtomicBool,
     /// [`ALIVE`] → [`HAS_EXITED`] (exit path) → [`FINAL_LINE_PRINTED`]
     /// (periodic report).
     exit_state: AtomicU8,
@@ -131,6 +139,7 @@ impl ProcessMetrics {
             last_sc_nr:   AtomicI32::new(-1),
             last_sc_tick: AtomicU64::new(0),
             reported:     AtomicU64::new(0),
+            reported_in_call: AtomicBool::new(false),
             exit_state:   AtomicU8::new(ALIVE),
         }
     }
@@ -152,6 +161,7 @@ impl ProcessMetrics {
         self.last_sc_nr.store(-1, Ordering::Relaxed);
         self.last_sc_tick.store(0, Ordering::Relaxed);
         self.reported.store(0, Ordering::Relaxed);
+        self.reported_in_call.store(false, Ordering::Relaxed);
         self.exit_state.store(ALIVE, Ordering::Relaxed);
     }
 
@@ -296,8 +306,11 @@ pub fn leave_syscall(pid: Pid) {
 /// exiting thread never reaches [`leave_syscall`] through the dispatcher.
 ///
 /// Called at the end of the exit paths rather than when the process turns
-/// Zombie, so that a teardown that hangs still shows up as `STUCK_IN_NR`.
-/// Wait-free, takes no locks.
+/// Zombie, so that a teardown that hangs is not reported as finished: it shows
+/// as `STUCK_IN_NR` when the process ended itself with a system call, and counts
+/// as `quiet=` when a signal ended it on the way back to user mode.  A process
+/// killed while sibling threads live on stays unmarked until the last of them
+/// exits.  Wait-free, takes no locks.
 pub fn mark_exited(pid: Pid) {
     if let Some(m) = lookup(pid) {
         m.last_sc_nr.store(-1, Ordering::Relaxed);
@@ -441,26 +454,36 @@ const STUCK_TICKS: u64 = 300;
 /// `EMIT_INTERVAL_TICKS` regardless of how many CPUs deliver the tick.
 static LAST_EMIT_TICK: AtomicU64 = AtomicU64::new(0);
 
-/// Most per-process lines one report may print.  A report runs in interrupt
+/// Per-process lines one report normally stops at.  A report runs in interrupt
 /// context and every byte is a port write (a VM exit under a hypervisor), so
 /// its length is time during which this CPU runs nothing else: 110 lines were
 /// measured at 1.8 s under KVM.  16 leaves room for a multi-process browser
 /// while bounding a report to a few hundred milliseconds on that machine.
-pub const MAX_REPORT_LINES: usize = 16;
-
-/// Slot at which the next capped report resumes its selection.
-static REPORT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+pub const REPORT_LINES: usize = 16;
 
 // What a slot has to say in one report, most interesting first.  Selection
 // fills the report class by class, so a process that is stuck in a system
 // call is only ever left out in favour of others that are stuck too.
 const STUCK: u8 = 0;    // alive, inside one system call for >= STUCK_TICKS
 const IN_CALL: u8 = 1;  // alive, inside a system call
-const CHANGED: u8 = 2;  // alive, counters moved since its last line
+const CHANGED: u8 = 2;  // alive, counters moved or call left since its last line
 const EXITED: u8 = 3;   // exited, final line not printed yet
 const CLASSES: usize = 4;
-const SILENT: u8 = 4;   // nothing new
-const PICKED: u8 = 5;   // selected for this report
+const QUIET: u8 = 4;    // alive, nothing new: counted, not printed
+const SILENT: u8 = 5;   // unused slot, or final line printed
+const PICKED: u8 = 6;   // selected for this report
+
+/// Lines each class gets even when the classes before it have used up
+/// [`REPORT_LINES`].  Processes parked in system calls are due in every report,
+/// so without this 16 of them would hide a spinning process for good.
+const CLASS_FLOOR: [usize; CLASSES] = [REPORT_LINES, 2, 1, 1];
+
+/// Hard cap on the per-process lines of one report.
+pub const MAX_REPORT_LINES: usize =
+    REPORT_LINES + CLASS_FLOOR[1] + CLASS_FLOOR[2] + CLASS_FLOOR[3];
+
+/// Per class, the slot at which the next report resumes its selection.
+static REPORT_CURSOR: [AtomicUsize; CLASSES] = [const { AtomicUsize::new(0) }; CLASSES];
 
 /// One line of a report, handed to the sink of [`run_report`].
 struct ReportLine {
@@ -498,29 +521,31 @@ fn classify(idx: usize, tick: u64) -> u8 {
         let since = m.last_sc_tick.load(Ordering::Relaxed);
         return if tick.saturating_sub(since) >= STUCK_TICKS { STUCK } else { IN_CALL };
     }
-    if activity != m.reported.load(Ordering::Relaxed) { CHANGED } else { SILENT }
+    if activity != m.reported.load(Ordering::Relaxed)
+        || m.reported_in_call.load(Ordering::Relaxed) { CHANGED } else { QUIET }
 }
 
 /// Decide what the report at `tick` says and hand each line to `line`, in PID
-/// order.  Returns how many processes of each class had something to say but
-/// did not fit in [`MAX_REPORT_LINES`]; they stay due, and the next report
-/// starts selecting after the last slot this one took, so processes of one
-/// class take turns.
+/// order.  Returns, indexed by class, how many processes had something to say
+/// but did not fit, and in the last element ([`QUIET`]) how many live ones had
+/// nothing new.  Those that did not fit stay due, and the next report starts
+/// selecting a class after the last slot it took from it, so the processes of
+/// one class take turns.
 ///
 /// Lock-free and allocation-free (see [`emit_periodic`]).
-fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES] {
+fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES + 1] {
     // PID 0 (idle) is never reported.
     let mut class = [SILENT; METRICS_TABLE_SIZE];
-    let mut left = [0usize; CLASSES];
+    let mut left = [0usize; CLASSES + 1];
     for idx in 1..METRICS_TABLE_SIZE {
         class[idx] = classify(idx, tick);
         if let Some(n) = left.get_mut(class[idx] as usize) { *n += 1; }
     }
 
-    let start = REPORT_CURSOR.load(Ordering::Relaxed);
-    let mut room = MAX_REPORT_LINES;
-    let mut last = start;
+    let mut room = REPORT_LINES;
     for c in 0..CLASSES {
+        room = room.max(CLASS_FLOOR[c]);
+        let start = REPORT_CURSOR[c].load(Ordering::Relaxed);
         for k in 0..METRICS_TABLE_SIZE {
             if room == 0 || left[c] == 0 { break; }
             let idx = (start + k) % METRICS_TABLE_SIZE;
@@ -528,12 +553,9 @@ fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES] 
                 class[idx] = PICKED;
                 left[c] -= 1;
                 room -= 1;
-                last = idx;
+                REPORT_CURSOR[c].store((idx + 1) % METRICS_TABLE_SIZE, Ordering::Relaxed);
             }
         }
-    }
-    if left != [0; CLASSES] {
-        REPORT_CURSOR.store((last + 1) % METRICS_TABLE_SIZE, Ordering::Relaxed);
     }
 
     for idx in 1..METRICS_TABLE_SIZE {
@@ -546,6 +568,7 @@ fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES] 
         let in_call = (!exited && snap.last_sc_nr >= 0)
             .then(|| tick.saturating_sub(snap.last_sc_tick));
         m.reported.store(snap.activity(), Ordering::Relaxed);
+        m.reported_in_call.store(in_call.is_some(), Ordering::Relaxed);
         if exited { m.exit_state.store(FINAL_LINE_PRINTED, Ordering::Relaxed); }
         line(&ReportLine { snap, in_call, exited });
     }
@@ -553,9 +576,10 @@ fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES] 
 }
 
 /// Emit one `[PROC-METRICS]` block to the serial console: a line for each
-/// process with something new to say (see [`run_report`]) and, if the cap cut
-/// the report short, one summary line.  The name is `?` when `PROCESS_TABLE`
-/// is contended.  Returns the number of processes left out.
+/// process with something new to say (see [`run_report`]) and one summary line
+/// if any live process is missing from it or the cap cut it short.  The name is
+/// `?` when `PROCESS_TABLE` is contended.  Returns the number of processes that
+/// did not fit.
 ///
 /// ALLOCATION-FREE by construction.  This runs from the timer ISR (via
 /// [`maybe_emit_periodic`]); a heap allocation here would take the global
@@ -620,12 +644,13 @@ fn emit_periodic(tick: u64) -> usize {
         );
     });
 
-    let omitted: usize = left.iter().sum();
-    if omitted > 0 {
+    let omitted: usize = left[..CLASSES].iter().sum();
+    let quiet = left[QUIET as usize];
+    if omitted > 0 || quiet > 0 {
         // No `pid=` or `sc=` token: readers key per-process lines on those.
         crate::serial_println!(
-            "[PROC-METRICS] tick={} omitted={} (stuck:{} in_call:{} changed:{} exited:{}) cap={}",
-            tick, omitted, left[0], left[1], left[2], left[3], MAX_REPORT_LINES
+            "[PROC-METRICS] tick={} omitted={} (stuck:{} in_call:{} changed:{} exited:{}) quiet={}",
+            tick, omitted, left[0], left[1], left[2], left[3], quiet
         );
     }
     omitted
@@ -727,12 +752,14 @@ const SCRATCH: core::ops::Range<Pid> = 200..250;
 
 /// Reports that are enough to print every slot once under the cap.
 #[cfg(feature = "test-mode")]
-pub const REPORTS_TO_DRAIN: usize = METRICS_TABLE_SIZE.div_ceil(MAX_REPORT_LINES);
+pub const REPORTS_TO_DRAIN: usize = METRICS_TABLE_SIZE.div_ceil(REPORT_LINES);
 
 /// Test-only: a report says only what is new.  30 exited processes, one live
 /// process whose counters move, one inside a system call and one idle: once
 /// everything has been said, the next report has a line for the second and the
-/// third (tagged) and for nobody else.
+/// third (tagged) and for nobody else.  When the third leaves its call, one
+/// untagged line takes the tag back.  From then on it is counted as quiet, and
+/// so is a process with one thread still in a call after another returned.
 #[cfg(feature = "test-mode")]
 pub fn report_only_news_selftest() -> Result<(), alloc::string::String> {
     use alloc::format;
@@ -751,6 +778,21 @@ pub fn report_only_news_selftest() -> Result<(), alloc::string::String> {
     run_report(tick, |l| {
         if all.contains(&l.snap.pid) { second.push((l.snap.pid, l.in_call, l.exited)); }
     });
+
+    leave_syscall(stuck);
+    let mut third = alloc::vec::Vec::new();
+    run_report(tick, |l| {
+        if all.contains(&l.snap.pid) { third.push((l.snap.pid, l.in_call, l.exited)); }
+    });
+    let fourth = hold.count_lines(tick, 2, &all);
+    // `idle` stands for two threads: one stays in its call, one returns.
+    enter_syscall(idle, 202, 5);
+    enter_syscall(idle, 0, 6);
+    leave_syscall(idle);
+    let threads = hold.count_lines(tick, 2, &all);
+    // At least: the system's own processes may be quiet too.
+    let quiet = run_report(tick, |_| ())[QUIET as usize];
+    let all_quiet = [moving, stuck, idle].iter().all(|&p| classify(p as usize, tick) == QUIET);
     for &p in &all { unregister(p); }
 
     if let Some(i) = (0..30).find(|&i| first[i] != 1) {
@@ -767,11 +809,20 @@ pub fn report_only_news_selftest() -> Result<(), alloc::string::String> {
     if second != [(moving, None, false), (stuck, Some(STUCK_TICKS), false)] {
         return Err(format!("last report said {:?}", second));
     }
+    if third != [(stuck, None, false)] || fourth.iter().any(|&n| n != 0) {
+        return Err(format!("after pid {} left its call: {:?}, then {:?} lines; expected one \
+            untagged line, then none", stuck, third, fourth));
+    }
+    if threads[32] != 1 || !all_quiet || quiet < 3 {
+        return Err(format!("3 live processes with nothing new: {} lines for the threaded one, \
+            all quiet: {}, quiet={}", threads[32], all_quiet, quiet));
+    }
     Ok(())
 }
 
 /// Test-only: a report never exceeds the cap, counts what it left out, leaves
-/// out exited processes first and stuck ones last, and gets round to everyone.
+/// out exited processes first and stuck ones last, and gets round to everyone,
+/// also to those in the other classes while more processes are stuck than fit.
 #[cfg(feature = "test-mode")]
 pub fn report_cap_selftest() -> Result<(), alloc::string::String> {
     use alloc::format;
@@ -792,31 +843,55 @@ pub fn report_cap_selftest() -> Result<(), alloc::string::String> {
     let lines = said.len();
     let omitted: usize = left.iter().sum();
     let saw_stuck = said.contains(&(stuck, Some(STUCK_TICKS), false));
-    let saw_exited = said.iter().any(|l| SCRATCH.contains(&l.0) && l.2);
+    let exited_said = said.iter().filter(|l| SCRATCH.contains(&l.0) && l.2).count();
 
     // The rest follows in later reports; then more stuck processes than one
     // report holds take turns.
     let all: alloc::vec::Vec<Pid> = SCRATCH.collect();
     let later = hold.count_lines(tick, REPORTS_TO_DRAIN, &all);
     for &p in &all[10..] { enter_syscall(p, 202, 5); }
-    let turns = hold.count_lines(tick, 40usize.div_ceil(MAX_REPORT_LINES) + 1, &all[10..]);
+    let turns = hold.count_lines(tick, 40usize.div_ceil(REPORT_LINES) + 1, &all[10..]);
+
+    // 36 stuck processes, two that make system calls all the time, one whose
+    // counters race outside a call, and one that has just exited.
+    let [caller_a, caller_b, racing, finished] = [all[10], all[11], all[12], all[13]];
+    enter_syscall(caller_a, 0, tick);
+    enter_syscall(caller_b, 0, tick);
+    leave_syscall(racing);
+    mark_exited(finished);
+    let mut crowded = alloc::vec![0; all.len()];
+    let mut longest = 0;
+    for _ in 0..4 {
+        bump_page_fault(racing);
+        let mut n = 0;
+        run_report(tick, |l| {
+            n += 1;
+            if let Some(i) = all.iter().position(|&p| p == l.snap.pid) { crowded[i] += 1; }
+        });
+        longest = longest.max(n);
+    }
     for p in SCRATCH { unregister(p); }
 
-    if lines != MAX_REPORT_LINES || lines + omitted < all.len() {
-        return Err(format!("{} lines + {} omitted (cap {}, {} due)",
-            lines, omitted, MAX_REPORT_LINES, all.len()));
+    if lines > MAX_REPORT_LINES || longest > MAX_REPORT_LINES || lines + omitted < all.len() {
+        return Err(format!("{} lines + {} omitted, later {} lines (cap {}, {} due)",
+            lines, omitted, longest, MAX_REPORT_LINES, all.len()));
     }
     if !saw_stuck || left[STUCK as usize] != 0 {
         return Err(format!("the stuck process was left out (left {:?})", left));
     }
-    if saw_exited || left[EXITED as usize] != 10 {
-        return Err(format!("an exited process displaced a live one (left {:?})", left));
+    if exited_said != 1 || left[EXITED as usize] != 9 {
+        return Err(format!("{} exited processes in a full report, expected 1 (left {:?})",
+            exited_said, left));
     }
     if let Some(i) = (0..all.len()).find(|&i| later[i] == 0 && said.iter().all(|l| l.0 != all[i])) {
         return Err(format!("pid {} was left out and never reported later", all[i]));
     }
     if turns.contains(&0) {
         return Err(format!("a stuck process never got its turn: {:?}", turns));
+    }
+    if crowded[13] != 1 || crowded[10..].contains(&0) {
+        return Err(format!("4 reports with 36 stuck processes: lines per process \
+            [in call, in call, racing, exited, stuck..] {:?}", &crowded[10..]));
     }
     Ok(())
 }

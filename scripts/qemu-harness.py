@@ -6242,9 +6242,10 @@ def _health_scan_serial(serial_log: str) -> dict:
     stays cheap on multi-GiB logs.  A process has a PROC-METRICS line in every
     ~500-tick report only while its counters move or it is inside a system call,
     so an unchanged one can be missing from the window of either sample: compare
-    samples with `_health_sc_delta`, never by `sc_sum`.  The deepest-[GATE] signal is taken from a dedicated whole-file gate pass
-    (`_health_scan_gates`) since an early gate can scroll out of the tail on a
-    long boot, and gates never regress."""
+    samples with `_health_sc_delta`, never by `sc_sum`.  The deepest-[GATE]
+    signal is taken from a dedicated whole-file gate pass (`_health_scan_gates`)
+    since an early gate can scroll out of the tail on a long boot, and gates
+    never regress."""
     path = Path(serial_log)
     tail = _health_tail_bytes(path, 4 * 1024 * 1024)
 
@@ -6293,7 +6294,7 @@ def _health_sc_delta(s0: dict, s1: dict) -> tuple[int, bool]:
     count is not work done between the samples.  A pid that appeared did print
     something new, so the caller must not call the boot frozen."""
     p0, p1 = s0["proc_sc"], s1["proc_sc"]
-    if not p0 or not p1:
+    if not p0 and not p1:       # no per-process counts supplied
         return s1["sc_sum"] - s0["sc_sum"], False
     return (sum(sc - p0[pid] for pid, sc in p1.items() if pid in p0),
             any(pid not in p0 for pid in p1))
