@@ -1083,6 +1083,9 @@ pub extern "C" fn irq_timer_handler() {
         "jz 2f",                 // skip if kernel mode — never preempt kernel
         // Check NEED_RESCHEDULE for this CPU
         "call {check_resched}",
+        // A thread killed from another CPU does not return to user mode, also
+        // when the scheduler is disabled or its quantum has not run out.
+        "call {park_killed}",
         "2:",
         // Restore all registers
         "pop r15", "pop r14", "pop r13", "pop r12",
@@ -1094,6 +1097,7 @@ pub extern "C" fn irq_timer_handler() {
         timer_tick = sym timer_tick,
         sample_tick = sym sample_tick_trampoline,
         check_resched = sym crate::sched::check_reschedule,
+        park_killed = sym crate::proc::park_if_killed,
         smap_enabled = sym crate::arch::x86_64::smap::SMAP_ENABLED,
     );
 }

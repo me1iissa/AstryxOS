@@ -196,6 +196,8 @@ fn rbp_pre_cache_load(parent_tid: u64) -> Option<u64> {
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn vfork_canary_snapshot(label: &str, pid: u32, parent_tid: u64) {
     use core::fmt::Write;
+    #[cfg(feature = "test-mode")]
+    crate::proc::exit_test_hook::killed_thread_must_not_get_here(label);
 
     // Parent's user RSP at syscall entry lives at `kstack_top - 8` (see
     // `syscall_entry` save layout in syscall/mod.rs).  Look up via
@@ -3782,9 +3784,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         if is_vfork {
                             let deadline = crate::arch::x86_64::irq::get_ticks()
                                 .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
-                            if crate::proc::vfork_wait_round(parent_tid, child_tid, deadline)
-                                == crate::proc::VforkWait::Completed
-                            {
+                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
+                            if wait == crate::proc::VforkWait::Killed {
+                                return -3; // as below
+                            }
+                            if wait == crate::proc::VforkWait::Completed {
                                 // Skip the park and return as if resumed.
                                 return child_pid as i64;
                             }
@@ -3849,12 +3853,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             // glibc's `_rtld_global_ro+0x378` does).  TODO:
                             // re-gate to glibc-only when we re-enable the
                             // glibc personality track.
-                            crate::proc::wait_for_vfork_child(parent_tid, child_tid, deadline);
-                            // VFORK/CANARY post-wake snapshot.
+                            let wait = crate::proc::wait_for_vfork_child(
+                                parent_tid, child_tid, deadline);
                             #[cfg(feature = "vfork-canary-diag")]
                             {
                                 crate::subsys::linux::vfork_diag::disarm_master_canary_watch();
                                 crate::subsys::linux::vfork_diag::exit_vfork_window();
+                            }
+                            if wait == crate::proc::VforkWait::Killed {
+                                // Its memory may be about to go: do not read it
+                                // below.  ESRCH, which the program never sees:
+                                // the thread is parked at the end of the call.
+                                return -3;
+                            }
+                            // VFORK/CANARY post-wake snapshot.
+                            #[cfg(feature = "vfork-canary-diag")]
+                            {
                                 crate::subsys::linux::vfork_diag::snapshot_canaries(
                                     "POST", pid, parent_tid);
                                 crate::subsys::linux::vfork_diag::snapshot_stack_finegrain(
@@ -4739,9 +4753,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         if is_vfork {
                             let deadline = crate::arch::x86_64::irq::get_ticks()
                                 .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
-                            if crate::proc::vfork_wait_round(parent_tid, child_tid, deadline)
-                                == crate::proc::VforkWait::Completed
-                            {
+                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
+                            if wait == crate::proc::VforkWait::Killed {
+                                return -3; // as below
+                            }
+                            if wait == crate::proc::VforkWait::Completed {
                                 return child_pid as i64;
                             }
                             // VFORK/CANARY pre-block snapshot — see helper.
@@ -4784,12 +4800,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 pid, parent_tid);
                             // ELF-WRITE-TRACE on 0x37e18 dropped — see
                             // clone(56) path above for the qa-verdict TODO.
-                            crate::proc::wait_for_vfork_child(parent_tid, child_tid, deadline);
-                            // VFORK/CANARY post-wake snapshot.
+                            let wait = crate::proc::wait_for_vfork_child(
+                                parent_tid, child_tid, deadline);
                             #[cfg(feature = "vfork-canary-diag")]
                             {
                                 crate::subsys::linux::vfork_diag::disarm_master_canary_watch();
                                 crate::subsys::linux::vfork_diag::exit_vfork_window();
+                            }
+                            if wait == crate::proc::VforkWait::Killed {
+                                // Its memory may be about to go: do not read it
+                                // below.  ESRCH, which the program never sees:
+                                // the thread is parked at the end of the call.
+                                return -3;
+                            }
+                            // VFORK/CANARY post-wake snapshot.
+                            #[cfg(feature = "vfork-canary-diag")]
+                            {
                                 crate::subsys::linux::vfork_diag::snapshot_canaries(
                                     "POST", pid, parent_tid);
                                 crate::subsys::linux::vfork_diag::snapshot_stack_finegrain(
