@@ -10617,109 +10617,110 @@ fn test_vfs_path_cache_rename_unlink() -> bool {
     true
 }
 
-/// The resolve-storm microbench (the necko-deadline shape): N repeat ENOENT
-/// probes of one path.  Post-warm probes must be served entirely from the
-/// negative cache — zero FS dispatches — and the measured TSC cost must
-/// collapse relative to the flushed-cold walk.
-fn test_vfs_path_cache_storm() -> bool {
-    test_header!("VFS-PATHCACHE-STORM: repeat ENOENT probes collapse to cache hits");
+/// One leg of `test_vfs_path_cache_storm`: time `n` cold and `n` warm failing
+/// lookups of `probe` one by one, and check that the warm ones were served by
+/// the negative cache and that their median cost is below `max_pct` percent of
+/// the cold median.
+///
+/// The medians are compared, not the sums: one long interruption (a timer
+/// interrupt, the host descheduling the vCPU) can add more cycles to a single
+/// probe than all the others cost together, so it can decide a sum, but it
+/// moves a median by at most one rank.  Half of a loop's probes have to be
+/// disturbed to move its median out of the undisturbed range.  The minimum is
+/// not used because there one odd sample is enough again, e.g. a short reading
+/// from a TSC that differs between CPUs.
+///
+/// Every check is made and reported, so a regression shows both the counters
+/// and the timing.
+fn path_cache_storm_leg(leg: &str, probe: &str, n: usize, max_pct: u64) -> bool {
+    use crate::arch::x86_64::irq::rdtsc;
     use crate::vfs::{self, path_cache, VfsError};
 
-    #[inline]
-    fn rdtsc() -> u64 {
-        let lo: u32;
-        let hi: u32;
-        unsafe {
-            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi,
-                             options(nomem, nostack, preserves_flags));
+    // Per-probe TSC deltas, sorted, or None if a probe did not return ENOENT.
+    let run = |kind: &str, flush_each: bool| -> Option<alloc::vec::Vec<u64>> {
+        let mut tsc = alloc::vec::Vec::with_capacity(n);
+        for _ in 0..n {
+            if flush_each { path_cache::_test_flush(); }
+            let t0 = rdtsc();
+            let res = vfs::stat(probe);
+            tsc.push(rdtsc().wrapping_sub(t0));
+            if !matches!(res, Err(VfsError::NotFound)) {
+                test_fail!("VFS-PATHCACHE-STORM", "{} {} probe: want ENOENT, got {:?}",
+                    leg, kind, res.map(|s| s.inode));
+                return None;
+            }
         }
-        ((hi as u64) << 32) | lo as u64
+        tsc.sort_unstable();
+        Some(tsc)
+    };
+
+    // Cold: flush before every probe so each walk pays the full per-component
+    // dispatch cost.
+    let Some(cold) = run("cold", true) else { return false };
+
+    // Warm: one priming probe, then n probes that must all be negative hits.
+    path_cache::_test_flush();
+    let _ = vfs::stat(probe);
+    let (_, neg_before, _, ins_before, _, _) = path_cache::stats();
+    let Some(warm) = run("warm", false) else { return false };
+    let (_, neg_after, _, ins_after, _, _) = path_cache::stats();
+
+    let pct = |w: u64, c: u64| w.saturating_mul(100) / c.max(1);
+    let avg = |v: &[u64]| v.iter().fold(0u64, |a, &x| a.saturating_add(x)) / n as u64;
+    let (cold_avg, warm_avg) = (avg(&cold), avg(&warm));
+    let (cold_med, warm_med) = (cold[n / 2], warm[n / 2]);
+    // The averages (the sums over n) are information only.
+    test_println!("  {}: cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
+        leg, cold_avg, warm_avg, n, pct(warm_avg, cold_avg));
+    test_println!("  {}: cold median {}, warm median {} (ratio {}%, limit {}%), slowest warm probe {}",
+        leg, cold_med, warm_med, pct(warm_med, cold_med), max_pct, warm[n - 1]);
+
+    // Primary evidence, independent of time: every warm probe ended in a
+    // negative hit and none missed on the final component and re-inserted it.
+    let mut ok = true;
+    if neg_after - neg_before < n || ins_after != ins_before {
+        test_fail!("VFS-PATHCACHE-STORM",
+            "{} warm probes not pure cache hits (neg {} -> {}, ins {} -> {}, {} probes)",
+            leg, neg_before, neg_after, ins_before, ins_after, n);
+        ok = false;
     }
+    if warm_med.saturating_mul(100) >= cold_med.saturating_mul(max_pct) {
+        test_fail!("VFS-PATHCACHE-STORM",
+            "{} warm probes not cheap enough: median warm {} vs cold {} TSC (want <{}%)",
+            leg, warm_med, cold_med, max_pct);
+        ok = false;
+    }
+    ok
+}
+
+/// The resolve-storm microbench (the necko-deadline shape): N repeat ENOENT
+/// probes of one path.  Post-warm probes must be served entirely from the
+/// negative cache — zero FS dispatches — and the median probe must cost less
+/// than the median flushed-cold walk (see `path_cache_storm_leg`).
+fn test_vfs_path_cache_storm() -> bool {
+    test_header!("VFS-PATHCACHE-STORM: repeat ENOENT probes collapse to cache hits");
+    use crate::vfs;
 
     // A directory with enough entries that a cold final-component miss does
     // non-trivial scan work (the shape of a profile dir holding cert9.db).
+    // The names are as long as the probed one, so each entry costs a compare.
     let _ = vfs::mkdir("/tmp/pc_storm");
-    for i in 0..100u32 {
-        let name = alloc::format!("/tmp/pc_storm/filler_{:03}", i);
+    for i in 0..400u32 {
+        let name = alloc::format!("/tmp/pc_storm/filler_{:05}", i);
         if vfs::create_file(&name).is_err() {
             test_fail!("VFS-PATHCACHE-STORM", "setup create #{} failed", i);
             return false;
         }
     }
 
-    const N: usize = 200;
-    let probe = "/tmp/pc_storm/cert9.db-wal";
-
-    // Cold loop: flush before every probe so each walk pays the full
-    // per-component dispatch cost.
-    let mut cold_tsc: u64 = 0;
-    for _ in 0..N {
-        path_cache::_test_flush();
-        let t0 = rdtsc();
-        match vfs::stat(probe) {
-            Err(VfsError::NotFound) => {}
-            other => {
-                test_fail!("VFS-PATHCACHE-STORM", "cold probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                return false;
-            }
-        }
-        cold_tsc += rdtsc().wrapping_sub(t0);
-    }
-
-    // Warm loop: one priming probe, then N probes that must all be served
-    // from the negative cache.
-    path_cache::_test_flush();
-    let _ = vfs::stat(probe); // prime
-    let (_, neg_before, miss_before, ins_before, _, _) = path_cache::stats();
-    let mut warm_tsc: u64 = 0;
-    for _ in 0..N {
-        let t0 = rdtsc();
-        match vfs::stat(probe) {
-            Err(VfsError::NotFound) => {}
-            other => {
-                test_fail!("VFS-PATHCACHE-STORM", "warm probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                return false;
-            }
-        }
-        warm_tsc += rdtsc().wrapping_sub(t0);
-    }
-    let (_, neg_after, miss_after, ins_after, _, _) = path_cache::stats();
-
-    // Counter proof of zero FS dispatch: every warm probe must end in a
-    // negative hit, and the warm loop must neither miss on the final
-    // component nor insert anything new.  (Each probe walks 2 cached
-    // intermediate components + the negative final component.)
-    let neg_hits = neg_after - neg_before;
-    if neg_hits < N {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "warm probes not served from negative cache: neg_hits {} < {}", neg_hits, N);
-        return false;
-    }
-    if ins_after != ins_before {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "warm probes re-inserted entries ({} -> {}) — final component missed",
-            ins_before, ins_after);
-        return false;
-    }
-    let _ = miss_before;
-    let _ = miss_after;
-
-    // TSC sanity on ramfs: the warm walk skips every per-component FS
-    // dispatch, but a ramfs cold walk is itself all-in-memory, so the
-    // ramfs delta only shows the dispatch overhead (~2x observed), not the
-    // disk-I/O collapse this cache exists for.  Assert strict improvement
-    // here; the orders-of-magnitude assertion runs on ext2 below.
-    let cold_avg = cold_tsc / N as u64;
-    let warm_avg = warm_tsc / N as u64;
-    test_println!("  ramfs: cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
-        cold_avg, warm_avg, N,
-        if cold_tsc > 0 { warm_tsc.saturating_mul(100) / cold_tsc } else { 0 });
-    if warm_avg >= cold_avg {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "ramfs post-warm cost did not improve: warm {} vs cold {} TSC/probe",
-            warm_avg, cold_avg);
-        return false;
-    }
+    // ── ramfs leg: all in memory ─────────────────────────────────────────
+    // The gain is the skipped dispatches and directory scan, not disk I/O.
+    // "Warm below cold" is not enough here: the cold loop also loses the
+    // cached parent directories, so warm stays below cold even if the negative
+    // entry is never used.  With 400 entries the scan dominates and the two
+    // cases are far apart: warm/cold was 14-27% with the negative cache
+    // working and 78-89% with it bypassed (emulated and KVM), hence 50%.
+    let mut ok = path_cache_storm_leg("ramfs", "/tmp/pc_storm/cert9.db-wal", 200, 50);
 
     // ── ext2 leg: the disk-backed collapse (the necko-deadline shape) ────
     // A cold final-component miss on ext2 scans the directory's data
@@ -10741,67 +10742,16 @@ fn test_vfs_path_cache_storm() -> bool {
             test_fail!("VFS-PATHCACHE-STORM", "ext2 setup create failed");
             return false;
         }
-
-        const M: usize = 100;
-        let dprobe = "/disk/pc_storm/cert9.db-wal";
-
-        let mut dcold_tsc: u64 = 0;
-        for _ in 0..M {
-            path_cache::_test_flush();
-            let t0 = rdtsc();
-            match vfs::stat(dprobe) {
-                Err(VfsError::NotFound) => {}
-                other => {
-                    test_fail!("VFS-PATHCACHE-STORM",
-                        "ext2 cold probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                    return false;
-                }
-            }
-            dcold_tsc += rdtsc().wrapping_sub(t0);
-        }
-
-        path_cache::_test_flush();
-        let _ = vfs::stat(dprobe); // prime
-        let (_, dneg_before, _, dins_before, _, _) = path_cache::stats();
-        let mut dwarm_tsc: u64 = 0;
-        for _ in 0..M {
-            let t0 = rdtsc();
-            match vfs::stat(dprobe) {
-                Err(VfsError::NotFound) => {}
-                other => {
-                    test_fail!("VFS-PATHCACHE-STORM",
-                        "ext2 warm probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                    return false;
-                }
-            }
-            dwarm_tsc += rdtsc().wrapping_sub(t0);
-        }
-        let (_, dneg_after, _, dins_after, _, _) = path_cache::stats();
-        if dneg_after - dneg_before < M || dins_after != dins_before {
-            test_fail!("VFS-PATHCACHE-STORM",
-                "ext2 warm probes not pure cache hits (neg {} -> {}, ins {} -> {})",
-                dneg_before, dneg_after, dins_before, dins_after);
-            return false;
-        }
-
-        let dcold_avg = dcold_tsc / M as u64;
-        let dwarm_avg = dwarm_tsc / M as u64;
-        test_println!("  ext2:  cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
-            dcold_avg, dwarm_avg, M,
-            if dcold_tsc > 0 { dwarm_tsc.saturating_mul(100) / dcold_tsc } else { 0 });
-        // Conservative collapse bound: warm must be < 10% of cold.
-        if dwarm_avg.saturating_mul(10) > dcold_avg {
-            test_fail!("VFS-PATHCACHE-STORM",
-                "ext2 post-warm cost did not collapse: warm {} vs cold {} TSC/probe (want <10%)",
-                dwarm_avg, dcold_avg);
-            return false;
-        }
+        // Median warm/cold was 0-6% with the negative cache working and 91% or
+        // more with it bypassed (emulated and KVM).  30% leaves room on both
+        // sides, so a moderate slowdown of the whole warm loop still passes.
+        ok &= path_cache_storm_leg("ext2", "/disk/pc_storm/cert9.db-wal", 100, 30);
     } else {
         test_println!("  ext2 leg skipped: /disk not mounted in this configuration");
     }
 
-    test_pass!("VFS-PATHCACHE-STORM");
-    true
+    if ok { test_pass!("VFS-PATHCACHE-STORM"); }
+    ok
 }
 
 /// SMP-hazard regression for the bracketed invalidation (deterministic
