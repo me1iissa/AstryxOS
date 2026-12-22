@@ -17,7 +17,8 @@ use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
 use crate::mm::uaccess::{
-    copy_in_user, copy_out_user, put_user_u32, put_user_u64, zero_user, UserAccessError,
+    copy_in_user, copy_out_user, copy_user_to_user, put_user_u32, put_user_u64, zero_user,
+    UserAccessError,
 };
 
 // ── memfd sealing side-table ─────────────────────────────────────────────────
@@ -195,6 +196,8 @@ fn rbp_pre_cache_load(parent_tid: u64) -> Option<u64> {
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn vfork_canary_snapshot(label: &str, pid: u32, parent_tid: u64) {
     use core::fmt::Write;
+    #[cfg(feature = "test-mode")]
+    crate::proc::exit_test_hook::killed_thread_must_not_get_here(label);
 
     // Parent's user RSP at syscall entry lives at `kstack_top - 8` (see
     // `syscall_entry` save layout in syscall/mod.rs).  Look up via
@@ -544,6 +547,58 @@ fn put_longs(dst: u64, fields: &[i64]) -> i64 {
         core::slice::from_raw_parts(fields.as_ptr() as *const u8, core::mem::size_of_val(fields))
     };
     user_result(copy_out_user(dst, bytes))
+}
+
+/// The last step of readlink(2) and readlinkat(2): store the target of a link,
+/// cut off at `bufsiz` bytes and with no NUL.  Returns the number of bytes stored,
+/// or `-EFAULT`; a `bufsiz` of 0 is EINVAL (readlink(2): "bufsiz is not positive").
+fn put_link_target(buf: u64, bufsiz: u64, target: &str) -> i64 {
+    if bufsiz == 0 { return -22; } // EINVAL
+    let out = &target.as_bytes()[..target.len().min(bufsiz as usize)];
+    match copy_out_user(buf, out) {
+        Ok(()) => out.len() as i64,
+        Err(e) => e.errno(),
+    }
+}
+
+/// The result of mincore(2): one byte for each of `pages` pages, with the low
+/// bit set (resident), at user address `vec`.  A bad `vec` is EFAULT, though the
+/// bytes before the bad one may have been stored.  No pages, no access: 0.
+#[inline(never)] // keeps its buffer out of the frame of dispatch_body
+fn fill_residency(vec: u64, pages: u64) -> i64 {
+    let resident = [1u8; 64];
+    let mut done = 0;
+    while done < pages {
+        let n = (pages - done).min(resident.len() as u64);
+        if let Err(e) = copy_out_user(vec.wrapping_add(done), &resident[..n as usize]) {
+            return e.errno();
+        }
+        done += n;
+    }
+    0
+}
+
+/// Read `struct open_how { u64 flags, mode, resolve; }` for openat2(2), by its rule
+/// for a structure that may grow: EINVAL if `size` is below the first version,
+/// E2BIG if the caller's structure is longer and the part unknown here is not all
+/// zero.  A `size` above a page is E2BIG unread, to bound the work.  NULL is EFAULT.
+#[inline(never)] // keeps its buffer out of the frame of dispatch_body
+fn read_open_how(how: u64, size: u64) -> Result<[u64; 3], i64> {
+    const KNOWN: u64 = 24;
+    if size < KNOWN { return Err(-22); } // EINVAL
+    if size > 4096 { return Err(-7); } // E2BIG
+    let mut raw = [0u8; KNOWN as usize];
+    copy_in_user(&mut raw, how).map_err(|e| e.errno())?;
+    let mut at = KNOWN;
+    while at < size {
+        let mut tail = [0u8; 64];
+        let n = (size - at).min(64);
+        copy_in_user(&mut tail[..n as usize], how.wrapping_add(at)).map_err(|e| e.errno())?;
+        if tail.iter().any(|&b| b != 0) { return Err(-7); } // E2BIG
+        at += n;
+    }
+    let word = |i: usize| u64::from_le_bytes(core::array::from_fn(|b| raw[i * 8 + b]));
+    Ok([word(0), word(1), word(2)])
 }
 
 /// Read such a structure from user address `src`, in one copy.
@@ -1388,7 +1443,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             sys_stat_linux(arg1, arg2)
         }
         // 5: fstat(fd, statbuf)
-        5 => sys_fstat_linux(arg1 as usize, arg2 as *mut u8),
+        5 => sys_fstat_linux(arg1 as usize, arg2),
         // 6: lstat(pathname, statbuf) — same as stat for us (no symlink follow).
         // User-mode entry gate (CWE-823).
         6 => {
@@ -3729,9 +3784,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         if is_vfork {
                             let deadline = crate::arch::x86_64::irq::get_ticks()
                                 .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
-                            if crate::proc::vfork_wait_round(parent_tid, child_tid, deadline)
-                                == crate::proc::VforkWait::Completed
-                            {
+                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
+                            if wait == crate::proc::VforkWait::Killed {
+                                return -3; // as below
+                            }
+                            if wait == crate::proc::VforkWait::Completed {
                                 // Skip the park and return as if resumed.
                                 return child_pid as i64;
                             }
@@ -3796,12 +3853,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             // glibc's `_rtld_global_ro+0x378` does).  TODO:
                             // re-gate to glibc-only when we re-enable the
                             // glibc personality track.
-                            crate::proc::wait_for_vfork_child(parent_tid, child_tid, deadline);
-                            // VFORK/CANARY post-wake snapshot.
+                            let wait = crate::proc::wait_for_vfork_child(
+                                parent_tid, child_tid, deadline);
                             #[cfg(feature = "vfork-canary-diag")]
                             {
                                 crate::subsys::linux::vfork_diag::disarm_master_canary_watch();
                                 crate::subsys::linux::vfork_diag::exit_vfork_window();
+                            }
+                            if wait == crate::proc::VforkWait::Killed {
+                                // Its memory may be about to go: do not read it
+                                // below.  ESRCH, which the program never sees:
+                                // the thread is parked at the end of the call.
+                                return -3;
+                            }
+                            // VFORK/CANARY post-wake snapshot.
+                            #[cfg(feature = "vfork-canary-diag")]
+                            {
                                 crate::subsys::linux::vfork_diag::snapshot_canaries(
                                     "POST", pid, parent_tid);
                                 crate::subsys::linux::vfork_diag::snapshot_stack_finegrain(
@@ -3874,9 +3941,6 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         89 => in_own_frame(move || {
             user_cstr!(raw, arg1);
             let path_str = core::str::from_utf8(&raw).unwrap_or("");
-            let buf = arg2 as *mut u8;
-            let bufsiz = arg3 as usize;
-
             // /proc/self/exe — resolve to current process exe path.
             //
             // Per readlink(2), if the target symlink cannot be resolved the
@@ -3954,15 +4018,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 }
             };
 
-            let bytes = target_str.as_bytes();
-            let len = bytes.len().min(bufsiz);
-            if len > 0 {
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, len);
-                }
-            }
-            len as i64
+            put_link_target(arg2, arg3, &target_str)
         }),
         // 157: prctl(option, arg2, arg3, arg4, arg5) — per `man 2 prctl`.
         //
@@ -4214,16 +4270,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         62 => crate::signal::kill_arg(arg1, arg2),
         // 72: fcntl(fd, cmd, arg)
         72 => sys_fcntl(arg1, arg2, arg3),
-        // 79: getcwd(buf, size) — user-mode entry gate on buf (CWE-823).
-        79 => {
-            if !crate::syscall::user_ptr_check_bypassed()
-                && arg2 != 0
-                && !crate::syscall::validate_user_ptr(arg1, arg2 as usize)
-            {
-                return -14;
-            }
-            crate::syscall::sys_getcwd(arg1 as *mut u8, arg2 as usize)
-        }
+        // 79: getcwd(buf, size)
+        79 => crate::syscall::sys_getcwd(arg1 as *mut u8, arg2 as usize),
         // 80: chdir(pathname) — C string
         80 => sys_chdir_linux(arg1),
         // 81: fchdir(fd) — change CWD to the directory opened as fd
@@ -4484,9 +4532,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // ─── Phase 6 additions ────────────────────────────────────────────
 
         // 137: statfs(path, buf) — filesystem statistics
-        137 => sys_statfs_linux(arg1, arg2 as *mut u8),
+        137 => sys_statfs_linux(arg1, arg2),
         // 138: fstatfs(fd, buf) — filesystem statistics (fd-based)
-        138 => sys_fstatfs_linux(arg1 as usize, arg2 as *mut u8),
+        138 => put_statfs(arg2),
         // 266: symlinkat(oldpath, newdirfd, newpath)
         266 => in_own_frame(move || {
             user_cstr!(old_raw, arg1);
@@ -4705,9 +4753,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         if is_vfork {
                             let deadline = crate::arch::x86_64::irq::get_ticks()
                                 .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
-                            if crate::proc::vfork_wait_round(parent_tid, child_tid, deadline)
-                                == crate::proc::VforkWait::Completed
-                            {
+                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
+                            if wait == crate::proc::VforkWait::Killed {
+                                return -3; // as below
+                            }
+                            if wait == crate::proc::VforkWait::Completed {
                                 return child_pid as i64;
                             }
                             // VFORK/CANARY pre-block snapshot — see helper.
@@ -4750,12 +4800,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 pid, parent_tid);
                             // ELF-WRITE-TRACE on 0x37e18 dropped — see
                             // clone(56) path above for the qa-verdict TODO.
-                            crate::proc::wait_for_vfork_child(parent_tid, child_tid, deadline);
-                            // VFORK/CANARY post-wake snapshot.
+                            let wait = crate::proc::wait_for_vfork_child(
+                                parent_tid, child_tid, deadline);
                             #[cfg(feature = "vfork-canary-diag")]
                             {
                                 crate::subsys::linux::vfork_diag::disarm_master_canary_watch();
                                 crate::subsys::linux::vfork_diag::exit_vfork_window();
+                            }
+                            if wait == crate::proc::VforkWait::Killed {
+                                // Its memory may be about to go: do not read it
+                                // below.  ESRCH, which the program never sees:
+                                // the thread is parked at the end of the call.
+                                return -3;
+                            }
+                            // VFORK/CANARY post-wake snapshot.
+                            #[cfg(feature = "vfork-canary-diag")]
+                            {
                                 crate::subsys::linux::vfork_diag::snapshot_canaries(
                                     "POST", pid, parent_tid);
                                 crate::subsys::linux::vfork_diag::snapshot_stack_finegrain(
@@ -5061,8 +5121,6 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 s.push_str(path_str);
                 s
             };
-            let buf = arg3 as *mut u8;
-            let bufsiz = arg4 as usize;
             // /proc/self/exe, /proc/self/cwd, /proc/self/root, /proc/self/fd/<N>
             // are special-cased: they are symlinks whose targets are derived
             // from live process state, not stored on disk.  Falling through
@@ -5109,15 +5167,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     Err(_) => return -22,
                 }
             };
-            let bytes = target.as_bytes();
-            let len = bytes.len().min(bufsiz);
-            if len > 0 {
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, len);
-                }
-            }
-            len as i64
+            put_link_target(arg3, arg4, &target)
         }),
         // 271: ppoll(fds, nfds, tmo_p, sigmask, sigsetsize) — poll with timeout+mask
         271 => {
@@ -5303,39 +5353,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         332 => in_own_frame(move || {
             user_cstr!(path_bytes, arg2);
             let path       = match core::str::from_utf8(&path_bytes) { Ok(s) => s, Err(_) => return -22 };
-            if arg5 == 0 { return -14; } // EFAULT
             // arg4 = requested mask; we always fill all fields we have.
             // STATX_BASIC_STATS = 0x7ff covers mode, nlink, uid, gid, ino, size, etc.
             let _req_mask = arg4 as u32;
             match crate::vfs::stat(path) {
-                Ok(st) => {
-                    // struct statx is 256 bytes; zero the whole thing first
-                    let base = arg5 as *mut u8;
-                    #[cfg(feature = "firefox-test-core")]
-                    crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Statx, base, 256);
-                    let mode: u16 = match st.file_type {
-                        crate::vfs::FileType::Directory => 0o040_755,
-                        crate::vfs::FileType::SymLink   => 0o120_777,
-                        _                               => 0o100_644,
-                    };
-                    unsafe {
-                        let _g = crate::arch::x86_64::smap::UserGuard::new();
-                        core::ptr::write_bytes(base, 0, 256);
-                        // stx_mask (offset 0): populate BASIC_STATS fields
-                        core::ptr::write(base.add(0) as *mut u32, 0x7ff_u32);
-                        // stx_blksize (offset 4)
-                        core::ptr::write(base.add(4) as *mut u32, 4096_u32);
-                        // stx_nlink (offset 16)
-                        core::ptr::write(base.add(16) as *mut u32, 1_u32);
-                        // stx_mode (offset 28): file type bits + permission bits
-                        core::ptr::write(base.add(28) as *mut u16, mode);
-                        // stx_ino (offset 32)
-                        core::ptr::write(base.add(32) as *mut u64, st.inode);
-                        // stx_size (offset 40)
-                        core::ptr::write(base.add(40) as *mut u64, st.size);
-                    }
-                    0
-                }
+                Ok(st) => put_statx(arg5, &st),
                 Err(e) => crate::subsys::linux::errno::vfs_err(e),
             }
         }),
@@ -5369,14 +5391,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 Err(_) => -12, // ENOMEM
                 Ok(_) => {
                     // arg2 is below USER_VA_LIMIT here, so this cannot wrap.
-                    let pages = ((arg2 + 0xFFF) / 0x1000) as usize;
-                    if arg3 != 0 && crate::syscall::validate_user_ptr(arg3, pages) {
-                        unsafe {
-                            let _g = crate::arch::x86_64::smap::UserGuard::new();
-                            core::ptr::write_bytes(arg3 as *mut u8, 1, pages);
-                        }
-                    }
-                    0
+                    fill_residency(arg3, arg2.div_ceil(0x1000))
                 }
             }
         }
@@ -5590,24 +5605,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         296 => sys_pwritev(arg1, arg2, arg3, arg4 as i64),
         // 437: openat2(dirfd, path, how, size) — forward to openat (ignore resolve flags)
         437 => {
-            // openat2 struct how: { flags: u64, mode: u64, resolve: u64 }
-            // arg1=dirfd, arg2=path, arg3=*how, arg4=sizeof(how)
-            //
-            // SMAP bracket — both reads target user memory.  Validate the
-            // range up front (16 B covers flags+mode), then dereference
-            // under a single UserGuard.  Per Intel SDM Vol. 3A §4.6 and
-            // openat2(2) man page (which specifies a `struct open_how`).
-            let (how_flags, how_mode) = if arg3 != 0 {
-                if !crate::syscall::validate_user_or_kdispatch_ptr(arg3, 16) {
-                    return -14; // EFAULT
-                }
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    (core::ptr::read_unaligned(arg3 as *const u64),
-                     core::ptr::read_unaligned((arg3 + 8) as *const u64))
-                }
-            } else {
-                (0, 0o644)
+            // openat2(2) without its `resolve` restrictions, which are not
+            // enforced.
+            let [how_flags, how_mode, _resolve] = match read_open_how(arg3, arg4) {
+                Ok(how) => how,
+                Err(e) => return e,
             };
             dispatch(257, arg1, arg2, how_flags, how_mode, 0, 0) // openat
         }
@@ -6319,13 +6321,17 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
     // checked before anything is mapped, unmapped or copied: the move path
     // below copies from old_address, so a kernel-half source would otherwise
     // be read into the new user mapping.
-    if crate::syscall::user_page_range(old_addr, old_size).is_err() {
-        return -14; // EFAULT
-    }
-    if flags & MREMAP_FIXED != 0
-        && crate::syscall::user_page_range(new_addr, new_size).is_err()
-    {
-        return -22; // EINVAL
+    let old = match crate::syscall::user_page_range(old_addr, old_size) {
+        Ok(range) => range,
+        Err(_) => return -14, // EFAULT
+    };
+    // A destination that overlaps the source is EINVAL too: mapping it would
+    // replace source pages before they are copied.
+    if flags & MREMAP_FIXED != 0 {
+        match crate::syscall::user_page_range(new_addr, new_size) {
+            Ok(new) if new.1 <= old.0 || old.1 <= new.0 => {}
+            _ => return -22, // EINVAL
+        }
     }
     // MAP_FIXED_NOREPLACE (Linux 4.17+) — non-destructive fixed placement:
     // sys_mmap returns EEXIST (-17) instead of clobbering an existing VMA.
@@ -6370,22 +6376,15 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
             // The destination is a freshly-created anonymous mapping, so EVERY
             // page of it is not-present by construction and the relocation copy
             // below faults each one in from ring 0.  Resolve them first, so an
-            // exhausted allocator surfaces as ENOMEM instead of an
-            // unrecoverable kernel fault (see
-            // `syscall::preflight_user_write_range`).  mremap(2) specifies
-            // ENOMEM when "there is not enough (virtual) memory available",
-            // which is exactly the condition being reported.
+            // exhausted allocator surfaces as ENOMEM and not as the EFAULT of
+            // a copy that stopped (see `syscall::preflight_user_write_range`).
+            // mremap(2) specifies ENOMEM when "there is not enough (virtual)
+            // memory available", which is exactly the condition being reported.
             if !preflight_mremap_dest(dest as u64, old_size as usize) {
                 let _ = crate::syscall::sys_munmap(dest as u64, new_size);
                 return -12; // ENOMEM
             }
-            unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                core::ptr::copy_nonoverlapping(
-                    old_addr as *const u8, dest as *mut u8, old_size as usize);
-            }
-            let _ = crate::syscall::sys_munmap(old_addr, old_size);
-            return dest;
+            return finish_move(old_addr, old_size, old_size, dest as u64, new_size);
         }
         -12 // ENOMEM — cannot grow in-place, move not allowed
     } else {
@@ -6407,14 +6406,25 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
             let _ = crate::syscall::sys_munmap(dest as u64, new_size);
             return -12; // ENOMEM
         }
-        unsafe {
-            let _g = crate::arch::x86_64::smap::UserGuard::new();
-            core::ptr::copy_nonoverlapping(
-                old_addr as *const u8, dest as *mut u8, old_size.min(new_size) as usize);
-        }
-        let _ = crate::syscall::sys_munmap(old_addr, old_size);
-        dest
+        finish_move(old_addr, old_size, old_size.min(new_size), dest as u64, new_size)
     }
+}
+
+/// The last step of a moving `mremap`: copy `len` bytes from the old mapping to
+/// the new one at `dest`, then unmap the old one.  Returns `dest`.
+///
+/// If some of the old range cannot be read, the new mapping is removed, the old
+/// one is left alone, and the result is EFAULT (mremap(2)).  The same holds if
+/// another thread changes either mapping during the copy.  A source page that is
+/// mapped `PROT_NONE` is refused too, although mremap(2) would move it: this
+/// kernel moves the contents, not the page-table entries.
+fn finish_move(old_addr: u64, old_size: u64, len: u64, dest: u64, new_size: u64) -> i64 {
+    if let Err(e) = copy_user_to_user(dest, old_addr, len as usize) {
+        let _ = crate::syscall::sys_munmap(dest, new_size);
+        return e.errno();
+    }
+    let _ = crate::syscall::sys_munmap(old_addr, old_size);
+    dest as i64
 }
 
 /// Resolve every page of an `mremap` relocation destination before the copy.
@@ -6422,7 +6432,7 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
 /// Returns `true` when the whole range is backed and the copy may proceed.  A
 /// `false` return means the allocator could not back some page, and the caller
 /// must undo the destination mapping and report ENOMEM rather than letting the
-/// copy fault in ring 0.  See `syscall::preflight_user_write_range` for why the
+/// copy fail with EFAULT.  See `syscall::preflight_user_write_range` for why the
 /// pre-flight exists and what it does not guarantee.
 fn preflight_mremap_dest(dest: u64, len: usize) -> bool {
     if len == 0 {
@@ -7562,16 +7572,13 @@ fn sys_stat_path(path_bytes: &[u8], stat_buf: u64) -> i64 {
         }
     };
     match crate::vfs::stat(resolved.as_str()) {
-        Ok(st) => {
-            fill_linux_stat(stat_buf as *mut u8, &st);
-            0
-        }
+        Ok(st) => put_linux_stat(stat_buf, &st),
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
 
 /// Linux fstat(fd, statbuf) — uses Linux stat layout.
-fn sys_fstat_linux(fd_num: usize, stat_buf: *mut u8) -> i64 {
+fn sys_fstat_linux(fd_num: usize, stat_buf: u64) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let procs = crate::proc::PROCESS_TABLE.lock();
     let proc_entry = match procs.iter().find(|p| p.pid == pid) {
@@ -7594,8 +7601,8 @@ fn sys_fstat_linux(fd_num: usize, stat_buf: *mut u8) -> i64 {
             modified: 0,
             accessed: 0,
         };
-        fill_linux_stat(stat_buf, &st);
-        return 0;
+        drop(procs); // the page-fault handler needs it
+        return put_linux_stat(stat_buf, &st);
     }
 
     let mount_idx = fd.mount_idx;
@@ -7612,10 +7619,7 @@ fn sys_fstat_linux(fd_num: usize, stat_buf: *mut u8) -> i64 {
     // lock across a potential blocking I/O operation.
     match crate::vfs::fs_at(mount_idx) {
         Some((fs, _)) => match fs.stat(inode) {
-            Ok(st) => {
-                fill_linux_stat(stat_buf, &st);
-                0
-            }
+            Ok(st) => put_linux_stat(stat_buf, &st),
             Err(e) => crate::subsys::linux::errno::vfs_err(e),
         },
         None => -9,
@@ -7759,7 +7763,8 @@ fn sys_unlink_linux(pathname: u64) -> i64 {
     crate::syscall::sys_unlink(path_bytes.as_ptr(), len)
 }
 
-/// Fill a Linux x86_64 `struct stat` buffer (144 bytes).
+/// Store a Linux x86_64 `struct stat` (144 bytes) at user address `buf`: 0, or
+/// `-EFAULT`.
 ///
 /// Layout:
 ///   dev:u64(0), ino:u64(8), nlink:u64(16), mode:u32(24), uid:u32(28),
@@ -7768,13 +7773,9 @@ fn sys_unlink_linux(pathname: u64) -> i64 {
 ///   mtime_nsec:u64(96), ctime_sec:u64(104), ctime_nsec:u64(112), unused[3]:i64
 const LINUX_STAT_SIZE: usize = 144;
 
-fn fill_linux_stat(buf: *mut u8, st: &crate::vfs::FileStat) {
-    // SMAP bracket — `buf` is a user pointer in the syscall path.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, LINUX_STAT_SIZE) };
-    for b in out.iter_mut() {
-        *b = 0;
-    }
+#[inline(never)] // keeps its buffer out of the frame the file-system call runs in
+fn put_linux_stat(buf: u64, st: &crate::vfs::FileStat) -> i64 {
+    let mut out = [0u8; LINUX_STAT_SIZE];
     // dev (offset 0)
     out[0..8].copy_from_slice(&1u64.to_le_bytes());
     // ino (offset 8)
@@ -7814,6 +7815,30 @@ fn fill_linux_stat(buf: *mut u8, st: &crate::vfs::FileStat) {
     // st_ctim (offset 104): created time (use as ctime)
     out[104..112].copy_from_slice(&(st.created as i64).to_le_bytes());
     // st_ctim.tv_nsec (offset 112): 0
+    user_result(copy_out_user(buf, &out))
+}
+
+/// Store a `struct statx` (256 bytes; layout at the statx arm of `dispatch_body`)
+/// at user address `buf`: 0, or `-EFAULT`.
+#[inline(never)] // keeps its buffer out of the frame the file-system call runs in
+fn put_statx(buf: u64, st: &crate::vfs::FileStat) -> i64 {
+    #[cfg(feature = "firefox-test-core")]
+    if crate::syscall::validate_user_ptr(buf, 256) {
+        crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Statx, buf as *const u8, 256);
+    }
+    let mode: u16 = match st.file_type {
+        crate::vfs::FileType::Directory => 0o040_755,
+        crate::vfs::FileType::SymLink   => 0o120_777,
+        _                               => 0o100_644,
+    };
+    let mut stx = [0u8; 256];
+    stx[0..4].copy_from_slice(&0x7ff_u32.to_le_bytes()); // stx_mask: STATX_BASIC_STATS
+    stx[4..8].copy_from_slice(&4096_u32.to_le_bytes()); // stx_blksize
+    stx[16..20].copy_from_slice(&1_u32.to_le_bytes()); // stx_nlink
+    stx[28..30].copy_from_slice(&mode.to_le_bytes()); // stx_mode
+    stx[32..40].copy_from_slice(&st.inode.to_le_bytes()); // stx_ino
+    stx[40..48].copy_from_slice(&st.size.to_le_bytes()); // stx_size
+    user_result(copy_out_user(buf, &stx))
 }
 
 // ── New Linux-specific syscalls ─────────────────────────────────────────────
@@ -8414,15 +8439,6 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     match cmd {
         F_GETLK | F_SETLK | F_SETLKW => {
-            if arg == 0 { return -22; } // EINVAL: null flock pointer
-            // SMAP bracket the three user-pointer field reads.
-            let (l_type, l_start, l_len) = unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                (*(arg as *const i16),
-                 *((arg + 8)  as *const i64) as u64,
-                 *((arg + 16) as *const i64) as u64)
-            };
-
             // Get fd's backing (mount_idx, inode).
             let (mount_idx, inode) = {
                 let procs = crate::proc::PROCESS_TABLE.lock();
@@ -8434,27 +8450,33 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 }
             };
 
+            let mut flock = [0u8; 32]; // sizeof(struct flock)
+            if let Err(e) = copy_in_user(&mut flock, arg) { return e.errno(); }
+            let long = |at: usize| u64::from_le_bytes(core::array::from_fn(|b| flock[at + b]));
+            let l_type = i16::from_le_bytes([flock[0], flock[1]]);
+            let (l_start, l_len) = (long(8), long(16));
+
             if cmd == F_GETLK {
-                let locks = crate::vfs::FILE_LOCKS.lock();
-                let conflict = locks.iter().find(|l| {
+                // Only the snapshot is made under the lock; the copy may fault
+                // and block.  By then the lock described may be gone or another
+                // may exist, as it may when the caller looks: fcntl(2) promises
+                // a description, not that it still holds.
+                let conflict = crate::vfs::FILE_LOCKS.lock().iter().find(|l| {
                     l.mount_idx == mount_idx && l.inode == inode && l.pid != pid
                         && (l_type == F_WRLCK || l.lock_type == F_WRLCK)
-                });
-                if let Some(lk) = conflict {
-                    unsafe {
-                        let _g = crate::arch::x86_64::smap::UserGuard::new();
-                        *(arg as *mut i16)        = lk.lock_type;
-                        *((arg + 8)  as *mut i64) = lk.start as i64;
-                        *((arg + 16) as *mut i64) = lk.end as i64;
-                        *((arg + 24) as *mut i32) = lk.pid as i32;
+                }).map(|l| (l.lock_type, l.start, l.end, l.pid));
+                // The caller's structure goes back with only these fields
+                // changed; without a conflict that is l_type alone (fcntl(2)).
+                match conflict {
+                    Some((lock_type, start, end, owner)) => {
+                        flock[0..2].copy_from_slice(&lock_type.to_le_bytes());
+                        flock[8..16].copy_from_slice(&start.to_le_bytes());
+                        flock[16..24].copy_from_slice(&end.to_le_bytes());
+                        flock[24..28].copy_from_slice(&(owner as i32).to_le_bytes());
                     }
-                } else {
-                    unsafe {
-                        let _g = crate::arch::x86_64::smap::UserGuard::new();
-                        *(arg as *mut i16) = F_UNLCK;
-                    }
+                    None => flock[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
                 }
-                return 0;
+                return user_result(copy_out_user(arg, &flock));
             }
 
             // F_SETLK / F_SETLKW — acquire or release.
@@ -8894,6 +8916,71 @@ fn sys_gettimeofday(tv: u64, _tz: u64) -> i64 {
     put_longs(tv, &[secs as i64, sub_usecs as i64])
 }
 
+/// The caller's buffer of a getdents64(2) or getdents(2) call, filled one whole
+/// record at a time.
+struct DirentBuf { addr: u64, room: u64, used: u64, stop: i64 }
+
+impl DirentBuf {
+    fn new(addr: u64, room: u64) -> Self { DirentBuf { addr, room, used: 0, stop: 0 } }
+
+    /// Append one record of `len` bytes, which `fill` writes into a zeroed kernel
+    /// buffer.  Returns whether the caller now has it; if not, no later record may
+    /// be tried, and the directory position must stay at this one.
+    #[inline(never)] // keeps its buffer out of the frame the file-system call runs in
+    fn push(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> bool {
+        if self.used + len as u64 > self.room {
+            self.stop = -22; // EINVAL
+            return false;
+        }
+        // Enough for a name of 255 bytes, the usual limit; the in-memory file
+        // systems have none, so a longer one is not cut but built on the heap.
+        let mut small = [0u8; 280];
+        let mut large = alloc::vec::Vec::new();
+        let rec = if len <= small.len() { &mut small[..len] } else {
+            large.resize(len, 0u8);
+            &mut large[..]
+        };
+        fill(rec);
+        if let Err(e) = copy_out_user(self.addr.wrapping_add(self.used), rec) {
+            self.stop = e.errno();
+            return false;
+        }
+        self.used += len as u64;
+        true
+    }
+
+    /// The call's result: the bytes of the records delivered.  If there are none,
+    /// why the first could not be: EFAULT, or EINVAL for a buffer too small for it
+    /// (getdents64(2)); 0 is the end of the directory.  A fault further on is
+    /// reported by the next call, which starts with the record not delivered.
+    fn result(&self) -> i64 {
+        if self.used == 0 { self.stop } else { self.used as i64 }
+    }
+
+    /// Append a `struct linux_dirent64`: d_ino (8), d_off (8), d_reclen (2),
+    /// d_type (1), d_name with its NUL, zeroes up to a multiple of 8.
+    fn push64(&mut self, ino: u64, next: u64, d_type: u8, name: &[u8]) -> bool {
+        let reclen = (19 + name.len() + 1 + 7) & !7;
+        self.push(reclen, |rec| {
+            rec[0..8].copy_from_slice(&ino.to_le_bytes());
+            rec[8..16].copy_from_slice(&next.to_le_bytes());
+            rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            rec[18] = d_type;
+            rec[19..19 + name.len()].copy_from_slice(name);
+        })
+    }
+}
+
+/// Move the position of directory `fd` to entry number `entry`.
+fn set_dir_position(pid: u64, fd: usize, entry: usize) {
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    if let Some(Some(f)) = procs.iter_mut().find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get_mut(fd))
+    {
+        f.offset = entry as u64;
+    }
+}
+
 /// getdents64(fd, dirp, count) — Read directory entries.
 ///
 /// Each entry: { d_ino: u64, d_off: u64, d_reclen: u16, d_type: u8, d_name: [u8] }
@@ -8930,32 +9017,11 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
         None => return -9,
     };
 
-    // SMAP bracket — `buf` is a user-VA pointer the dirent records are
-    // marshalled into.
-    let _smap_g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count as usize) };
-    let mut pos = 0usize;
+    let mut out = DirentBuf::new(buf, count);
     let mut entry_idx = offset as usize;
-
     while entry_idx < entries.len() {
         let (ref name, ino, ft) = entries[entry_idx];
-        let name_bytes = name.as_bytes();
-        // d_reclen: 8(ino) + 8(off) + 2(reclen) + 1(type) + name_len + 1(null) + padding
-        let fixed_len = 19 + name_bytes.len() + 1;
-        let reclen = (fixed_len + 7) & !7; // align to 8
-
-        if pos + reclen > count as usize {
-            break;
-        }
-
-        // d_ino (offset 0)
-        out[pos..pos+8].copy_from_slice(&ino.to_le_bytes());
-        // d_off (offset 8)
-        out[pos+8..pos+16].copy_from_slice(&((entry_idx + 1) as u64).to_le_bytes());
-        // d_reclen (offset 16)
-        out[pos+16..pos+18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        // d_type (offset 18)
-        out[pos+18] = match ft {
+        let d_type = match ft {
             crate::vfs::FileType::RegularFile => 8,  // DT_REG
             crate::vfs::FileType::Directory   => 4,  // DT_DIR
             crate::vfs::FileType::SymLink     => 10, // DT_LNK
@@ -8968,30 +9034,11 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
             crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave => 2, // DT_CHR
             crate::vfs::FileType::Socket      => 12, // DT_SOCK
         };
-        // d_name (offset 19)
-        let nlen = name_bytes.len().min(reclen - 20);
-        out[pos+19..pos+19+nlen].copy_from_slice(&name_bytes[..nlen]);
-        out[pos+19+nlen] = 0; // null terminator
-        // Zero padding
-        for i in (pos+20+nlen)..pos+reclen {
-            out[i] = 0;
-        }
-
-        pos += reclen;
+        if !out.push64(ino, entry_idx as u64 + 1, d_type, name.as_bytes()) { break; }
         entry_idx += 1;
     }
-
-    // Update the fd offset to track entries returned
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(proc_entry) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(Some(fd_entry)) = proc_entry.file_descriptors.get_mut(fd as usize) {
-                fd_entry.offset = entry_idx as u64;
-            }
-        }
-    }
-
-    pos as i64
+    set_dir_position(pid, fd as usize, entry_idx);
+    out.result()
 }
 
 /// Synthesise getdents64 output for the virtual /proc/self/fd directory.
@@ -9024,53 +9071,15 @@ fn getdents64_proc_fd(pid: u64, dir_fd: usize, buf: u64, count: u64, start_idx: 
         virtual_entries.push((name, ino, 10)); // DT_LNK
     }
 
-    // SMAP bracket — `buf` is a user-VA pointer the dirent records are
-    // marshalled into.
-    let _smap_g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count as usize) };
-    let mut pos = 0usize;
+    let mut out = DirentBuf::new(buf, count);
     let mut entry_idx = start_idx as usize;
-
     while entry_idx < virtual_entries.len() {
         let (ref name, ino, d_type) = virtual_entries[entry_idx];
-        let name_bytes = name.as_bytes();
-        let fixed_len = 19 + name_bytes.len() + 1; // all fixed fields + name + NUL
-        let reclen = (fixed_len + 7) & !7;          // align to 8
-
-        if pos + reclen > count as usize {
-            break;
-        }
-
-        // d_ino [0..8]
-        out[pos..pos+8].copy_from_slice(&ino.to_le_bytes());
-        // d_off [8..16]
-        out[pos+8..pos+16].copy_from_slice(&((entry_idx + 1) as u64).to_le_bytes());
-        // d_reclen [16..18]
-        out[pos+16..pos+18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        // d_type [18]
-        out[pos+18] = d_type;
-        // d_name [19..19+n+1]
-        let nlen = name_bytes.len().min(reclen - 20);
-        out[pos+19..pos+19+nlen].copy_from_slice(&name_bytes[..nlen]);
-        out[pos+19+nlen] = 0;
-        // zero padding
-        for b in out[pos+20+nlen..pos+reclen].iter_mut() { *b = 0; }
-
-        pos += reclen;
+        if !out.push64(ino, entry_idx as u64 + 1, d_type, name.as_bytes()) { break; }
         entry_idx += 1;
     }
-
-    // Persist updated offset so the next call resumes where we left off.
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(Some(f)) = p.file_descriptors.get_mut(dir_fd) {
-                f.offset = entry_idx as u64;
-            }
-        }
-    }
-
-    pos as i64
+    set_dir_position(pid, dir_fd, entry_idx);
+    out.result()
 }
 
 /// openat(dirfd, pathname, flags, mode) — Open file relative to directory fd.
@@ -9180,7 +9189,7 @@ fn sys_newfstatat(dirfd: u64, pathname: u64, statbuf: u64, _flags: u64) -> i64 {
     // AT_EMPTY_PATH.
     user_cstr!(path_bytes, pathname);
     if path_bytes.is_empty() {
-        return sys_fstat_linux(dirfd as usize, statbuf as *mut u8);
+        return sys_fstat_linux(dirfd as usize, statbuf);
     }
     let path_str = match core::str::from_utf8(&path_bytes) {
         Ok(s) => s,
@@ -9214,10 +9223,7 @@ fn sys_newfstatat(dirfd: u64, pathname: u64, statbuf: u64, _flags: u64) -> i64 {
     };
 
     match crate::vfs::stat(&full_path) {
-        Ok(st) => {
-            fill_linux_stat(statbuf as *mut u8, &st);
-            0
-        }
+        Ok(st) => put_linux_stat(statbuf, &st),
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
@@ -10754,49 +10760,38 @@ fn sys_pipe2_linux(fds_out: u64, flags: u32) -> i64 {
 ///   u32[2] f_fsid
 ///   u64 f_namelen, f_frsize, f_flags
 ///   u64[4] f_spare
-fn sys_statfs_linux(path_ptr: u64, buf: *mut u8) -> i64 {
-    if buf.is_null() { return -14; }
+fn sys_statfs_linux(path_ptr: u64, buf: u64) -> i64 {
     user_cstr!(path_raw, path_ptr);
     let path = core::str::from_utf8(&path_raw).unwrap_or("");
 
     // Check the path exists (ignore error — statfs on /proc etc. always ok).
     let _ = crate::vfs::stat(path);
 
-    fill_statfs_buf(buf);
-    0
+    put_statfs(buf)
 }
 
-/// fstatfs(fd, buf) — filesystem statistics for an open fd.
-fn sys_fstatfs_linux(_fd: usize, buf: *mut u8) -> i64 {
-    if buf.is_null() { return -14; }
-    fill_statfs_buf(buf);
-    0
-}
-
-/// Write a plausible statfs structure into `buf` (120 bytes).
-fn fill_statfs_buf(buf: *mut u8) {
-    // Wipe first.
+/// Store a plausible `struct statfs` (120 bytes) at user address `buf`: 0, or
+/// `-EFAULT`.  All of fstatfs(2): the descriptor is not looked at.
+#[inline(never)] // keeps its buffer out of the frame the file-system call runs in
+fn put_statfs(buf: u64) -> i64 {
     #[cfg(feature = "firefox-test-core")]
-    crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Preadv120, buf, 120);
-    // SMAP bracket — `buf` is a user-VA pointer.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    unsafe { core::ptr::write_bytes(buf, 0, 120); }
-    // Use EXT2_SUPER_MAGIC (0xEF53) as f_type — widely recognised.
-    let p = buf as *mut u64;
-    unsafe {
-        *p.add(0)  = 0xEF53;   // f_type
-        *p.add(1)  = 4096;     // f_bsize
-        *p.add(2)  = 1024*128; // f_blocks (~512 MiB)
-        *p.add(3)  = 1024*64;  // f_bfree
-        *p.add(4)  = 1024*64;  // f_bavail
-        *p.add(5)  = 32768;    // f_files
-        *p.add(6)  = 32768;    // f_ffree
-        // f_fsid at offset 56 — leave 0
-        // f_namelen at byte 64 = index 8 of u64 array
-        *p.add(8)  = 255;      // f_namelen
-        *p.add(9)  = 4096;     // f_frsize
-        *p.add(10) = 0;        // f_flags (ST_RDONLY=1? leave 0 = rw)
+    if crate::syscall::validate_user_ptr(buf, 120) {
+        crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Preadv120, buf as *const u8, 120);
     }
+    put_longs(buf, &[
+        0xEF53,     // f_type: EXT2_SUPER_MAGIC, widely recognised
+        4096,       // f_bsize
+        1024 * 128, // f_blocks (~512 MiB)
+        1024 * 64,  // f_bfree
+        1024 * 64,  // f_bavail
+        32768,      // f_files
+        32768,      // f_ffree
+        0,          // f_fsid (two ints)
+        255,        // f_namelen
+        4096,       // f_frsize
+        0,          // f_flags (0 = read-write)
+        0, 0, 0, 0, // f_spare
+    ])
 }
 
 /// Regenerate /proc/self/maps for `pid` from the process's live VMA list.
@@ -12170,29 +12165,11 @@ fn sys_getdents(fd: u64, buf: u64, count: u64) -> i64 {
         None => return -9,
     };
 
-    if buf == 0 || !crate::syscall::validate_user_or_kdispatch_ptr(buf, count as usize) {
-        return -14; // EFAULT
-    }
-    // SMAP bracket — `buf` is a user-VA pointer.
-    let _smap_g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count as usize) };
-    let mut pos = 0usize;
+    let mut out = DirentBuf::new(buf, count);
     let mut entry_idx = offset as usize;
-
     while entry_idx < entries.len() {
         let (ref name, ino, ft) = entries[entry_idx];
-        let name_bytes = name.as_bytes();
-        // Record: 4(d_ino) + 4(d_off) + 2(d_reclen) + name + 1(d_type) + 1(nul)
-        // Padded to 4-byte alignment (32-bit ABI compatibility).
-        let fixed = 12 + name_bytes.len() + 1; // header + name + d_type byte (at end)
-        let reclen = (fixed + 3) & !3; // align to 4 bytes
-
-        if pos + reclen > count as usize {
-            break;
-        }
-
-        let d_ino = ino as u32;
-        let d_off = (entry_idx + 1) as u32;
+        let name = name.as_bytes();
         let d_type: u8 = match ft {
             crate::vfs::FileType::RegularFile => 8,  // DT_REG
             crate::vfs::FileType::Directory   => 4,  // DT_DIR
@@ -12201,37 +12178,22 @@ fn sys_getdents(fd: u64, buf: u64, count: u64) -> i64 {
             crate::vfs::FileType::BlockDevice => 6,  // DT_BLK
             _                                 => 0,  // DT_UNKNOWN
         };
-
-        // d_ino (u32 @0)
-        out[pos..pos+4].copy_from_slice(&d_ino.to_le_bytes());
-        // d_off (u32 @4)
-        out[pos+4..pos+8].copy_from_slice(&d_off.to_le_bytes());
-        // d_reclen (u16 @8)
-        out[pos+8..pos+10].copy_from_slice(&(reclen as u16).to_le_bytes());
-        // d_name (@10): name bytes then d_type then null terminator
-        let nlen = name_bytes.len().min(reclen - 12);
-        out[pos+10..pos+10+nlen].copy_from_slice(&name_bytes[..nlen]);
-        // Zero padding between name and the end of the record
-        for i in (pos+10+nlen)..(pos+reclen-1) {
-            out[i] = 0;
-        }
-        // d_type stored as last byte of record (glibc/musl convention)
-        out[pos+reclen-1] = d_type;
-
-        pos += reclen;
+        // d_ino (4), d_off (4), d_reclen (2), d_name with its NUL, zeroes up to a
+        // multiple of 4, and d_type in the last byte.
+        let reclen = (12 + name.len() + 1 + 3) & !3;
+        let next = entry_idx as u32 + 1;
+        let stored = out.push(reclen, |rec| {
+            rec[0..4].copy_from_slice(&(ino as u32).to_le_bytes());
+            rec[4..8].copy_from_slice(&next.to_le_bytes());
+            rec[8..10].copy_from_slice(&(reclen as u16).to_le_bytes());
+            rec[10..10 + name.len()].copy_from_slice(name);
+            rec[reclen - 1] = d_type;
+        });
+        if !stored { break; }
         entry_idx += 1;
     }
-
-    // Update fd offset.
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(proc_entry) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(Some(fd_entry)) = proc_entry.file_descriptors.get_mut(fd as usize) {
-                fd_entry.offset = entry_idx as u64;
-            }
-        }
-    }
-    pos as i64
+    set_dir_position(pid, fd as usize, entry_idx);
+    out.result()
 }
 
 /// preadv(fd, iov, iovcnt, offset) — scatter-gather positioned read.

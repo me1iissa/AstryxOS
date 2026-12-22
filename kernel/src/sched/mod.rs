@@ -2344,12 +2344,16 @@ fn resume_current_if_ready(
 
 /// Schedule the next thread to run.
 ///
+/// Does not return to a thread that has been killed while it was on a user
+/// address space (see `proc::enter_process_address_space`).
+///
 /// This is the core scheduling function. It:
 /// 1. Finds the highest-priority Ready thread (round-robin among equals).
 /// 2. Saves context of the current thread.
 /// 3. Switches to the new thread via switch_context.
 pub fn schedule() {
     if !is_active() {
+        proc::park_if_killed_on_user_space();
         return;
     }
 
@@ -2527,6 +2531,7 @@ was_emergency_4k={}",
                     // false, so unwinding to it preserves existing semantics.
                     if !is_active() {
                         crate::hal::enable_interrupts();
+                        proc::park_if_killed_on_user_space();
                         return;
                     }
                     continue 'pick;
@@ -2543,6 +2548,7 @@ was_emergency_4k={}",
                     // to it.  Looping forever in `sti;hlt;cli` without
                     // retrying the picker leaves the affinity-pinned peer
                     // stranded and deadlocks the test_runner.
+                    proc::park_if_killed_on_user_space();
                     crate::arch::x86_64::irq::reset_watchdog_counter();
                     crate::perf::record_idle_tick();
                     if note_picker_hlt(current_tid) {
@@ -2868,6 +2874,7 @@ was_emergency_4k={}",
                         // this guard the loop would spin sti;hlt;cli forever.
                         if !is_active() {
                             crate::hal::enable_interrupts();
+                            proc::park_if_killed_on_user_space();
                             return;
                         }
                         continue 'pick;
@@ -2875,7 +2882,7 @@ was_emergency_4k={}",
                     _ => {
                         // Dead, or already reaped.  Never runs on from here if
                         // it was killed on a user address space.
-                        proc::park_killed_on_user_space();
+                        proc::park_if_killed_on_user_space();
                         // On the kernel page tables, with nothing left to do.
                         proc::note_left_user_space(current_tid);
                         // The reaper skips a current thread, so a killed vfork
@@ -3053,17 +3060,7 @@ was_emergency_4k={}",
     // shared across all page tables.  However, the UEFI bootstrap stack
     // (TID 0) is identity-mapped and requires the kernel CR3 to be active.
     // Switch to kernel CR3 unconditionally before switch_context.
-    {
-        let kernel_cr3 = crate::mm::vmm::get_kernel_cr3();
-        let current_cr3 = crate::mm::vmm::get_cr3();
-        if kernel_cr3 != 0 && current_cr3 != kernel_cr3 {
-            // See note in the unconditional CR3-load block below.
-            // Order: set NEW bit → switch hardware CR3 → clear OLD bit.
-            crate::mm::tlb::note_cr3_load(kernel_cr3);
-            unsafe { crate::mm::vmm::switch_cr3(kernel_cr3); }
-            crate::mm::tlb::note_cr3_unload(current_cr3);
-        }
-    }
+    proc::leave_user_address_space();
 
     // ── #582 diagnostic: disarm the RFLAGS-slot watch if it belongs to the
     //    thread we are about to resume ────────────────────────────────────
@@ -3213,37 +3210,12 @@ was_emergency_4k={}",
     // For user threads: load the process's user CR3.
     {
         let current_pid_now = proc::current_pid();
-        let target_cr3 = {
-            let procs = crate::proc::PROCESS_TABLE.lock();
-            procs.iter().find(|p| p.pid == current_pid_now)
-                .map(|p| p.cr3).unwrap_or(0)
-        };
-        let effective_cr3 = if target_cr3 != 0 {
-            target_cr3
-        } else {
-            crate::mm::vmm::get_kernel_cr3()
-        };
-        let current_cr3 = crate::mm::vmm::get_cr3();
-        if effective_cr3 != current_cr3 {
-            // Update the per-CR3 active-CPU mask in tandem with the
-            // hardware CR3 load.  Order: set the bit for the NEW CR3
-            // BEFORE the hardware write, then write CR3, then clear
-            // the bit for the OLD CR3.  This guarantees that at every
-            // intermediate state at least one of the two masks names
-            // this CPU; a concurrent shootdown for either CR3 will
-            // still target us, and the IPI handler's running-CR3
-            // equality check prevents it from invalidating the wrong
-            // TLB.  The earlier order (unload → switch → load) left a
-            // window in which neither bit was set and a shootdown for
-            // the new CR3 could miss this CPU.  See mm/tlb.rs.
-            crate::mm::tlb::note_cr3_load(effective_cr3);
-            unsafe { crate::mm::vmm::switch_cr3(effective_cr3); }
-            crate::mm::tlb::note_cr3_unload(current_cr3);
-        }
+        proc::enter_process_address_space(current_pid_now);
 
         // Idle thread invariant: PID 0 must always have kernel CR3.
         if current_pid_now == 0 {
             let kcr3 = crate::mm::vmm::get_kernel_cr3();
+            let effective_cr3 = crate::mm::vmm::get_cr3();
             if effective_cr3 != kcr3 {
                 crate::ke::bugcheck::ke_bugcheck(
                     crate::ke::bugcheck::BUGCHECK_BAD_KERNEL_RSP,
