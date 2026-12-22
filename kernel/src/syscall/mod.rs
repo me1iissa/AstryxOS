@@ -280,6 +280,20 @@ pub(crate) fn validate_user_or_kdispatch_ptr(ptr: u64, len: usize) -> bool {
     user_ptr_check_bypassed() || validate_user_ptr(ptr, len)
 }
 
+/// [`validate_user_or_kdispatch_ptr`] for a buffer whose length may be zero: an
+/// empty transfer touches no memory, so its address is not looked at.  NULL
+/// with a non-zero length is refused, under the test bypass too; a call that
+/// documents its pointer as optional tests for NULL first.
+#[inline]
+pub(crate) fn user_buf_ok(ptr: u64, len: usize) -> bool {
+    len == 0 || (ptr != 0 && validate_user_or_kdispatch_ptr(ptr, len))
+}
+
+/// Most bytes one receive transfers.  A larger length asks for this many, as
+/// read(2) documents: the range check uses the clamped length, so `SIZE_MAX`
+/// with a valid buffer is not refused merely because the sum wraps.
+pub(crate) const MAX_RW_COUNT: usize = 0x7FFF_F000;
+
 /// Snapshot a user buffer into a kernel-resident `Vec<u8>` under one
 /// SMAP bracket.
 ///
@@ -1227,6 +1241,8 @@ pub fn restore_entry_state(s: SyscallEntryState) {
 /// a child from that earlier call's registers.  Entered with interrupts
 /// disabled (interrupt gate), so the clear cannot race a context switch.
 pub extern "C" fn dispatch_int80(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    crate::arch::x86_64::idt::note_entry_direction_flag(
+        crate::arch::x86_64::idt::INT80_SYSCALL_VECTOR);
     let _ = take_entry_state();
     dispatch(num, arg1, arg2, arg3, arg4, arg5, 0)
 }
@@ -1341,7 +1357,7 @@ pub fn get_user_caller_rip() -> u64 {
     // Sanity bounds: must be in a plausible user-space range and 8-byte
     // aligned.  Anything else is a corrupted frame; return 0 rather than
     // fault.
-    if user_rsp < 0x1000 || user_rsp >= astryx_shared::KERNEL_VIRT_BASE { return 0; }
+    if user_rsp < 0x1000 || !validate_user_ptr(user_rsp, 8) { return 0; }
     if user_rsp & 0x7 != 0 { return 0; }
     // Fault-safe deref: walk the current process's page table.  A raw
     // *(user_rsp) deref hangs the syscall handler if user_rsp is in an
@@ -1442,6 +1458,11 @@ pub fn init_ap() {
         //   - bit  9 (IF) — kernel must enter with interrupts disabled until
         //                   the entry stub has switched to the kernel stack.
         //   - bit 10 (DF) — System V AMD64 ABI requires DF=0 on call boundaries.
+        //   - bit 14 (NT) — IRETQ raises #GP(0) while NT is set (Intel SDM
+        //                   Vol. 2A, IRET, 64-bit mode exceptions).  POPFQ can
+        //                   set NT in ring 3, and the epilogue leaves through
+        //                   IRETQ after a sigreturn from a fault, so an
+        //                   unmasked NT lets any program bugcheck the kernel.
         //   - bit 18 (AC) — CWE-269 / CWE-693.  Without this bit masked, an
         //                   unprivileged ring-3 process can set EFLAGS.AC=1
         //                   from userspace (the AC bit is not privileged) and
@@ -1460,7 +1481,7 @@ pub fn init_ap() {
         //                   `kernel/src/arch/x86_64/idt.rs`) covers the
         //                   INT 0x80 / INT 0x2E / exception entry paths,
         //                   which bypass FMASK.
-        const FMASK: u64 = 0x40700;
+        const FMASK: u64 = 0x44700;
         crate::hal::wrmsr(0xC000_0084, FMASK);
 
         // ── Per-CPU data for SWAPGS ─────────────────────────────────
@@ -1909,9 +1930,11 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
         }
     };
 
-    // Read argv and envp arrays from user memory (null ptr → empty).
-    let mut argv_owned = crate::subsys::linux::syscall::read_user_argv(argv_ptr);
-    let envp_owned = crate::subsys::linux::syscall::read_user_argv(envp_ptr);
+    // Read argv and envp arrays from user memory (null ptr → empty; an address
+    // outside the user half → EFAULT).
+    use crate::subsys::linux::syscall::read_user_argv;
+    let (Some(mut argv_owned), Some(envp_owned)) =
+        (read_user_argv(argv_ptr), read_user_argv(envp_ptr)) else { return -14 };
 
     // Default argv to [path] if caller passed NULL — before shebang resolution,
     // because `resolve_shebang` needs argv[0] to rewrite the new argv tail.
@@ -2202,6 +2225,16 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
         pid, entry_rip, entry_rsp, new_cr3
     );
 
+    // 1a. Case (C): give back the ranges the kernel mapped for this vfork child
+    //     in the address space it borrows (`proc::alloc_vfork_child_stack`).
+    //     Nothing of the old image is read after this point, and the parent is
+    //     still blocked.  It must precede the swap: from then on this process no
+    //     longer counts as a user of those page tables, and their owner may free
+    //     them.
+    if is_shared_vm_child {
+        crate::proc::release_vfork_ranges(crate::proc::current_tid());
+    }
+
     // 2. Update the process's address space, atomically swapping in the new
     //    VmSpace and extracting the old one so we can free it afterwards.
     //
@@ -2210,13 +2243,24 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     //    own lock).  Holding two locks in that order could deadlock with the
     //    PMM's internal locking.  Instead we take ownership of the old VmSpace
     //    here, release PROCESS_TABLE, and free afterwards (below).
+    //
+    //    A sibling thread may be ending the process on another CPU
+    //    (exit_group(2)).  Its claim and this swap are ordered by
+    //    PROCESS_TABLE.  If the claim came first, nothing is installed: the
+    //    exit has taken, or is about to take, the old address space and would
+    //    never see the new one.  If the swap comes first, the exit releases the
+    //    new address space and must wait for this CPU to leave it, so this CPU
+    //    is recorded on the new page tables before they are published.
+    #[cfg(feature = "test-mode")]
+    crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_EXEC);
     #[cfg(feature = "test-mode")]
     let audit = exec_audit::begin(is_shared_vm_child);
     let mut cloexec_fds: alloc::vec::Vec<crate::vfs::FileDescriptor> = alloc::vec::Vec::new();
+    crate::mm::tlb::note_cr3_load(new_cr3);
     let old_vm_space = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let mut extracted = None;
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+        let extracted;
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid && !p.state.is_terminating()) {
             // Swap in the new address space.
             p.cr3 = new_cr3;
             // Option::replace returns the prior value:
@@ -2248,6 +2292,13 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
                     cloexec_fds.extend(fd_slot.take());
                 }
             }
+        } else {
+            drop(procs);
+            crate::mm::tlb::note_cr3_unload(new_cr3);
+            crate::proc::free_vm_space(new_vm_space);
+            // Not seen by the program: this thread is parked at the end of the
+            // system call (`proc::park_if_killed`).
+            return -3; // ESRCH
         }
         extracted
     };
@@ -2287,14 +2338,14 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     //
     //    The load is bracketed with the active-CPU bookkeeping that TLB
     //    shootdown and address-space teardown rely on, in the usual order: set
-    //    the NEW bit, write CR3, clear the OLD bit, so at least one of the two
-    //    sets names this CPU at every point (see `mm::tlb`; Intel SDM Vol. 3A
-    //    §4.10.5).  For a shared-VM child the old space is the parent's, which
-    //    lives on: a bit left there would name a CPU that no longer runs it.
+    //    the NEW bit (done in step 2, before the new space was published), write
+    //    CR3, clear the OLD bit, so at least one of the two sets names this CPU
+    //    at every point (see `mm::tlb`; Intel SDM Vol. 3A §4.10.5).  For a
+    //    shared-VM child the old space is the parent's, which lives on: a bit
+    //    left there would name a CPU that no longer runs it.
     let old_cr3 = crate::mm::vmm::get_cr3();
+    unsafe { crate::mm::vmm::switch_cr3(new_cr3); }
     if old_cr3 != new_cr3 {
-        crate::mm::tlb::note_cr3_load(new_cr3);
-        unsafe { crate::mm::vmm::switch_cr3(new_cr3); }
         crate::mm::tlb::note_cr3_unload(old_cr3);
     }
 
@@ -2351,66 +2402,6 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     unsafe {
         crate::arch::x86_64::gdt::update_tss_rsp0(kstack_top);
         set_kernel_rsp(kstack_top);
-    }
-
-    // 5a. Vfork isolated-stack cleanup (Case C — shared-VM child).
-    //
-    //     If the clone(2)/vfork(2) machinery allocated a per-child stack
-    //     VMA in the parent's address space (so the child could not
-    //     overflow into the parent's frame — see
-    //     `proc::alloc_vfork_child_stack`), unmap it now before unblocking
-    //     the parent.  At this point the new VmSpace is installed and the
-    //     hardware CR3 is the child's NEW cr3, so the unmap targets the
-    //     **parent's** page tables (looked up via the parent's pid) — not
-    //     the address space we are currently executing on.
-    //
-    //     The parent never reads from the vfork stack region — it remains
-    //     blocked in `schedule()` with its own RSP elsewhere — so the
-    //     unmap is race-free with respect to the parent thread.
-    if is_shared_vm_child {
-        let (parent_pid, isolated_stack, isolated_tls) = {
-            let tid = crate::proc::current_tid();
-            let procs = crate::proc::PROCESS_TABLE.lock();
-            let threads = crate::proc::THREAD_TABLE.lock();
-            let parent_pid = procs
-                .iter()
-                .find(|p| p.pid == pid)
-                .map(|p| p.parent_pid)
-                .unwrap_or(0);
-            let t = threads.iter().find(|t| t.tid == tid);
-            let isolated_stack = t.and_then(|t| t.vfork_isolated_stack);
-            let isolated_tls = t.and_then(|t| t.vfork_isolated_tls);
-            (parent_pid, isolated_stack, isolated_tls)
-        };
-        if let Some((base, length)) = isolated_stack {
-            if parent_pid != 0 {
-                crate::proc::vfork_isolated_stack_cleanup(parent_pid, base, length);
-            }
-            // Clear the field so a later (e.g. exit) path does not try to
-            // unmap a now-stale range.
-            let tid = crate::proc::current_tid();
-            let mut threads = crate::proc::THREAD_TABLE.lock();
-            if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                t.vfork_isolated_stack = None;
-            }
-        }
-
-        // Companion: drop the per-vfork-child TLS page.  execve(2) is about
-        // to install a fresh VmSpace via the standard ELF load path, which
-        // includes a real `__init_tls` allocating a new TCB; the bridge
-        // page provisioned at clone time has done its job and must not
-        // survive into the new image as a stray `[vfork-tls]` mapping in
-        // the parent's address space.
-        if let Some((base, length)) = isolated_tls {
-            if parent_pid != 0 {
-                crate::proc::vfork_isolated_tls_cleanup(parent_pid, base, length);
-            }
-            let tid = crate::proc::current_tid();
-            let mut threads = crate::proc::THREAD_TABLE.lock();
-            if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-                t.vfork_isolated_tls = None;
-            }
-        }
     }
 
     // 5b. vfork completion: wake the blocked parent NOW.  The new mm is
@@ -2621,24 +2612,25 @@ pub mod exec_audit {
 
 /// Wake the vfork parent if the current thread is a vfork child.
 /// Called from both sys_exec() and exit_thread().
+///
+/// The token is taken and the parent made runnable in one THREAD_TABLE hold.
+/// The parent's time limit withdraws the token under the same lock, so a
+/// parent that has stopped waiting is never woken here out of a later wait.
 pub fn wake_vfork_parent() {
     let tid = crate::proc::current_tid();
     let parent_tid = {
-        let threads = crate::proc::THREAD_TABLE.lock();
-        threads.iter().find(|t| t.tid == tid)
-            .and_then(|t| t.vfork_parent_tid)
-    };
-    if let Some(ptid) = parent_tid {
-        crate::serial_println!("[VFORK] child tid={} waking parent tid={}", tid, ptid);
         let mut threads = crate::proc::THREAD_TABLE.lock();
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-            t.vfork_parent_tid = None;
-        }
-        if let Some(p) = threads.iter_mut().find(|t| t.tid == ptid) {
+        let parent_tid = threads.iter_mut().find(|t| t.tid == tid)
+            .and_then(|t| t.vfork_parent_tid.take());
+        if let Some(p) = threads.iter_mut().find(|t| Some(t.tid) == parent_tid) {
             if p.state == crate::proc::ThreadState::Blocked {
                 p.state = crate::proc::ThreadState::Ready;
             }
         }
+        parent_tid
+    };
+    if let Some(ptid) = parent_tid {
+        crate::serial_println!("[VFORK] child tid={} woke parent tid={}", tid, ptid);
     }
 }
 
@@ -3796,6 +3788,12 @@ pub(crate) fn sys_pty_master_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) ->
         Winsize,
     };
 
+    let arg_len = match request {
+        TIOCGPTN | TIOCSPTLCK | TIOCGPTLCK => 4,
+        _ => crate::drivers::tty::ioctl_arg_len(request),
+    };
+    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
+
     // SMAP bracket — arg_ptr is a user-VA from the syscall arg.
     // Bracketing once at the top covers all match arms.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
@@ -3880,6 +3878,9 @@ pub(crate) fn sys_pty_slave_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) -> 
         Winsize,
     };
 
+    if !user_buf_ok(arg_ptr as u64, crate::drivers::tty::ioctl_arg_len(request)) {
+        return -14; // EFAULT — ioctl(2)
+    }
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
     match request {
         TCGETS => pty_tcgets(pty_n, arg_ptr),
@@ -3964,6 +3965,14 @@ pub(crate) fn sys_fbdev_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     const FBIOGET_FSCREENINFO: u64 = 0x4602;
     // FBIOPAN_DISPLAY
     const FBIOPAN_DISPLAY:     u64 = 0x4606;
+
+    let arg_len = match request {
+        FBIOGET_VSCREENINFO => 160,
+        FBIOPUT_VSCREENINFO => 8, // only xres and yres are read
+        FBIOGET_FSCREENINFO => 80,
+        _ => 0,
+    };
+    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
 
     // Get current display parameters from the SVGA driver.
     let (fb_phys, width, height, pitch) =
@@ -4058,6 +4067,14 @@ pub(crate) fn sys_input_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     // We just check bits 0-23 (type + nr, ignore size).
     let req_lo = request & 0x0000_FFFF; // direction+type+nr stripped of size
 
+    let arg_len = match request {
+        EVIOCGVERSION => 4,
+        EVIOCGID => 8,
+        _ if req_lo == 0x4506 => 1, // EVIOCGNAME stores only the terminating NUL
+        _ => 0,
+    };
+    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
+
     // SMAP bracket — arg_ptr is a user-VA.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
     match request {
@@ -4111,6 +4128,15 @@ pub(crate) fn sys_dsp_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     const SNDCTL_DSP_CHANNELS: u64 = 0xC004_5006;
     // AFMT_S16_LE format tag
     const AFMT_S16_LE: i32 = 0x0000_0010;
+
+    let arg_len = match request {
+        SNDCTL_DSP_SPEED | SNDCTL_DSP_SETFMT | SNDCTL_DSP_CHANNELS => 4,
+        _ => 0,
+    };
+    // NULL keeps its EINVAL below.
+    if !arg_ptr.is_null() && !user_buf_ok(arg_ptr as u64, arg_len) {
+        return -14; // EFAULT — ioctl(2)
+    }
 
     // SMAP bracket — arg_ptr is a user-VA.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
@@ -4225,42 +4251,15 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     // address-space invariants are preserved at decision time.
     let mmap_setup = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return -3, // ESRCH
-        };
 
-        // Ensure process has a VmSpace.
-        // For vfork children (vm_space=None, shared parent CR3): create a VmSpace
-        // that uses the process's actual CR3 (shared with parent) so mmap pages
-        // go into the correct page table.
-        //
-        // We share the parent's mm_sem Arc rather than allocating a fresh one,
-        // so that when the child's VmSpace is later dropped its Drop impl does
-        // NOT evict the registry entry (strong_count will be > 1 while the
-        // parent's VmSpace is still alive).  Using the registry helper avoids a
-        // second linear scan of PROCESS_TABLE: mm_sem_for_cr3 returns the Arc
-        // already registered under this cr3, which belongs to the parent.
-        if proc.vm_space.is_none() {
-            let proc_cr3 = proc.cr3;
-            if proc_cr3 != 0 {
-                // Borrow the parent's mm_sem via the registry (no second table
-                // scan needed; the parent's VmSpace construction already
-                // registered it).
-                let parent_sem = crate::mm::vma::mm_sem_for_cr3(proc_cr3)
-                    .unwrap_or_else(|| {
-                        // No parent entry — fall back to a fresh lock and
-                        // register it so subsequent lookups succeed.
-                        let fresh = alloc::sync::Arc::new(spin::RwLock::new(()));
-                        crate::mm::vma::register_mm_sem(proc_cr3, fresh.clone());
-                        fresh
-                    });
-                proc.vm_space = Some(VmSpace::from_existing_cr3(proc_cr3, parent_sem));
-            } else {
-                proc.vm_space = Some(VmSpace::new_kernel());
-            }
-        }
-        let space = proc.vm_space.as_mut().unwrap();
+        // The address space the caller runs on.  A vfork child's is its
+        // parent's: the mapping is placed among, and recorded with, the
+        // parent's own.  A kernel process gets a VmSpace on first use.
+        let space = match crate::proc::address_space_or_kernel(&mut procs, pid) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let space_cr3 = space.cr3;
 
         // Choose base address.
         //
@@ -4315,7 +4314,11 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
         }
 
         // Resolve backing type while we still hold the lock (fd lookup needs
-        // proc.file_descriptors).
+        // proc.file_descriptors, which are the caller's own).
+        let proc = match procs.iter().find(|p| p.pid == pid) {
+            Some(p) => p,
+            None => return -3, // ESRCH
+        };
         let is_anon = flags & MAP_ANONYMOUS as u32 != 0
             || fd == u64::MAX
             || fd as i64 == -1;
@@ -4392,11 +4395,11 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
 
         #[cfg(any(feature = "firefox-test-core", feature = "test-mode-trace"))]
         {
-            (space.cr3, vma_backing, vma_name, chosen_base, so_trace_path)
+            (space_cr3, vma_backing, vma_name, chosen_base, so_trace_path)
         }
         #[cfg(not(any(feature = "firefox-test-core", feature = "test-mode-trace")))]
         {
-            (space.cr3, vma_backing, vma_name, chosen_base)
+            (space_cr3, vma_backing, vma_name, chosen_base)
         }
     };
     #[cfg(any(feature = "firefox-test-core", feature = "test-mode-trace"))]
@@ -4564,14 +4567,12 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
             let mut procs = crate::proc::PROCESS_TABLE.lock();
             let mut slot = crate::mm::vma::TEARDOWN_NO_SLOT;
             let mut sweep_cr3 = cr3;
-            if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-                if let Some(space) = proc.vm_space.as_mut() {
-                    sweep_cr3 = space.cr3;
-                    let _ = space.remove_range(base, length);
-                    slot = crate::mm::vma::teardown_publish(
-                        sweep_cr3, base, base.saturating_add(length),
-                    );
-                }
+            if let Some(space) = crate::proc::address_space_mut(&mut procs, pid) {
+                sweep_cr3 = space.cr3;
+                let _ = space.remove_range(base, length);
+                slot = crate::mm::vma::teardown_publish(
+                    sweep_cr3, base, base.saturating_add(length),
+                );
             }
             (slot, sweep_cr3)
         }; // PROCESS_TABLE released here
@@ -4657,14 +4658,10 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
             // eviction can drop it before the lock-free shootdown, then retry.
             let step = {
                 let mut procs = crate::proc::PROCESS_TABLE.lock();
-                let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-                    Some(p) => p,
+                let space = match crate::proc::address_space_mut(&mut procs, pid) {
+                    Some(s) => s,
                     // ESRCH (process exited between phases) — insert_vma never
                     // ran, so bypass the `[MMAP-ERR]` insert-failure arm below.
-                    None => break 'phase3 -3,
-                };
-                let space = match proc.vm_space.as_mut() {
-                    Some(s) => s,
                     None => break 'phase3 -3,
                 };
 
@@ -4975,11 +4972,7 @@ pub(crate) fn sys_munmap(addr: u64, length: u64) -> i64 {
     // or freeze kdb introspection.
     let (cr3, owned_lo, owned_hi, teardown_slot) = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return -3,
-        };
-        let space = match proc.vm_space.as_mut() {
+        let space = match crate::proc::address_space_mut(&mut procs, pid) {
             Some(s) => s,
             None => return 0, // No address space — nothing to unmap.
         };
@@ -5111,15 +5104,11 @@ pub(crate) fn sys_brk(new_brk: u64) -> i64 {
     }
 
     let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3,
+    // A vfork child moves its parent's break (`address_space_owner`).
+    let space = match crate::proc::address_space_or_kernel(&mut procs, pid) {
+        Ok(s) => s,
+        Err(e) => return e,
     };
-
-    if proc.vm_space.is_none() {
-        proc.vm_space = Some(crate::mm::vma::VmSpace::new_kernel());
-    }
-    let space = proc.vm_space.as_mut().unwrap();
 
     if new_brk == 0 {
         return space.brk as i64;
@@ -5190,36 +5179,35 @@ pub(crate) fn sys_umask(new_mask: u32) -> i64 {
 
 // ===== VFS syscalls =========================================================
 
+/// getcwd(buf, size) → length of the path, without its NUL.
+///
+/// getcwd(3): EINVAL for a zero `size`, ERANGE if the path and its NUL do not
+/// fit, EFAULT for a bad `buf` (NULL included).
 pub(crate) fn sys_getcwd(buf: *mut u8, size: usize) -> i64 {
-    if buf.is_null() || size == 0 {
+    if size == 0 {
         return -22; // EINVAL
     }
 
-    // Pointer validation is done at the user/kernel boundary (Linux
-    // dispatch_body arm 79; Aether dispatch).  Kernel-internal callers
-    // bypass — see sys_open_linux for the rationale.
-
+    // Snapshot the path: the page-fault handler needs PROCESS_TABLE, so it must
+    // not be held across the store.
     let pid = crate::proc::current_pid_lockless();
-    let procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3,
+    let mut cwd = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        match procs.iter().find(|p| p.pid == pid) {
+            Some(p) if p.cwd.len() >= size => return -34, // ERANGE
+            Some(p) => {
+                let mut v = alloc::vec::Vec::with_capacity(p.cwd.len() + 1);
+                v.extend_from_slice(p.cwd.as_bytes());
+                v
+            }
+            None => return -3,
+        }
     };
-
-    let cwd = proc.cwd.as_bytes();
-    if cwd.len() >= size {
-        return -34; // ERANGE
+    cwd.push(0);
+    match crate::mm::uaccess::copy_out_user(buf as u64, &cwd) {
+        Ok(()) => cwd.len() as i64 - 1,
+        Err(e) => e.errno(),
     }
-
-    // SMAP-bracketed write to the user buffer.  The pointer was checked
-    // for null above; full range validation happens at the dispatch arm.
-    unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::ptr::copy_nonoverlapping(cwd.as_ptr(), buf, cwd.len());
-        *buf.add(cwd.len()) = 0; // null-terminate
-    }
-
-    cwd.len() as i64
 }
 
 pub(crate) fn sys_chdir(path_ptr: *const u8, path_len: usize) -> i64 {
@@ -5298,18 +5286,10 @@ pub(crate) fn sys_rmdir(path_ptr: *const u8, path_len: usize) -> i64 {
 ///  40..64: padding
 const STAT_BUF_SIZE: usize = 64;
 
-pub(crate) fn fill_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) {
-    // SMAP bracket — the writes through `out` all hit user memory when
-    // `buf` is a user-VA (the common case from sys_stat / sys_fstat /
-    // sys_lstat).  Kernel-internal callers (test_runner) pass kernel
-    // buffers, for which SMAP is silent.  Bracketing here covers all
-    // sites that pass the buffer through fill_stat_buf.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, STAT_BUF_SIZE) };
-    // Zero everything first
-    for b in out.iter_mut() {
-        *b = 0;
-    }
+/// Store that structure at user address `buf`: 0, or `-EFAULT`.
+#[inline(never)] // keeps its buffer out of the frame the file-system call runs in
+fn put_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) -> i64 {
+    let mut out = [0u8; STAT_BUF_SIZE];
     let ino = st.inode.to_le_bytes();
     out[0..8].copy_from_slice(&ino);
 
@@ -5329,6 +5309,10 @@ pub(crate) fn fill_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) {
     out[8..12].copy_from_slice(&ft.to_le_bytes());
     out[12..16].copy_from_slice(&st.permissions.to_le_bytes());
     out[16..24].copy_from_slice(&st.size.to_le_bytes());
+    match crate::mm::uaccess::copy_out_user(buf as u64, &out) {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
 }
 
 pub(crate) fn sys_stat(path_ptr: *const u8, path_len: usize, stat_buf: *mut u8) -> i64 {
@@ -5341,10 +5325,7 @@ pub(crate) fn sys_stat(path_ptr: *const u8, path_len: usize, stat_buf: *mut u8) 
         }
     };
     match crate::vfs::stat(path_owned.as_str()) {
-        Ok(st) => {
-            fill_stat_buf(&st, stat_buf);
-            0
-        }
+        Ok(st) => put_stat_buf(&st, stat_buf),
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
@@ -5373,8 +5354,8 @@ pub(crate) fn sys_fstat(fd_num: usize, stat_buf: *mut u8) -> i64 {
             modified: 0,
             accessed: 0,
         };
-        fill_stat_buf(&st, stat_buf);
-        return 0;
+        drop(procs); // the page-fault handler needs it
+        return put_stat_buf(&st, stat_buf);
     }
 
     let mount_idx = fd.mount_idx;
@@ -5389,10 +5370,7 @@ pub(crate) fn sys_fstat(fd_num: usize, stat_buf: *mut u8) -> i64 {
     // non-reentrant kernel lock across a potentially blocking I/O operation.
     match crate::vfs::fs_at(mount_idx) {
         Some((fs, _)) => match fs.stat(inode) {
-            Ok(st) => {
-                fill_stat_buf(&st, stat_buf);
-                0
-            }
+            Ok(st) => put_stat_buf(&st, stat_buf),
             Err(e) => crate::subsys::linux::errno::vfs_err(e),
         },
         None => -9,
@@ -5664,98 +5642,81 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
 /// and POSIX.1-2017.  The previous `*mut u64` signature wrote 16 bytes
 /// (2 × u64), which overran the caller's 8-byte buffer (CWE-787).
 ///
-/// `fds_out` must point to a buffer of at least 8 bytes (2 × sizeof(int)).
-/// Pointer validation is performed at the user/kernel boundary
-/// (Linux dispatch arm 22; Aether dispatch); kernel-internal callers
-/// bypass — see sys_open_linux for the rationale.
-pub(crate) fn sys_pipe(fds_out: *mut u32) -> i64 {
-    if fds_out.is_null() {
-        return -22; // EINVAL
+/// A `fds_out` that cannot be written, NULL included, is EFAULT.
+pub(crate) fn sys_pipe(fds_out: u64) -> i64 {
+    match open_pipe(fds_out, 0) {
+        Ok((ri, wi, pipe_id)) => {
+            crate::serial_println!("[SYSCALL] pipe() -> [{}, {}] (pipe_id={})", ri, wi, pipe_id);
+            0
+        }
+        Err(errno) => errno,
     }
+}
 
+/// Create a pipe, store its two descriptor numbers at user address `fds_out`
+/// and open the descriptors.  Returns (read fd, write fd, pipe ID), or an errno
+/// with neither a descriptor nor the pipe left behind (pipe(2), pipe2(2)).
+/// `extra_flags` holds O_CLOEXEC (0x0008_0000) and O_NONBLOCK (0x0800).
+pub(crate) fn open_pipe(fds_out: u64, extra_flags: u32) -> Result<(usize, usize, u64), i64> {
     let pipe_id = crate::ipc::pipe::create_pipe();
+    match install_pipe(pipe_id, fds_out, extra_flags) {
+        Ok((ri, wi)) => Ok((ri, wi, pipe_id)),
+        Err(errno) => {
+            // The reader last: that is the close that frees the pipe.
+            crate::ipc::pipe::pipe_close_writer(pipe_id);
+            crate::ipc::pipe::pipe_close_reader(pipe_id);
+            Err(errno)
+        }
+    }
+}
+
+/// The descriptor half of [`open_pipe`].
+///
+/// The numbers are stored BEFORE the descriptors are opened: descriptors that
+/// were already open could be used, closed or replaced by another thread
+/// before a failed store took them back.  The store may take a page fault,
+/// which needs PROCESS_TABLE, so it runs with the lock dropped; if another
+/// thread took one of the two slots meanwhile, choose and store again.
+fn install_pipe(pipe_id: u64, fds_out: u64, extra_flags: u32) -> Result<(usize, usize), i64> {
+    let end = |which: u32| crate::vfs::FileDescriptor {
+        mount_idx: usize::MAX,
+        inode: pipe_id,
+        offset: 0,
+        flags: 0x8000_0000 | which | extra_flags, // which: 0 read end, 1 write end
+        is_console: false,
+        cloexec: extra_flags & 0x0008_0000 != 0,
+        file_type: crate::vfs::FileType::Pipe,
+        open_path: alloc::string::String::new(),
+    };
     let pid = crate::proc::current_pid_lockless();
-
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3, // ESRCH
-    };
-
-    // Create read-end FD
-    let read_fd = crate::vfs::FileDescriptor {
-        mount_idx: usize::MAX,
-        inode: pipe_id,
-        offset: 0,
-        flags: 0x8000_0000, // Pipe read end
-        is_console: false,
-        cloexec: false,
-        file_type: crate::vfs::FileType::Pipe,
-        open_path: alloc::string::String::new(),
-    };
-
-    // Create write-end FD
-    let write_fd = crate::vfs::FileDescriptor {
-        mount_idx: usize::MAX,
-        inode: pipe_id,
-        offset: 0,
-        flags: 0x8000_0001, // Pipe write end
-        is_console: false,
-        cloexec: false,
-        file_type: crate::vfs::FileType::Pipe,
-        open_path: alloc::string::String::new(),
-    };
-
-    // Find two free FD slots
-    let mut read_idx = None;
-    let mut write_idx = None;
-    for i in 0..proc.file_descriptors.len() {
-        if proc.file_descriptors[i].is_none() {
-            if read_idx.is_none() {
-                read_idx = Some(i);
-            } else if write_idx.is_none() {
-                write_idx = Some(i);
-                break;
-            }
+    let mut stored = None;
+    loop {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let proc = procs.iter_mut().find(|p| p.pid == pid).ok_or(-3i64)?; // ESRCH
+        let fds = &mut proc.file_descriptors;
+        // The two lowest free slots, in or just past the table.
+        let mut free = (0..crate::vfs::MAX_FDS_PER_PROCESS)
+            .filter(|&i| fds.get(i).map_or(true, |f| f.is_none()));
+        let (ri, wi) = match (free.next(), free.next()) {
+            (Some(r), Some(w)) => (r, w),
+            _ => return Err(-24), // EMFILE
+        };
+        drop(free);
+        if stored != Some((ri, wi)) {
+            drop(procs);
+            // int pipefd[2] = 8 bytes.
+            let mut out = [0u8; 8];
+            out[..4].copy_from_slice(&(ri as u32).to_ne_bytes());
+            out[4..].copy_from_slice(&(wi as u32).to_ne_bytes());
+            crate::mm::uaccess::copy_out_user(fds_out, &out).map_err(|e| e.errno())?;
+            stored = Some((ri, wi));
+            continue;
         }
+        while fds.len() <= wi { fds.push(None); }
+        fds[ri] = Some(end(0));
+        fds[wi] = Some(end(1));
+        return Ok((ri, wi));
     }
-
-    // Extend if needed
-    if read_idx.is_none() {
-        if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-            read_idx = Some(proc.file_descriptors.len());
-            proc.file_descriptors.push(None);
-        } else {
-            return -24; // EMFILE
-        }
-    }
-    if write_idx.is_none() {
-        if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-            write_idx = Some(proc.file_descriptors.len());
-            proc.file_descriptors.push(None);
-        } else {
-            return -24; // EMFILE
-        }
-    }
-
-    let ri = read_idx.unwrap();
-    let wi = write_idx.unwrap();
-
-    proc.file_descriptors[ri] = Some(read_fd);
-    proc.file_descriptors[wi] = Some(write_fd);
-
-    // Write exactly 8 bytes: int pipefd[2] per pipe(2) ABI.
-    // write_unaligned is used defensively; the caller's pipefd[] may not be
-    // 4-byte aligned (musl/glibc do not guarantee stack-frame alignment of
-    // individual locals beyond their declared type).
-    unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::ptr::write_unaligned(fds_out,        ri as u32);
-        core::ptr::write_unaligned(fds_out.add(1), wi as u32);
-    }
-
-    crate::serial_println!("[SYSCALL] pipe() -> [{}, {}] (pipe_id={})", ri, wi, pipe_id);
-    0
 }
 
 /// Check if a file descriptor is a pipe.
@@ -6186,15 +6147,9 @@ pub(crate) fn alloc_unix_socket_fd(pid: u64, unix_id: u64, cloexec: bool, nonblo
 /// The Linux-compatible release embeds an "-astryx" suffix so the OS is
 /// still self-identifying, and the version field carries the AstryxOS
 /// branding for any caller that prints it.  Per POSIX `uname(2)`.
-pub(crate) fn sys_uname(buf: *mut u8) -> i64 {
+pub(crate) fn sys_uname(buf: u64) -> i64 {
     const FIELD_LEN: usize = 65;
     const TOTAL_LEN: usize = FIELD_LEN * 5; // 325 bytes (5 × utsname fields)
-
-    // Pointer validation is done at the user/kernel boundary (the Linux
-    // dispatch_body arm for syscall 63, and the Aether dispatch arm for
-    // syscall 0x32).  Internal kernel callers (test_runner, etc.) pass
-    // kernel-resident buffers and must bypass the strict user check —
-    // see the same pattern in sys_open_linux.
 
     let fields: [&[u8]; 5] = [
         b"Linux",                       // sysname
@@ -6204,20 +6159,18 @@ pub(crate) fn sys_uname(buf: *mut u8) -> i64 {
         b"x86_64",                      // machine
     ];
 
-    // SMAP bracket — `buf` is a user-VA for the syscall path.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, TOTAL_LEN) };
-    for b in out.iter_mut() {
-        *b = 0;
-    }
-
+    let mut out = [0u8; TOTAL_LEN];
     for (i, field) in fields.iter().enumerate() {
         let offset = i * FIELD_LEN;
         let len = field.len().min(FIELD_LEN - 1);
         out[offset..offset + len].copy_from_slice(&field[..len]);
     }
 
-    0
+    // Both ABIs (Linux 63, native 25) end here; EFAULT is uname(2)'s error.
+    match crate::mm::uaccess::copy_out_user(buf, &out) {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
 }
 
 pub(crate) fn sys_nanosleep(milliseconds: u64) -> i64 {
@@ -6522,11 +6475,13 @@ pub(crate) fn sys_sigreturn() -> i64 {
 /// callers with a false sense of compliance.  Failing-closed on unknown
 /// bits forces the question to surface as an explicit ABI update.
 ///
-/// Implementation: attempt RDRAND up to 10 retries per 8-byte word; if
-/// RDRAND is unavailable or consistently fails (CF=0), fall back to a
-/// xorshift64 PRNG seeded from the TSC.  Either path fills exactly `count`
-/// bytes and returns `count`.
-pub(crate) fn sys_getrandom(buf: *mut u8, count: usize, flags: u32) -> i64 {
+/// Implementation: the bytes are made a chunk at a time in a kernel buffer
+/// ([`RandomSource`]) and copied out.  A fault part-way returns the number of
+/// bytes in the chunks already delivered, or EFAULT if there are none.  The
+/// chunk is 256 bytes because getrandom(2) promises that a request of up to 256
+/// bytes is never answered with a short count: such a request is one chunk, so
+/// it succeeds in full or fails.
+pub(crate) fn sys_getrandom(buf: u64, count: usize, flags: u32) -> i64 {
     // Reject unknown flag bits — per getrandom(2) ERRORS and the Linux
     // kernel implementation (drivers/char/random.c::sys_getrandom).
     // GRND_NONBLOCK=0x01 | GRND_RANDOM=0x02 | GRND_INSECURE=0x04.
@@ -6534,77 +6489,125 @@ pub(crate) fn sys_getrandom(buf: *mut u8, count: usize, flags: u32) -> i64 {
     if flags & !GRND_KNOWN_MASK != 0 {
         return -22; // EINVAL
     }
-    if buf.is_null() || count == 0 {
+    if count == 0 {
         return -22; // EINVAL
     }
-    // Range-validate the destination buffer is wholly in user space.
+    // Range-validate that the WHOLE destination is in user space before
+    // delivering any of it (NULL included; EFAULT per getrandom(2)).
     // Without this check a process can pass a kernel address (e.g. the
     // kernel heap base) and obtain a kernel-mode write primitive whose
     // contents are attacker-influenceable via repeated calls — CWE-119
     // (Improper Restriction of Operations within the Bounds of a Memory
     // Buffer); see also CWE-823 (Use of Out-of-range Pointer Offset).
-    if !validate_user_or_kdispatch_ptr(buf as u64, count) {
+    if !validate_user_or_kdispatch_ptr(buf, count) {
         return -14; // EFAULT
     }
 
     #[cfg(feature = "firefox-test-core")]
-    crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Getrandom, buf, count);
+    crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Getrandom, buf as *const u8, count);
 
-    // Record/replay: fill from the deterministic kernel PRNG instead of
-    // RDRAND / TSC-seeded xorshift.  This is the same chokepoint that
-    // ASLR and AT_RANDOM funnel through via `security::rand::rand_u64`,
-    // so the bytes returned here are byte-stable across runs with the
-    // same `astryx.rng_seed=` cmdline value.  See
-    // `crate::record_replay` for the protocol.
-    #[cfg(feature = "record-replay")]
-    {
-        let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-        let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
-        let mut i = 0;
-        while i < count {
-            let val = crate::security::rand::rand_u64();
-            let bytes = val.to_le_bytes();
-            let n = (count - i).min(8);
-            out[i..i + n].copy_from_slice(&bytes[..n]);
-            i += n;
+    let mut chunk = [0u8; 256];
+    let mut random = RandomSource::new(buf);
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(chunk.len());
+        random.fill(&mut chunk[..n]);
+        if let Err(e) = crate::mm::uaccess::copy_out_user(buf + done as u64, &chunk[..n]) {
+            return if done > 0 { done as i64 } else { e.errno() };
         }
-        return count as i64;
+        done += n;
+    }
+    count as i64
+}
+
+/// Where one [`sys_getrandom`] request gets its bytes.
+///
+/// Record/replay: use the deterministic kernel PRNG instead of RDRAND / the
+/// TSC-seeded xorshift.  This is the same chokepoint that ASLR and AT_RANDOM
+/// funnel through via `security::rand::rand_u64`, so the bytes are stable
+/// across runs with the same `astryx.rng_seed=` cmdline value.  See
+/// `crate::record_replay` for the protocol.
+#[cfg(feature = "record-replay")]
+pub(crate) struct RandomSource;
+
+#[cfg(feature = "record-replay")]
+impl RandomSource {
+    pub(crate) fn new(_user_buf: u64) -> Self { Self }
+
+    pub(crate) fn fill(&mut self, out: &mut [u8]) {
+        for word in out.chunks_mut(8) {
+            let n = word.len();
+            word.copy_from_slice(&crate::security::rand::rand_u64().to_le_bytes()[..n]);
+        }
+    }
+}
+
+/// Where one [`sys_getrandom`] request gets its bytes: RDRAND, or, once that is
+/// found absent or exhausted, a xorshift64 PRNG for the rest of the request.
+#[cfg(not(feature = "record-replay"))]
+pub(crate) struct RandomSource {
+    /// RDRAND exists and has not run dry.
+    pub(crate) rdrand: bool,
+    /// State of the PRNG; never 0.
+    pub(crate) state: u64,
+}
+
+#[cfg(not(feature = "record-replay"))]
+impl RandomSource {
+    /// One per request, not per chunk: CPUID always exits to the hypervisor
+    /// under hardware virtualisation (Intel SDM Vol. 3C, "Instructions That
+    /// Cause VM Exits Unconditionally").
+    ///
+    /// The PRNG seed is the TSC, XORed with the caller's own buffer address to
+    /// tell apart concurrent callers that read the same TSC value.  xorshift64
+    /// is linear, so the caller can compute the seed from a few bytes of
+    /// output: nothing it may not know, such as a kernel address, may go in.
+    pub(crate) fn new(user_buf: u64) -> Self {
+        // SAFETY: CPUID leaf 1 and RDTSC exist on every x86_64 CPU and only
+        // write the registers named (Intel SDM Vol. 2).
+        let (ecx, tsc) = unsafe {
+            let ecx: u32;
+            // rbx is reserved by LLVM as the PIC base; save/restore manually.
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inout("eax") 1u32 => _,
+                lateout("ecx") ecx,
+                out("edx") _,
+            );
+            (ecx, core::arch::x86_64::_rdtsc())
+        };
+        let state = match tsc ^ user_buf {
+            0 => 0xDEAD_BEEF_CAFE_BABE,
+            seed => seed,
+        };
+        // RDRAND support is CPUID leaf 1, ECX bit 30.
+        Self { rdrand: ecx & (1 << 30) != 0, state }
     }
 
-    // SMAP bracket — every iteration below writes through `out` which
-    // backs the user buffer.  Held for the full fill so RDRAND and the
-    // xorshift fallback both run with AC=1.  CPUID / RDRAND themselves
-    // do not touch memory, so the AC region is purely the user write
-    // surface.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
+    pub(crate) fn fill(&mut self, out: &mut [u8]) {
+        self.rdrand = self.rdrand && Self::fill_rdrand(out);
+        if self.rdrand {
+            return;
+        }
+        for byte in out.iter_mut() {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            *byte = self.state as u8;
+        }
+    }
 
-    // Detect RDRAND support via CPUID leaf 1, ECX bit 30.
-    let has_rdrand = unsafe {
-        let mut ecx: u32;
-        // rbx is reserved by LLVM as the PIC base; save/restore manually.
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "pop rbx",
-            in("eax") 1u32,
-            lateout("ecx") ecx,
-            out("edx") _,
-        );
-        ecx & (1 << 30) != 0
-    };
-
-    // Try RDRAND with a bounded retry budget.  Intel recommends up to 10
-    // retries; if all fail the hardware RNG is busy or absent.  Fall back to
-    // the TSC-seeded xorshift rather than spinning forever.
-    let mut rdrand_succeeded = false;
-    if has_rdrand {
-        let mut i = 0;
-        'fill: while i < count {
-            let mut filled = false;
+    /// Returns false if some word got no value.  Intel recommends up to 10
+    /// attempts; if all fail the hardware RNG is busy, and the caller falls back
+    /// rather than spin forever.
+    fn fill_rdrand(out: &mut [u8]) -> bool {
+        out.chunks_mut(8).all(|word| {
             for _ in 0..10 {
-                let mut val: u64;
+                let val: u64;
                 let ok: u8;
+                // SAFETY: `new` found RDRAND in CPUID.
                 unsafe {
                     core::arch::asm!(
                         "rdrand {val}",
@@ -6614,49 +6617,14 @@ pub(crate) fn sys_getrandom(buf: *mut u8, count: usize, flags: u32) -> i64 {
                     );
                 }
                 if ok != 0 {
-                    let bytes = val.to_le_bytes();
-                    let n = (count - i).min(8);
-                    out[i..i + n].copy_from_slice(&bytes[..n]);
-                    i += n;
-                    filled = true;
-                    break;
+                    let n = word.len();
+                    word.copy_from_slice(&val.to_le_bytes()[..n]);
+                    return true;
                 }
             }
-            if !filled {
-                // RDRAND exhausted retries — abandon and fall back.
-                break 'fill;
-            }
-        }
-        if i >= count {
-            rdrand_succeeded = true;
-        }
+            false
+        })
     }
-
-    if !rdrand_succeeded {
-        // xorshift64 seeded from the TSC.  Mix in a pointer address for
-        // additional entropy across calls in the same TSC window.
-        let mut state: u64 = unsafe {
-            let lo: u32;
-            let hi: u32;
-            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi);
-            ((hi as u64) << 32) | lo as u64
-        };
-        // XOR with the output buffer address to differentiate concurrent
-        // callers that happen to read the TSC at the same tick.
-        state ^= buf as u64;
-        if state == 0 {
-            state = 0xDEAD_BEEF_CAFE_BABE;
-        }
-        for byte in out.iter_mut() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = state as u8;
-        }
-    }
-
-    // Per getrandom(2): return the number of bytes filled on success.
-    count as i64
 }
 
 // ===== Linux Syscall ABI Compatibility Layer ================================
@@ -6830,7 +6798,9 @@ pub fn sys_open_test(path: &str, flags: u32) -> i64 {
 }
 
 /// Write `count` bytes from kernel buffer `buf` to file descriptor `fd_num`.
+#[cfg(feature = "test-mode")]
 pub fn sys_write_test(fd_num: usize, buf: *const u8, count: usize) -> i64 {
+    let _g = KernelDispatchGuard::new(); // `buf` is kernel-resident
     crate::subsys::linux::syscall::sys_write_linux(fd_num as u64, buf as u64, count as u64)
 }
 
@@ -6844,13 +6814,17 @@ pub fn sys_close_test(fd_num: usize) -> i64 {
 }
 
 /// Issue an ioctl on `fd_num`.  arg_ptr may point into kernel memory.
+#[cfg(feature = "test-mode")]
 pub fn sys_ioctl_test(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
+    let _g = KernelDispatchGuard::new();
     sys_ioctl(fd_num, request, arg_ptr)
 }
 
 /// Call the /dev/dsp ioctl handler directly (no fd lookup required).
 /// Used by tests when AC97 is absent and a real fd cannot be opened.
+#[cfg(feature = "test-mode")]
 pub fn dsp_ioctl_test(request: u64, arg_ptr: *mut u8) -> i64 {
+    let _g = KernelDispatchGuard::new();
     sys_dsp_ioctl(request, arg_ptr)
 }
 
@@ -6865,6 +6839,8 @@ pub fn sys_umount_test(target: &str) -> i64 {
 }
 
 /// Read `count` bytes from file descriptor `fd_num` into kernel buffer `buf`.
+#[cfg(feature = "test-mode")]
 pub fn sys_read_test(fd_num: usize, buf: *mut u8, count: usize) -> i64 {
+    let _g = KernelDispatchGuard::new(); // `buf` is kernel-resident
     crate::subsys::linux::syscall::sys_read_linux(fd_num as u64, buf as u64, count as u64)
 }

@@ -92,6 +92,17 @@ pub fn signal_for_fault_vector(vector: u64) -> u8 {
     }
 }
 
+/// RFLAGS a user signal handler starts with, given the interrupted RFLAGS.
+///
+/// A handler is entered as a function, and the System V AMD64 psABI (section
+/// 3.2.1) requires the direction flag (bit 10, Intel SDM Vol. 1 section 3.4.3)
+/// to be clear on function entry; the interrupted code may have set it.  Every
+/// delivery path loads this value into the handler and stores the unmodified
+/// flags in the signal frame, from which sigreturn(2) restores them.
+const fn handler_entry_rflags(interrupted: u64) -> u64 {
+    interrupted & !(1 << 10)
+}
+
 /// Virtual address where the signal-return trampoline is mapped for every
 /// user-mode process.  The page contains two entry points:
 ///   offset 0:  AstryxOS sigreturn (syscall 39)
@@ -285,6 +296,12 @@ const _SIGNAL_FRAME_SIZE_CHECK: () = {
 pub(crate) fn is_user_writable_range(cr3: u64, base: u64, len: u64) -> bool {
     use crate::mm::vmm::{lookup_pte_in, virt_to_phys_in,
                           PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER};
+    // A frame is only ever built below the user limit.  The page walk alone
+    // cannot decide this: it accepts a large-page leaf without its U/S bit, and
+    // the kernel half, mapped in every address space, contains such leaves.
+    if !crate::syscall::validate_user_ptr(base, len as usize) {
+        return false;
+    }
     // Iterate every page covered by [base, base+len).  Loop bound is
     // ceil((base & 0xfff) + len, 4096) — at most 2 pages for the 712-
     // byte SA_SIGINFO frame, but we keep the loop general so the same
@@ -647,24 +664,39 @@ pub fn kill(target_pid: u64, sig: u8) -> i64 {
     };
 
     let mut zombie_parent = None;
+    let mut run_exit = false;
     if let Some(ref mut sig_state) = proc.signal_state {
         sig_state.send_for_pid(sig, target_pid);
     } else {
         // No signal state — handle default action directly
         match SignalState::default_action(sig) {
-            SigDefault::Terminate | SigDefault::CoreDump => {
-                proc.state = crate::proc::ProcessState::Zombie;
-                proc.exit_code = -(sig as i32);
-                proc.term_signal = sig;
-                crate::proc::proc_metrics::mark_exited(target_pid);
-                zombie_parent = Some(proc.parent_pid);
+            SigDefault::Terminate | SigDefault::CoreDump
+                if !proc.state.is_terminating() =>
+            {
+                if proc.vm_space.is_some() {
+                    run_exit = true;
+                } else {
+                    proc.state = crate::proc::ProcessState::Zombie;
+                    proc.exit_code = -(sig as i32);
+                    proc.term_signal = sig;
+                    crate::proc::proc_metrics::mark_exited(target_pid);
+                    zombie_parent = Some(proc.parent_pid);
+                }
             }
             _ => {}
         }
     }
     drop(procs);
-    // This arm makes the target a zombie without passing through the exit
-    // paths, which are what normally wake a parent parked in wait4/waitid.
+    // A process that owns an address space must release it before it becomes a
+    // zombie: run the full group exit on its behalf.
+    if run_exit {
+        if target_pid == crate::proc::current_pid_lockless() {
+            crate::proc::exit_group_signaled(sig, -(sig as i64));
+        }
+        crate::proc::exit_group_pid_signaled(target_pid, sig, -(sig as i64));
+    }
+    // A kernel process has none; it is made a zombie without passing through
+    // the exit paths, which normally wake a parent parked in wait4/waitid.
     if let Some(parent) = zombie_parent {
         crate::proc::wake_child_waiters(parent);
     }
@@ -716,9 +748,6 @@ pub fn check_signals() -> bool {
 
     // SIGKILL and SIGSTOP cannot be caught or ignored
     if sig == SIGKILL {
-        proc.state = crate::proc::ProcessState::Zombie;
-        proc.exit_code = -(sig as i32);
-        proc.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL", pid);
         drop(procs);
         // Per `signal(7)` ("Standard signals"): a lethal signal terminates
@@ -731,8 +760,7 @@ pub fn check_signals() -> bool {
         // never wakes (CWE-833 Deadlock).  Helper from PR #375 already
         // covers `exit_group(2)`; this is the K1 audit's lethal-signal
         // companion (F1b).
-        crate::proc::fire_cleartid_for_group(pid);
-        crate::proc::exit_thread(-(sig as i64));
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
     }
 
     match sig_state.actions[sig as usize] {
@@ -743,20 +771,19 @@ pub fn check_signals() -> bool {
         SigAction::Default => {
             match SignalState::default_action(sig) {
                 SigDefault::Terminate | SigDefault::CoreDump => {
-                    proc.state = crate::proc::ProcessState::Zombie;
-                    proc.exit_code = -(sig as i32);
-                    proc.term_signal = sig;
                     crate::serial_println!("[SIGNAL] Process {} terminated by signal {}", pid, sig);
                     drop(procs);
                     // See SIGKILL branch above: a default-action terminate
                     // (`signal(7)` "Term"/"Core") is also a group exit per
                     // POSIX-1.2017 `_exit(2)` / `kill(2)` and Linux
                     // `clone(2)`; CLEARTID for every sibling is required.
-                    crate::proc::fire_cleartid_for_group(pid);
-                    crate::proc::exit_thread(-(sig as i64));
+                    crate::proc::exit_group_signaled(sig, -(sig as i64));
                 }
                 SigDefault::Stop => {
-                    proc.state = crate::proc::ProcessState::Waiting;
+                    // Never take an exit another thread has begun back.
+                    if !proc.state.is_terminating() {
+                        proc.state = crate::proc::ProcessState::Waiting;
+                    }
                     crate::serial_println!("[SIGNAL] Process {} stopped by signal {}", pid, sig);
                     true
                 }
@@ -907,9 +934,11 @@ pub const UCONTEXT_SIZE_EXPORT: u64 = UCONTEXT_SIZE;
 /// differ; `syscall_entry`'s epilogue selects SYSRETQ or IRETQ accordingly.
 ///
 /// If a pending signal has a user handler, this function builds a `SignalFrame`
-/// on the user stack and rewrites `frame[14]` (RIP → handler) and `frame[15]`
-/// (RSP → signal frame).  For SA_SIGINFO handlers it also builds a `ucontext_t`
-/// and patches `frame[2]` (RSI → &siginfo_t) and `frame[3]` (RDX → &ucontext_t).
+/// on the user stack and rewrites the RIP slots `frame[14]`/`frame[16]` (→
+/// handler), `frame[15]` (RSP → signal frame) and the RFLAGS slots
+/// `frame[13]`/`frame[17]` (see [`handler_entry_rflags`]).  For SA_SIGINFO
+/// handlers it also builds a `ucontext_t` and patches `frame[2]` (RSI →
+/// &siginfo_t) and `frame[3]` (RDX → &ucontext_t).
 ///
 /// Returns the signal number (> 0) when a handler was delivered so the asm
 /// stub can place it in RDI.  Returns 0 when no signal was delivered.
@@ -949,9 +978,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 
     // SIGKILL — terminate immediately.
     if sig == SIGKILL {
-        proc_entry.state = crate::proc::ProcessState::Zombie;
-        proc_entry.exit_code = -(sig as i32);
-        proc_entry.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL (syscall return)", pid);
         drop(procs);
         // Mirror of the `check_signals()` SIGKILL branch.  Per `signal(7)`
@@ -960,8 +986,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         // `pthread_join(3)` waiters on this group block indefinitely
         // (CWE-833).  See `clone(2)` CLONE_CHILD_CLEARTID and `futex(2)`
         // NOTES on task-exit semantics.
-        crate::proc::fire_cleartid_for_group(pid);
-        crate::proc::exit_thread(-(sig as i64));
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
     }
 
     let action = sig_state.actions[sig as usize];
@@ -971,9 +996,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         SigAction::Default => {
             match SignalState::default_action(sig) {
                 SigDefault::Terminate | SigDefault::CoreDump => {
-                    proc_entry.state = crate::proc::ProcessState::Zombie;
-                    proc_entry.exit_code = -(sig as i32);
-                    proc_entry.term_signal = sig;
                     crate::serial_println!(
                         "[SIGNAL] Process {} terminated by signal {} (syscall return)",
                         pid, sig
@@ -981,11 +1003,13 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                     drop(procs);
                     // Default-action terminate is also a group exit; see
                     // the SIGKILL branch above for the full citation.
-                    crate::proc::fire_cleartid_for_group(pid);
-                    crate::proc::exit_thread(-(sig as i64));
+                    crate::proc::exit_group_signaled(sig, -(sig as i64));
                 }
                 SigDefault::Stop => {
-                    proc_entry.state = crate::proc::ProcessState::Waiting;
+                    // As in `check_signals`: an exit already begun stands.
+                    if !proc_entry.state.is_terminating() {
+                        proc_entry.state = crate::proc::ProcessState::Waiting;
+                    }
                     0
                 }
                 SigDefault::Continue => {
@@ -1098,9 +1122,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                                  options(nomem, nostack, preserves_flags));
             }
             if !is_user_writable_range(cr3, new_rsp, total) {
-                proc_entry.state = crate::proc::ProcessState::Zombie;
-                proc_entry.exit_code = -(sig as i32);
-                proc_entry.term_signal = sig;
                 crate::serial_println!(
                     "[SIGNAL] Process {} signal {} delivery aborted: user stack \
                      {:#x}+{} not writable; terminating (POSIX.1-2017 sigaction(2) \
@@ -1108,8 +1129,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                     pid, sig, new_rsp, total
                 );
                 drop(procs);
-                crate::proc::fire_cleartid_for_group(pid);
-                crate::proc::exit_thread(-(sig as i64));
+                crate::proc::exit_group_signaled(sig, -(sig as i64));
             }
 
             // Write the signal frame to user memory.
@@ -1212,17 +1232,21 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             }
 
             // Rewrite the kernel stack frame so the epilogue enters the handler.
-            // Both the RIP slot and the RCX slot are set: keeping them equal
-            // keeps this return on the cheap SYSRETQ path (which takes RIP
-            // from RCX — Intel SDM Vol. 2B).  RCX/R11 at handler *entry* are
-            // caller-saved and therefore undefined per the psABI, so pointing
-            // RCX at the handler costs nothing; the handler's own return goes
+            // Both the RIP slot and the RCX slot are set, and both the RFLAGS
+            // slot and the R11 slot: keeping each pair equal keeps this return
+            // on the cheap SYSRETQ path (which takes RIP from RCX and RFLAGS
+            // from R11 — Intel SDM Vol. 2B).  RCX/R11 at handler *entry* are
+            // caller-saved and therefore undefined per the psABI, so
+            // overwriting them costs nothing; the handler's own return goes
             // through sigreturn, which reinstates the true values.
+            let entry_rflags = handler_entry_rflags(saved_rflags);
             unsafe {
                 *frame.add(1)  = sig as u64;   // RDI = signo (first arg)
+                *frame.add(13) = entry_rflags; // R11 → handler RFLAGS
                 *frame.add(14) = handler_addr; // RCX → handler RIP
                 *frame.add(15) = new_rsp;      // user RSP → signal frame
                 *frame.add(16) = handler_addr; // RIP  → handler
+                *frame.add(17) = entry_rflags; // RFLAGS → handler RFLAGS
             }
 
             sig_state.block_for_handler(sig);
@@ -1256,7 +1280,8 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 /// 2. Writes a minimal 128-byte `siginfo_t` with `si_addr = cr2` above the
 ///    signal frame so that `RSI` can point to it.
 /// 3. Modifies `frame.rip` → handler address and `frame.rsp` → new stack so
-///    that `iretq` in the ISR stub lands directly in the user handler.
+///    that `iretq` in the ISR stub lands directly in the user handler, and
+///    clears the direction flag in `frame.rflags` ([`handler_entry_rflags`]).
 /// 4. Patches the saved `RDI`/`RSI` on the kernel ISR stack so the handler
 ///    receives `(signo=11, siginfo_ptr, 0)` per the Linux SA_SIGINFO ABI.
 ///
@@ -1576,6 +1601,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
     // ── Redirect IRET ─────────────────────────────────────────────────────────
     (*frame).rip = handler_addr;
     (*frame).rsp = new_rsp;
+    (*frame).rflags = handler_entry_rflags(user_rflags);
 
     // ── Patch saved RDI/RSI/RDX on the ISR kernel stack ──────────────────────
     // After iretq, the ISR stub pops these back into the live registers, so
@@ -2370,28 +2396,16 @@ pub fn emit_fault_phys_for_fatal(pid: u64, user_rip: u64, cr2: u64, cr3: u64) {
     //
     // For a CLONE_VM child (`vm_space == None`, shared CR3 with parent —
     // see `clone(2)` "CLONE_VM" + `vfork(2)`) the child's own VMA list is
-    // empty by design.  Fall back to the parent's VmSpace so the
+    // empty by design.  Use the owner's VmSpace so the
     // `[FAULT/PHYS]` diagnostic reports `vma_offset=<off>` instead of
     // `vma_offset=NO_VMA` when the fault lies inside a parent-mapped
-    // segment (library text, anon code page, etc.).  The PFH itself
-    // already does this fallback for the actual fault path — see
-    // `arch/x86_64/idt.rs::handle_page_fault` (the target_pid switch).
+    // segment (library text, anon code page, etc.).  The PFH resolves the
+    // actual fault by the same rule (`proc::address_space_owner`).
     let snap = {
         let procs = crate::proc::PROCESS_TABLE.lock();
-        let child = procs.iter().find(|p| p.pid == pid);
-        let direct_space = child.and_then(|p| p.vm_space.as_ref());
-        if let Some(space) = direct_space {
-            signal_vma_snapshot(Some(space), user_rip, cr2)
-        } else if let Some(c) = child {
-            let parent_pid = c.parent_pid;
-            let cr3_child = c.cr3;
-            let parent_space = procs.iter()
-                .find(|p| p.pid == parent_pid && p.cr3 == cr3_child && cr3_child != 0)
-                .and_then(|p| p.vm_space.as_ref());
-            signal_vma_snapshot(parent_space, user_rip, cr2)
-        } else {
-            signal_vma_snapshot(None, user_rip, cr2)
-        }
+        let space = crate::proc::address_space_owner(&procs, pid)
+            .and_then(|i| procs[i].vm_space.as_ref());
+        signal_vma_snapshot(space, user_rip, cr2)
     };
     emit_fault_phys_diagnostic(pid, user_rip, Some(cr2), cr3, &snap);
 }

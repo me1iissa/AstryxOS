@@ -608,6 +608,17 @@ pub fn run() -> ! {
         if test_pipe_console_drain_on_park() { passed += 1; }
     }
 
+    // ── Terminal output drain: one step, then the real thread, at EOF ────
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_terminal_drain_step() { passed += 1; }
+        total += 1;
+        if test_terminal_drain_thread_idles_at_eof() { passed += 1; }
+        total += 1;
+        if test_terminal_reap_keeps_output() { passed += 1; }
+    }
+
     // ── Test 0b: eventfd wake hook (Stream A) ────────────────────────────
     total += 1;
     if test_eventfd_wake_hook() { passed += 1; }
@@ -985,6 +996,11 @@ pub fn run() -> ! {
     total += 1;
     if test_signal_set_numbering() { passed += 1; }
 
+    // ── Test 18g: bad user pointers return EFAULT ───────────────────────
+
+    total += 1;
+    if test_bad_user_pointers() { passed += 1; }
+
     // ── Test 18f: ignored signals are discarded, not queued ─────────────
 
     total += 1;
@@ -1165,6 +1181,16 @@ pub fn run() -> ! {
     total += 1;
     if test_exit_never_returns_to_user() { passed += 1; }
 
+    // ── A child is waitable only after its memory is released; exits once ──
+    total += 1;
+    if test_group_exit_drops_references_once() { passed += 1; }
+    total += 1;
+    if test_clone_vm_refused_while_exiting() { passed += 1; }
+    total += 1;
+    if test_vfork_ranges_after_parent_death() { passed += 1; }
+    total += 1;
+    if test_exit_release_before_wait() { passed += 1; }
+
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
 
     total += 1;
@@ -1265,6 +1291,11 @@ pub fn run() -> ! {
 
     total += 1;
     if test_mprotect_page_table_effects() { passed += 1; }
+
+    // ── Test 49e: kernel entry with the direction flag set (userspace) ────
+
+    total += 1;
+    if test_entry_direction_flag_userspace() { passed += 1; }
 
     // ── Test 49b: task#4 identity-range write-protect guard ───────────────
 
@@ -2889,6 +2920,14 @@ pub fn run() -> ! {
     total += 1;
     if test_vfork_parent_commit_keeps_dead() { passed += 1; }
 
+    // ── a vfork parent stays suspended across stray wake-ups (userspace) ──
+    total += 1;
+    if test_vfork_parent_survives_stray_wakes() { passed += 1; }
+
+    // ── ... and stops waiting when it is killed or its time limit passes ──
+    total += 1;
+    if test_vfork_parent_wait_is_bounded() { passed += 1; }
+
     // ── Test 211: get_user_rsp_rbp rejects a stale per-CPU frame (W86) ────
     // Regression guard for the kernel bugcheck observed when the IDT
     // user-mode fatal-exception path called proc::exit_group and the
@@ -3042,6 +3081,10 @@ pub fn run() -> ! {
     total += 1;
     if test_idt_vector_inventory_one_handler_each() { passed += 1; }
 
+    // ── Every gate stub starts with CLD ──
+    total += 1;
+    if test_idt_stubs_clear_direction_flag() { passed += 1; }
+
     // ── Test 744: a range whose teardown is in flight is not handed out ──
     // munmap removes the VMA records under the process lock and clears the
     // page-table entries after releasing it.  The reservation keeps the range
@@ -3139,6 +3182,24 @@ pub fn run() -> ! {
     // process can issue a kernel-mode arbitrary read/write primitive.
     total += 1;
     if test_security_user_ptr_validation_cwe823() { passed += 1; }
+    // The calls outside the vector family, one row per pointer argument.
+    total += 1;
+    if test_user_range_socket_calls() { passed += 1; }
+    total += 1;
+    if test_user_range_readiness_calls() { passed += 1; }
+    total += 1;
+    if test_user_range_clone_native_signal() { passed += 1; }
+    total += 1;
+    if test_user_range_ioctls() { passed += 1; }
+
+    // ── read/write family: buffers and iovec segments outside user space ─
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_rw_buffer_range_efault() { passed += 1; }
+        total += 1;
+        if test_pipe_read_zero_length() { passed += 1; }
+    }
 
     // ── Test 220b: SMAP CR4 + UserGuard coherence (H1-SMAP) ──────────────
     // Verifies CR4.SMAP, CPUID, and smap::SMAP_ENABLED are mutually
@@ -3815,6 +3876,20 @@ pub fn run() -> ! {
         if test_276_tcp_send_buffer_drain() { passed += 1; }
     }
 
+    // ── TCP send order: new data never overtakes the queued tail ─────────
+    // send(2) used to put its own bytes straight on the wire whenever the
+    // window allowed, even with earlier bytes still in send_buffer, giving
+    // the later bytes the lower sequence numbers.  The first test sets up that
+    // state directly; the second drives write/writev/sendmsg on a socket fd.
+    // Refs: RFC 9293 §3.4 / §3.10.2, IEEE Std 1003.1-2017 §write, §writev.
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_tcp_send_follows_queued_tail() { passed += 1; }
+        total += 1;
+        if test_tcp_send_order_syscalls() { passed += 1; }
+    }
+
     // ── Test 523: TCP graceful close — close() must not orphan send_buffer ─
     // Regression gate for the WebXO `Connection: close` multi-segment
     // truncation: a server that send()s a >1-MSS body then immediately
@@ -3865,6 +3940,12 @@ pub fn run() -> ! {
     // so poll/epoll readiness has sub-second latency (IEEE 1003.1 §poll).
     total += 1;
     if test_522_tcp_rx_poll_bell() { passed += 1; }
+
+    // ── Test 530: TCP RST obeyed only at the expected sequence number ───
+    // A stale or guessed RST must not close the connection and strand the
+    // data already received on it (RFC 9293 §3.10.7.4, RFC 5961 §3.2).
+    total += 1;
+    if test_530_tcp_rst_sequence_check() { passed += 1; }
 
     // ── Test 524: TCP stream recv is length-bounded (no truncation loss) ─
     // Regression gate for the recv truncation seam: a short read must
@@ -6148,12 +6229,14 @@ fn test_exec_fork() -> bool {
     // 8) Test exec syscall path (kernel caller → creates new process).
     test_println!("  Testing exec syscall path...");
     let path = "/bin/hello";
+    let bypass = crate::syscall::KernelDispatchGuard::new(); // kernel-resident path
     let result = crate::syscall::dispatch(
         astryx_shared::syscall::SYS_EXEC,
         path.as_ptr() as u64,
         path.len() as u64,
         0, 0, 0, 0
     );
+    drop(bypass);
     if result > 0 {
         test_println!("  exec syscall returned PID {} ✓", result);
         // Mark the created process as dead for cleanup.
@@ -6617,6 +6700,7 @@ fn test_tty_subsystem() -> bool {
     // 2) Verify TCGETS ioctl returns valid termios.
     {
         let mut buf = [0u8; core::mem::size_of::<crate::drivers::tty::Termios>()];
+        let _g = crate::syscall::KernelDispatchGuard::new(); // kernel buffer
         let ret = crate::drivers::tty::tty_ioctl(
             crate::drivers::tty::TCGETS,
             buf.as_mut_ptr(),
@@ -6642,6 +6726,7 @@ fn test_tty_subsystem() -> bool {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        let _g = crate::syscall::KernelDispatchGuard::new(); // kernel buffer
         let ret = crate::drivers::tty::tty_ioctl(
             crate::drivers::tty::TIOCGWINSZ,
             &mut ws as *mut _ as *mut u8,
@@ -10538,109 +10623,110 @@ fn test_vfs_path_cache_rename_unlink() -> bool {
     true
 }
 
-/// The resolve-storm microbench (the necko-deadline shape): N repeat ENOENT
-/// probes of one path.  Post-warm probes must be served entirely from the
-/// negative cache — zero FS dispatches — and the measured TSC cost must
-/// collapse relative to the flushed-cold walk.
-fn test_vfs_path_cache_storm() -> bool {
-    test_header!("VFS-PATHCACHE-STORM: repeat ENOENT probes collapse to cache hits");
+/// One leg of `test_vfs_path_cache_storm`: time `n` cold and `n` warm failing
+/// lookups of `probe` one by one, and check that the warm ones were served by
+/// the negative cache and that their median cost is below `max_pct` percent of
+/// the cold median.
+///
+/// The medians are compared, not the sums: one long interruption (a timer
+/// interrupt, the host descheduling the vCPU) can add more cycles to a single
+/// probe than all the others cost together, so it can decide a sum, but it
+/// moves a median by at most one rank.  Half of a loop's probes have to be
+/// disturbed to move its median out of the undisturbed range.  The minimum is
+/// not used because there one odd sample is enough again, e.g. a short reading
+/// from a TSC that differs between CPUs.
+///
+/// Every check is made and reported, so a regression shows both the counters
+/// and the timing.
+fn path_cache_storm_leg(leg: &str, probe: &str, n: usize, max_pct: u64) -> bool {
+    use crate::arch::x86_64::irq::rdtsc;
     use crate::vfs::{self, path_cache, VfsError};
 
-    #[inline]
-    fn rdtsc() -> u64 {
-        let lo: u32;
-        let hi: u32;
-        unsafe {
-            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi,
-                             options(nomem, nostack, preserves_flags));
+    // Per-probe TSC deltas, sorted, or None if a probe did not return ENOENT.
+    let run = |kind: &str, flush_each: bool| -> Option<alloc::vec::Vec<u64>> {
+        let mut tsc = alloc::vec::Vec::with_capacity(n);
+        for _ in 0..n {
+            if flush_each { path_cache::_test_flush(); }
+            let t0 = rdtsc();
+            let res = vfs::stat(probe);
+            tsc.push(rdtsc().wrapping_sub(t0));
+            if !matches!(res, Err(VfsError::NotFound)) {
+                test_fail!("VFS-PATHCACHE-STORM", "{} {} probe: want ENOENT, got {:?}",
+                    leg, kind, res.map(|s| s.inode));
+                return None;
+            }
         }
-        ((hi as u64) << 32) | lo as u64
+        tsc.sort_unstable();
+        Some(tsc)
+    };
+
+    // Cold: flush before every probe so each walk pays the full per-component
+    // dispatch cost.
+    let Some(cold) = run("cold", true) else { return false };
+
+    // Warm: one priming probe, then n probes that must all be negative hits.
+    path_cache::_test_flush();
+    let _ = vfs::stat(probe);
+    let (_, neg_before, _, ins_before, _, _) = path_cache::stats();
+    let Some(warm) = run("warm", false) else { return false };
+    let (_, neg_after, _, ins_after, _, _) = path_cache::stats();
+
+    let pct = |w: u64, c: u64| w.saturating_mul(100) / c.max(1);
+    let avg = |v: &[u64]| v.iter().fold(0u64, |a, &x| a.saturating_add(x)) / n as u64;
+    let (cold_avg, warm_avg) = (avg(&cold), avg(&warm));
+    let (cold_med, warm_med) = (cold[n / 2], warm[n / 2]);
+    // The averages (the sums over n) are information only.
+    test_println!("  {}: cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
+        leg, cold_avg, warm_avg, n, pct(warm_avg, cold_avg));
+    test_println!("  {}: cold median {}, warm median {} (ratio {}%, limit {}%), slowest warm probe {}",
+        leg, cold_med, warm_med, pct(warm_med, cold_med), max_pct, warm[n - 1]);
+
+    // Primary evidence, independent of time: every warm probe ended in a
+    // negative hit and none missed on the final component and re-inserted it.
+    let mut ok = true;
+    if neg_after - neg_before < n || ins_after != ins_before {
+        test_fail!("VFS-PATHCACHE-STORM",
+            "{} warm probes not pure cache hits (neg {} -> {}, ins {} -> {}, {} probes)",
+            leg, neg_before, neg_after, ins_before, ins_after, n);
+        ok = false;
     }
+    if warm_med.saturating_mul(100) >= cold_med.saturating_mul(max_pct) {
+        test_fail!("VFS-PATHCACHE-STORM",
+            "{} warm probes not cheap enough: median warm {} vs cold {} TSC (want <{}%)",
+            leg, warm_med, cold_med, max_pct);
+        ok = false;
+    }
+    ok
+}
+
+/// The resolve-storm microbench (the necko-deadline shape): N repeat ENOENT
+/// probes of one path.  Post-warm probes must be served entirely from the
+/// negative cache — zero FS dispatches — and the median probe must cost less
+/// than the median flushed-cold walk (see `path_cache_storm_leg`).
+fn test_vfs_path_cache_storm() -> bool {
+    test_header!("VFS-PATHCACHE-STORM: repeat ENOENT probes collapse to cache hits");
+    use crate::vfs;
 
     // A directory with enough entries that a cold final-component miss does
     // non-trivial scan work (the shape of a profile dir holding cert9.db).
+    // The names are as long as the probed one, so each entry costs a compare.
     let _ = vfs::mkdir("/tmp/pc_storm");
-    for i in 0..100u32 {
-        let name = alloc::format!("/tmp/pc_storm/filler_{:03}", i);
+    for i in 0..400u32 {
+        let name = alloc::format!("/tmp/pc_storm/filler_{:05}", i);
         if vfs::create_file(&name).is_err() {
             test_fail!("VFS-PATHCACHE-STORM", "setup create #{} failed", i);
             return false;
         }
     }
 
-    const N: usize = 200;
-    let probe = "/tmp/pc_storm/cert9.db-wal";
-
-    // Cold loop: flush before every probe so each walk pays the full
-    // per-component dispatch cost.
-    let mut cold_tsc: u64 = 0;
-    for _ in 0..N {
-        path_cache::_test_flush();
-        let t0 = rdtsc();
-        match vfs::stat(probe) {
-            Err(VfsError::NotFound) => {}
-            other => {
-                test_fail!("VFS-PATHCACHE-STORM", "cold probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                return false;
-            }
-        }
-        cold_tsc += rdtsc().wrapping_sub(t0);
-    }
-
-    // Warm loop: one priming probe, then N probes that must all be served
-    // from the negative cache.
-    path_cache::_test_flush();
-    let _ = vfs::stat(probe); // prime
-    let (_, neg_before, miss_before, ins_before, _, _) = path_cache::stats();
-    let mut warm_tsc: u64 = 0;
-    for _ in 0..N {
-        let t0 = rdtsc();
-        match vfs::stat(probe) {
-            Err(VfsError::NotFound) => {}
-            other => {
-                test_fail!("VFS-PATHCACHE-STORM", "warm probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                return false;
-            }
-        }
-        warm_tsc += rdtsc().wrapping_sub(t0);
-    }
-    let (_, neg_after, miss_after, ins_after, _, _) = path_cache::stats();
-
-    // Counter proof of zero FS dispatch: every warm probe must end in a
-    // negative hit, and the warm loop must neither miss on the final
-    // component nor insert anything new.  (Each probe walks 2 cached
-    // intermediate components + the negative final component.)
-    let neg_hits = neg_after - neg_before;
-    if neg_hits < N {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "warm probes not served from negative cache: neg_hits {} < {}", neg_hits, N);
-        return false;
-    }
-    if ins_after != ins_before {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "warm probes re-inserted entries ({} -> {}) — final component missed",
-            ins_before, ins_after);
-        return false;
-    }
-    let _ = miss_before;
-    let _ = miss_after;
-
-    // TSC sanity on ramfs: the warm walk skips every per-component FS
-    // dispatch, but a ramfs cold walk is itself all-in-memory, so the
-    // ramfs delta only shows the dispatch overhead (~2x observed), not the
-    // disk-I/O collapse this cache exists for.  Assert strict improvement
-    // here; the orders-of-magnitude assertion runs on ext2 below.
-    let cold_avg = cold_tsc / N as u64;
-    let warm_avg = warm_tsc / N as u64;
-    test_println!("  ramfs: cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
-        cold_avg, warm_avg, N,
-        if cold_tsc > 0 { warm_tsc.saturating_mul(100) / cold_tsc } else { 0 });
-    if warm_avg >= cold_avg {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "ramfs post-warm cost did not improve: warm {} vs cold {} TSC/probe",
-            warm_avg, cold_avg);
-        return false;
-    }
+    // ── ramfs leg: all in memory ─────────────────────────────────────────
+    // The gain is the skipped dispatches and directory scan, not disk I/O.
+    // "Warm below cold" is not enough here: the cold loop also loses the
+    // cached parent directories, so warm stays below cold even if the negative
+    // entry is never used.  With 400 entries the scan dominates and the two
+    // cases are far apart: warm/cold was 14-27% with the negative cache
+    // working and 78-89% with it bypassed (emulated and KVM), hence 50%.
+    let mut ok = path_cache_storm_leg("ramfs", "/tmp/pc_storm/cert9.db-wal", 200, 50);
 
     // ── ext2 leg: the disk-backed collapse (the necko-deadline shape) ────
     // A cold final-component miss on ext2 scans the directory's data
@@ -10662,67 +10748,16 @@ fn test_vfs_path_cache_storm() -> bool {
             test_fail!("VFS-PATHCACHE-STORM", "ext2 setup create failed");
             return false;
         }
-
-        const M: usize = 100;
-        let dprobe = "/disk/pc_storm/cert9.db-wal";
-
-        let mut dcold_tsc: u64 = 0;
-        for _ in 0..M {
-            path_cache::_test_flush();
-            let t0 = rdtsc();
-            match vfs::stat(dprobe) {
-                Err(VfsError::NotFound) => {}
-                other => {
-                    test_fail!("VFS-PATHCACHE-STORM",
-                        "ext2 cold probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                    return false;
-                }
-            }
-            dcold_tsc += rdtsc().wrapping_sub(t0);
-        }
-
-        path_cache::_test_flush();
-        let _ = vfs::stat(dprobe); // prime
-        let (_, dneg_before, _, dins_before, _, _) = path_cache::stats();
-        let mut dwarm_tsc: u64 = 0;
-        for _ in 0..M {
-            let t0 = rdtsc();
-            match vfs::stat(dprobe) {
-                Err(VfsError::NotFound) => {}
-                other => {
-                    test_fail!("VFS-PATHCACHE-STORM",
-                        "ext2 warm probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                    return false;
-                }
-            }
-            dwarm_tsc += rdtsc().wrapping_sub(t0);
-        }
-        let (_, dneg_after, _, dins_after, _, _) = path_cache::stats();
-        if dneg_after - dneg_before < M || dins_after != dins_before {
-            test_fail!("VFS-PATHCACHE-STORM",
-                "ext2 warm probes not pure cache hits (neg {} -> {}, ins {} -> {})",
-                dneg_before, dneg_after, dins_before, dins_after);
-            return false;
-        }
-
-        let dcold_avg = dcold_tsc / M as u64;
-        let dwarm_avg = dwarm_tsc / M as u64;
-        test_println!("  ext2:  cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
-            dcold_avg, dwarm_avg, M,
-            if dcold_tsc > 0 { dwarm_tsc.saturating_mul(100) / dcold_tsc } else { 0 });
-        // Conservative collapse bound: warm must be < 10% of cold.
-        if dwarm_avg.saturating_mul(10) > dcold_avg {
-            test_fail!("VFS-PATHCACHE-STORM",
-                "ext2 post-warm cost did not collapse: warm {} vs cold {} TSC/probe (want <10%)",
-                dwarm_avg, dcold_avg);
-            return false;
-        }
+        // Median warm/cold was 0-6% with the negative cache working and 91% or
+        // more with it bypassed (emulated and KVM).  30% leaves room on both
+        // sides, so a moderate slowdown of the whole warm loop still passes.
+        ok &= path_cache_storm_leg("ext2", "/disk/pc_storm/cert9.db-wal", 100, 30);
     } else {
         test_println!("  ext2 leg skipped: /disk not mounted in this configuration");
     }
 
-    test_pass!("VFS-PATHCACHE-STORM");
-    true
+    if ok { test_pass!("VFS-PATHCACHE-STORM"); }
+    ok
 }
 
 /// SMP-hazard regression for the bracketed invalidation (deterministic
@@ -10902,6 +10937,13 @@ fn test_vfs_path_cache_smp_race() -> bool {
 // Test 17: Linux Syscall Compatibility (musl stubs)
 // ============================================================================
 
+/// clock_gettime(2) into a kernel buffer of this thread: the call accepts a
+/// user address only, except under the in-kernel dispatch guard.
+fn clock_gettime_into(clk_id: u64, tp: u64) -> i64 {
+    let _g = crate::syscall::KernelDispatchGuard::new();
+    crate::syscall::sys_clock_gettime(clk_id, tp)
+}
+
 fn test_linux_syscall_compat() -> bool {
     test_header!("Linux Syscall Compatibility (musl stubs)");
 
@@ -10933,7 +10975,7 @@ fn test_linux_syscall_compat() -> bool {
     // 2. clock_gettime
     test_println!("  Testing clock_gettime...");
     let mut timespec = [0u8; 16];
-    let ret = crate::syscall::sys_clock_gettime(0, timespec.as_mut_ptr() as u64);
+    let ret = clock_gettime_into(0, timespec.as_mut_ptr() as u64);
     if ret != 0 {
         test_fail!("Linux syscall compat", "clock_gettime returned {}", ret);
         return false;
@@ -11188,6 +11230,182 @@ fn test_signal_set_abi_userspace() -> bool {
         return false;
     }
     test_pass!(NAME);
+    true
+}
+
+// ── Test 18g: bad user pointers ─────────────────────────────────────────────
+//
+// A system call given an address it cannot use fails with EFAULT and the
+// process lives (POSIX.1-2017 XSH 2.3).  Two parts: the native system calls that
+// share a helper with a Linux one, which no Linux program can reach, and
+// /disk/bin/uaccess_test (userspace/uaccess_test.c) for everything else.
+
+/// The native uname, pipe and getrandom calls refuse a kernel address (this
+/// thread's own buffer, so a kernel that lacks the check does no damage) and an
+/// unmapped user one; a refused pipe leaves no pipe object.
+fn native_calls_refuse_bad_pointers(name: &str) -> bool {
+    const UNMAPPED: u64 = 0x0000_7000_0000_0000;
+    let mut ok = true;
+    let mut buf = [0xA5u8; 400];
+    let kernel = buf.as_mut_ptr() as u64;
+    let pipes = crate::ipc::pipe::pipe_count();
+    // stat and fstat are called below the dispatcher, which would refuse the
+    // kernel-resident path before it looks at the buffer.
+    const PATH: &str = "/tmp";
+    let fd = crate::syscall::sys_open_test(PATH, 0);
+    let native = |nr: u64, a: u64, b: u64| crate::syscall::dispatch_aether(nr, a, b, 0, 0, 0, 0);
+    let calls: [(&str, &dyn Fn(u64) -> i64); 6] = [
+        ("uname", &|p| native(25, p, 0)),
+        ("pipe", &|p| native(24, p, 0)),
+        ("getrandom", &|p| native(35, p, 16)),
+        ("getcwd", &|p| native(15, p, 300)),
+        ("stat", &|p| crate::syscall::sys_stat(PATH.as_ptr(), PATH.len(), p as *mut u8)),
+        ("fstat", &|p| crate::syscall::sys_fstat(fd as usize, p as *mut u8)),
+    ];
+    for (what, call) in calls {
+        // The kernel address first: a call that fails there has no range check, and
+        // its unprotected access to the unmapped address would stop the machine.
+        for (kind, ptr) in [("kernel", kernel), ("null", 0), ("unmapped", UNMAPPED)] {
+            let r = call(ptr);
+            if r != -14 {
+                test_fail!(name, "native {}({} address) returned {}, want -14", what, kind, r);
+                ok = false;
+                break;
+            }
+        }
+    }
+    // SAFETY: a live local; volatile because the calls above wrote it, if at
+    // all, through an integer address.
+    if (0..buf.len()).any(|i| unsafe { core::ptr::read_volatile(buf.as_ptr().add(i)) } != 0xA5) {
+        test_fail!(name, "a native call wrote to a kernel address it was given");
+        ok = false;
+    }
+    if crate::ipc::pipe::pipe_count() != pipes {
+        test_fail!(name, "a refused pipe call left a pipe behind");
+        ok = false;
+    }
+
+    // The same calls with a good buffer: the structures are whole and nothing
+    // is written past them.
+    {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `buf` is kernel-resident
+        for (what, call) in &calls[4..] {
+            buf.fill(0xA5);
+            let r = call(buf.as_mut_ptr() as u64);
+            // 1 = directory, in the native structure.
+            if r != 0 || buf[8..12] != [1, 0, 0, 0] || buf[24..64] != [0; 40] || buf[64] != 0xA5 {
+                test_fail!(name, "native {} of {} returned {}, {:x?}", what, PATH, r, &buf[..65]);
+                ok = false;
+            }
+        }
+        // getcwd: an exact fit, a buffer one byte short, and a zero size.
+        buf.fill(0xA5);
+        let len = native(15, buf.as_mut_ptr() as u64, 300);
+        let fits = len > 0 && buf[len as usize..][..2] == [0, 0xA5];
+        let short = native(15, buf.as_mut_ptr() as u64, len as u64);
+        let exact = native(15, buf.as_mut_ptr() as u64, len as u64 + 1);
+        let zero = native(15, buf.as_mut_ptr() as u64, 0);
+        if !fits || short != -34 || exact != len || zero != -22 {
+            test_fail!(name, "native getcwd returned {}, one byte short {}, exact {}, size 0 {}",
+                len, short, exact, zero);
+            ok = false;
+        }
+    }
+    let _ = crate::syscall::sys_close_test(fd as usize);
+    ok
+}
+
+fn test_bad_user_pointers() -> bool {
+    const NAME: &str = "bad user pointers";
+    test_header!(NAME);
+
+    // Both parts always run, so that a failure of the first does not hide the second.
+    let native = native_calls_refuse_bad_pointers(NAME);
+    let linux = linux_calls_refuse_bad_pointers(NAME);
+    if native && linux { test_pass!(NAME); }
+    native && linux
+}
+
+/// The Linux half of the test: run the table of userspace/uaccess_test.c.
+fn linux_calls_refuse_bad_pointers(name: &str) -> bool {
+    let elf_data = match crate::vfs::read_file("/disk/bin/uaccess_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(name, "Cannot read /disk/bin/uaccess_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "uaccess_test", &elf_data, &["uaccess_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => { test_fail!(name, "create_user_process_with_args_blocked: {:?}", e); return false; }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    // Log each line as it arrives, not at the end: a system call that stops the
+    // machine must leave the name of its row in the log.
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut logged = 0;
+    let mut buf = [0u8; 512];
+    let mut drain = || {
+        while let Some(n) = crate::ipc::pipe::pipe_read_and_wake(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
+        }
+        while let Some(len) = out[logged..].iter().position(|&b| b == b'\n') {
+            test_println!("  {}", core::str::from_utf8(&out[logged..logged + len]).unwrap_or("<non-utf8>"));
+            logged += len + 1;
+        }
+    };
+    let deadline = crate::arch::x86_64::irq::get_ticks() + 180 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain();
+        outcome = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+        if !matches!(outcome, Some((st, ..)) if st != crate::proc::ProcessState::Zombie) { break; }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    drain();
+
+    // Never leave a stuck program running into the rest of the suite.
+    let finished = matches!(outcome, Some((crate::proc::ProcessState::Zombie, ..)));
+    if !finished {
+        let _ = crate::signal::kill(user_pid, crate::signal::SIGKILL);
+        for _ in 0..20 { crate::sched::yield_cpu(); }
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (exit_code, term_signal, parent) = match outcome {
+        Some((_, code, sig, parent)) if finished => (code, sig, parent),
+        other => {
+            test_fail!(name, "uaccess_test did not finish within 180 s (state={:?})", other.map(|o| o.0));
+            return false;
+        }
+    };
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
+    let clean = text.lines().any(|l| l.starts_with("[UACCESS] done rows=") && l.ends_with(" failures=0"));
+    if term_signal != 0 || exit_code != 0 || !clean {
+        test_fail!(name, "exit_code={} term_signal={} — see the [UACCESS] FAIL lines", exit_code, term_signal);
+        return false;
+    }
     true
 }
 
@@ -16162,6 +16380,511 @@ fn test_exit_never_returns_to_user() -> bool {
     true
 }
 
+/// Endings the test program cannot arrange.  (1) A child handed to pid 1 ends when
+/// pid 1 is itself terminating (or absent): nobody will ever wait for it, so
+/// its entry must not stay behind as a Zombie; with pid 1 alive it must.
+/// (2) The shell's `kill <tid>` of a user process's only thread ends the
+/// process like SIGKILL does.
+/// (3) fork(2) from a vfork child whose parent has died: the address space is
+/// kept for the child and is copied while the parent's entry, which describes
+/// it, exists; once that is reaped there is nothing left to copy from, so fork
+/// must fail instead of starting a child on page tables nobody describes.
+fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
+    use crate::proc::{self, ProcessState, PROCESS_TABLE};
+    let spawn = |parent: u64| {
+        let pid = proc::usermode::create_user_process_with_args_blocked("no_waiter", elf, &["x"], &[]).ok()?;
+        PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)?.parent_pid = parent;
+        Some(pid)
+    };
+    let state_of = |pid: u64| PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .map(|p| (p.state, p.term_signal, p.vm_space.is_none()));
+    let (Some(a), Some(b), Some(c)) = (spawn(1), spawn(1), spawn(0)) else { return false; };
+
+    // Pid 1's state is changed only around each exit, then restored.  Where the
+    // suite has no pid 1, only the first half can be checked.
+    let init_state = PROCESS_TABLE.lock().iter().find(|p| p.pid == 1).map(|p| p.state);
+    let set_init = |s: ProcessState| {
+        if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == 1) { p.state = s; }
+    };
+    set_init(ProcessState::Exiting);
+    proc::exit_group_pid(a, 0);
+    let without = state_of(a);
+    let mut with_ok = true;
+    if init_state.is_some() {
+        set_init(ProcessState::Active);
+        proc::exit_group_pid(b, 0);
+        let with = state_of(b);
+        with_ok = matches!(with, Some((ProcessState::Zombie, 0, true)));
+        test_println!("  child of a live pid 1 at its end: {:?}", with);
+        let _ = proc::waitpid(1, b as i64);
+        set_init(init_state.unwrap());
+    } else {
+        proc::exit_group_pid(b, 0);
+    }
+
+    let tid = proc::THREAD_TABLE.lock().iter().find(|t| t.pid == c).map(|t| t.tid);
+    let killed = tid.map(proc::kill_thread);
+    let after_kill = state_of(c);
+    let _ = proc::waitpid(0, c as i64);
+    test_println!("  child of a dead pid 1 (present: {}) at its end: {:?}; after kill <tid>: {:?} {:?}",
+        init_state.is_some(), without, killed, after_kill);
+
+    let Some(owner) = spawn(0) else { return false; };
+    let regs = proc::ForkUserRegs::default();
+    let Some((borrower, btid)) = proc::fork_process_share_vm(owner, 0, &regs) else { return false; };
+    let copy = proc::fork_process(borrower, btid, &regs);
+    let copied = copy.and_then(|(p, _)| state_of(p)).map(|s| !s.2);
+    proc::exit_group_pid(owner, 0);
+    let kept = proc::fork_process(borrower, btid, &regs);
+    let kept_copied = kept.and_then(|(p, _)| state_of(p)).map(|s| !s.2);
+    let _ = proc::waitpid(0, owner as i64);
+    let orphaned = proc::fork_process(borrower, btid, &regs);
+    test_println!("  fork from a vfork child: own address space {:?}; after its parent's exit: {:?}; \
+        after its reaping: {:?}", copied, kept_copied, orphaned);
+    for pid in [copy, kept, orphaned].into_iter().flatten().map(|c| c.0).chain([borrower]) {
+        proc::exit_group_pid(pid, 0);
+    }
+    for parent in [borrower, owner, 1, 0] {
+        while let Some(_) = proc::waitpid(parent, if parent == 0 { owner as i64 } else { -1 }) {}
+    }
+
+    copied == Some(true) && kept_copied == Some(true) && orphaned.is_none()
+        && without.is_none() && with_ok && killed == Some(true)
+        && matches!(after_kill, Some((ProcessState::Zombie, 9, true)))
+}
+
+/// Exit releases a process's memory before a wait can report it, and runs once.
+///
+/// Runs /disk/bin/exit_release_test (userspace/exit_release_test.c), which
+/// compares free memory across each reap and checks each wait status, then
+/// checks the kernel's own count of every step for every process that ended
+/// meanwhile (`proc::exit_test_hook::LIFE`).  Finally kills a process that has
+/// no signal state (as Win32 processes are created): it must go through the
+/// same release, and the out-of-memory killer, which can only post a signal,
+/// must not choose it or a process that is already exiting.
+fn test_exit_release_before_wait() -> bool {
+    use crate::proc::{exit_test_hook as hook, ProcessState, PROCESS_TABLE};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "exit releases memory before wait reports it";
+    /// Children the test program starts on its own memory: two cases of 5, one
+    /// of 3 with a second child inside each, two of 2, and three that outlive
+    /// the owner of that memory.
+    const BORROWERS: u32 = 5 + 5 + 3 * 2 + 2 + 2 + KEPT;
+    /// Processes that end before a process that runs on their memory.
+    const KEPT: u32 = 3;
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/exit_release_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/exit_release_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "exit_release_test", &elf_data, &["exit_release_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => { test_fail!(NAME, "create_user_process: {:?}", e); return false; }
+    };
+    let parent = {
+        let mut procs = PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid).expect("just created");
+        p.linux_abi = true;
+        p.subsystem = crate::win32::SubsystemType::Linux;
+        p.parent_pid
+    };
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe_id);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    hook::count_lives(true);
+    crate::proc::unblock_process(pid);
+
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 240 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut output: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut status = None;
+    while status.is_none() && crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            output.extend_from_slice(&buf[..n]);
+        }
+        status = PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid && p.state == ProcessState::Zombie)
+            .map(|p| (p.exit_code, p.term_signal));
+        crate::hal::enable_interrupts();
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    for line in alloc::string::String::from_utf8_lossy(&output).lines() {
+        test_println!("  {}", line);
+    }
+    // The last thread of an exit may still be posting SIGCHLD when its
+    // process is first seen as a Zombie from another CPU.
+    crate::sched::wait_dead_stacks_quiesced();
+    if status.is_some() {
+        let _ = crate::proc::waitpid(parent, pid as i64);
+    }
+
+    // Every process that ended: one release (or nothing to release, or the
+    // memory kept for a process that still runs on it), one Zombie transition, one SIGCHLD (none for the program itself, whose
+    // parent is the idle process), and not reaped before the release.
+    let (mut lives, mut wrong, mut borrowers, mut kept) = (0u32, 0u32, 0u32, 0u32);
+    for (i, c) in hook::LIFE.iter().enumerate() {
+        let v = c.load(Ordering::SeqCst);
+        if v == 0 { continue; }
+        lives += 1;
+        let has_parent = i != pid as usize % hook::LIFE.len() || parent != 0;
+        // Who must release depends on how the process started: one that runs
+        // on its parent's address space releases nothing, any other its own.
+        let borrowed = v & hook::BORROWED != 0;
+        let discarded = v & hook::DISCARDED != 0;
+        borrowers += borrowed as u32;
+        // Which processes had to keep their memory is pinned by the total.
+        let keeps = v & hook::KEPT != 0;
+        kept += keeps as u32;
+        let want = if borrowed { hook::BORROWED + hook::NOTHING_OWNED }
+              else if keeps { hook::KEPT } else { hook::RELEASED }
+            + if discarded { hook::DISCARDED }
+              else { hook::ZOMBIE + if has_parent { hook::SIGCHLD } else { 0 } };
+        if v != want {
+            wrong += 1;
+            if wrong <= 5 {
+                test_println!("  pid {} (mod {}): released={} nothing_owned={} zombie={} sigchld={} \
+                     reaped_early={} borrowed={} discarded={} kept={}", i, hook::LIFE.len(),
+                    v & 63, v >> 6 & 63, v >> 12 & 63, v >> 18 & 63, v >> 24 & 63, borrowed, discarded,
+                    v >> 32);
+            }
+        }
+    }
+    let late = hook::LATE_THREADS.load(Ordering::SeqCst);
+    let in_use = hook::FREED_IN_USE.load(Ordering::SeqCst);
+    test_println!("  status={:?} processes ended={} (on a parent's memory: {}, memory kept for one: {}) \
+         not exactly once={} threads created into an ended process={} freed in use={}",
+        status, lives, borrowers, kept, wrong, late, in_use);
+    // Orphans handed to pid 1, which does not wait for them here.
+    while let Some((p, _)) = crate::proc::waitpid(1, -1) {
+        test_println!("  reaped orphan pid {}", p);
+    }
+
+    // A process without signal state.
+    let mut kill_ok = false;
+    if let Ok(victim) = crate::proc::usermode::create_user_process_with_args_blocked(
+        "exit_release_nosig", &elf_data, &["x"], &[],
+    ) {
+        let eligible = |f: &dyn Fn(&mut crate::proc::Process)| {
+            let mut procs = PROCESS_TABLE.lock();
+            let p = procs.iter_mut().find(|p| p.pid == victim).expect("just created");
+            f(p);
+            crate::mm::oom::is_eligible(p)
+        };
+        let normal = eligible(&|_| {});
+        let exiting = eligible(&|p| p.state = ProcessState::Exiting);
+        let no_signals = eligible(&|p| { p.state = ProcessState::Active; p.signal_state = None; });
+        let _ = crate::signal::kill(victim, crate::signal::SIGKILL);
+        let end = PROCESS_TABLE.lock().iter().find(|p| p.pid == victim)
+            .map(|p| (p.state, p.term_signal, p.vm_space.is_none(), p.parent_pid));
+        test_println!("  oom-eligible {} (exiting: {}, no signal state: {}), after SIGKILL {:?}",
+            normal, exiting, no_signals, end);
+        kill_ok = normal && !exiting && !no_signals
+            && matches!(end, Some((ProcessState::Zombie, 9, true, _)));
+        if let Some((.., pp)) = end { let _ = crate::proc::waitpid(pp, victim as i64); }
+    }
+    hook::count_lives(false);
+    let late_ok = test_exit_with_no_waiter(&elf_data);
+    if !was_active { crate::sched::disable(); }
+
+    if status != Some((0, 0)) {
+        test_fail!(NAME, "exit_release_test ended with {:?} (exit code = failed cases, None = \
+             timeout); see [EXIT_RELEASE] lines", status);
+        return false;
+    }
+    if wrong != 0 || lives < 100 || borrowers != BORROWERS {
+        test_fail!(NAME, "{} of {} processes did not end exactly once ({} on a parent's memory, want {})",
+            wrong, lives, borrowers, BORROWERS);
+        return false;
+    }
+    if kept != KEPT || in_use != 0 {
+        test_fail!(NAME, "{} address spaces kept for a process still running on them, want {}; \
+             {} freed under one", kept, KEPT, in_use);
+        return false;
+    }
+    if late != 0 {
+        test_fail!(NAME, "{} threads were left runnable in a process that had ended", late);
+        return false;
+    }
+    if !kill_ok {
+        test_fail!(NAME, "SIGKILL of a process without signal state did not release its memory");
+        return false;
+    }
+    if !late_ok {
+        test_fail!(NAME, "an ending without a waiter, a thread-id kill or a fork from a vfork child went wrong");
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A process that will never run, for tests that end it or use its address space.
+fn blocked_user_process(name: &str, elf: &[u8], args: &[&str]) -> Option<u64> {
+    let pid = crate::proc::usermode::create_user_process_with_args_blocked(name, elf, args, &[]).ok()?;
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    let p = procs.iter_mut().find(|p| p.pid == pid)?;
+    p.linux_abi = true;
+    p.subsystem = crate::win32::SubsystemType::Linux;
+    p.parent_pid = 0;
+    Some(pid)
+}
+
+/// clone(CLONE_VM) in a process that has begun to terminate, or without memory
+/// for the child's kernel stack, fails and leaves nothing behind: no child on page tables the exit is about to free, and no
+/// reference on the descriptors it had copied (here the write end of a pipe).
+fn test_clone_vm_refused_while_exiting() -> bool {
+    use crate::proc::{self, ProcessState, PROCESS_TABLE};
+    const NAME: &str = "clone(CLONE_VM) in a terminating process";
+    test_header!(NAME);
+    let Some(parent) = blocked_user_process("clone_vm_exiting", &proc::hello_elf::HELLO_ELF, &["x"]) else {
+        test_fail!(NAME, "no process"); return false;
+    };
+    let pipe = crate::ipc::pipe::create_pipe();
+    proc::attach_stdout_pipe(parent, pipe);
+    let set_state = |s| if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == parent) { p.state = s; };
+    let children = || PROCESS_TABLE.lock().iter().filter(|p| p.parent_pid == parent).map(|p| p.pid)
+        .collect::<Vec<u64>>();
+    let regs = proc::ForkUserRegs::default();
+
+    set_state(ProcessState::Exiting);
+    let refused = proc::fork_process_share_vm(parent, 0, &regs);
+    let left = children();
+    set_state(ProcessState::Active);
+    let writers = crate::ipc::pipe::debug_writer_count(pipe);
+    // No memory for the child's kernel stack.  By then the copied descriptors
+    // must be counted (4: stdout and stderr of parent and child): copied but not
+    // counted, one that a sibling closes meanwhile could be recycled, and the
+    // child would later drop a stranger's reference.  The failure gives them back.
+    let (no_stack, writers_then) = proc::exit_test_hook::with_stack_failure(pipe,
+        || proc::fork_process_share_vm(parent, 0, &regs));
+    let writers_after = crate::ipc::pipe::debug_writer_count(pipe);
+    let no_stack_ok = no_stack.is_none() && children().is_empty() && writers_after == 2;
+    // The same call works in a live process, so the refusal is not vacuous.
+    let allowed = proc::fork_process_share_vm(parent, 0, &regs);
+    let ok = refused.is_none() && left.is_empty() && writers == 2 && allowed.is_some()
+        && no_stack_ok && writers_then == 4;
+    test_println!("  while terminating: {:?}, children {:?}, pipe writers {} (want 2); alive: {:?}",
+        refused, left, writers, allowed);
+    test_println!("  without a kernel stack: {:?}; pipe writers {} at the allocation (want 4), \
+        {} after it (want 2)", no_stack, writers_then, writers_after);
+
+    for c in children() { proc::exit_group_pid(c, 0); }
+    proc::exit_group_pid(parent, 0);
+    let _ = proc::waitpid(0, parent as i64);
+    crate::ipc::pipe::pipe_close_reader(pipe);
+    if ok { test_pass!(NAME); } else { test_fail!(NAME, "a child was created, or a reference was left"); }
+    ok
+}
+
+/// The ranges the kernel maps for a vfork child belong to the address space it
+/// borrows, not to whoever its parent is when it ends.  The parent of a child
+/// parked in read(2) dies; the child is then given to another process that has
+/// a page of its own at the same addresses, and execs or exits.  That page must
+/// survive; the range must be gone from the dead parent's records if they still
+/// exist (exec), and simply be forgotten if they do not (exit).
+/// If the parent lives, the range goes whoever ends the child.
+fn test_vfork_ranges_after_parent_death() -> bool {
+    use crate::mm::vma::{VmArea, VmBacking, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS};
+    use crate::proc::{self, ProcessState, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork ranges after the parent's death";
+    test_header!(NAME);
+    let elf = match crate::vfs::read_file("/disk/bin/exit_release_test") {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "exit_release_test: {:?} — rebuild data.img", e); return false; }
+    };
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    // Poll `f` for at most 30 s.
+    fn poll<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let end = crate::arch::x86_64::irq::get_ticks() + 30 * crate::arch::x86_64::irq::TICK_HZ;
+        loop {
+            if let Some(v) = f() { return Some(v); }
+            if crate::arch::x86_64::irq::get_ticks() >= end { return None; }
+            crate::sched::yield_cpu();
+            crate::hal::enable_interrupts();
+        }
+    }
+    let has_vma = |pid: u64, va: u64| PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .and_then(|p| p.vm_space.as_ref()).map(|vs| vs.find_vma(va).is_some());
+
+    // Start a parent and its vfork child, parked in read(2) on the pipe `go`.
+    let start = |arg: &str| -> Option<(u64, u64, u64, u64, proc::VforkRange)> {
+        let out = crate::ipc::pipe::create_pipe();
+        let parent = blocked_user_process("borrow", &elf, &["exit_release_test", arg])?;
+        proc::attach_stdout_pipe(parent, out);
+        proc::unblock_process(parent);
+        // The child announces itself, then waits in read(2).
+        let mut b = [0u8; 1];
+        poll(|| crate::ipc::pipe::pipe_read(out, &mut b).filter(|&n| n == 1))?;
+        let (child, go) = PROCESS_TABLE.lock().iter().find(|p| p.parent_pid == parent).map(|p| {
+            // Its lowest pipe above stdio is the one the program made.
+            let go = p.file_descriptors.iter().skip(3).flatten()
+                .find(|f| f.file_type == crate::vfs::FileType::Pipe).map(|f| f.inode);
+            (p.pid, go)
+        })?;
+        let go = go?;
+        poll(|| proc::exit_test_hook::asleep(child).then_some(()))?;
+        let range = THREAD_TABLE.lock().iter().find(|t| t.pid == child)
+            .and_then(|t| t.vfork_isolated_stack)?;
+        Some((out, parent, child, go, range))
+    };
+
+    let run = |arg: &str, reap_parent: bool, want_exit: i32| -> Option<bool> {
+        let (out, parent, child, go, range) = start(arg)?;
+        // The parent dies; the child's new parent has the top page of the same
+        // range mapped.
+        proc::exit_group_pid(parent, 0);
+        if reap_parent { let _ = proc::waitpid(0, parent as i64); }
+        let adopter = blocked_user_process("adopter", &elf, &["x"])?;
+        let frame = crate::mm::pmm::alloc_page()?;
+        let page = range.base + range.length - 0x1000;
+        let cr3 = {
+            let mut procs = PROCESS_TABLE.lock();
+            let vs = procs.iter_mut().find(|p| p.pid == adopter)?.vm_space.as_mut()?;
+            vs.insert_vma(VmArea {
+                base: range.base, length: range.length, prot: PROT_READ | PROT_WRITE,
+                flags: MAP_PRIVATE | MAP_ANONYMOUS, backing: VmBacking::Anonymous, name: "[mine]",
+            }).ok()?;
+            vs.cr3
+        };
+        use crate::mm::vmm::{PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER, PAGE_NO_EXECUTE};
+        if !crate::mm::vmm::map_page_in(cr3, page, frame,
+            PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE) { return None; }
+        crate::mm::refcount::page_ref_inc(frame);
+        PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == child)?.parent_pid = adopter;
+
+        crate::ipc::pipe::pipe_write_atomic(go, b"x");
+        crate::ipc::pipe::wake_readers_all(go);
+        let end = poll(|| PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == child && p.state == ProcessState::Zombie)
+            .map(|p| (p.exit_code, p.term_signal)));
+        let adopter_vma = has_vma(adopter, page);
+        let adopter_page = crate::mm::vmm::virt_to_phys_in(cr3, page).map(|p| p & !0xfff);
+        let parent_vma = has_vma(parent, page);
+        test_println!("  {}: child ended {:?}; new parent's record kept: {:?}, page kept: {}; \
+            record left in the dead parent: {:?}",
+            arg, end, adopter_vma, adopter_page == Some(frame), parent_vma);
+
+        let _ = proc::waitpid(adopter, child as i64);
+        proc::exit_group_pid(adopter, 0);
+        let _ = proc::waitpid(0, adopter as i64);
+        if !reap_parent { let _ = proc::waitpid(0, parent as i64); }
+        crate::ipc::pipe::pipe_close_reader(out);
+        Some(end == Some((want_exit, 0)) && adopter_vma == Some(true) && adopter_page == Some(frame)
+            && parent_vma == if reap_parent { None } else { Some(false) })
+    };
+    // The parent lives and the child is ended by somebody else, not by the
+    // thread the range is recorded on: the range must still go.
+    let end_from_outside = || -> Option<bool> {
+        let (out, parent, child, _, range) = start("borrow-exit")?;
+        let page = range.base + range.length - 0x1000;
+        let mapped = || (has_vma(parent, page),
+            crate::mm::vmm::virt_to_phys_in(range.cr3, page).is_some());
+        let before = mapped();
+        let tid = THREAD_TABLE.lock().iter().find(|t| t.pid == child).map(|t| t.tid)?;
+        proc::kill_thread(tid);
+        let after = mapped();
+        test_println!("  child killed from outside: (record, page) in its live parent {:?}, then {:?}",
+            before, after);
+        let _ = proc::waitpid(parent, child as i64);
+        proc::exit_group_pid(parent, 0);
+        let _ = proc::waitpid(0, parent as i64);
+        crate::ipc::pipe::pipe_close_reader(out);
+        Some(before == (Some(true), true) && after == (Some(false), false))
+    };
+    let exec = run("borrow-exec", false, 123);
+    let exit = run("borrow-exit", true, 3);
+    let killed = end_from_outside();
+    if !was_active { crate::sched::disable(); }
+    if (exec, exit, killed) != (Some(true), Some(true), Some(true)) {
+        test_fail!(NAME, "exec {:?}, exit {:?}, killed {:?} (None: could not set the case up)",
+            exec, exit, killed);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A group exit drops each pipe, AF_UNIX socket and eventfd reference once.  A
+/// thread of the process that is inside close(2) on another CPU meanwhile must
+/// not drop it again: run the two in that order on descriptors whose objects
+/// have a second holder elsewhere.
+fn test_group_exit_drops_references_once() -> bool {
+    use crate::proc::{self, PROCESS_TABLE};
+    use crate::vfs::{FileDescriptor, FileType};
+    const NAME: &str = "group exit drops each descriptor reference once";
+    test_header!(NAME);
+    let Some(pid) = blocked_user_process("exit_fds", &proc::hello_elf::HELLO_ELF, &["x"]) else {
+        test_fail!(NAME, "no process"); return false;
+    };
+    let pipe = crate::ipc::pipe::create_pipe();
+    crate::ipc::pipe::pipe_add_writer(pipe);
+    let efd = crate::ipc::eventfd::create(0, 0);
+    crate::ipc::eventfd::inc_ref(efd);
+    let (sock, peer) = crate::net::unix::socketpair(
+        crate::net::unix::SockKind::Stream, crate::net::unix::PeerCreds { pid: 0, uid: 0, gid: 0 });
+    crate::net::unix::inc_ref(sock);
+    let mut eventfd = FileDescriptor::timer_fd(efd);
+    eventfd.file_type = FileType::EventFd;
+    let mut socket = FileDescriptor::timer_fd(sock);
+    socket.file_type = FileType::Socket;
+    socket.flags = 0x4000_0000 | crate::syscall::UNIX_SOCKET_FLAG;
+    // A type that carries no count stays where it is.
+    let other = FileDescriptor::timer_fd(u64::MAX);
+    {
+        let mut procs = PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid).expect("just created");
+        p.file_descriptors = alloc::vec![
+            Some(FileDescriptor::pipe_write_end(pipe)), Some(eventfd), Some(socket), Some(other)];
+    }
+    let counts = || (crate::ipc::pipe::debug_writer_count(pipe) as u32,
+        crate::ipc::eventfd::debug_ref_count(efd), crate::net::unix::debug_ref_count(sock));
+
+    let before = counts();
+    proc::exit_group_pid(pid, 0);
+    let after_exit = counts();
+    let slots: Vec<bool> = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .map(|p| p.file_descriptors.iter().map(|f| f.is_some()).collect()).unwrap_or_default();
+    // The sibling's close(2): the VFS half for the pipe, and for the other two
+    // the look-up by descriptor number that the system call makes first.
+    let closed = crate::vfs::close(pid, 0).is_ok();
+    if crate::syscall::is_eventfd_fd(pid, 1) {
+        crate::ipc::eventfd::close(crate::syscall::get_eventfd_id(pid, 1));
+    }
+    if crate::syscall::is_unix_socket_fd(pid, 2) {
+        crate::net::unix::close(crate::syscall::get_unix_socket_id(pid, 2));
+    }
+    let after_close = counts();
+    test_println!("  (pipe writers, eventfd refs, socket refs): {:?}, after the exit {:?}, after a late \
+        close(2) {:?} (close found a descriptor: {}); slots still in use {:?}",
+        before, after_exit, after_close, closed, slots);
+
+    let _ = proc::waitpid(0, pid as i64);
+    if after_close.0 > 0 { crate::ipc::pipe::pipe_close_writer(pipe); }
+    crate::ipc::pipe::pipe_close_reader(pipe);
+    if after_close.1 > 0 { crate::ipc::eventfd::close(efd); }
+    if after_close.2 > 0 { crate::net::unix::close(sock); }
+    crate::net::unix::close(peer);
+    if before != (2, 2, 2) || after_exit != (1, 1, 1) || after_close != (1, 1, 1)
+        || slots != [false, false, false, true]
+    {
+        test_fail!(NAME, "references did not drop by exactly one: {:?} -> {:?} -> {:?}, slots {:?}",
+            before, after_exit, after_close, slots);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 fn test_mmap_syscall() -> bool {
     test_header!("mmap syscall (arg6/offset, file-backed, MAP_FIXED)");
 
@@ -17665,6 +18388,131 @@ fn test_mprotect_cow_userspace() -> bool {
     true
 }
 
+// ── Test 49e: kernel entry with the direction flag set (userspace) ─────────
+//
+// Runs /disk/bin/entry_df_test (userspace/entry_df_test.c) once per case.  An
+// interrupt or exception gate leaves RFLAGS.DF as the interrupted code had it
+// (Intel SDM Vol. 3A, "Flag Usage By Exception- or Interrupt-Handler
+// Procedure"), and with DF=1 every REP MOVS/STOS in the kernel runs backwards.
+// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E,
+// faults and system calls that raise a signal, a first-touch fault, a
+// copy-on-write fault, timer ticks with a competing process) and checks its
+// own data and that it gets DF=1 back; the signal case also requires DF=0 at
+// the first instruction of every handler (psABI section 3.2.1), and the nt case
+// returns from a handler with RFLAGS.NT set, which must not reach the kernel's
+// IRETQ (a kernel that lets it through bugchecks there).  Here, no
+// handler may have begun with DF set: not during a case, and not since boot
+// (the kernel's own backwards memmove runs with DF=1 and can be interrupted
+// too).  A vector that was never entered with DF=1 would satisfy that too, so a
+// case that depends on a fault or a timer tick must also show that its vector
+// interrupted ring 3 with DF=1.  (The two INT cases need no such proof: the
+// instruction after STD is the entry.)
+
+fn test_entry_direction_flag_userspace() -> bool {
+    use crate::arch::x86_64::apic::TIMER_VECTOR;
+    use crate::arch::x86_64::idt::{ENTRIES_WITH_DF, USER_DF_INTERRUPTED};
+    use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+    use core::sync::atomic::Ordering::Relaxed;
+    const NAME: &str = "kernel entry with the direction flag set";
+    const PATH: &str = "/disk/bin/entry_df_test";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    // Prints every vector entered with DF set since `before`; returns the sum.
+    let report = |label: &str, before: &[u64]| -> u64 {
+        let mut sum = 0;
+        for (v, c) in ENTRIES_WITH_DF.iter().enumerate() {
+            let n = c.load(Relaxed) - before.get(v).copied().unwrap_or(0);
+            if n != 0 {
+                test_println!("  {}: vector {:#x} entered with DF=1 {} time(s)", label, v, n);
+            }
+            sum += n;
+        }
+        sum
+    };
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut bad = 0;
+    const PAGE_FAULT: u8 = 14;
+    for (case, must_interrupt) in [
+        ("int80", None), ("int2e", None), ("signal", Some(PAGE_FAULT)),
+        ("nt", Some(PAGE_FAULT)), ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)),
+        ("spin", Some(TIMER_VECTOR)),
+    ] {
+        let before: alloc::vec::Vec<u64> = ENTRIES_WITH_DF.iter().map(|c| c.load(Relaxed)).collect();
+        let interrupted = |v: u8| USER_DF_INTERRUPTED[v as usize].load(Relaxed);
+        let interrupted_before = must_interrupt.map_or(0, interrupted);
+        let pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+            "entry_df_test", &elf_data, &["entry_df_test", case], &[],
+        ) {
+            Ok(pid) => pid,
+            Err(e) => {
+                test_println!("  {}: cannot start the program: {:?}", case, e);
+                bad += 1;
+                continue;
+            }
+        };
+        if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+        let pipe_id = crate::ipc::pipe::create_pipe();
+        crate::proc::attach_stdout_pipe(pid, pipe_id);
+        crate::proc::unblock_process(pid);
+
+        // The output is a few short lines, well inside the pipe's capacity.
+        let deadline = get_ticks() + 60 * TICK_HZ;
+        let mut outcome = None;
+        while get_ticks() < deadline {
+            crate::sched::yield_cpu();
+            outcome = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+            if !matches!(outcome, Some((s, ..)) if s != crate::proc::ProcessState::Zombie) { break; }
+            crate::hal::enable_interrupts();
+            for _ in 0..5000 { core::hint::spin_loop(); }
+        }
+        let mut buf = [0u8; 1024];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for l in core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>").lines() {
+                test_println!("  {}", l);
+            }
+        }
+        crate::ipc::pipe::pipe_close_reader(pipe_id);
+        let ok = match outcome {
+            Some((crate::proc::ProcessState::Zombie, code, sig, parent)) => {
+                let _ = crate::proc::waitpid(parent, pid as i64);
+                code == 0 && sig == 0
+            }
+            _ => false,
+        };
+        if !ok { test_println!("  {}: program failed: {:?}", case, outcome); }
+        let mut exposed = true;
+        if let Some(v) = must_interrupt {
+            let n = interrupted(v) - interrupted_before;
+            test_println!("  {}: vector {:#x} interrupted ring 3 with DF=1 {} time(s)", case, v, n);
+            exposed = n != 0;
+        }
+        if report(case, &before) != 0 || !ok || !exposed { bad += 1; }
+    }
+    if !was_active { crate::sched::disable(); }
+
+    let since_boot = report("since boot", &[]);
+    if bad != 0 || since_boot != 0 {
+        test_fail!(NAME, "{} failed case(s), {} handler entries with DF=1 since boot", bad, since_boot);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 // ── Test 49d: mprotect page-table effects (in-kernel) ─────────────────────
 //
 // What ring 3 cannot see: (a) an exclusively owned anonymous page made
@@ -18589,7 +19437,7 @@ fn test_futex_requeue() -> bool {
     // and returns ETIMEDOUT after the deadline elapses (not immediately,
     // not -EAGAIN).
     let mut now_ts: [u64; 2] = [0, 0];
-    let r = crate::syscall::sys_clock_gettime(0, now_ts.as_mut_ptr() as u64);
+    let r = clock_gettime_into(0, now_ts.as_mut_ptr() as u64);
     if r != 0 {
         test_fail!("futex_wait_clock_realtime_future", "clock_gettime returned {}", r);
         return false;
@@ -22714,13 +23562,8 @@ fn test_kernel32_stubs() -> bool {
 
     // ─── Sub-test 2: WriteConsoleA in stub table ──────────────────────────────
     //
-    // `WriteConsoleA` internally calls `dispatch_linux(1, fd, buf, count, …)`
-    // which runs the `sys_write_linux` SMAP-bracketed user-pointer check
-    // (CWE-823 gate).  Real Ring-3 callers pass a user-VA buffer that passes
-    // `validate_user_ptr` and the SMAP `UserGuard` bracket; this test runs in
-    // kernel context with a static `.rodata` buffer (kernel VA), so we wrap
-    // the call in `KernelDispatchGuard` to set the per-CPU bypass flag — the
-    // same pattern documented for `dispatch_linux_kernel` in `syscall/mod.rs`.
+    // The stub's direct-call entry runs in the kernel's own mode, so a static
+    // `.rodata` buffer is a legitimate argument without any bypass.
     {
         let va = crate::nt::lookup_stub("kernel32.dll", "WriteConsoleA");
         test_println!("  [2] WriteConsoleA stub VA:     {:#x}", va);
@@ -22734,7 +23577,6 @@ fn test_kernel32_stubs() -> bool {
             static MSG: &[u8] = b"[TEST62] Hello from Win32 stubs\n";
             let mut written: u32 = 0;
             let r = unsafe {
-                let _g = crate::syscall::KernelDispatchGuard::new();
                 call_stub(va, 1, MSG.as_ptr() as u64, MSG.len() as u64,
                           &mut written as *mut u32 as u64, 0)
             };
@@ -23090,6 +23932,24 @@ fn test_nt_dispatch_previous_mode() -> bool {
         test_fail!(NAME, "user path wrote a kernel data buffer");
         ok = false;
     }
+
+    // The kernel path transfers kernel buffers with no test bypass in force:
+    // WriteFile then ReadFile on a file, and WriteConsoleW, which hands the
+    // Linux write path a kernel-resident ASCII copy in either mode.
+    use crate::nt::K32_WRITE_CONSOLE_W;
+    let fd = crate::syscall::sys_open_test("/tmp/nt_kernel_rw", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */) as u64;
+    let w = dispatch_nt_kernel(K32_WRITE_FILE, fd, b"kernel".as_ptr() as u64, 6, 0, 0);
+    crate::syscall::dispatch_linux_kernel(8 /* lseek */, fd, 0, 0, 0, 0, 0);
+    let r = dispatch_nt_kernel(K32_READ_FILE, fd, kb, 6, 0, 0);
+    let wide = [b'n' as u16, b't' as u16, b'\n' as u16];
+    let c = dispatch_nt_kernel(K32_WRITE_CONSOLE_W, fd, wide.as_ptr() as u64, 3, 0, 0);
+    let term = dispatch_nt_kernel(K32_WRITE_CONSOLE_W, 1, wide.as_ptr() as u64, 3, 0, 0);
+    let got = unsafe { core::ptr::read_volatile(kb as *const [u8; 6]) };
+    if (w, r, c, term) != (1, 1, 1, 1) || &got != b"kernel" {
+        test_fail!(NAME, "kernel path: WriteFile {} ReadFile {} WriteConsoleW {} (terminal {}), read back {:x?}", w, r, c, term, got);
+        ok = false;
+    }
+    crate::syscall::sys_close_test(fd as usize);
     if ok {
         test_pass!(NAME);
     }
@@ -23204,6 +24064,31 @@ fn test_nt_int2e_gate() -> bool {
     if word_now() != PATTERN {
         test_fail!(NAME, "nt caller's ReadFile wrote the kernel word: {:#x}", word_now());
         ok = false;
+    }
+
+    // (e) NT personality, its process ended by a group exit (status 0x33)
+    //     while the thread is in the service: it must not reach ring 3 again,
+    //     where it would fault on the kernel's page tables.
+    {
+        use crate::proc::exit_test_hook as hook;
+        use core::sync::atomic::Ordering;
+        hook::FAULT_KILLS.store(0, Ordering::SeqCst);
+        hook::arm_group_exit(hook::AT_INT2E_END, 0x33);
+        hook::WATCH_PID.store(hook::WATCH_ANY, Ordering::SeqCst);
+        let (code, _) = run_int2e_probe(NAME, "int2e_nt_killed",
+            &crate::proc::pf_probe_elf::nt_qst_probe(0), true, None);
+        let was_active = crate::sched::is_active();
+        if !was_active { crate::sched::enable(); }
+        crate::sched::wait_dead_stacks_quiesced();
+        if !was_active { crate::sched::disable(); }
+        hook::WATCH_PID.store(0, Ordering::SeqCst);
+        let faults = hook::FAULT_KILLS.load(Ordering::SeqCst);
+        test_println!("  [e] nt, killed in the service: exit={:?} faults afterwards={}", code, faults);
+        if code != Some(0x33) || faults != 0 {
+            test_fail!(NAME, "nt caller killed in a service: expected exit 0x33 and no return to \
+                 ring 3, got {:?} and {} faults", code, faults);
+            ok = false;
+        }
     }
 
     // (c) NT personality, valid user pointer (the probe's own stack slot).
@@ -28195,16 +29080,17 @@ fn test_sysv_shm() -> bool {
 
     // shmget with same key should return same id (key != IPC_PRIVATE)
     let key: i32 = 0x4142_4344;
-    let id2 = crate::ipc::sysv_shm::shmget(key, 8192, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
+    const SIZE: u64 = 5000; // not whole pages: IPC_STAT must report it unrounded
+    let id2 = crate::ipc::sysv_shm::shmget(key, SIZE, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
     if id2 < 0 {
         test_fail!("sysv_shm", "shmget(keyed) returned {}", id2);
         ok = false;
     } else {
-        test_println!("  shmget(key={:#x}, 8192) → id={} ✓", key, id2);
+        test_println!("  shmget(key={:#x}, {}) → id={} ✓", key, SIZE, id2);
     }
 
     // shmget same key without IPC_CREAT should return same id
-    let id3 = crate::ipc::sysv_shm::shmget(key, 8192, 0);
+    let id3 = crate::ipc::sysv_shm::shmget(key, SIZE, 0);
     if id3 != id2 {
         test_fail!("sysv_shm", "shmget(key, no-creat) returned {} != {}", id3, id2);
         ok = false;
@@ -28212,13 +29098,21 @@ fn test_sysv_shm() -> bool {
         test_println!("  shmget(key, no-creat) → same id {} ✓", id3);
     }
 
-    // shmctl IPC_STAT returns 0
-    let stat_res = crate::ipc::sysv_shm::shmctl(shmid as u32, crate::ipc::sysv_shm::IPC_STAT, 0);
-    if stat_res != 0 {
-        test_fail!("sysv_shm", "shmctl IPC_STAT returned {}", stat_res);
+    // shmctl IPC_STAT: the key at offset 0, the size at 48, no attach at 88.
+    let mut ds = [0xA5u8; 120];
+    let stat_res = {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `ds` is kernel-resident
+        crate::ipc::sysv_shm::shmctl(id2 as u32, crate::ipc::sysv_shm::IPC_STAT, ds.as_mut_ptr() as u64)
+    };
+    let mut want = [0u8; 120];
+    want[0..4].copy_from_slice(&key.to_le_bytes());
+    want[48..56].copy_from_slice(&SIZE.to_le_bytes());
+    want[112..].fill(0xA5);
+    if stat_res != 0 || ds != want {
+        test_fail!("sysv_shm", "shmctl IPC_STAT returned {}: {:x?}", stat_res, ds);
         ok = false;
     } else {
-        test_println!("  shmctl(IPC_STAT) → 0 ✓");
+        test_println!("  shmctl(IPC_STAT) → 0, structure correct ✓");
     }
 
     // shmctl IPC_RMID on both segments
@@ -28229,6 +29123,13 @@ fn test_sysv_shm() -> bool {
         ok = false;
     } else {
         test_println!("  shmctl(IPC_RMID) × 2 → 0 ✓");
+    }
+
+    // The segment is gone, so its identifier is not valid: EINVAL, shmctl(2).
+    let gone = crate::ipc::sysv_shm::shmctl(id2 as u32, crate::ipc::sysv_shm::IPC_STAT, 0);
+    if gone != -22 {
+        test_fail!("sysv_shm", "shmctl IPC_STAT of a removed segment returned {}, want -22", gone);
+        ok = false;
     }
 
     if ok { test_pass!("SysV SHM — shmget / shmat / shmdt / shmctl"); }
@@ -28556,7 +29457,7 @@ fn test_syscall_completeness() -> bool {
 fn test_clock_gettime_realtime() -> bool {
     test_header!("clock_gettime — CLOCK_REALTIME returns wall-clock time");
     let mut tp = [0u64; 2]; // { tv_sec, tv_nsec }
-    let ret = crate::syscall::sys_clock_gettime(0, tp.as_mut_ptr() as u64);
+    let ret = clock_gettime_into(0, tp.as_mut_ptr() as u64);
     if ret != 0 {
         test_fail!("clock_gettime", "returned {} (expected 0)", ret);
         return false;
@@ -28575,7 +29476,7 @@ fn test_clock_gettime_realtime() -> bool {
 
     // CLOCK_MONOTONIC should return PIT-based uptime (smaller than wall-clock)
     let mut tp2 = [0u64; 2];
-    let ret2 = crate::syscall::sys_clock_gettime(1, tp2.as_mut_ptr() as u64);
+    let ret2 = clock_gettime_into(1, tp2.as_mut_ptr() as u64);
     if ret2 != 0 {
         test_fail!("clock_gettime", "CLOCK_MONOTONIC returned {}", ret2);
         return false;
@@ -28899,11 +29800,11 @@ fn test_clock_realtime_futex_parity() -> bool {
     // the host RTC second-tick edge fell between the two calls.
     let mut tp_a = [0u64; 2];
     let mut tp_b = [0u64; 2];
-    if crate::syscall::sys_clock_gettime(0, tp_a.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, tp_a.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "first clock_gettime failed");
         return false;
     }
-    if crate::syscall::sys_clock_gettime(0, tp_b.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, tp_b.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "second clock_gettime failed");
         return false;
     }
@@ -28930,7 +29831,7 @@ fn test_clock_realtime_futex_parity() -> bool {
     // __vdso_clock_gettime would compute and compares.
     let mut tp = [0u64; 2];
     let pre_ticks  = TICK_COUNT.load(Ordering::Relaxed);
-    if crate::syscall::sys_clock_gettime(0, tp.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, tp.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "clock_gettime returned non-zero");
         return false;
     }
@@ -28983,7 +29884,7 @@ fn test_clock_realtime_futex_parity() -> bool {
     // plausible formula skew, so the AlreadyExpired arm remains
     // unreachable.
     let mut now_ts: [u64; 2] = [0, 0];
-    if crate::syscall::sys_clock_gettime(0, now_ts.as_mut_ptr() as u64) != 0 {
+    if clock_gettime_into(0, now_ts.as_mut_ptr() as u64) != 0 {
         test_fail!("clock_realtime_parity", "clock_gettime for deadline failed");
         return false;
     }
@@ -35140,6 +36041,32 @@ fn test_getrandom_fills_buffer() -> bool {
     }
 
     test_println!("  buf[0..4] = {:02X} {:02X} {:02X} {:02X} (non-zero ✓)", buf[0], buf[1], buf[2], buf[3]);
+    // The fallback PRNG's seed can be computed from its output, so it may hold
+    // only what the caller knows: the TSC and its own buffer address.  Two
+    // sources in the same state must also agree whatever kernel buffer they fill.
+    #[cfg(not(feature = "record-replay"))]
+    {
+        use crate::syscall::RandomSource;
+        const USER_BUF: u64 = 0x0000_1234_5678_9000;
+        // SAFETY: RDTSC has no side effects.
+        let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+        let before = tsc();
+        let state = RandomSource::new(USER_BUF).state;
+        let after = tsc();
+        if !(before..=after).contains(&(state ^ USER_BUF)) {
+            test_fail!("getrandom_fills_buffer", "fallback seed is not TSC ^ user address");
+            return false;
+        }
+        let mut out = [[0u8; 16]; 2];
+        for o in out.iter_mut() {
+            RandomSource { rdrand: false, state }.fill(o);
+        }
+        if out[0] != out[1] || out[0] == [0u8; 16] {
+            test_fail!("getrandom_fills_buffer", "fallback bytes depend on the kernel buffer's address");
+            return false;
+        }
+    }
+
     test_pass!("getrandom: 64 bytes, non-zero ✓");
     true
 }
@@ -35610,12 +36537,12 @@ fn test_sched_getaffinity_shows_all_cpus() -> bool {
         return false;
     }
 
-    // ── Sub-test 3: NULL buffer — preserve existing permissive behavior (0) ─
+    // ── Sub-test 3: NULL buffer → EFAULT (sched_getaffinity(2) ERRORS) ───────
     let r3 = crate::syscall::dispatch_linux_kernel(204, 0, 128, 0, 0, 0, 0);
     test_println!("  sched_getaffinity(NULL) = {}", r3);
-    if r3 != 0 {
+    if r3 != -14 {
         test_fail!("sched_getaffinity_shows_all_cpus",
-            "NULL buf returned {} (expected 0 — permissive)", r3);
+            "NULL buf returned {} (expected -14, EFAULT)", r3);
         return false;
     }
 
@@ -37018,9 +37945,11 @@ fn test_syscall_number_alignment_shm_family() -> bool {
     }
 
     // syscall 31 (shmctl IPC_STAT on segment) — UAPI 31 = shmctl
-    // IPC_STAT = 2; pass a zeroed buf pointer — implementation accepts null for IPC_STAT
+    // IPC_STAT = 2.
     let ipc_stat: u64 = 2;
-    let shmctl_ret = crate::subsys::linux::syscall::dispatch(31, shmid as u64, ipc_stat, 0, 0, 0, 0);
+    let mut ds = [0u8; 112]; // struct shmid_ds
+    let shmctl_ret = crate::syscall::dispatch_linux_kernel(
+        31, shmid as u64, ipc_stat, ds.as_mut_ptr() as u64, 0, 0, 0);
     if shmctl_ret != 0 {
         test_fail!("syscall_align_shm",
             "syscall 31 (shmctl IPC_STAT) expected 0, got {} — was it routing to shmdt?",
@@ -40829,14 +41758,26 @@ fn test_shebang_resolve() -> bool {
 
 #[cfg(feature = "kdb")]
 fn test_tcp_inbound_3whs() -> bool {
+    const LOCAL_PORT: u16 = 47017;
+    tcp_test_teardown(LOCAL_PORT);
+    let ok = tcp_inbound_3whs_on(LOCAL_PORT);
+    tcp_test_teardown(LOCAL_PORT);
+    ok
+}
+
+#[cfg(feature = "kdb")]
+#[allow(non_snake_case)]
+fn tcp_inbound_3whs_on(LOCAL_PORT: u16) -> bool {
     test_header!("TCP inbound 3WHS — synthetic end-to-end handshake");
 
     use crate::net::tcp;
 
-    const LOCAL_PORT: u16 = 47017;
-    let client_ip: [u8;4] = [10, 0, 2, 2];
+    // On the wire, whatever host owned this address would reset the SYN-ACK
+    // of a handshake it never started; see `tcp_test_absorb`.
+    let client_ip: [u8;4] = [127, 0, 0, 10];
     let client_port: u16  = 54321;
     let our_ip = crate::net::our_ip();
+    tcp_test_absorb(client_ip, client_port, LOCAL_PORT);
 
     // Step 1 — listener exists.
     if let Err(e) = tcp::listen(LOCAL_PORT) {
@@ -40862,6 +41803,7 @@ fn test_tcp_inbound_3whs() -> bool {
     // Locate the new child TCB — tests usually query by local_port but
     // with a listener sharing that port we need to find the one whose
     // remote_port matches our synthetic client.
+    let snd_nxt;
     {
         let snap = tcp::snapshot_connections();
         let child = snap.iter().find(|c|
@@ -40870,8 +41812,10 @@ fn test_tcp_inbound_3whs() -> bool {
             && c.remote_port == client_port
         );
         match child {
-            Some(c) if c.state == tcp::TcpState::SynReceived =>
-                test_println!("  SYN → SynReceived ✓"),
+            Some(c) if c.state == tcp::TcpState::SynReceived => {
+                snd_nxt = c.send_next;
+                test_println!("  SYN → SynReceived ✓");
+            }
             Some(c) => {
                 test_fail!("tcp_inbound_3whs", "child state {:?} after SYN", c.state);
                 return false;
@@ -40883,11 +41827,10 @@ fn test_tcp_inbound_3whs() -> bool {
         }
     }
 
-    // Step 3 — peer sends 3rd-segment ACK (ack=client_isn+1 is irrelevant
-    // — our state machine only gates on ACK flag).  Expectation: child
-    // moves to Established.
+    // Step 3 — peer acknowledges our SYN (SEG.ACK = SND.NXT, RFC 9293 §3.5).
+    // Expectation: child moves to Established.
     let ack = make_tcp_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
-                            0, tcp::ACK);
+                            snd_nxt, tcp::ACK);
     tcp::handle_tcp(client_ip, our_ip, &ack);
 
     // Now the listener's general get_state returns the first entry for
@@ -40916,7 +41859,7 @@ fn test_tcp_inbound_3whs() -> bool {
     // Step 4 — peer sends PSH|ACK with data; we should buffer it.
     const PAYLOAD: &[u8] = b"{\"op\":\"ping\"}\n";
     let data_seg = make_tcp_seg_with_payload(client_port, LOCAL_PORT,
-        client_isn.wrapping_add(1), 0, tcp::PSH | tcp::ACK, PAYLOAD);
+        client_isn.wrapping_add(1), snd_nxt, tcp::PSH | tcp::ACK, PAYLOAD);
     tcp::handle_tcp(client_ip, our_ip, &data_seg);
 
     let got = tcp::read(LOCAL_PORT, usize::MAX);
@@ -42204,6 +43147,291 @@ fn test_276_tcp_send_buffer_drain() -> bool {
     true
 }
 
+/// Byte `i` of the stream the send-order tests transmit.  The period (65,521,
+/// prime) is longer than either stream's segments, so a block that moved shows
+/// up as a mismatch at the offset where it landed.
+#[cfg(feature = "test-mode")]
+fn send_order_byte(i: usize) -> u8 {
+    let x = (i % 65_521) as u32;
+    (x.wrapping_mul(0x9E37_79B1) >> 24) as u8
+}
+
+/// Compare a received stream with the `len` bytes that were sent.
+#[cfg(feature = "test-mode")]
+fn send_order_check(name: &str, got: &[u8], len: usize) -> bool {
+    if let Some(at) = got.iter().enumerate().position(|(i, &b)| b != send_order_byte(i)) {
+        test_fail!(name, "stream reordered: first wrong byte at offset {} ({} of {} B received)",
+            at, got.len(), len);
+        return false;
+    }
+    if got.len() != len {
+        test_fail!(name, "received {} B, expected {}", got.len(), len);
+        return false;
+    }
+    true
+}
+
+/// Tear down the loopback connection of a send-order test: listener, client
+/// end (which resets the server's end), and the reset's delivery.
+#[cfg(feature = "test-mode")]
+fn send_order_cleanup(client_port: u16, server_port: u16) {
+    use crate::net::tcp;
+    tcp::close_listener(server_port);
+    let _ = tcp::abort(client_port);
+    poll_tcp_pair(client_port, server_port, |_, s|
+        s.map_or(true, |s| s.state == tcp::TcpState::Closed));
+}
+
+/// New data goes behind bytes already queued, and so does the FIN.
+///
+/// Sequence: a send larger than the congestion window leaves a tail in
+/// `send_buffer`; an ACK opens the window; more data is sent before the timer
+/// has drained the tail; the connection is closed.  Every byte occupies one
+/// sequence number in the order it was handed to TCP (RFC 9293 §3.4), so the
+/// peer must read the bytes in that order and only then end-of-stream.
+///
+/// Also checked at the moment of the second send: it transmits what the opened
+/// window allows (no added latency); every accepted byte is counted once,
+/// either below SND.NXT or in `send_buffer`; and if it took the buffer below
+/// SO_SNDBUF it rang the write-space bell, since the timer will not see that
+/// crossing.
+///
+/// Another thread may call `net::poll()` at any point and move segments out of
+/// the queue.  Every check therefore holds however many segments it moves, as
+/// long as a tail is left when the later data is sent.
+#[cfg(feature = "test-mode")]
+fn test_tcp_send_follows_queued_tail() -> bool {
+    test_header!("TCP send behind a queued tail — bytes and FIN leave in order (loopback)");
+
+    use core::sync::atomic::Ordering;
+    use crate::ipc::waitlist::{BELL_RINGS_BY_SOURCE, PollBellSource};
+    use crate::net::tcp;
+
+    const NAME: &str = "tcp_send_behind_queue";
+    const SERVER_PORT: u16 = 17382;
+    const LB_IP: [u8; 4] = [127, 0, 0, 1];
+    const M: usize = tcp::MSS as usize;
+    const FIRST: usize = 12 * M + 100;
+    // Send-buffer mark: the first send leaves more than this queued, and the
+    // two segments that the opened window admits take the buffer below it.
+    const MARK: usize = 10 * M;
+    // A few bytes, more than the open window, one byte.
+    const LATER: [usize; 3] = [10, 2 * M + 7, 1];
+    const TOTAL: usize = FIRST + LATER[0] + LATER[1] + LATER[2];
+
+    let stream: alloc::vec::Vec<u8> = (0..TOTAL).map(send_order_byte).collect();
+
+    if let Err(e) = tcp::listen(SERVER_PORT) {
+        test_fail!(NAME, "listen failed: {}", e);
+        return false;
+    }
+    let client = match tcp::connect(LB_IP, SERVER_PORT) {
+        Ok(p) => p,
+        Err(e) => {
+            test_fail!(NAME, "connect failed: {}", e);
+            tcp::close_listener(SERVER_PORT);
+            return false;
+        }
+    };
+    poll_tcp_established(client, SERVER_PORT);
+    let inet_tx = &BELL_RINGS_BY_SOURCE[PollBellSource::InetTx as usize];
+
+    let ok = (|| {
+        let base = tcp::get_send_next(client);
+        // Bytes (sent, queued), read under one lock: a segment that moves
+        // from one to the other between two reads would be missed.
+        let progress = || tcp::snapshot_connections().iter()
+            .find(|c| c.local_port == client)
+            .map_or((0, 0), |c| (c.send_next.wrapping_sub(base) as usize, c.send_len));
+
+        // One MSS fits the initial congestion window; the rest is queued.
+        // Whoever then takes the buffer below the mark has to ring the bell.
+        tcp::set_option(client, None, None, None, Some(MARK as u32));
+        let rings = inet_tx.load(Ordering::Relaxed);
+        if let Err(e) = tcp::send_data_to(client, LB_IP, SERVER_PORT, &stream[..FIRST]) {
+            test_fail!(NAME, "first send failed: {}", e);
+            return false;
+        }
+        let (_, tail) = progress();
+        if tail <= 2 * M {
+            test_fail!(NAME, "precondition: only {} B queued after the first send", tail);
+            return false;
+        }
+
+        // Acknowledge everything sent: slow start opens the window to 2 MSS.
+        tcp::inject_ack(client, tcp::get_send_next(client), 65535);
+
+        let mut off = FIRST;
+        let mut after_send = (0, 0);
+        for (i, n) in LATER.iter().enumerate() {
+            if let Err(e) = tcp::send_data_to(client, LB_IP, SERVER_PORT, &stream[off..off + n]) {
+                test_fail!(NAME, "send of {} B failed: {}", n, e);
+                return false;
+            }
+            off += n;
+            if i == 0 { after_send = progress(); }
+        }
+        let (sent, queued) = progress();
+        let counted = sent + queued;
+        // The bell is rung after the lock is dropped, so another thread that
+        // made the crossing may not have rung it yet.  Do not poll here: the
+        // timer could ring for a later crossing and hide a missing bell.
+        let rang = tick_wait(10, || inet_tx.load(Ordering::Relaxed) != rings).met();
+        if let Err(e) = tcp::close_connection(client, LB_IP, SERVER_PORT) {
+            test_fail!(NAME, "close failed: {}", e);
+            return false;
+        }
+
+        // The peer sees every byte in order, then end-of-stream.
+        poll_tcp_pair(client, SERVER_PORT, |_, s| s.map_or(true, |s|
+            s.recv_len >= TOTAL && s.state != tcp::TcpState::Established));
+        let state = tcp::get_state_for(SERVER_PORT, LB_IP, client);
+        let got = tcp::read_from(SERVER_PORT, LB_IP, client, usize::MAX);
+        if !send_order_check(NAME, &got, TOTAL) { return false; }
+        if state != Some(tcp::TcpState::CloseWait) {
+            test_fail!(NAME, "peer state {:?} after the last byte, expected CloseWait", state);
+            return false;
+        }
+        test_println!("  {} B and the FIN arrived in order ✓", TOTAL);
+
+        if after_send.0 < 3 * M {
+            test_fail!(NAME, "send left the open window unused: {} B sent, {} B queued",
+                after_send.0, after_send.1);
+            return false;
+        }
+        if counted != TOTAL {
+            test_fail!(NAME, "{} B sent or queued, {} B accepted", counted, TOTAL);
+            return false;
+        }
+        if !rang {
+            test_fail!(NAME, "send buffer fell below SO_SNDBUF without a write-space bell");
+            return false;
+        }
+        test_println!("  open window used at once, bytes counted once, write-space bell rung ✓");
+        true
+    })();
+
+    send_order_cleanup(client, SERVER_PORT);
+    if ok { test_pass!("TCP send behind a queued tail — bytes and FIN leave in order (loopback)"); }
+    ok
+}
+
+/// The same property through the system calls: many small write(2) calls and
+/// multi-buffer writev(2) / sendmsg(2) calls on one socket, with the peer's
+/// window held at two segments so that a tail is queued most of the time and
+/// ACKs open the window between calls.  The reader compares every byte.
+#[cfg(feature = "test-mode")]
+fn test_tcp_send_order_syscalls() -> bool {
+    test_header!("TCP write/writev/sendmsg through a small window — stream order (loopback)");
+
+    use crate::net::tcp;
+    use crate::syscall::dispatch_linux_kernel as sys;
+
+    const NAME: &str = "tcp_send_order_syscalls";
+    const SERVER_PORT: u16 = 17383;
+    const LB_IP: [u8; 4] = [127, 0, 0, 1];
+    const WINDOW: u16 = 2 * tcp::MSS as u16;
+    const ROUNDS: usize = 16;
+    // Sizes of one round: small writes, then one gathered call.
+    const WRITES: [usize; 6] = [1, 700, 13, 512, 64, 301];
+    const IOVS: [usize; 3] = [37, 1800, 505];
+
+    let round: usize = WRITES.iter().sum::<usize>() + IOVS.iter().sum::<usize>();
+    let total = round * ROUNDS;
+    let stream: alloc::vec::Vec<u8> = (0..total).map(send_order_byte).collect();
+
+    if let Err(e) = tcp::listen(SERVER_PORT) {
+        test_fail!(NAME, "listen failed: {}", e);
+        return false;
+    }
+    let fd = sys(41, 2, 1, 0, 0, 0, 0); // socket(AF_INET, SOCK_STREAM, 0)
+    if fd < 0 {
+        test_fail!(NAME, "socket: {}", fd);
+        tcp::close_listener(SERVER_PORT);
+        return false;
+    }
+    let fd = fd as u64;
+    let mut addr = [0u8; 16];
+    addr[0] = 2; // AF_INET
+    addr[2..4].copy_from_slice(&SERVER_PORT.to_be_bytes());
+    addr[4..8].copy_from_slice(&LB_IP);
+    let r = sys(42, fd, addr.as_ptr() as u64, 16, 0, 0, 0); // connect
+    let client = tcp::snapshot_connections().iter()
+        .find(|c| c.remote_port == SERVER_PORT).map_or(0, |c| c.local_port);
+    if r != 0 || client == 0 {
+        test_fail!(NAME, "connect: {} (client port {})", r, client);
+        sys(3, fd, 0, 0, 0, 0, 0);
+        tcp::close_listener(SERVER_PORT);
+        return false;
+    }
+    poll_tcp_established(client, SERVER_PORT);
+
+    let ok = (|| {
+        let base = tcp::get_send_next(client);
+        let mut got: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut off = 0usize;
+        let mut behind_tail = 0usize;
+
+        for r in 0..ROUNDS {
+            // Deliver what is in flight and the ACKs for it, then restate the
+            // small window: an ACK below SND.UNA updates only the window here.
+            crate::net::poll();
+            got.extend(tcp::read_from(SERVER_PORT, LB_IP, client, usize::MAX));
+            tcp::inject_ack(client, base.wrapping_sub(1), WINDOW);
+            let queued = tcp::snapshot_connections().iter()
+                .find(|c| c.local_port == client).map_or(0, |c| c.send_len);
+            if queued > 0 { behind_tail += 1; }
+
+            for n in WRITES {
+                let w = sys(1, fd, stream[off..].as_ptr() as u64, n as u64, 0, 0, 0);
+                if w != n as i64 {
+                    test_fail!(NAME, "write({}) returned {}", n, w);
+                    return false;
+                }
+                off += n;
+            }
+            let mut iov = [[0u64; 2]; IOVS.len()];
+            let mut gathered = 0usize;
+            for (v, n) in iov.iter_mut().zip(IOVS) {
+                *v = [stream[off + gathered..].as_ptr() as u64, n as u64];
+                gathered += n;
+            }
+            // msghdr: name, namelen, iov, iovlen, control, controllen, flags.
+            let msg: [u64; 7] = [0, 0, iov.as_ptr() as u64, iov.len() as u64, 0, 0, 0];
+            let w = if r % 2 == 0 {
+                sys(20, fd, iov.as_ptr() as u64, iov.len() as u64, 0, 0, 0) // writev
+            } else {
+                sys(46, fd, msg.as_ptr() as u64, 0, 0, 0, 0) // sendmsg
+            };
+            if w != gathered as i64 {
+                test_fail!(NAME, "gathered send of {} B returned {}", gathered, w);
+                return false;
+            }
+            off += gathered;
+        }
+
+        let wait = poll_net_until(|| {
+            got.extend(tcp::read_from(SERVER_PORT, LB_IP, client, usize::MAX));
+            got.len() >= total
+        });
+        if !wait.met() { test_println!("  stream incomplete: {}", wait.why()); }
+        if !send_order_check(NAME, &got, total) { return false; }
+        if behind_tail < ROUNDS / 2 {
+            test_fail!(NAME, "a tail was queued in only {} of {} rounds: the window did not constrain",
+                behind_tail, ROUNDS);
+            return false;
+        }
+        test_println!("  {} B in {} calls arrived in order, tail queued in {}/{} rounds ✓",
+            total, ROUNDS * (WRITES.len() + 1), behind_tail, ROUNDS);
+        true
+    })();
+
+    sys(3, fd, 0, 0, 0, 0, 0); // close
+    send_order_cleanup(client, SERVER_PORT);
+    if ok { test_pass!("TCP write/writev/sendmsg through a small window — stream order (loopback)"); }
+    ok
+}
+
 /// Test 523: graceful close (RFC 9293 §3.5) — `close()` with a non-empty
 /// `send_buffer` must NOT orphan the buffered tail.
 ///
@@ -42258,33 +43486,30 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     use crate::net::tcp;
     use crate::ipc::waitlist::{BELL_RINGS_BY_SOURCE, PollBellSource};
 
-    const LOCAL_PORT: u16 = 47018; // distinct from the 3WHS test's 47017
-    let client_ip: [u8; 4] = [10, 0, 2, 9];
+    const LOCAL_PORT: u16 = 47030; // used by no other test
+    let client_ip: [u8; 4] = [127, 0, 0, 9];
     let client_port: u16   = 54399;
     let our_ip = crate::net::our_ip();
     let inet_rx = PollBellSource::InetRx as usize;
 
-    // Build a data-bearing segment inline so the test compiles in every
-    // lane (the shared payload helper is kdb-gated).  Layout matches
-    // `make_tcp_seg`: 20-byte header (data-offset 5) then the payload.
-    fn data_seg(src: u16, dst: u16, seq: u32, ack: u32, flags: u8,
-                payload: &[u8]) -> alloc::vec::Vec<u8> {
-        let mut s = alloc::vec::Vec::with_capacity(20 + payload.len());
-        s.extend_from_slice(&src.to_be_bytes());
-        s.extend_from_slice(&dst.to_be_bytes());
-        s.extend_from_slice(&seq.to_be_bytes());
-        s.extend_from_slice(&ack.to_be_bytes());
-        s.push(5 << 4);          // data offset = 5 words (20 bytes), no options
-        s.push(flags);
-        s.extend_from_slice(&65535u16.to_be_bytes()); // window
-        s.push(0); s.push(0);    // checksum (unchecked on this synthetic path)
-        s.push(0); s.push(0);    // urgent pointer
-        s.extend_from_slice(payload);
-        s
-    }
+    let child = || tcp::snapshot_connections().into_iter().find(|c|
+        c.local_port == LOCAL_PORT && c.remote_ip == client_ip
+        && c.remote_port == client_port);
 
+    tcp_test_teardown(LOCAL_PORT);
     if let Err(e) = tcp::listen(LOCAL_PORT) {
         test_fail!("test_522_tcp_rx_poll_bell", "listen({}) failed: {}", LOCAL_PORT, e);
+        return false;
+    }
+    tcp_test_absorb(client_ip, client_port, LOCAL_PORT);
+
+    // A sibling on the same listener that differs only in its address, and
+    // sits earlier in the table: a lookup that ignores the peer's address
+    // would hand it the client's segments.
+    const SIBLING_IP: [u8; 4] = [127, 0, 0, 10];
+    if tcp_test_handshake(SIBLING_IP, client_port, LOCAL_PORT, 0x1000).is_none() {
+        test_fail!("test_522_tcp_rx_poll_bell", "sibling connection not Established");
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
 
@@ -42299,7 +43524,7 @@ fn test_522_tcp_rx_poll_bell() -> bool {
         test_fail!("test_522_tcp_rx_poll_bell",
             "SYN (half-open child) rang InetRx (delta {}) — not an accept edge",
             after_syn - before_syn);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  SYN → SynReceived: no spurious ring ✓");
@@ -42307,25 +43532,25 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     // ── Edge 2: ACK completes the handshake (SynReceived → Established).
     // accept(2) will not block → InetRx must ring. ──
     let before_ack = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
+    // A real peer acknowledges our SYN: SEG.ACK = SND.NXT (RFC 9293 §3.5).
+    let snd_nxt = child().map_or(0, |c| c.send_next);
     let ack = make_tcp_seg(client_port, LOCAL_PORT,
-                           client_isn.wrapping_add(1), 0, tcp::ACK);
+                           client_isn.wrapping_add(1), snd_nxt, tcp::ACK);
     tcp::handle_tcp(client_ip, our_ip, &ack);
     let after_ack = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
     // Confirm the child actually reached Established (guards against the
     // ring firing for an unrelated reason).
-    let established = tcp::snapshot_connections().iter().any(|c|
-        c.local_port == LOCAL_PORT && c.remote_ip == client_ip
-        && c.remote_port == client_port && c.state == tcp::TcpState::Established);
+    let established = child().map_or(false, |c| c.state == tcp::TcpState::Established);
     if !established {
         test_fail!("test_522_tcp_rx_poll_bell", "child not Established after ACK");
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     if after_ack <= before_ack {
         test_fail!("test_522_tcp_rx_poll_bell",
             "handshake-complete edge did not ring InetRx (delta {})",
             after_ack - before_ack);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  ACK → Established: accept edge rang InetRx (Δ{}) ✓",
@@ -42334,33 +43559,241 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     // ── Edge 3: in-order data arrival on the Established connection. ──
     let before_data = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
     const PAYLOAD: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
-    let seg = data_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
-                       0, tcp::PSH | tcp::ACK, PAYLOAD);
+    let mut seg = make_tcp_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
+                               snd_nxt, tcp::PSH | tcp::ACK);
+    seg.extend_from_slice(PAYLOAD);
     tcp::handle_tcp(client_ip, our_ip, &seg);
     let after_data = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
+    let stray = tcp::read_from(LOCAL_PORT, SIBLING_IP, client_port, usize::MAX);
+    if !stray.is_empty() {
+        test_fail!("test_522_tcp_rx_poll_bell",
+            "{} bytes delivered to the sibling connection", stray.len());
+        tcp_test_teardown(LOCAL_PORT);
+        return false;
+    }
     let got = tcp::read_from(LOCAL_PORT, client_ip, client_port, usize::MAX);
     if got != PAYLOAD {
         test_fail!("test_522_tcp_rx_poll_bell",
             "data not buffered: read {} bytes, expected {}", got.len(), PAYLOAD.len());
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     if after_data <= before_data {
         test_fail!("test_522_tcp_rx_poll_bell",
             "data-arrival edge did not ring InetRx (delta {})",
             after_data - before_data);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  in-order data arrival: POLLIN edge rang InetRx (Δ{}) ✓",
         after_data - before_data);
 
-    // Hermetic teardown — drop the synthetic child and the listener so
-    // sibling tests on neighbouring ports are unaffected.
-    let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+    tcp_test_teardown(LOCAL_PORT);
 
     test_pass!("TCP RX rings InetRx poll-bell on accept + data readiness edges");
     true
+}
+
+// ── Synthetic TCP peers ─────────────────────────────────────────────────────
+//
+// These tests hand segments straight to `tcp::handle_tcp`, but the replies are
+// real packets to a peer that does not exist.  Whoever receives one correctly
+// resets the connection (RFC 9293 §3.10.7.1), possibly while the test is still
+// running.  So the peer gets a loopback address, which keeps replies off the
+// wire, and a connection block of its own, which swallows them.
+
+/// Swallow everything sent to the synthetic peer `peer_ip:peer_port` from
+/// `port`.  `peer_ip` must be a loopback address.
+fn tcp_test_absorb(peer_ip: [u8; 4], peer_port: u16, port: u16) {
+    let _ = crate::net::tcp::test_inject_established(peer_port, peer_ip, port, &[]);
+}
+
+/// Deliver one segment from the synthetic peer to `port`.
+fn tcp_test_feed(peer_ip: [u8; 4], peer_port: u16, port: u16,
+                 seq: u32, ack: u32, flags: u8, data: &[u8]) {
+    let mut seg = make_tcp_seg(peer_port, port, seq, ack, flags);
+    seg.extend_from_slice(data);
+    crate::net::tcp::handle_tcp(peer_ip, crate::net::our_ip(), &seg);
+}
+
+fn tcp_test_conn(port: u16, peer_ip: [u8; 4], peer_port: u16)
+    -> Option<crate::net::tcp::ConnSnap>
+{
+    crate::net::tcp::snapshot_connections().into_iter().find(|c|
+        c.local_port == port && c.remote_ip == peer_ip && c.remote_port == peer_port)
+}
+
+/// Complete a handshake from a synthetic peer with the listener on `port`.
+/// Returns the accepted connection, or `None` if it is not Established.
+fn tcp_test_handshake(peer_ip: [u8; 4], peer_port: u16, port: u16, isn: u32)
+    -> Option<crate::net::tcp::ConnSnap>
+{
+    use crate::net::tcp;
+    tcp_test_absorb(peer_ip, peer_port, port);
+    tcp_test_feed(peer_ip, peer_port, port, isn, 0, tcp::SYN, &[]);
+    let snd_nxt = tcp_test_conn(port, peer_ip, peer_port)?.send_next;
+    tcp_test_feed(peer_ip, peer_port, port, isn.wrapping_add(1), snd_nxt, tcp::ACK, &[]);
+    tcp_test_conn(port, peer_ip, peer_port).filter(|c| c.state == tcp::TcpState::Established)
+}
+
+/// Close `c` with a reset it must accept, without sending anything.
+fn tcp_test_reset(c: &crate::net::tcp::ConnSnap) {
+    use crate::net::tcp;
+    tcp_test_feed(c.remote_ip, c.remote_port, c.local_port,
+                  c.recv_next, c.send_next, tcp::RST | tcp::ACK, &[]);
+}
+
+/// Drop the listener on `port` and close both ends of every synthetic
+/// connection to it, so a test leaves no TCP state behind.
+fn tcp_test_teardown(port: u16) {
+    use crate::net::{tcp, loopback};
+    tcp::close_listener(port);
+    for c in tcp::snapshot_connections().iter()
+        .filter(|c| c.local_port == port || c.remote_port == port)
+    {
+        tcp_test_reset(c);
+    }
+    loopback::poll(); // discard replies still queued for the synthetic peers
+}
+
+/// Test 530: a RST is obeyed only when its sequence number proves it belongs
+/// to the connection (RFC 9293 §3.10.7.4, RFC 5961 §3.2; SYN-SENT: RFC 9293
+/// §3.10.7.3), and a refused one from a peer that really is gone still ends
+/// the connection.
+///
+/// Data the peer sent before a stale reset must stay readable: honouring the
+/// reset would close the connection and strand the bytes.
+fn test_530_tcp_rst_sequence_check() -> bool {
+    const LOCAL_PORT: u16 = 47031;
+    const REFUSED_PORT: u16 = 47032; // nothing listens here
+    test_header!("TCP RST obeyed only at the expected sequence number");
+    tcp_test_teardown(LOCAL_PORT);
+    let result = tcp_rst_received_states(LOCAL_PORT)
+        .and_then(|_| tcp_rst_syn_sent(REFUSED_PORT));
+    tcp_test_teardown(LOCAL_PORT);
+    tcp_test_teardown(REFUSED_PORT);
+    match result {
+        Ok(()) => {
+            test_pass!("TCP RST obeyed only at the expected sequence number");
+            true
+        }
+        Err(e) => {
+            test_fail!("test_530_tcp_rst_sequence_check", "{}", e);
+            false
+        }
+    }
+}
+
+fn tcp_rst_received_states(port: u16) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    use crate::net::{tcp, loopback};
+    use crate::net::tcp::TcpState::{self, *};
+
+    const PEER: [u8; 4] = [127, 0, 0, 9];
+    const ISN: u32 = 0xFFFF_FFF0; // the window straddles the 2^32 wrap
+    const PAYLOAD: &[u8] = b"sent before the reset";
+
+    tcp::listen(port)?;
+    let state = |peer_port| tcp_test_conn(port, PEER, peer_port).map(|c| c.state);
+    // Feed a reset; check the state afterwards and the segments sent in reply.
+    let check = |what: &str, peer_port: u16, seq: u32, want: TcpState, want_replies: u64| {
+        let sent_before = loopback::stats().1;
+        tcp_test_feed(PEER, peer_port, port, seq, 0, tcp::RST, &[]);
+        let replies = loopback::stats().1 - sent_before;
+        let got = state(peer_port);
+        if got != Some(want) || replies != want_replies {
+            return Err(format!("RST {}: state {:?} with {} replies, expected {:?} with {}",
+                what, got, replies, want, want_replies));
+        }
+        test_println!("  RST {} → {:?}, {} replies ✓", what, want, replies);
+        Ok(())
+    };
+
+    // A listener has no peer, so no reset can be for it (RFC 9293 §3.10.7.2),
+    // not even one whose zero source matches the listener's unset peer.
+    tcp_test_feed([0; 4], 0, port, 0, 0, tcp::RST, &[]);
+    if !tcp::is_listening(port) {
+        return Err("a RST closed the listener".into());
+    }
+
+    // ESTABLISHED, with data queued.
+    let c = tcp_test_handshake(PEER, 54400, port, ISN).ok_or("setup: not Established")?;
+    tcp_test_feed(PEER, 54400, port, c.recv_next, c.send_next, tcp::PSH | tcp::ACK, PAYLOAD);
+    let nxt = c.recv_next.wrapping_add(PAYLOAD.len() as u32);
+    check("at an already received byte", 54400, c.recv_next,             Established, 0)?;
+    check("just below the window",       54400, nxt.wrapping_sub(1),     Established, 0)?;
+    check("beyond the window",           54400, nxt.wrapping_add(65535), Established, 0)?;
+    check("in window, not exact",        54400, nxt.wrapping_add(1),     Established, 1)?;
+    let got = tcp::read_from(port, PEER, 54400, usize::MAX);
+    if got != PAYLOAD {
+        return Err(format!("refused resets lost data: read {} of {} bytes",
+            got.len(), PAYLOAD.len()));
+    }
+    check("exactly RCV.NXT", 54400, nxt, Closed, 0)?;
+
+    // After the peer's FIN, a reset may carry the FIN's own number.
+    for (peer_port, we_close) in [(54401, false), (54402, true)] {
+        let c = tcp_test_handshake(PEER, peer_port, port, ISN).ok_or("setup: not Established")?;
+        tcp_test_feed(PEER, peer_port, port, c.recv_next, c.send_next, tcp::FIN | tcp::ACK, &[]);
+        if we_close { tcp::close_connection(port, PEER, peer_port)?; }
+        let want = if we_close { LastAck } else { CloseWait };
+        check("below the peer's FIN", peer_port, c.recv_next.wrapping_sub(1), want, 0)?;
+        check("at the peer's FIN",    peer_port, c.recv_next, Closed, 0)?;
+    }
+
+    // The peer resets inexactly and has forgotten the connection: it must
+    // answer the challenge ACK with an exact reset (RFC 9293 §3.10.7.1).
+    let c = tcp_test_handshake(PEER, 54403, port, ISN).ok_or("setup: not Established")?;
+    loopback::poll(); // let the peer swallow the SYN-ACK first
+    tcp_test_reset(&tcp_test_conn(54403, PEER, port).ok_or("setup: no peer")?);
+    let start = crate::arch::x86_64::irq::get_ticks();
+    while crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) < 60 {
+        core::hint::spin_loop(); // outlast the grace period of a Closed entry
+    }
+    tcp::tcp_timer_tick();
+    if tcp_test_conn(54403, PEER, port).is_some() || state(54403) != Some(Established) {
+        return Err("setup: peer not forgotten, or connection lost with it".into());
+    }
+    tcp_test_feed(PEER, 54403, port, c.recv_next.wrapping_add(1), 0, tcp::RST, &[]);
+    loopback::poll(); // challenge ACK → peer
+    loopback::poll(); // peer's reset → us
+    if state(54403) != Some(Closed) {
+        return Err(format!("challenge ACK to a vanished peer: state {:?}, expected Closed",
+            state(54403)));
+    }
+    test_println!("  challenge ACK to a vanished peer → reset, Closed ✓");
+    Ok(())
+}
+
+/// SYN-SENT has no RCV.NXT yet: a reset counts only if it acknowledges our
+/// SYN, which is what a refusing peer sends (RFC 9293 §3.10.7.1).
+fn tcp_rst_syn_sent(port: u16) -> Result<(), alloc::string::String> {
+    use crate::net::tcp;
+    use crate::net::tcp::TcpState::{Closed, SynSent};
+
+    let peer = [127, 0, 0, 9];
+    // The SYN is now queued on loopback and nothing listens on `port`, so once
+    // delivered the kernel itself refuses it.  Take every sample before
+    // printing anything: another thread may be polling the network.
+    let lp = tcp::connect(peer, port)?;
+    let snd_nxt = tcp::get_send_next(lp);
+    let cases = [
+        ("without ACK",         0,                       tcp::RST,            SynSent),
+        ("acknowledging ISS",   snd_nxt.wrapping_sub(1), tcp::RST | tcp::ACK, SynSent),
+        ("acknowledging a SYN", snd_nxt,                 tcp::RST | tcp::ACK, Closed),
+    ];
+    let got = cases.map(|(_, ack, flags, _)| {
+        tcp_test_feed(peer, port, lp, 0, ack, flags, &[]);
+        tcp::get_state(lp)
+    });
+    for ((what, _, _, want), got) in cases.into_iter().zip(got) {
+        if got != Some(want) {
+            return Err(alloc::format!("SYN-SENT, RST {}: state {:?}, expected {:?}",
+                what, got, want));
+        }
+        test_println!("  SYN-SENT, RST {} → {:?} ✓", what, want);
+    }
+    Ok(())
 }
 
 /// Test 524: TCP stream recv is length-bounded — a short read returns at
@@ -44208,7 +45641,7 @@ fn test_ipver_connect_af_inet6_enetunreach() -> bool {
     sa6[1] = ((AF_INET6_T >> 8) & 0xff) as u8;
     let addr_ptr = sa6.as_ptr() as u64;
 
-    let rc = dispatch(42, fd as u64, addr_ptr, sa6.len() as u64, 0, 0, 0);
+    let rc = crate::syscall::dispatch_linux_kernel(42, fd as u64, addr_ptr, sa6.len() as u64, 0, 0, 0);
     let _ = dispatch(3, fd as u64, 0, 0, 0, 0, 0); // close(2)
     ipver::set_ipv6_enabled(saved_v6);
 
@@ -46756,6 +48189,257 @@ fn test_pipe_console_drain_on_park() -> bool {
     true
 }
 
+// ── Tests: the terminal output drain gives up the CPU at end-of-file ─────────
+//
+// A read of an empty pipe with no writers returns 0 at once (POSIX.1-2017
+// read(); pipe(7)), and `wait_readable` reports that state as Ready.  The drain
+// thread used to retry on Ready, so it looped without a schedule point from the
+// child's last close until the reactor reaped the child, and for ever if the
+// reactor needed the same CPU.
+
+/// One `drain_step` against pipes this test builds, in each pipe state.
+#[cfg(feature = "test-mode")]
+fn test_terminal_drain_step() -> bool {
+    test_header!("terminal drain step: data / open and empty / end-of-file / tail before end-of-file");
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let result = terminal_drain_step_cases();
+    if !was_active { crate::sched::disable(); }
+    match result {
+        Ok(()) => { test_pass!("terminal drain step"); true }
+        Err(why) => { test_fail!("terminal_drain_step", "{}", why); false }
+    }
+}
+
+#[cfg(feature = "test-mode")]
+fn terminal_drain_step_cases() -> Result<(), alloc::string::String> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use alloc::format;
+    use crate::arch::x86_64::irq::get_ticks;
+    use crate::gui::terminal::{drain_probe, drain_step, DrainStep, DRAIN_EOF_IDLE_TICKS};
+    use crate::ipc::pipe;
+
+    let mut raw = [0u8; 64];
+
+    // (a) Data: the step takes it.  The buffer is smaller than the data, so
+    // two steps are needed and the order is visible.
+    let p = pipe::create_pipe();
+    let data: [u8; 100] = core::array::from_fn(|i| b'A' + (i % 26) as u8);
+    let _ = pipe::pipe_write(p, &data);
+    let first = drain_step(p, &mut raw);
+    let first_ok = raw[..] == data[..64];
+    let second = drain_step(p, &mut raw);
+    if first != DrainStep::Drained(64) || !first_ok
+        || second != DrainStep::Drained(36) || raw[..36] != data[64..]
+    {
+        return Err(format!("(a) 100 buffered bytes drained as {:?}, {:?}", first, second));
+    }
+
+    // (b) Empty with a writer open: the step parks, and the write ends the
+    // park, not the 100-tick resync.
+    static WRITER_PIPE: AtomicU64 = AtomicU64::new(0);
+    static WROTE_AT: AtomicU64 = AtomicU64::new(0);
+    fn writer_entry() {
+        crate::hal::enable_interrupts();
+        let p = WRITER_PIPE.load(Ordering::SeqCst);
+        if tick_wait(300, || pipe::debug_reader_waiter_count(p) == 1).met() {
+            WROTE_AT.store(get_ticks(), Ordering::SeqCst);
+            let _ = pipe::pipe_write(p, b"wake");
+            pipe::wake_readers_all(p);
+        }
+        crate::proc::exit_thread(0);
+    }
+    WRITER_PIPE.store(p, Ordering::SeqCst);
+    WROTE_AT.store(0, Ordering::SeqCst);
+    crate::proc::create_kernel_process("drain_step_writer", writer_entry as *const () as u64);
+    // The writer may need more than one resync period to get to run.
+    let mut parked = DrainStep::DataArrived;
+    for _ in 0..5 {
+        parked = drain_step(p, &mut raw);
+        if parked != DrainStep::Parked || pipe::pipe_has_data(p) { break; }
+    }
+    let woke_after = get_ticks().saturating_sub(WROTE_AT.load(Ordering::SeqCst));
+    let after = drain_step(p, &mut raw);
+    if parked != DrainStep::Parked || after != DrainStep::Drained(4) || raw[..4] != *b"wake" {
+        return Err(format!("(b) empty pipe with a writer: {:?}, then {:?}", parked, after));
+    }
+    if woke_after >= 90 {
+        return Err(format!("(b) the step returned {} ticks after the write", woke_after));
+    }
+
+    // (d) Written, then the last writer closes: the bytes come out first.
+    let _ = pipe::pipe_write(p, b"tail");
+    pipe::pipe_close_writer(p);
+    let tail = drain_step(p, &mut raw);
+    if tail != DrainStep::Drained(4) || raw[..4] != *b"tail" {
+        return Err(format!("(d) output written before the last close: {:?}", tail));
+    }
+
+    // (c) Now empty with no writer: one read, then a real block.  Same for a
+    // pipe that no longer exists.
+    for (what, id) in [("no writer", p), ("pipe gone", u64::MAX)] {
+        drain_probe::reset();
+        let start = get_ticks();
+        let steps = [drain_step(id, &mut raw), drain_step(id, &mut raw)];
+        let slept = get_ticks() - start;
+        let (reads, streak) = drain_probe::counts();
+        test_println!("  {}: {:?}, {} ticks, {} zero-byte reads, longest run without a block {}",
+            what, steps, slept, reads, streak);
+        if steps != [DrainStep::EndOfFile; 2] || streak != 1 || slept < 2 * DRAIN_EOF_IDLE_TICKS {
+            return Err(format!("(c) {}: two steps returned {:?} after {} ticks (expected at least \
+                {}), {} zero-byte reads without a block (expected 1)",
+                what, steps, slept, 2 * DRAIN_EOF_IDLE_TICKS, streak));
+        }
+    }
+    pipe::pipe_close_reader(p);
+    Ok(())
+}
+
+/// The real drain thread, attached to a pipe whose writers are all closed as
+/// it is between a child's last close and its reap.  Without the end-of-file
+/// idle this is a hang; `drain_probe` cuts the spin short in test builds so it
+/// is reported as a failure instead.
+#[cfg(feature = "test-mode")]
+fn test_terminal_drain_thread_idles_at_eof() -> bool {
+    use crate::gui::terminal::{console_drain_pipe_id, drain_probe, drain_thread_owns_pipe};
+    use crate::ipc::pipe;
+
+    test_header!("terminal drain thread idles at end-of-file and follows the next pipe");
+    if drain_thread_owns_pipe() || console_drain_pipe_id() != 0 {
+        test_fail!("terminal_drain_eof", "the drain thread or a console pipe is already in use");
+        return false;
+    }
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let (ended, next) = (pipe::create_pipe(), pipe::create_pipe());
+    let result = terminal_drain_thread_at_eof(ended, next);
+
+    // Whatever happened, detach the thread and wait for it to be gone before
+    // the pipes are.
+    drain_probe::request_stop();
+    pipe::wake_readers_all(next);
+    let stopped = tick_wait(500, || !drain_thread_owns_pipe());
+    pipe::pipe_close_reader(ended);
+    pipe::pipe_close_writer(next);
+    pipe::pipe_close_reader(next);
+    if !was_active { crate::sched::disable(); }
+
+    if let Err(why) = result {
+        test_fail!("terminal_drain_eof", "{}", why);
+        return false;
+    }
+    if !stopped.met() {
+        test_fail!("terminal_drain_eof", "the drain thread did not stop: {}", stopped.why());
+        return false;
+    }
+    test_pass!("terminal drain thread idles at end-of-file");
+    true
+}
+
+#[cfg(feature = "test-mode")]
+fn terminal_drain_thread_at_eof(ended: u64, next: u64) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    use crate::gui::terminal::{drain_probe, DRAIN_EOF_IDLE_TICKS};
+    use crate::ipc::pipe;
+
+    const WINDOW: u64 = 100;
+    let _ = pipe::pipe_write(ended, b"last words");
+    pipe::pipe_close_writer(ended);
+    drain_probe::reset();
+    let start = crate::arch::x86_64::irq::get_ticks();
+    drain_probe::attach_thread(ended);
+    let drained = tick_wait(300, || !pipe::pipe_has_data(ended));
+    if !drained.met() {
+        return Err(format!("output written before the last close not drained: {}", drained.why()));
+    }
+
+    // Stand in for the reactor: only yield, and count how often we run again.
+    let mut turns = 0u64;
+    tick_wait(WINDOW, || { turns += 1; false });
+    let elapsed = crate::arch::x86_64::irq::get_ticks() - start;
+    let (reads, streak) = drain_probe::counts();
+    test_println!("  {} ticks at end-of-file: {} zero-byte reads, longest run without a block {}, \
+                   test thread ran {} times", elapsed, reads, streak, turns);
+    if streak > 1 {
+        return Err(format!("the drain thread read an ended pipe {} times in a row without \
+                            blocking ({} zero-byte reads in {} ticks)", streak, reads, elapsed));
+    }
+    // One read at once, one per sleep, and one if a tick lands between the
+    // `elapsed` and `counts` samples above.
+    let bound = elapsed / DRAIN_EOF_IDLE_TICKS + 2;
+    if reads == 0 || reads > bound || turns < WINDOW / DRAIN_EOF_IDLE_TICKS {
+        return Err(format!("{} zero-byte reads in {} ticks (expected 1 to {}); the test thread \
+                            ran {} times", reads, elapsed, bound, turns));
+    }
+
+    // Still alive, and still following the published pipe.
+    let _ = pipe::pipe_write(next, b"next child");
+    drain_probe::attach_thread(next);
+    let followed = tick_wait(300, || pipe::debug_reader_waiter_count(next) == 1);
+    if !followed.met() || pipe::pipe_has_data(next) {
+        return Err(format!("the drain thread did not move on to the next pipe (data left: {}): {}",
+            pipe::pipe_has_data(next), followed.why()));
+    }
+    Ok(())
+}
+
+/// A child that wrote more than one read's worth and was reaped before the
+/// drain thread woke: `poll_output()` must take all of it before it closes the
+/// pipe.  A second read end held here keeps the pipe, so what was left shows.
+#[cfg(feature = "test-mode")]
+fn test_terminal_reap_keeps_output() -> bool {
+    use crate::gui::terminal::{self, console_drain_pipe_id, drain_probe, drain_thread_owns_pipe};
+    use crate::ipc::pipe;
+
+    test_header!("terminal reap drains everything the child left in the pipe");
+    if drain_thread_owns_pipe() || console_drain_pipe_id() != 0 {
+        test_fail!("terminal_reap_output", "the drain thread or a console pipe is already in use");
+        return false;
+    }
+    fn child_entry() { crate::proc::exit_thread(0); }
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    const OUTPUT: usize = 20 * 1024;
+    let p = pipe::create_pipe();
+    pipe::pipe_add_reader(p);
+    let line = [b'.'; 1024];
+    let wrote: usize = (0..OUTPUT / line.len())
+        .map(|_| pipe::pipe_write(p, &line).unwrap_or(0)).sum();
+    pipe::pipe_close_writer(p);
+
+    let pid = crate::proc::create_kernel_process("drain_reap_child", child_entry as *const () as u64);
+    let exited = tick_wait(500, || crate::proc::THREAD_TABLE.lock().iter()
+        .filter(|t| t.pid == pid).all(|t| t.state == crate::proc::ThreadState::Dead));
+
+    drain_probe::set_owned_by_sleeper(true);
+    terminal::test_set_exec_pid(pid);
+    terminal::test_set_console_drain_pipe(p);
+    terminal::poll_output();
+    let reaped = console_drain_pipe_id() == 0;
+    drain_probe::set_owned_by_sleeper(false);
+
+    let mut left = 0;
+    let mut raw = [0u8; 1024];
+    while let Some(n @ 1..) = pipe::pipe_read(p, &mut raw) { left += n; }
+    // `poll_output()` closed one read end; close the other, and that one too
+    // if it never got there.
+    pipe::pipe_close_reader(p);
+    if !reaped { terminal::reset_exec_tracking(); }
+    if !was_active { crate::sched::disable(); }
+
+    test_println!("  wrote {} bytes, child reaped: {}, {} bytes left behind", wrote, reaped, left);
+    if wrote != OUTPUT || !reaped || left != 0 {
+        test_fail!("terminal_reap_output", "wrote {} of {} bytes, reaped {} (child exited: {}), {} \
+            bytes left undrained when the read end was closed", wrote, OUTPUT, reaped, exited.met(), left);
+        return false;
+    }
+    terminal::reset_exec_tracking();
+    test_pass!("terminal reap drains everything the child left in the pipe");
+    true
+}
+
 // ── Test 0c: virtio-serial driver smoke test (Phase QGA-1) ───────────────────
 //
 // Confirms that with `--features qga` the PCI scan discovers a
@@ -48599,7 +50283,7 @@ fn test_vdso_clock_gettime_subtick_ns() -> bool {
     const N: u32 = 128;
     for i in 0..N {
         let mut tp = [0u8; 16];
-        let r = crate::syscall::sys_clock_gettime(1 /*CLOCK_MONOTONIC*/,
+        let r = clock_gettime_into(1 /*CLOCK_MONOTONIC*/,
             tp.as_mut_ptr() as u64);
         if r != 0 {
             test_fail!("vdso_subtick_ns",
@@ -48682,7 +50366,7 @@ fn test_vdso_clock_gettime_progress_subms() -> bool {
 
     // Take the first reading.
     let mut tp_a = [0u8; 16];
-    let r = crate::syscall::sys_clock_gettime(1, tp_a.as_mut_ptr() as u64);
+    let r = clock_gettime_into(1, tp_a.as_mut_ptr() as u64);
     if r != 0 {
         test_fail!("vdso_subms_progress", "first clock_gettime returned {}", r);
         return false;
@@ -48699,7 +50383,7 @@ fn test_vdso_clock_gettime_progress_subms() -> bool {
     }
 
     let mut tp_b = [0u8; 16];
-    let r = crate::syscall::sys_clock_gettime(1, tp_b.as_mut_ptr() as u64);
+    let r = clock_gettime_into(1, tp_b.as_mut_ptr() as u64);
     if r != 0 {
         test_fail!("vdso_subms_progress", "second clock_gettime returned {}", r);
         return false;
@@ -51301,12 +52985,307 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     true
 }
 
+/// A CLONE_VFORK parent that something other than its child makes runnable
+/// must go back to waiting: vfork(2) and clone(2) keep it suspended until the
+/// child calls execve(2) or terminates.
+///
+/// Runs /disk/bin/vfork_wait_test (userspace/vfork_wait_test.c).  Its four
+/// "prompt" cases (clone/clone3 x _exit/execve) check the ordinary resume; in
+/// its four "held" cases the child blocks on a pipe while this function wakes
+/// the suspended parent `STRAYS` times through `waitlist::wake_tids`, the
+/// call every wait list makes for the thread ids it drained, and then writes
+/// the byte that releases the child.  The program reports a parent that came
+/// back early.  Checked here: after every stray wake-up the parent is parked
+/// again with its original deadline.  Every wait is bounded by ticks.
+fn test_vfork_parent_survives_stray_wakes() -> bool {
+    use crate::proc::{Pid, ProcessState, ThreadState, Tid, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork parent survives stray wake-ups";
+    const PATH: &str = "/disk/bin/vfork_wait_test";
+    const HOLD_RD: usize = 10; // HOLD_RD in vfork_wait_test.c
+    const HELD_CASES: usize = 4;
+    const STRAYS: usize = 3;
+    // Ticks for a woken parent to run and park again.  It normally takes one
+    // or two; the rest absorbs a stalled host.  STRAYS of these still fit
+    // inside VFORK_PARENT_TIMEOUT_TICKS.
+    const REPARK_TICKS: u64 = 100;
+    test_header!(NAME);
+
+    /// A parked vfork parent of process `pid`: (parent, child, deadline).
+    fn parked(pid: Pid) -> Option<(Tid, Tid, u64)> {
+        let threads = THREAD_TABLE.lock();
+        threads.iter()
+            .find_map(|c| {
+                let p = threads.iter().find(|p| Some(p.tid) == c.vfork_parent_tid)?;
+                (p.pid == pid && p.state == ThreadState::Blocked)
+                    .then_some((p.tid, c.tid, p.wake_tick))
+            })
+    }
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "vfork_wait_test", &elf_data, &["vfork_wait_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == user_pid) {
+        p.linux_abi = true;
+        p.subsystem = crate::win32::SubsystemType::Linux;
+    }
+    let out_pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, out_pipe);
+    crate::proc::unblock_process(user_pid);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut seen: alloc::vec::Vec<Tid> = alloc::vec::Vec::new();
+    let (mut strays, mut not_reparked, mut deadline_moved) = (0usize, 0usize, 0usize);
+    let mut outcome = None;
+    yield_until_ticks(60 * crate::arch::x86_64::irq::TICK_HZ, || {
+        outcome = PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+        if !matches!(outcome, Some((s, ..)) if s != ProcessState::Zombie) { return true; }
+        let Some((parent, child, deadline)) = parked(user_pid) else { return false };
+        if seen.contains(&child) || !crate::syscall::is_pipe_fd(user_pid, HOLD_RD) {
+            return false;
+        }
+        seen.push(child);
+        let hold_pipe = crate::syscall::get_pipe_id(user_pid, HOLD_RD);
+        for _ in 0..STRAYS {
+            crate::ipc::waitlist::wake_tids(&[parent]);
+            strays += 1;
+            // Give the parent time to run: it must end up parked again.
+            let mut now_parked = None;
+            yield_until_ticks(REPARK_TICKS, || {
+                now_parked = parked(user_pid).filter(|p| p.1 == child);
+                now_parked.is_some()
+            });
+            match now_parked {
+                Some((_, _, d)) if d == deadline => {}
+                Some(_) => deadline_moved += 1,
+                None => {
+                    // The program itself decides whether the parent returned
+                    // to user mode; here report what the kernel records say.
+                    let threads = THREAD_TABLE.lock();
+                    let p = threads.iter().find(|t| t.tid == parent)
+                        .map(|t| (t.state, t.wake_tick));
+                    let c = threads.iter().find(|t| t.tid == child)
+                        .map(|t| (t.state, t.vfork_parent_tid));
+                    drop(threads);
+                    test_println!("  parent tid={} not parked again {} ticks after a stray \
+                        wake-up: (state, wake_tick)={:?}; child tid={} (state, token)={:?}",
+                        parent, REPARK_TICKS, p, child, c);
+                    not_reparked += 1;
+                    break;
+                }
+            }
+        }
+        let _ = crate::ipc::pipe::pipe_write(hold_pipe, b"x");
+        crate::ipc::pipe::wake_readers_all(hold_pipe);
+        false
+    });
+    if !was_active { crate::sched::disable(); }
+
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 512];
+    while let Some(n) = crate::ipc::pipe::pipe_read(out_pipe, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    }
+    crate::ipc::pipe::pipe_close_reader(out_pipe);
+    for l in core::str::from_utf8(&out).unwrap_or("<non-utf8>").lines() {
+        test_println!("  {}", l);
+    }
+    test_println!("  held children={} stray wake-ups={} not parked again={} deadline moved={}",
+        seen.len(), strays, not_reparked, deadline_moved);
+
+    let Some((ProcessState::Zombie, exit_code, term_signal, parent)) = outcome else {
+        test_fail!(NAME, "vfork_wait_test did not finish within 60 s ({:?})", outcome);
+        return false;
+    };
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME, "{} failed case(s), signal {}; see [VFORK_WAIT] FAIL lines",
+            exit_code, term_signal);
+        return false;
+    }
+    if seen.len() != HELD_CASES || strays != HELD_CASES * STRAYS
+        || not_reparked != 0 || deadline_moved != 0
+    {
+        test_fail!(NAME, "held children={} (want {}) strays={} (want {}) not parked again={} \
+            deadline moved={}", seen.len(), HELD_CASES, strays, HELD_CASES * STRAYS,
+            not_reparked, deadline_moved);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The vfork(2) parent's wait re-checks its condition after every wake-up, so
+/// it must have a way out when the child never finishes.  A kernel worker
+/// waits, through the function both clone paths use, for a child that never
+/// runs:
+///
+///   0. its time limit passes, with a stray wake-up on every tick: the wait
+///      ends at the limit (not extended) and the child's token is withdrawn;
+///   1. a sibling's group exit marks it Dead while the scheduler is disabled,
+///      so `schedule()` keeps returning to it: the wait returns at once.
+///      This is the case that checks the loop's exit for a Dead parent;
+///   2. it is marked Dead while parked: it never runs again, not even when a
+///      stray wake-up arrives or its deadline passes.  This checks the rule
+///      the wait relies on (no waker revives a Dead thread), not the loop;
+///   3. its time limit passes while the scheduler is disabled and it is alive:
+///      the wait idles between checks, ends at the limit and returns with
+///      interrupts enabled;
+///   4. another thread marks the child Dead, and the child is reaped with its
+///      token still set: the wait reports the time limit, not a completion.
+///
+/// Every wait is bounded by ticks; the result does not depend on the number
+/// of CPUs.  A worker is used instead of a real vfork caller because a parent
+/// process must not be torn down under a child that borrows its memory.
+fn test_vfork_parent_wait_is_bounded() -> bool {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use crate::arch::x86_64::{apic::cpu_index, irq};
+    use crate::proc::{ProcessState, ThreadState, VforkWait, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork parent's wait is bounded";
+    test_header!(NAME);
+
+    const LIMIT: [u64; 5] = [15, 300, 15, 15, 15];
+    const SCHED_OFF_TICKS: u64 = 100;
+    static CASE: AtomicU64 = AtomicU64::new(0);
+    static CHILD: AtomicU64 = AtomicU64::new(0);
+    static PARKED: AtomicU64 = AtomicU64::new(0);
+    // 0 = the wait has not returned; else 1 + ticks waited.
+    static RETURNED: AtomicU64 = AtomicU64::new(0);
+    // What the wait returned, and whether the child still held its token then.
+    static OUTCOME: spin::Mutex<Option<(VforkWait, bool)>> = spin::Mutex::new(None);
+    // Whether the wait idled on this CPU, and returned with interrupts on.
+    static IDLED: AtomicBool = AtomicBool::new(false);
+    static IRQS_ON: AtomicBool = AtomicBool::new(false);
+
+    fn worker() {
+        crate::hal::enable_interrupts();
+        let (me, child) = (crate::proc::current_tid(), CHILD.load(SeqCst));
+        let case = CASE.load(SeqCst);
+        let start = crate::arch::x86_64::irq::get_ticks();
+        let deadline = start + LIMIT[case as usize];
+        if crate::proc::vfork_wait_round(me, child, deadline) == VforkWait::Parked {
+            PARKED.store(1, SeqCst);
+        }
+        if case == 1 {
+            crate::proc::test_mark_dead_by_other(me);
+        }
+        if case == 1 || case == 3 {
+            crate::sched::test_disable_for_ticks(SCHED_OFF_TICKS);
+            // With the scheduler off this thread keeps its CPU, so only its
+            // own wait can record an idle decision from here on.
+            irq::test_clear_last_idle_decision(cpu_index() as usize);
+        }
+        let outcome = crate::proc::wait_for_vfork_child(me, child, deadline);
+        IRQS_ON.store(crate::hal::interrupts_enabled(), SeqCst);
+        IDLED.store(irq::last_idle_decision(cpu_index() as usize) != 0, SeqCst);
+        let token_held = THREAD_TABLE.lock().iter()
+            .any(|t| t.tid == child && t.vfork_parent_tid.is_some());
+        *OUTCOME.lock() = Some((outcome, token_held));
+        RETURNED.store(1 + crate::arch::x86_64::irq::get_ticks() - start, SeqCst);
+        crate::proc::test_mark_dead_by_other(child);
+        crate::proc::exit_thread(0);
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut ok = true;
+    for case in 0..LIMIT.len() {
+        let pid = crate::proc::create_kernel_process_suspended("vfork_bound", worker as u64);
+        let tid = PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+        let Some(child) = crate::proc::create_thread_blocked(pid, "vfork_bound_child", 0) else {
+            test_fail!(NAME, "create_thread_blocked failed");
+            ok = false;
+            break;
+        };
+        if let Some(c) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == child) {
+            c.vfork_parent_tid = Some(tid);
+        }
+        CASE.store(case as u64, SeqCst);
+        CHILD.store(child, SeqCst);
+        PARKED.store(0, SeqCst);
+        RETURNED.store(0, SeqCst);
+        *OUTCOME.lock() = None;
+        // Not `unblock_process(pid)`: that readies the first Blocked thread of
+        // the process in table order, and a reap may have moved the child's
+        // record in front of the worker's.
+        crate::ipc::waitlist::wake_tids(&[tid]);
+
+        yield_until_ticks(500, || PARKED.load(SeqCst) != 0);
+        if case == 2 {
+            crate::proc::test_mark_dead_by_other(tid);
+        }
+        if case == 4 {
+            crate::proc::test_mark_dead_by_other(child);
+        }
+        let mut last_wake = 0;
+        yield_until_ticks(if case == 2 { 3 * LIMIT[2] } else { 3 * SCHED_OFF_TICKS }, || {
+            let now = irq::get_ticks();
+            if (case == 0 || case == 2) && now != last_wake {
+                last_wake = now;
+                crate::ipc::waitlist::wake_tids(&[tid]);
+            }
+            RETURNED.load(SeqCst) != 0
+        });
+        let state = THREAD_TABLE.lock().iter().find(|t| t.tid == tid).map(|t| t.state);
+        let child_reaped = !THREAD_TABLE.lock().iter().any(|t| t.tid == child);
+        yield_until_ticks(2 * SCHED_OFF_TICKS, || !crate::sched::test_reenable_pending());
+        let outcome = *OUTCOME.lock();
+        let (idled, irqs_on) = (IDLED.load(SeqCst), IRQS_ON.load(SeqCst));
+        let ticks = RETURNED.load(SeqCst).saturating_sub(1);
+        test_println!("  case {}: (outcome, token held)={:?} after {} ticks (limit {}), state={:?} \
+            idled={} irqs_on={} child reaped={}",
+            case, outcome, ticks, LIMIT[case], state, idled, irqs_on, child_reaped);
+        let good = match case {
+            0 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[0],
+            1 => outcome == Some((VforkWait::Killed, true)) && ticks < SCHED_OFF_TICKS,
+            3 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[3]
+                && ticks < SCHED_OFF_TICKS && idled && irqs_on,
+            4 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[4]
+                && child_reaped,
+            _ => outcome.is_none() && matches!(state, None | Some(ThreadState::Dead)),
+        };
+        if PARKED.load(SeqCst) == 0 || !good {
+            test_fail!(NAME, "case {}: parked={} (outcome, token held)={:?} ticks={} state={:?}",
+                case, PARKED.load(SeqCst), outcome, ticks, state);
+            ok = false;
+        }
+        // Retire what the case left: both threads, then the process record.
+        crate::proc::test_mark_dead_by_other(child);
+        crate::proc::test_mark_dead_by_other(tid);
+        if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+            p.state = ProcessState::Zombie;
+        }
+        let _ = crate::proc::waitpid(0, pid as i64);
+        if !ok { break; }
+    }
+    crate::sched::test_cancel_reenable();
+    if !was_active { crate::sched::disable(); }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
 /// The vfork(2) parent's park commit (both clone paths) follows the same rule
 /// as every other block site: a parent another thread has already marked
 /// Dead (a sibling's group exit) is neither made Ready by the "child already
 /// done" arm nor Blocked with a timeout that would make it runnable again.
-/// For a live parent the commit is unchanged: Ready with no deadline, or
-/// Blocked with the 500-tick backstop.
+/// A live parent stays runnable with no deadline, or becomes Blocked until the
+/// deadline it was given.
 ///
 /// Exercised on a real, never-run thread record under one THREAD_TABLE hold,
 /// so no CPU can pick the thread mid-check.  Deterministic on any CPU count.
@@ -51327,7 +53306,7 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
     let pid = crate::proc::create_kernel_process_suspended("vfork_commit", never_runs as u64);
     let tid = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
-    let now = 1_000u64;
+    let deadline = 1_000 + VFORK_PARENT_TIMEOUT_TICKS;
     let mut live = [(ThreadState::Dead, 0u64); 2];
     let mut dead = [ThreadState::Ready; 2];
     let found = {
@@ -51339,13 +53318,13 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
                 for (i, completed) in [true, false].into_iter().enumerate() {
                     t.state = ThreadState::Running;
                     t.wake_tick = 7;
-                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    crate::proc::commit_vfork_parent_wait(t, completed, deadline);
                     live[i] = (t.state, t.wake_tick);
                 }
                 // Parent already killed by a sibling's group exit.
                 for (i, completed) in [true, false].into_iter().enumerate() {
                     t.state = ThreadState::Dead;
-                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    crate::proc::commit_vfork_parent_wait(t, completed, deadline);
                     dead[i] = t.state;
                 }
                 // Leave it Dead (and never run) for the reap below.
@@ -51369,8 +53348,8 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
         test_fail!(NAME, "no thread record for the fixture process (tid={})", tid);
         return false;
     }
-    if live[0] != (ThreadState::Ready, u64::MAX)
-        || live[1] != (ThreadState::Blocked, now + VFORK_PARENT_TIMEOUT_TICKS)
+    if live[0] != (ThreadState::Running, u64::MAX)
+        || live[1] != (ThreadState::Blocked, deadline)
     {
         test_fail!(NAME, "live parent commit changed: completed={:?} waiting={:?}",
             live[0], live[1]);
@@ -52871,8 +54850,17 @@ fn test_security_user_ptr_validation_cwe823() -> bool {
     // false, so the arm's gate reduces to pure validate_user_ptr and must still
     // reject KBASE.  The under-bypass purity of validate_user_ptr is guarded by
     // the STRICT arms below (getrandom) and by sysinfo/getrusage (Tests 248/249).
-    let r_preadv  = crate::syscall::dispatch_linux(295, 0, KBASE, 1, 0, 0, 0);
-    let r_pwritev = crate::syscall::dispatch_linux(296, 1, KBASE, 1, 0, 0, 0);
+    // Unlike readv/writev, these two have no terminal behind descriptors 0-2,
+    // so they need a descriptor that is known to be open: on a closed one the
+    // right answer is EBADF.
+    let fd = crate::syscall::sys_open_test("/tmp/cwe823_positioned", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */);
+    if fd < 0 {
+        test_fail!("security_user_ptr_validation_cwe823", "open of a scratch file returned {}", fd);
+        return false;
+    }
+    let r_preadv  = crate::syscall::dispatch_linux(295, fd as u64, KBASE, 1, 0, 0, 0);
+    let r_pwritev = crate::syscall::dispatch_linux(296, fd as u64, KBASE, 1, 0, 0, 0);
+    crate::syscall::sys_close_test(fd as usize);
     test_println!("  preadv  = {}, pwritev = {}", r_preadv, r_pwritev);
     if r_preadv != EFAULT || r_pwritev != EFAULT {
         test_fail!("security_user_ptr_validation_cwe823",
@@ -52910,6 +54898,983 @@ fn test_security_user_ptr_validation_cwe823() -> bool {
 
     test_pass!("kernel-half pointers rejected with -EFAULT across writev/readv/preadv/pwritev/sendmsg/recvmsg/getrandom");
     true
+}
+
+// ── Out-of-range addresses at the system-call boundary ───────────────────────
+//
+// A user-supplied address must lie below the user limit for the whole length
+// the call will access; anything else is EFAULT (POSIX.1-2017 §2.3; the
+// man-pages of the calls POSIX does not define).  Each row drives one pointer
+// argument through the real dispatcher with no in-kernel bypass, exactly as a
+// program's call arrives, and passes in turn: a kernel-owned canary buffer, a
+// non-canonical address, a range that crosses the limit by one byte, and a
+// range that wraps.  The canary goes first and is harmless on a kernel that
+// lacks the check; the other three could fault there, so they are tried only
+// once the canary was refused.
+
+/// A canary in the kernel half and one page mapped in the user half.
+struct RangeProbe {
+    canary: alloc::vec::Vec<u8>,
+    frame: u64,
+    cr3: u64,
+    rows: u32,
+    red: u32,
+}
+
+impl RangeProbe {
+    const FILL: u8 = 0x7F;
+    /// PML4[0], beyond the low identity map; absent before and after the test.
+    const VA: u64 = 0x0000_0051_0000_0000;
+    /// Second half of the page: valid values for the arguments not under test.
+    const AUX: u64 = Self::VA + 2048;
+    const EFAULT: i64 = -14;
+    /// A user page, so that with SMAP on (Intel SDM Vol. 3A §4.6) a handler
+    /// that touches it outside a `UserGuard` faults, as for a program's page.
+    const USER_RW: u64 = crate::mm::vmm::PAGE_PRESENT | crate::mm::vmm::PAGE_WRITABLE
+        | crate::mm::vmm::PAGE_USER | crate::mm::vmm::PAGE_NO_EXECUTE;
+
+    fn new() -> Option<Self> {
+        use crate::mm::vmm;
+        let cr3 = vmm::get_kernel_cr3() & vmm::ADDR_MASK;
+        let live: u64;
+        unsafe { core::arch::asm!("mov {}, cr3", out(reg) live, options(nomem, nostack, preserves_flags)); }
+        if live & vmm::ADDR_MASK != cr3 || vmm::read_leaf(cr3, Self::VA).is_some() {
+            return None;
+        }
+        let frame = crate::mm::pmm::alloc_page()?;
+        if !vmm::map_page_in(cr3, Self::VA, frame, Self::USER_RW) {
+            crate::mm::pmm::free_page(frame);
+            return None;
+        }
+        vmm::invlpg(Self::VA);
+        let p = Self { canary: alloc::vec![Self::FILL; 4096], frame, cr3, rows: 0, red: 0 };
+        p.put(0, &[0u8; 4096]);
+        Some(p)
+    }
+
+    /// The user page through the kernel's own mapping of its frame.
+    fn put(&self, off: usize, bytes: &[u8]) {
+        assert!(off + bytes.len() <= 4096);
+        let dst = (0xFFFF_8000_0000_0000 + self.frame) as *mut u8;
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(off), bytes.len()); }
+    }
+    fn put_u64s(&self, off: usize, words: &[u64]) {
+        for (i, w) in words.iter().enumerate() { self.put(off + i * 8, &w.to_le_bytes()); }
+    }
+    fn u32_at(&self, off: usize) -> u32 {
+        let src = (0xFFFF_8000_0000_0000 + self.frame) as *const u8;
+        unsafe { core::ptr::read_unaligned(src.add(off) as *const u32) }
+    }
+
+    fn check(&mut self, ok: bool, what: &str, got: i64) -> bool {
+        self.rows += 1;
+        if !ok {
+            self.red += 1;
+            test_println!("  ROW FAILED: {}: got {}", what, got);
+        }
+        ok
+    }
+
+    /// One pointer argument.  `len` is what the call accesses there; `good`
+    /// judges the result for the user page, which is passed last: a value that
+    /// needs the call's data, connection or event proves the refused calls
+    /// consumed none.  Returns that last result.
+    fn row(&mut self, what: &str, len: usize, good: fn(i64) -> bool,
+           mut call: impl FnMut(u64) -> i64) -> i64 {
+        self.rows += 1;
+        self.canary.fill(Self::FILL);
+        let r = call(self.canary.as_ptr() as u64);
+        let written = self.canary.iter().any(|&b| b != Self::FILL);
+        let mut bad = r != Self::EFAULT || written;
+        if bad {
+            test_println!("  ROW FAILED: {}: kernel address returned {}{}", what, r,
+                if written { ", kernel memory OVERWRITTEN" } else { "" });
+        } else {
+            let limit = crate::syscall::USER_VA_LIMIT;
+            let l = len as u64;
+            for (kind, addr) in [
+                ("non-canonical address", limit + 0x1000),
+                ("range across the user limit", limit - l + 1),
+                ("range that wraps", 0u64.wrapping_sub(l - 1)),
+            ] {
+                if len < 2 && addr != limit + 0x1000 { continue; }
+                let r = call(addr);
+                if r != Self::EFAULT {
+                    test_println!("  ROW FAILED: {}: {} returned {}", what, kind, r);
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        let r = call(Self::VA);
+        if !bad && !good(r) {
+            test_println!("  ROW FAILED: {}: user address returned {}", what, r);
+            bad = true;
+        }
+        self.red += bad as u32;
+        r
+    }
+
+    fn finish(self, name: &str) -> bool {
+        crate::mm::vmm::unmap_page_in(self.cr3, Self::VA);
+        crate::mm::vmm::invlpg(Self::VA);
+        crate::mm::pmm::free_page(self.frame);
+        test_println!("  {} rows, {} failed", self.rows, self.red);
+        if self.red != 0 {
+            test_fail!(name, "{} of {} rows failed", self.red, self.rows);
+            return false;
+        }
+        test_pass!(name);
+        true
+    }
+}
+
+fn not_efault(r: i64) -> bool { r != RangeProbe::EFAULT }
+fn is_zero(r: i64) -> bool { r == 0 }
+
+/// Close through the dispatcher; a negative `fd` was never opened.
+fn close_fds(fds: &[i64]) {
+    for &fd in fds {
+        if fd >= 0 { let _ = crate::syscall::dispatch_linux(3, fd as u64, 0, 0, 0, 0, 0); }
+    }
+}
+
+/// A connected non-blocking AF_UNIX stream pair.
+fn unix_pair() -> (i64, i64) {
+    let mut fds = [-1i32; 2];
+    let _ = crate::syscall::dispatch_linux_kernel(53, 1, 0x801, 0, fds.as_mut_ptr() as u64, 0, 0);
+    (fds[0] as i64, fds[1] as i64)
+}
+
+fn sockaddr_in(port: u16) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[0] = 2; // AF_INET
+    a[2..4].copy_from_slice(&port.to_be_bytes());
+    a[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    a
+}
+
+fn test_user_range_socket_calls() -> bool {
+    const NAME: &str = "user range: socket calls refuse out-of-range addresses";
+    test_header!(NAME);
+    use crate::syscall::{dispatch_linux as sc, dispatch_linux_kernel as ksc};
+    const TCP_PORT: u16 = 17177;
+    const UDP_PORT: u16 = 17178;
+    const AUX: u64 = RangeProbe::AUX;
+    const DONTWAIT: u64 = 0x40;
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+    let pid = crate::proc::current_pid_lockless();
+
+    // ── AF_UNIX pair: creation, transmit, receive ──
+    p.row("socketpair sv", 8, is_zero, |a| sc(53, 1, 0x801, 0, a, 0, 0));
+    close_fds(&[p.u32_at(0) as i32 as i64, p.u32_at(4) as i32 as i64]);
+    let (w, r) = unix_pair();
+    let (wf, rf) = (w as u64, r as u64);
+    p.row("sendto buf (unix)", 64, |r| r == 64, |a| sc(44, wf, a, 64, DONTWAIT, 0, 0));
+    p.row("recvfrom buf (unix)", 64, |r| r == 64, |a| sc(45, rf, a, 64, DONTWAIT, 0, 0));
+    // The first segment is good, so a call that stops at the second would
+    // already have queued it; the receive below must see one message's worth.
+    p.put_u64s(2048, &[0, 0, AUX + 64, 2, 0, 0, 0]);
+    p.put_u64s(2048 + 64, &[AUX + 256, 8, 0, 8]);
+    let slot = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 80) as *mut u64;
+    p.row("sendmsg iov[1].base (unix)", 8, |r| r == 16, |a| {
+        unsafe { slot.write_volatile(a); }
+        sc(46, wf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    let n = sc(45, rf, AUX + 512, 64, DONTWAIT, 0, 0);
+    p.check(n == 16, "sendmsg refused calls queued no data (unix)", n);
+    // Good data with a bad control buffer: neither may go out.
+    p.put(0, &[0u8; 16]); // a cmsghdr that carries no descriptors
+    p.put_u64s(2048, &[0, 0, AUX + 64, 1, 0, 16, 0]);
+    let ctl = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 32) as *mut u64;
+    p.row("sendmsg msg_control (unix)", 16, |r| r == 8, |a| {
+        unsafe { ctl.write_volatile(a); }
+        sc(46, wf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    p.put_u64s(2048 + 32, &[0, 0]);
+    // A length no buffer can have still receives what is there.
+    let n = sc(45, rf, AUX + 512, u64::MAX, DONTWAIT, 0, 0);
+    p.check(n == 8, "recvfrom with an oversized length, one message queued (unix)", n);
+    let _ = ksc(1, wf, b"12345678".as_ptr() as u64, 8, 0, 0, 0);
+    p.put_u64s(2048 + 24, &[1]);
+    p.put_u64s(2048 + 64, &[0, 64]);
+    let iov0 = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 64) as *mut u64;
+    p.row("recvmsg iov[0].base (unix)", 64, |r| r == 8, |a| {
+        unsafe { iov0.write_volatile(a); }
+        sc(47, rf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    // An empty transfer does not look at the address; a closed descriptor is
+    // reported before the address.
+    let kbuf = p.canary.as_ptr() as u64;
+    let e = sc(44, wf, kbuf, 0, DONTWAIT, 0, 0);
+    p.check(not_efault(e), "sendto of 0 bytes ignores buf", e);
+    let e = sc(45, rf, kbuf, 0, DONTWAIT, 0, 0);
+    p.check(not_efault(e), "recvfrom of 0 bytes ignores buf", e);
+    let e = sc(45, 9999, kbuf, 64, DONTWAIT, 0, 0);
+    p.check(e == -9, "recvfrom on a closed fd is EBADF", e);
+
+    // ── Socket options ──
+    let opt = sc(41, 2, 0x802, 0, 0, 0, 0);
+    p.put(0, &1u32.to_le_bytes());
+    p.row("setsockopt optval", 4, is_zero, |a| sc(54, opt as u64, 1, 2, a, 4, 0));
+    p.put(2048, &4u32.to_le_bytes());
+    p.row("getsockopt optval", 4, is_zero, |a| sc(55, wf, 1, 3, a, AUX, 0));
+    p.put(0, &4u32.to_le_bytes());
+    p.row("getsockopt optlen", 4, is_zero, |a| sc(55, wf, 1, 3, AUX + 8, a, 0));
+    let e = sc(55, wf, 1, 3, AUX + 8, 0, 0);
+    p.check(e == -14, "getsockopt with NULL optlen", e);
+    let e = sc(55, wf, 1, 3, 0, AUX, 0);
+    p.check(e == 0, "getsockopt with NULL optval stays optional", e);
+
+    // ── AF_UNIX addresses: longer than the AF_INET ones below ──
+    let (ul, uc) = (sc(41, 1, 0x801, 0, 0, 0, 0), sc(41, 1, 0x801, 0, 0, 0, 0));
+    let mut sun = [0u8; 110];
+    sun[0] = 1; // AF_UNIX
+    sun[2..18].copy_from_slice(b"/tmp/uprobe.sock");
+    p.put(0, &sun);
+    p.row("bind addr (unix)", 110, is_zero, |a| sc(49, ul as u64, a, 110, 0, 0, 0));
+    let _ = sc(50, ul as u64, 8, 0, 0, 0, 0);
+    p.row("connect addr (unix)", 110, is_zero, |a| sc(42, uc as u64, a, 110, 0, 0, 0));
+    close_fds(&[uc, ul]);
+
+    // ── TCP: bind, connect, accept with two connections pending ──
+    let lfd = sc(41, 2, 0x801, 0, 0, 0, 0);
+    let (c1, c2) = (sc(41, 2, 1, 0, 0, 0, 0), sc(41, 2, 1, 0, 0, 0, 0));
+    p.put(0, &sockaddr_in(TCP_PORT));
+    p.row("bind addr", 16, is_zero, |a| sc(49, lfd as u64, a, 16, 0, 0, 0));
+    let _ = sc(50, lfd as u64, 8, 0, 0, 0, 0);
+    p.row("connect addr", 16, is_zero, |a| sc(42, c1 as u64, a, 16, 0, 0, 0));
+    p.put(2048, &sockaddr_in(TCP_PORT));
+    let e = sc(42, c2 as u64, AUX, 16, 0, 0, 0);
+    p.check(e == 0, "second connect", e);
+    let _ = poll_net_until(|| crate::net::tcp::has_pending_accept(TCP_PORT));
+    for (what, nr, fd) in [("getsockname", 51u64, c1), ("getpeername", 52, c1),
+                           ("getsockname (unix)", 51, w), ("getpeername (unix)", 52, w)] {
+        let len = if fd == w { 2 } else { 16 };
+        p.put(2048, &16u32.to_le_bytes());
+        p.row(&alloc::format!("{} addr", what), len, is_zero, |a| sc(nr, fd as u64, a, AUX, 0, 0, 0));
+        p.put(0, &16u32.to_le_bytes());
+        p.row(&alloc::format!("{} addrlen", what), 4, is_zero, |a| sc(nr, fd as u64, AUX + 64, a, 0, 0, 0));
+    }
+    // One connection per row: it must still be there for the last call.
+    p.put(2048, &16u32.to_le_bytes());
+    let a1 = p.row("accept addr, connection still pending", 16, |r| r >= 0,
+        |a| sc(43, lfd as u64, a, AUX, 0, 0, 0));
+    p.put(0, &16u32.to_le_bytes());
+    let a2 = p.row("accept4 addrlen, connection still pending", 4, |r| r >= 0,
+        |a| sc(288, lfd as u64, AUX + 64, a, 0x800, 0, 0));
+    close_fds(&[a1, a2, c1, c2, lfd, opt, w, r]);
+
+    // ── UDP: destination and source addresses, one datagram per row ──
+    let u = sc(41, 2, 0x802, 0, 0, 0, 0);
+    let uf = u as u64;
+    p.put(2048, &sockaddr_in(UDP_PORT));
+    let e = sc(49, uf, AUX, 16, 0, 0, 0);
+    p.check(e == 0, "bind the datagram socket", e);
+    let sid = crate::syscall::get_socket_id(pid, u as usize);
+    let arrive = || {
+        crate::net::udp::send([127, 0, 0, 1], 50177, UDP_PORT, b"range-probe");
+        let _ = poll_net_until(|| crate::net::socket::socket_has_data(sid));
+    };
+    arrive();
+    p.row("recvfrom buf (udp)", 64, |r| r == 11, |a| sc(45, uf, a, 64, DONTWAIT, 0, 0));
+    arrive();
+    let e = sc(45, uf, AUX + 64, u64::MAX, DONTWAIT, 0, 0);
+    p.check(e == 11, "recvfrom with an oversized length (udp)", e);
+    p.put(2048, &16u32.to_le_bytes());
+    arrive();
+    p.row("recvfrom src_addr (udp)", 16, |r| r == 11, |a| sc(45, uf, AUX + 64, 64, DONTWAIT, a, AUX));
+    p.put(0, &16u32.to_le_bytes());
+    arrive();
+    p.row("recvfrom addrlen (udp)", 4, |r| r == 11, |a| sc(45, uf, AUX + 64, 64, DONTWAIT, AUX + 256, a));
+    p.put_u64s(2048, &[0, 16, AUX + 64, 1, 0, 0, 0]);
+    p.put_u64s(2048 + 64, &[0, 64]);
+    arrive();
+    p.row("recvmsg iov[0].base (udp)", 64, |r| r == 11, |a| {
+        unsafe { iov0.write_volatile(a); }
+        sc(47, uf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    p.put_u64s(2048 + 64, &[AUX + 128, 64]);
+    let hdr = (0xFFFF_8000_0000_0000 + p.frame + 2048) as *mut u64;
+    arrive();
+    p.row("recvmsg msg_name (udp)", 16, |r| r == 11, |a| {
+        unsafe { hdr.write_volatile(a); hdr.add(1).write_volatile(16); }
+        sc(47, uf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    p.put(2048, &sockaddr_in(UDP_PORT));
+    p.row("sendto buf (udp)", 64, |r| r == 64, |a| sc(44, uf, a, 64, DONTWAIT, AUX, 16));
+    p.put(0, &sockaddr_in(UDP_PORT));
+    p.row("sendto dest_addr (udp)", 16, |r| r == 8, |a| sc(44, uf, AUX, 8, DONTWAIT, a, 16));
+    crate::net::poll();
+    close_fds(&[u]);
+    p.finish(NAME)
+}
+
+fn test_user_range_readiness_calls() -> bool {
+    const NAME: &str = "user range: poll, select and epoll refuse out-of-range addresses";
+    test_header!(NAME);
+    use crate::syscall::{dispatch_linux as sc, dispatch_linux_kernel as ksc};
+    const AUX: u64 = RangeProbe::AUX; // 16 zero bytes: a zero timeval / timespec
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+    p.put(0, &(-1i32).to_le_bytes()); // a pollfd that poll(2) skips
+    p.row("poll fds", 8, is_zero, |a| sc(7, a, 1, 0, 0, 0, 0));
+    if p.red == 0 {
+        // Only on a kernel that checks: elsewhere this walks off the page.
+        let e = sc(7, RangeProbe::VA, 1 << 61, 0, 0, 0, 0);
+        p.check(e == -14, "poll with nfds * 8 overflowing", e);
+    }
+    let e = sc(7, 0, 1, 0, 0, 0, 0);
+    p.check(e == -14, "poll with NULL fds and nfds = 1", e);
+    let e = sc(7, p.canary.as_ptr() as u64, 0, 0, 0, 0, 0);
+    p.check(e == 0, "poll with nfds = 0 ignores fds", e);
+
+    p.put(0, &[0u8; 8]);
+    p.row("select readfds", 8, is_zero, |a| sc(23, 64, a, 0, 0, AUX, 0));
+    p.row("select writefds", 8, is_zero, |a| sc(23, 64, 0, a, 0, AUX, 0));
+    p.row("pselect6 readfds", 8, is_zero, |a| sc(270, 64, a, 0, 0, AUX, 0));
+    p.row("pselect6 writefds", 8, is_zero, |a| sc(270, 64, 0, a, 0, AUX, 0));
+    let e = sc(23, 64, 0, 0, 0, AUX, 0);
+    p.check(e == 0, "select with NULL sets stays optional", e);
+
+    let ep = sc(291, 0, 0, 0, 0, 0, 0) as u64;
+    let (w, r) = unix_pair();
+    let _ = ksc(1, w as u64, b"x".as_ptr() as u64, 1, 0, 0, 0);
+    // Timeouts.  `w` is writable, so a call that overlooks the bad address
+    // returns 1 instead of waiting; the same holds for an empty pollfd array.
+    p.put_u64s(2048 + 256, &[1u64 << w]);
+    for (what, nr) in [("select timeout", 23u64), ("pselect6 timeout", 270)] {
+        p.row(what, 16, |r| r == 1, |a| sc(nr, 64, 0, AUX + 256, 0, a, 0));
+    }
+    p.row("ppoll timeout", 16, is_zero, |a| sc(271, 0, 0, a, 0, 0, 0));
+    // EPOLLIN | EPOLLET: the edge is reported once, so the final call sees it
+    // only if no refused call harvested it.
+    let mut ev = [0u8; 12];
+    ev[..4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+    p.put(0, &ev);
+    p.row("epoll_ctl ADD event", 12, is_zero, |a| sc(233, ep, 1, r as u64, a, 0, 0));
+    p.row("epoll_ctl MOD event", 12, is_zero, |a| sc(233, ep, 3, r as u64, a, 0, 0));
+    let e = sc(233, ep, 1, w as u64, 0, 0, 0);
+    p.check(e == -14, "epoll_ctl ADD with NULL event", e);
+    let _ = sc(233, ep, 2, w as u64, 0, 0, 0);
+    let rearm = || {
+        let _ = ksc(233, ep, 2, r as u64, 0, 0, 0);
+        let _ = ksc(233, ep, 1, r as u64, ev.as_ptr() as u64, 0, 0);
+    };
+    rearm();
+    p.row("epoll_wait events, event still pending", 12, |r| r == 1, |a| sc(232, ep, a, 4, 0, 0, 0));
+    rearm();
+    p.row("epoll_pwait events, event still pending", 12, |r| r == 1, |a| sc(281, ep, a, 4, 0, 0, 0));
+    rearm();
+    p.row("epoll_pwait2 events, event still pending", 12, |r| r == 1, |a| sc(441, ep, a, 4, AUX, 0, 0));
+    rearm();
+    let e = sc(232, ep, 0, 4, 0, 0, 0);
+    p.check(e == -14, "epoll_wait with NULL events", e);
+    let e = sc(232, 9999, p.canary.as_ptr() as u64, 4, 0, 0, 0);
+    p.check(e == -9, "epoll_wait on a closed fd is EBADF", e);
+    close_fds(&[ep as i64, w, r]);
+    p.finish(NAME)
+}
+
+/// arch_prctl(2) SET_FS / SET_GS: the argument is a segment base, and one
+/// outside the user half is EPERM.  The kernel uses neither register, so the
+/// bases can be changed and put back here.
+fn segment_base_rows(p: &mut RangeProbe) {
+    const EPERM: i64 = -1;
+    let limit = crate::syscall::USER_VA_LIMIT;
+    let saved = unsafe { (crate::hal::rdmsr(0xC000_0100), crate::hal::rdmsr(0xC000_0101)) };
+    for (abi, call) in [
+        ("Linux", crate::syscall::dispatch_linux as fn(u64, u64, u64, u64, u64, u64, u64) -> i64),
+        ("native", crate::subsys::aether::dispatch),
+    ] {
+        for (name, code) in [("SET_FS", 0x1002u64), ("SET_GS", 0x1001)] {
+            let mut r = EPERM;
+            // The kernel-half base first: only the others fault if unchecked.
+            for base in [p.canary.as_ptr() as u64, limit, limit + 0x1000] {
+                r = call(158, code, base, 0, 0, 0, 0);
+                if r != EPERM { break; }
+            }
+            p.check(r == EPERM, &alloc::format!("{} arch_prctl {} outside the user half", abi, name), r);
+            let r = call(158, code, limit - 0x1000, 0, 0, 0, 0);
+            p.check(r == 0, &alloc::format!("{} arch_prctl {} in the user half", abi, name), r);
+        }
+    }
+    let _ = crate::syscall::sys_arch_prctl(0x1002, saved.0); // also the saved thread state
+    unsafe {
+        crate::hal::wrmsr(0xC000_0100, saved.0);
+        crate::hal::wrmsr(0xC000_0101, saved.1);
+    }
+}
+
+/// execve(2) argv and envp: the arrays and the strings they name.  The file is
+/// no executable, so a call that accepts its vectors ends in ENOEXEC.
+fn exec_vector_rows(p: &mut RangeProbe) {
+    use crate::mm::vmm;
+    use crate::syscall::dispatch_linux as sc;
+    const AUX: u64 = RangeProbe::AUX;
+    const FILE: &str = "/tmp/uprobe.txt";
+    fn enoexec(r: i64) -> bool { r == -8 }
+    let made = crate::vfs::create_file(FILE).is_ok()
+        && crate::vfs::write_file(FILE, b"not a program").is_ok();
+    p.check(made, "create the file for execve", 0);
+    p.put(2048, b"/tmp/uprobe.txt\0");
+    p.put(0, &[0u8; 64]); // an empty vector, or an empty string
+    let vec0 = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 64) as *mut u64;
+    p.put_u64s(2048 + 64, &[0, 0]);
+    p.row("execve argv", 8, enoexec, |a| sc(59, AUX, a, 0, 0, 0, 0));
+    p.row("execve envp", 8, enoexec, |a| sc(59, AUX, 0, a, 0, 0, 0));
+    p.row("execve argv[0]", 1, enoexec, |a| {
+        unsafe { vec0.write_volatile(a); }
+        sc(59, AUX, AUX + 64, 0, 0, 0, 0)
+    });
+    p.row("execve envp[0]", 1, enoexec, |a| {
+        unsafe { vec0.write_volatile(a); }
+        sc(59, AUX, 0, AUX + 64, 0, 0, 0)
+    });
+    let _ = crate::vfs::remove(FILE);
+
+    // An unterminated string in the last user page: the scan stops at the
+    // limit.  Without the bound it would run into the non-canonical hole.
+    // Whatever is mapped there (the signal trampoline) is put back afterwards.
+    let top = crate::syscall::USER_VA_LIMIT - 4096;
+    let before = vmm::read_leaf(p.cr3, top).map(|(pte, _)| pte);
+    let mapped = vmm::map_page_in(p.cr3, top, p.frame, RangeProbe::USER_RW);
+    p.check(mapped, "map the last user page", 0);
+    if mapped {
+        vmm::invlpg(top);
+        p.put(4092, b"tail");
+        p.put_u64s(0, &[top + 4092, 0]);
+        let argv = crate::subsys::linux::syscall::read_user_argv(RangeProbe::VA);
+        let ok = argv.as_ref().is_some_and(|v| v.len() == 1 && v[0] == "tail");
+        p.check(ok, "argv string that ends at the user limit", 0);
+        match before {
+            Some(pte) => {
+                vmm::map_page_in(p.cr3, top, pte & vmm::ADDR_MASK, pte & !vmm::ADDR_MASK);
+            }
+            None => vmm::unmap_page_in(p.cr3, top),
+        }
+        vmm::invlpg(top);
+    }
+}
+
+fn test_user_range_clone_native_signal() -> bool {
+    const NAME: &str = "user range: clone, native calls and the signal frame";
+    test_header!(NAME);
+    use crate::subsys::aether::dispatch as native;
+    use crate::syscall::dispatch_linux as sc;
+    use astryx_shared::syscall::*;
+    const AUX: u64 = RangeProbe::AUX;
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+
+    // This thread made no system call from ring 3, so with an empty entry frame
+    // a clone that passes its argument checks ends in EAGAIN and creates
+    // nothing, with or without the range checks.
+    let clone = |nr: u64, a: [u64; 5]| {
+        crate::syscall::invalidate_syscall_frame();
+        sc(nr, a[0], a[1], a[2], a[3], a[4], 0)
+    };
+    fn eagain(r: i64) -> bool { r == -11 }
+    const VM: u64 = 0x100;
+    const THREAD: u64 = 0x1_0000;
+    const SETTLS: u64 = 0x8_0000;
+    const PARENT_SETTID: u64 = 0x10_0000;
+    const CHILD_CLEARTID: u64 = 0x20_0000;
+    const CHILD_SETTID: u64 = 0x100_0000;
+    let args = (0xFFFF_8000_0000_0000 + p.frame + 2048) as *mut u64;
+    for (kind, base) in [("thread", VM | THREAD), ("fork", 0)] {
+        // (argument, flag, length, clone(2) position, clone_args word)
+        for (arg, flag, len, pos, word) in [
+            ("parent_tid", PARENT_SETTID, 4usize, 2usize, 3usize),
+            ("child_tid (SETTID)", CHILD_SETTID, 4, 3, 2),
+            ("child_tid (CLEARTID)", CHILD_CLEARTID, 4, 3, 2),
+            ("tls", SETTLS, 1, 4, 7),
+        ] {
+            p.row(&alloc::format!("clone {} {}", kind, arg), len, eagain, |a| {
+                let mut regs = [base | flag, 0, 0, 0, 0];
+                regs[pos] = a;
+                clone(56, regs)
+            });
+            p.row(&alloc::format!("clone3 {} {}", kind, arg), len, eagain, |a| {
+                unsafe {
+                    core::ptr::write_bytes(args, 0, 8);
+                    args.write_volatile(base | flag);
+                    args.add(word).write_volatile(a);
+                }
+                clone(435, [AUX, 64, 0, 0, 0])
+            });
+        }
+    }
+    p.put(0, &[0u8; 64]);
+    p.row("clone3 clone_args", 64, eagain, |a| clone(435, [a, 64, 0, 0, 0]));
+    let e = clone(56, [VM | THREAD | PARENT_SETTID | CHILD_SETTID | CHILD_CLEARTID, 0, 0, 0, 0]);
+    p.check(e == -11, "clone with NULL tid pointers stays optional", e);
+
+    // Native calls: the canary is a relative name that does not exist.
+    p.put(0, b"/tmp/upt");
+    for (what, nr, good) in [
+        ("native mkdir path", SYS_MKDIR, is_zero as fn(i64) -> bool),
+        ("native stat path", SYS_STAT, not_efault),
+        ("native rmdir path", SYS_RMDIR, is_zero),
+        ("native chdir path", SYS_CHDIR, not_efault), // just removed: ENOENT
+        ("native unlink path", SYS_UNLINK, not_efault),
+        ("native exec path", SYS_EXEC, not_efault),
+    ] {
+        p.row(what, 8, good, |a| native(nr, a, 8, AUX, 0, 0, 0));
+    }
+    p.row("native arch_prctl GET_FS addr", 8, is_zero, |a| native(158, 0x1003, a, 0, 0, 0, 0));
+    p.row("native arch_prctl GET_GS addr", 8, is_zero, |a| native(158, 0x1004, a, 0, 0, 0, 0));
+    segment_base_rows(&mut p);
+    exec_vector_rows(&mut p);
+    // The start alone being in range is not enough for these structures.
+    p.put(0, &[0u8; 32]); // SIG_DFL, or an empty set
+    p.row("rt_sigaction act", 32, is_zero, |a| sc(13, 10, a, 0, 8, 0, 0));
+    p.row("rt_sigaction oldact", 32, is_zero, |a| sc(13, 10, 0, a, 8, 0, 0));
+    p.put(0, &[0u8; 32]);
+    p.row("rt_sigprocmask set", 8, is_zero, |a| sc(14, 0, a, 0, 8, 0, 0));
+    p.row("rt_sigprocmask oldset", 8, is_zero, |a| sc(14, 0, 0, a, 8, 0, 0));
+
+    use crate::net::socket::{self, SocketType};
+    const PORT: u16 = 17179;
+    let id = socket::socket_create(SocketType::Udp);
+    let bound = socket::socket_bind(id, PORT).is_ok();
+    p.check(bound, "bind the native datagram socket", 0);
+    p.row("native sendto buf", 11, |r| r == 11,
+        |a| native(SYS_SENDTO, id, a, 11, 0x7F00_0001, PORT as u64, 0));
+    let _ = poll_net_until(|| socket::socket_has_data(id));
+    p.row("native recvfrom buf, data still queued", 64, |r| r > 0,
+        |a| native(SYS_RECVFROM, id, a, 64, 0, 0, 0));
+    let _ = native(SYS_SENDTO, id, RangeProbe::VA, 11, 0x7F00_0001, PORT as u64, 0);
+    let _ = poll_net_until(|| socket::socket_has_data(id));
+    let e = native(SYS_RECVFROM, id, RangeProbe::VA, u64::MAX, 0, 0, 0);
+    p.check(e > 0, "native recvfrom with an oversized length", e);
+    socket::socket_close(id);
+
+    // A signal frame below a kernel-half stack pointer: the direct map uses
+    // large pages, which the page walk alone took for user-writable.
+    let writable = crate::signal::is_user_writable_range(p.cr3, 0xFFFF_8000_0000_0000 + p.frame, 64);
+    p.check(!writable, "signal frame in the kernel half", writable as i64);
+    p.finish(NAME)
+}
+
+fn test_user_range_ioctls() -> bool {
+    const NAME: &str = "user range: ioctl arguments";
+    test_header!(NAME);
+    use crate::drivers::tty::*;
+    use crate::syscall::{dispatch_linux as sc, sys_open_test};
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+    let saved = TTY0.lock().get_termios();
+    let tty = sys_open_test("/dev/tty", 2);
+    let ptmx = sys_open_test("/dev/ptmx", 2);
+    p.check(tty >= 0 && ptmx >= 0, "open /dev/tty and /dev/ptmx", tty.min(ptmx));
+
+    let mut io = |p: &mut RangeProbe, dev: &str, name: &str, fd: i64, req: u64, len: usize, good| {
+        p.row(&alloc::format!("ioctl {} {}", dev, name), len, good, |a| sc(16, fd as u64, req, a, 0, 0, 0))
+    };
+    io(&mut p, "ptmx", "TIOCSPTLCK", ptmx, 0x4004_5431, 4, is_zero); // 0 = unlock
+    io(&mut p, "ptmx", "TIOCGPTLCK", ptmx, 0x8004_5439, 4, is_zero);
+    io(&mut p, "ptmx", "TIOCGPTN", ptmx, 0x8004_5430, 4, is_zero);
+    let pts = sys_open_test(&alloc::format!("/dev/pts/{}", p.u32_at(0)), 2);
+    p.check(pts >= 0, "open the pty slave", pts);
+    // Each "get" leaves in the user page the object its "set" then reads.
+    for (dev, fd) in [("tty", tty), ("ptmx", ptmx), ("pts", pts)] {
+        for (name, req, len) in [
+            ("TCGETS", TCGETS, 36usize), ("TCSETS", TCSETS, 36),
+            ("TCSETSW", TCSETSW, 36), ("TCSETSF", TCSETSF, 36),
+            ("TIOCGWINSZ", TIOCGWINSZ, 8), ("TIOCSWINSZ", TIOCSWINSZ, 8),
+            ("TIOCGPGRP", TIOCGPGRP, 4), ("TIOCSPGRP", TIOCSPGRP, 4),
+            ("TIOCGETSID", TIOCGETSID, 4),
+        ] {
+            io(&mut p, dev, name, fd, req, len, not_efault);
+        }
+    }
+    let e = sc(16, ptmx as u64, 0x8004_5430, 0, 0, 0, 0);
+    p.check(e == -14, "ioctl ptmx TIOCGPTN with NULL", e);
+    let kbuf = p.canary.as_ptr() as u64;
+    let e = sc(16, ptmx as u64, TIOCSCTTY, kbuf, 0, 0, 0);
+    p.check(not_efault(e), "ioctl TIOCSCTTY takes no address", e);
+
+    let evdev = sys_open_test("/dev/input/event0", 0);
+    p.check(evdev >= 0, "open /dev/input/event0", evdev);
+    io(&mut p, "evdev", "EVIOCGVERSION", evdev, 0x8004_4501, 4, is_zero);
+    io(&mut p, "evdev", "EVIOCGID", evdev, 0x8008_4502, 8, is_zero);
+    io(&mut p, "evdev", "EVIOCGNAME", evdev, 0x8040_4506, 1, |r| r == 1);
+
+    // Opening /dev/dsp needs the audio device; its handler does not.
+    for (name, req, val) in [("SPEED", 0xC004_5002u64, 48_000u32),
+                             ("SETFMT", 0xC004_5005, 0x10), ("CHANNELS", 0xC004_5006, 2)] {
+        p.put(0, &val.to_le_bytes());
+        p.row(&alloc::format!("ioctl dsp {}", name), 4, is_zero,
+            |a| crate::syscall::sys_dsp_ioctl(req, a as *mut u8));
+    }
+    // The framebuffer handler checks the address before it looks for the
+    // device, which the test guest does not have.
+    p.put(0, &[0u8; 160]); // a zero mode is ignored
+    for (name, req, len) in [("FBIOGET_VSCREENINFO", 0x4600u64, 160usize),
+                             ("FBIOPUT_VSCREENINFO", 0x4601, 8), ("FBIOGET_FSCREENINFO", 0x4602, 80)] {
+        p.row(&alloc::format!("ioctl fb {}", name), len, not_efault,
+            |a| crate::syscall::sys_fbdev_ioctl(req, a as *mut u8));
+    }
+    close_fds(&[evdev, pts, ptmx, tty]);
+    TTY0.lock().set_termios(&saved);
+    p.finish(NAME)
+}
+
+// ── read/write family: a buffer outside user space is refused with EFAULT ────
+
+/// Descriptors shared by the rows of [`test_rw_buffer_range_efault`].
+#[cfg(feature = "test-mode")]
+struct RwFds { file: u64, pipe_r: u64, pipe_w: u64, unix: u64, unix_peer: u64, efd: u64, tfd: u64, zero: u64 }
+
+/// Everything a refused call must leave as it was.
+#[cfg(feature = "test-mode")]
+#[derive(PartialEq)]
+struct RwState { file_off: i64, file: [u8; 64], pipe_bytes: usize, unix_bytes: usize, efd: Option<u64>, timer_ready: bool }
+
+#[cfg(feature = "test-mode")]
+impl RwState {
+    /// Names of the properties that differ between `self` and `now`.
+    fn changes(&self, now: &Self) -> alloc::vec::Vec<&'static str> {
+        [("file offset moved", self.file_off != now.file_off),
+         ("file contents changed", self.file != now.file),
+         ("pipe bytes changed", self.pipe_bytes != now.pipe_bytes),
+         ("socket bytes consumed", self.unix_bytes != now.unix_bytes),
+         ("eventfd count changed", self.efd != now.efd),
+         ("timer expiry consumed", self.timer_ready != now.timer_ready)]
+            .iter().filter(|c| c.1).map(|c| c.0).collect()
+    }
+}
+
+#[cfg(feature = "test-mode")]
+impl RwFds {
+    /// `None` names a fixture that could not be built.
+    fn open() -> Result<Self, &'static str> {
+        use crate::syscall::dispatch_linux_kernel as k;
+        const NONBLOCK: u64 = 0x800;
+        let file = crate::syscall::sys_open_test("/tmp/rw_range_test", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */);
+        let zero = crate::syscall::sys_open_test("/dev/zero", 0);
+        let (mut p, mut u) = ([0u32; 2], [0u32; 2]);
+        if file < 0 || zero < 0 { return Err("open"); }
+        if k(293, p.as_mut_ptr() as u64, NONBLOCK, 0, 0, 0, 0) != 0 { return Err("pipe2"); }
+        if k(53, 1, 1 | NONBLOCK, 0, u.as_mut_ptr() as u64, 0, 0) != 0 { return Err("socketpair"); }
+        let efd = k(290, 5, NONBLOCK, 0, 0, 0, 0);
+        let tfd = k(283, 1, NONBLOCK, 0, 0, 0, 0);
+        if efd < 0 || tfd < 0 { return Err("eventfd2/timerfd_create"); }
+        let f = RwFds { file: file as u64, pipe_r: p[0] as u64, pipe_w: p[1] as u64, unix: u[0] as u64,
+                        unix_peer: u[1] as u64, efd: efd as u64, tfd: tfd as u64, zero: zero as u64 };
+        let data = [0x41u8; 64];
+        for fd in [f.file, f.pipe_w, f.unix_peer] {
+            if k(1, fd, data.as_ptr() as u64, 64, 0, 0, 0) != 64 { return Err("fill"); }
+        }
+        // File offset 4: distinct from 0, the offset every positioned row uses.
+        if k(8, f.file, 4, 0, 0, 0, 0) != 4 { return Err("lseek"); }
+        let once = [0u64, 0, 0, 1]; // one shot, 1 ns
+        if k(286, f.tfd, 0, once.as_ptr() as u64, 0, 0, 0) != 0 { return Err("timerfd_settime"); }
+        let start = crate::arch::x86_64::irq::get_ticks();
+        while !f.state().timer_ready {
+            if crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) > 100 { return Err("timer never expired"); }
+            core::hint::spin_loop();
+        }
+        Ok(f)
+    }
+
+    fn state(&self) -> RwState {
+        use crate::syscall::dispatch_linux_kernel as k;
+        let pid = crate::proc::current_pid_lockless();
+        let mut file = [0u8; 64];
+        k(17, self.file, file.as_mut_ptr() as u64, 64, 0, 0, 0);
+        let pipe = crate::syscall::get_pipe_id(pid, self.pipe_r as usize);
+        RwState {
+            file_off: k(8, self.file, 0, 1 /* SEEK_CUR */, 0, 0, 0),
+            file,
+            pipe_bytes: crate::ipc::pipe::pipe_capacity(pipe).unwrap_or(0) - crate::ipc::pipe::pipe_space(pipe),
+            unix_bytes: crate::net::unix::bytes_available(
+                crate::syscall::get_unix_socket_id(pid, self.unix as usize)),
+            efd: crate::ipc::eventfd::peek_counter(crate::syscall::get_eventfd_id(pid, self.efd as usize)),
+            timer_ready: crate::ipc::timerfd::is_readable(crate::syscall::get_timerfd_id(pid, self.tfd as usize)),
+        }
+    }
+
+    fn close(&self) {
+        for fd in [self.file, self.pipe_r, self.pipe_w, self.unix, self.unix_peer, self.efd, self.tfd, self.zero] {
+            crate::syscall::dispatch_linux_kernel(3, fd, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
+/// POSIX.1-2017 read(), write(), pread(), pwrite(), readv(), writev() and the
+/// preadv(2)/pwritev(2) man page: a buffer outside the caller's address space
+/// is EFAULT.  Every call is made through the real dispatcher WITHOUT the
+/// in-kernel bypass, so it takes the path a user program's call takes.
+///
+/// The first hostile address is a kernel buffer holding a known pattern: a
+/// kernel without the check reads or overwrites it harmlessly and visibly.
+/// Where the argument is the iovec array, that buffer is a well-formed array
+/// naming a good segment, so a kernel that reads it completes the transfer.
+/// The other addresses would fault such a kernel, so a row tries them only
+/// after it has refused the first one.
+#[cfg(feature = "test-mode")]
+fn test_rw_buffer_range_efault() -> bool {
+    const NAME: &str = "read/write family: out-of-range buffer is EFAULT with no side effect";
+    test_header!(NAME);
+    use crate::syscall::{dispatch_linux as sc, USER_VA_LIMIT};
+    use crate::mm::vmm::{self, PAGE_PRESENT, PAGE_WRITABLE, PAGE_NO_EXECUTE};
+    const EFAULT: i64 = -14;
+    const EBADF: i64 = -9;
+    const LEN: u64 = 16;
+    const CANARY: u8 = 0x5A;
+    /// What the hostile address is passed as.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Arg { Buffer, IovArray, SecondSegment }
+
+    // A user-half page (PML4[0], 256 GiB) in the kernel address space the
+    // suite runs on: iovec arrays, good segments and the positive controls.
+    const UVA: u64 = 0x0000_0040_0000_0000;
+    let cr3 = vmm::get_cr3() & vmm::ADDR_MASK;
+    if vmm::read_leaf(cr3, UVA).is_some() {
+        test_fail!(NAME, "test page {:#x} already mapped", UVA);
+        return false;
+    }
+    let Some(frame) = crate::mm::pmm::alloc_page() else { test_fail!(NAME, "alloc_page"); return false; };
+    if !vmm::map_page_in(cr3, UVA, frame, PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE) {
+        crate::mm::pmm::free_page(frame);
+        test_fail!(NAME, "map_page_in");
+        return false;
+    }
+    vmm::invlpg(UVA);
+    // The same page through the direct map.
+    let page = (0xFFFF_8000_0000_0000u64 + frame) as *mut u8;
+    // SAFETY (all accesses through `page`): the frame is owned by this test.
+    let user = |off: usize, n: usize| unsafe { core::slice::from_raw_parts(page.add(off) as *const u8, n) };
+    let fill = |off: usize, b: u8, n: usize| unsafe { core::ptr::write_bytes(page.add(off), b, n) };
+    // iovec array at UVA+0, segment buffers at UVA+0x100 and UVA+0x200.
+    let iov = |segs: [[u64; 2]; 2]| { unsafe { core::ptr::write_volatile(page as *mut [[u64; 2]; 2], segs) }; UVA };
+    const SEG0: u64 = UVA + 0x100;
+    const SEG1: u64 = UVA + 0x200;
+
+    let mut canary = alloc::boxed::Box::new([CANARY; 64]);
+    let kva = canary.as_mut_ptr();
+    let canary_ok = || (0..64).all(|i| unsafe { core::ptr::read_volatile(kva.add(i)) } == CANARY);
+    // The kernel-owned buffer of the iovec-array rows.  Nothing writes it.
+    let kiov = alloc::boxed::Box::new([[SEG0, 8u64], [0, 0]]);
+    let kiov_va = kiov.as_ptr() as u64;
+
+    let mut ok = true;
+    macro_rules! check {
+        ($c:expr, $($m:tt)*) => { if !$c { test_fail!(NAME, $($m)*); ok = false; } };
+    }
+
+    use Arg::*;
+    let kernel_buf = |arg: Arg| if arg == IovArray { kiov_va } else { kva as u64 };
+    let call = |nr: u64, fd: u64, arg: Arg, p: u64| match arg {
+        Buffer => sc(nr, fd, p, LEN, 0, 0, 0),
+        IovArray => sc(nr, fd, p, 1, 0, 0, 0),
+        SecondSegment => sc(nr, fd, iov([[SEG0, 8], [p, LEN]]), 2, 0, 0, 0),
+    };
+    // Every call of the family, with the descriptors it serves from the
+    // terminal when they have no file behind them.
+    let family: [(&str, u64, &[u64]); 8] = [
+        ("read", 0, &[0]), ("write", 1, &[1, 2]), ("pread64", 17, &[]), ("pwrite64", 18, &[]),
+        ("readv", 19, &[0]), ("writev", 20, &[1, 2]), ("preadv", 295, &[]), ("pwritev", 296, &[]),
+    ];
+
+    // Descriptors 0-2 with no file, and one that was never open.  Lift out
+    // whatever the suite left at 0-2 for each call.  One the call serves from
+    // the terminal is EFAULT; any other is EBADF, with a bad buffer and with a
+    // good one alike.
+    let pid = crate::proc::current_pid_lockless();
+    let swap_fd = |n: usize, new: Option<crate::vfs::FileDescriptor>| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let slot = procs.iter_mut().find(|p| p.pid == pid)?.file_descriptors.get_mut(n)?;
+        core::mem::replace(slot, new)
+    };
+    for (name, nr, tty_fds) in family {
+        for fd in [0u64, 1, 2, 4000] {
+            let tty = tty_fds.contains(&fd);
+            let want = if tty { EFAULT } else { EBADF };
+            for &arg in if nr <= 18 { &[Buffer][..] } else { &[IovArray, SecondSegment][..] } {
+                let saved = swap_fd(fd as usize, None);
+                let r = call(nr, fd, arg, kernel_buf(arg));
+                // Not made on the terminal, where it would transfer.
+                let good = if tty { want } else { call(nr, fd, arg, if arg == IovArray { iov([[SEG0, 8], [0, 0]]) } else { SEG1 }) };
+                swap_fd(fd as usize, saved);
+                check!(r == want && canary_ok(), "{}(fd {}, no file) {:?} = kernel buffer: returned {}, want {}", name, fd, arg, r, want);
+                check!(good == want, "{}(fd {}, no file) {:?} = user buffer: returned {}, want {}", name, fd, arg, good, want);
+                unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+            }
+        }
+    }
+
+    match RwFds::open() {
+        Err(what) => { check!(false, "fixture: {}", what); }
+        Ok(f) => {
+            let rows: [(&str, u64, u64, &[Arg]); 18] = [
+                ("read(file)", 0, f.file, &[Buffer]),
+                ("read(pipe)", 0, f.pipe_r, &[Buffer]),
+                ("read(unix)", 0, f.unix, &[Buffer]),
+                ("read(eventfd)", 0, f.efd, &[Buffer]),
+                ("read(timerfd)", 0, f.tfd, &[Buffer]),
+                ("read(/dev/zero)", 0, f.zero, &[Buffer]),
+                ("write(file)", 1, f.file, &[Buffer]),
+                ("write(pipe)", 1, f.pipe_w, &[Buffer]),
+                ("write(unix)", 1, f.unix, &[Buffer]),
+                ("write(eventfd)", 1, f.efd, &[Buffer]),
+                ("pread64(file)", 17, f.file, &[Buffer]),
+                ("pwrite64(file)", 18, f.file, &[Buffer]),
+                ("readv(file)", 19, f.file, &[IovArray, SecondSegment]),
+                ("readv(pipe)", 19, f.pipe_r, &[IovArray, SecondSegment]),
+                ("writev(file)", 20, f.file, &[IovArray, SecondSegment]),
+                ("writev(pipe)", 20, f.pipe_w, &[IovArray, SecondSegment]),
+                ("preadv(file)", 295, f.file, &[IovArray, SecondSegment]),
+                ("pwritev(file)", 296, f.file, &[IovArray, SecondSegment]),
+            ];
+            let hostile = [
+                ("kernel buffer", 0), // replaced by `kernel_buf(arg)`
+                ("non-canonical", 0x0000_9000_0000_0000),
+                ("straddles the user limit", USER_VA_LIMIT - 8),
+                ("address + length wraps", u64::MAX - 7),
+            ];
+            for (name, nr, fd, args) in rows {
+                for &arg in args {
+                    for (what, p) in hostile {
+                        let p = if p == 0 { kernel_buf(arg) } else { p };
+                        let before = f.state();
+                        fill(0x100, 0xEE, 8);
+                        let r = call(nr, fd, arg, p);
+                        let after = f.state();
+                        let mut bad = before.changes(&after);
+                        if !canary_ok() { bad.push("kernel buffer overwritten"); }
+                        if unsafe { core::ptr::read_volatile(&*kiov) } != [[SEG0, 8], [0, 0]] { bad.push("kernel iovec array overwritten"); }
+                        if user(0x100, 8) != [0xEE; 8] { bad.push("first segment transferred"); }
+                        check!(r == EFAULT && bad.is_empty(), "{} {:?} = {} {:#x}: returned {}, want {}; {:?}",
+                               name, arg, what, p, r, EFAULT, bad);
+                        unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+                        if r != EFAULT { break; } // the remaining addresses could fault this kernel
+                    }
+                }
+            }
+
+            // A zero-length transfer touches no memory and is not refused.
+            for (name, nr) in [("read", 0u64), ("write", 1), ("pread64", 17), ("pwrite64", 18)] {
+                let r = sc(nr, f.file, kva as u64, 0, 0, 0, 0);
+                check!(r == 0, "{}(file, kernel buffer, 0): returned {}, want 0", name, r);
+            }
+            // POSIX readv(): EINVAL if the iov_len sum overflows ssize_t.
+            for (name, nr) in [("readv", 19u64), ("preadv", 295)] {
+                let before = f.state();
+                let r = sc(nr, f.file, iov([[SEG0, 8], [SEG1, i64::MAX as u64]]), 2, 0, 0, 0);
+                check!(r == -22 && f.state() == before, "{}: length sum overflow returned {}, want -22", name, r);
+            }
+
+            // Positive controls: the same calls with user-half buffers.  They
+            // also show the refused calls above consumed nothing.
+            let good = |name: &str, r: i64, want: i64, off: usize, bytes: &[u8]| -> bool {
+                if r == want && user(off, bytes.len()) == bytes { return true; }
+                test_fail!(NAME, "control {}: returned {}, want {}; buffer {:x?}", name, r, want, user(off, bytes.len()));
+                false
+            };
+            fill(0x100, 0, 0x200);
+            if ok {
+                ok &= good("read(eventfd)", sc(0, f.efd, SEG0, 8, 0, 0, 0), 8, 0x100, &5u64.to_le_bytes());
+                ok &= good("read(timerfd)", sc(0, f.tfd, SEG0, 8, 0, 0, 0), 8, 0x100, &1u64.to_le_bytes());
+                ok &= good("read(pipe)", sc(0, f.pipe_r, SEG0, 32, 0, 0, 0), 32, 0x100, &[0x41; 32]);
+                ok &= good("read(unix)", sc(0, f.unix, SEG1, 100, 0, 0, 0), 64, 0x200, &[0x41; 64]);
+                fill(0x100, 0x42, 8);
+                fill(0x200, 0x43, 8);
+                let two = [[SEG0, 8], [SEG1, 8]];
+                check!(sc(1, f.file, SEG0, 8, 0, 0, 0) == 8, "control write(file)");              // 4..12  = B
+                check!(sc(20, f.file, iov(two), 2, 0, 0, 0) == 16, "control writev(file)");       // 12..28 = B C
+                check!(sc(18, f.file, SEG1, 4, 0, 0, 0) == 4, "control pwrite64(file)");          // 0..4   = C
+                check!(sc(296, f.file, iov(two), 2, 40, 0, 0) == 16, "control pwritev(file)");    // 40..56 = B C
+                let mut want = [0x41u8; 64];
+                want[..4].fill(0x43); want[4..20].fill(0x42); want[20..28].fill(0x43);
+                want[40..48].fill(0x42); want[48..56].fill(0x43);
+                let st = f.state();
+                check!(st.file == want && st.file_off == 28, "control writes: offset {} file {:x?}", st.file_off, st.file);
+                ok &= good("pread64(file)", sc(17, f.file, SEG0, 8, 0, 0, 0), 8, 0x100, &want[..8]);
+                ok &= good("preadv(file)", sc(295, f.file, iov(two), 2, 40, 0, 0), 16, 0x200, &want[48..56]);
+                ok &= good("readv(file)", sc(19, f.file, iov(two), 2, 0, 0, 0), 16, 0x200, &want[36..44]);
+                ok &= good("read(file)", sc(0, f.file, SEG0, 8, 0, 0, 0), 8, 0x100, &want[44..52]);
+                check!(sc(1, f.pipe_w, SEG0, 8, 0, 0, 0) == 8 && f.state().pipe_bytes == 40, "control write(pipe)");
+            }
+            f.close();
+            crate::syscall::dispatch_linux_kernel(87, b"/tmp/rw_range_test\0".as_ptr() as u64, 0, 0, 0, 0, 0);
+        }
+    }
+
+    vmm::unmap_page_in(cr3, UVA);
+    vmm::invlpg(UVA);
+    crate::mm::pmm::free_page(frame);
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+/// POSIX.1-2017 read(): with `nbyte` 0 the call returns 0.  On a pipe it must
+/// not wait for data, nor loop because the pipe already has some.
+///
+/// The wait is bounded by a signal left pending for the process during the
+/// calls on blocking descriptors: a handler that enters the pipe wait loop
+/// leaves it at once with EINTR (-4), and one on a non-blocking descriptor
+/// with EAGAIN (-11), so a regression is a wrong result, not a hang.
+#[cfg(feature = "test-mode")]
+fn test_pipe_read_zero_length() -> bool {
+    const NAME: &str = "read(pipe, buf, 0) returns 0 at once, with and without data";
+    test_header!(NAME);
+    use crate::syscall::dispatch_linux_kernel as k;
+    let pid = crate::proc::current_pid_lockless();
+    // Replace the process's signal state by one with SIGUSR1 pending; returns
+    // the previous state for the caller to put back.
+    let swap_signals = |new: Option<crate::signal::SignalState>| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid)?;
+        let hint = new.as_ref().map_or(0, |s| s.pending);
+        let old = core::mem::replace(&mut p.signal_state, new);
+        crate::proc::signal_pending_hint_set(pid, hint);
+        old
+    };
+    let mut ok = true;
+    for (flags, mode) in [(0u64, "blocking"), (0x800, "non-blocking")] {
+        for with_data in [false, true] {
+            let mut p = [0u32; 2];
+            if k(293, p.as_mut_ptr() as u64, flags, 0, 0, 0, 0) != 0 {
+                test_fail!(NAME, "pipe2");
+                return false;
+            }
+            let (r, w) = (p[0] as u64, p[1] as u64);
+            if with_data { k(1, w, b"abc".as_ptr() as u64, 3, 0, 0, 0); }
+            let mut buf = [0u8; 4];
+            let mut pending = crate::signal::SignalState::new();
+            pending.pending = crate::signal::sigbit(10 /* SIGUSR1 */);
+            let old = swap_signals(Some(pending));
+            let got = k(0, r, buf.as_mut_ptr() as u64, 0, 0, 0, 0);
+            swap_signals(old);
+            if got != 0 {
+                test_fail!(NAME, "{} pipe, data queued {}: read(.., 0) returned {}, want 0", mode, with_data, got);
+                ok = false;
+            }
+            if with_data {
+                let n = k(0, r, buf.as_mut_ptr() as u64, 4, 0, 0, 0);
+                if n != 3 || &buf[..3] != b"abc" {
+                    test_fail!(NAME, "{} pipe: queued bytes lost, next read returned {}", mode, n);
+                    ok = false;
+                }
+            }
+            k(3, r, 0, 0, 0, 0, 0);
+            k(3, w, 0, 0, 0, 0, 0);
+        }
+    }
+    if ok { test_pass!(NAME); }
+    ok
 }
 
 // ── Test 221: SMAP STAC/CLAC bracket regression ──────────────────────────────
@@ -55736,7 +58701,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         ("mprotect own text R+X", MPROTECT, [CODE, 0x1000, RX, 0, 0, 0], 0),
         ("madvise last user page", MADVISE, [LIMIT - 0x1000, 0x1000, MADV_DONTNEED, 0, 0, 0], 0),
         ("mremap same size", MREMAP, [CODE, 0x1000, 0x1000, 0, 0, 0], SAME),
-        ("mincore own text", MINCORE, [CODE, 0x1000, 0, 0, 0, 0], 0),
+        ("mincore own text, null vector (range accepted, then EFAULT)", MINCORE, [CODE, 0x1000, 0, 0, 0, 0], EFAULT),
         ("mlock own text", MLOCK, [CODE, 0x1000, 0, 0, 0, 0], 0),
         ("msync own text (no writeback: ENOSYS)", MSYNC, [CODE, 0x1000, MS_SYNC, 0, 0, 0], ENOSYS),
     ];
@@ -56754,111 +59719,80 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
 // the parent registers the token, reads the initial `None`, and no-ops; the
 // parent then parks with no waker (masked only by the 5 s timeout).
 //
-// The fix registers the token BEFORE unblocking the child, and — after
-// committing Blocked — rechecks the token under the SAME THREAD_TABLE hold: if
-// the child already consumed it (token == None), the parent must NOT park.  This
-// test drives that recheck: a completed child (token cleared) in the window must
-// leave the parent runnable, never parked.
+// The fix registers the token BEFORE unblocking the child, and checks it in the
+// same THREAD_TABLE hold that commits Blocked.  This test calls that check,
+// `vfork_wait_round`, the one both clone paths use, on two thread records that
+// never run: a child that has already completed must leave the parent runnable,
+// one that has not must leave it parked with the given deadline.
 //
-// Per POSIX vfork(2): the parent is suspended only until the child performs a
+// Per vfork(2): the parent is suspended only until the child performs a
 // successful execve() or _exit(); an already-completed child must not block it.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_502b_vfork_prepare_to_wait_race() -> bool {
-    use crate::proc::{THREAD_TABLE, ThreadState};
+    use crate::proc::{vfork_wait_round, ThreadState, VforkWait, THREAD_TABLE};
+    const NAME: &str = "vfork prepare-to-wait lost-wakeup close (PR #502)";
+    test_header!(NAME);
 
-    test_header!("vfork prepare-to-wait lost-wakeup close (PR #502)");
+    fn never_runs() { crate::proc::exit_thread(0); }
+    let host_pid = crate::proc::create_kernel_process_suspended("vf_race_host", never_runs as u64);
+    let parent_tid = THREAD_TABLE.lock().iter()
+        .find(|t| t.pid == host_pid).map(|t| t.tid).unwrap_or(0);
+    let child_tid = crate::proc::create_thread_blocked(host_pid, "vf_race_child", 0).unwrap_or(0);
 
-    // Synthetic parent + child threads in one process — the vfork handshake is
-    // THREAD_TABLE-only, so we only need two thread rows.
-    let host_pid = match crate::proc::usermode::create_user_process(
-        "vf_race_host", &crate::proc::hello_elf::HELLO_ELF
-    ) {
-        Ok(p) => p,
-        Err(e) => { test_fail!("vfork_p2w_race",
-            "create_user_process: {:?}", e); return false; }
-    };
-    let parent_tid = {
-        let threads = THREAD_TABLE.lock();
-        threads.iter().find(|t| t.pid == host_pid).map(|t| t.tid).unwrap_or(0)
-    };
-    if parent_tid == 0 {
-        test_fail!("vfork_p2w_race", "no main thread for pid {}", host_pid);
-        return false;
-    }
-    let child_tid = match crate::proc::create_thread_blocked(host_pid, "vf_race_child", 0) {
-        Some(t) => t,
-        None => { test_fail!("vfork_p2w_race", "create_thread_blocked failed"); return false; }
-    };
-    test_println!("  host PID {}: parent tid {}, child tid {} ✓",
-        host_pid, parent_tid, child_tid);
-
-    // ── Model the race: the child has ALREADY completed (it ran its wake,
-    //    consuming the token), so its `vfork_parent_tid` is `None`.  This is
-    //    the post-fix observable the parent's recheck keys on.  In the buggy
-    //    interleaving the parent would still park here.
-    {
-        let mut threads = THREAD_TABLE.lock();
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == child_tid) {
-            // Child completed → token cleared (mirrors wake_vfork_parent's
-            // `t.vfork_parent_tid = None`).
-            t.vfork_parent_tid = None;
-        }
-    }
-
-    // ── Drive the parent's prepare-to-wait commit + recheck (the fix) ──────
-    // Commit Blocked, then recheck the child's completion token under the same
-    // THREAD_TABLE hold; if the child already completed (token None), revert to
-    // Ready and do NOT park.
-    let parked = {
-        let mut threads = THREAD_TABLE.lock();
-        let child_completed = threads.iter()
-            .find(|t| t.tid == child_tid)
-            .map(|t| t.vfork_parent_tid.is_none())
-            .unwrap_or(true);
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-            if child_completed {
-                t.state = ThreadState::Ready;
-                t.wake_tick = u64::MAX;
-            } else {
-                t.state = ThreadState::Blocked;
-                t.wake_tick = crate::arch::x86_64::irq::get_ticks().saturating_add(500);
+    let now = crate::arch::x86_64::irq::get_ticks();
+    let (ahead, passed) = (now + 1_000_000, now);
+    // (child record exists, token held, deadline) → (outcome, state, wake_tick).
+    let cases = [
+        (true, true, ahead, VforkWait::Parked, ThreadState::Blocked, ahead),
+        (true, false, ahead, VforkWait::Completed, ThreadState::Running, u64::MAX),
+        // Completion is honoured even when it is noticed late.
+        (true, false, passed, VforkWait::Completed, ThreadState::Running, u64::MAX),
+        (true, true, passed, VforkWait::TimedOut, ThreadState::Running, u64::MAX),
+        (false, false, ahead, VforkWait::Completed, ThreadState::Running, u64::MAX),
+        (false, false, passed, VforkWait::TimedOut, ThreadState::Running, u64::MAX),
+    ];
+    let mut ok = parent_tid != 0 && child_tid != 0;
+    if !ok { test_fail!(NAME, "fixture: parent tid {}, child tid {}", parent_tid, child_tid); }
+    for (exists, token, deadline, want, want_state, want_tick) in cases {
+        if !ok { break; }
+        {
+            let mut threads = THREAD_TABLE.lock();
+            // The parent is the calling thread, so Running: no CPU picks it.
+            if let Some(p) = threads.iter_mut().find(|t| t.tid == parent_tid) {
+                p.state = ThreadState::Running;
+                p.wake_tick = 7;
+            }
+            if let Some(c) = threads.iter_mut().find(|t| t.tid == child_tid) {
+                c.vfork_parent_tid = token.then_some(parent_tid);
             }
         }
-        !child_completed
-    };
-
-    // ── Post-condition: the parent must NOT have parked. ──────────────────
-    let mut ok = true;
-    if parked {
-        test_fail!("vfork_p2w_race",
-            "parent parked despite child already completed — would rely on \
-             the 5 s timeout (lost wake)");
-        ok = false;
-    } else {
-        let parent_state = {
-            let threads = THREAD_TABLE.lock();
-            threads.iter().find(|t| t.tid == parent_tid).map(|t| t.state)
-        };
-        if matches!(parent_state, Some(ThreadState::Blocked)) {
-            test_fail!("vfork_p2w_race",
-                "parent tid {} left Blocked after recheck (state={:?})",
-                parent_tid, parent_state);
+        // A thread id that no record has stands for a reaped child.
+        let child = if exists { child_tid } else { u64::MAX };
+        let got = vfork_wait_round(parent_tid, child, deadline);
+        let threads = THREAD_TABLE.lock();
+        let parent = threads.iter().find(|t| t.tid == parent_tid).map(|t| (t.state, t.wake_tick));
+        let token_after = threads.iter().find(|t| t.tid == child_tid)
+            .map_or(false, |t| t.vfork_parent_tid.is_some());
+        drop(threads);
+        // Only a parent that stays parked leaves the token with the child.
+        if got != want || parent != Some((want_state, want_tick))
+            || token_after != (want == VforkWait::Parked)
+        {
+            test_fail!(NAME, "child record={} token={} deadline passed={}: got {:?} parent={:?} \
+                token after={}, want {:?} ({:?}, {})", exists, token, deadline == passed,
+                got, parent, token_after, want, want_state, want_tick);
             ok = false;
-        } else {
-            test_println!("  parent tid {} not parked; child completion observed ✓",
-                parent_tid);
         }
     }
 
-    // ── Cleanup synthetic rows. ───────────────────────────────────────────
-    { let mut threads = THREAD_TABLE.lock(); threads.retain(|t| t.tid != child_tid); }
-    { let mut procs = crate::proc::PROCESS_TABLE.lock(); procs.retain(|p| p.pid != host_pid); }
-    { let mut threads = THREAD_TABLE.lock(); threads.retain(|t| t.pid != host_pid); }
-    crate::proc::proc_metrics::unregister(host_pid);
-
-    if ok {
-        test_pass!("vfork prepare-to-wait lost-wakeup close (PR #502)");
+    // Both records never ran; drop them together with the process.
+    crate::proc::test_mark_dead_by_other(child_tid);
+    crate::proc::test_mark_dead_by_other(parent_tid);
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == host_pid) {
+        p.state = crate::proc::ProcessState::Zombie;
     }
+    let _ = crate::proc::waitpid(0, host_pid as i64);
+    if ok { test_pass!(NAME); }
     ok
 }
 
@@ -63156,6 +66090,60 @@ virtio-serial on {:#x}", GATES.len(), VIRTIO_SERIAL_VECTOR);
     true
 }
 
+// ── Every way into ring 0 clears the direction flag ─────────────────────────
+//
+// A gate clears TF, NT, RF, VM and, for an interrupt gate, IF — not DF (Intel
+// SDM Vol. 3A, "Flag Usage By Exception- or Interrupt-Handler Procedure") —
+// while compiled code requires DF=0 at every call (System V AMD64 psABI
+// §3.2.1).  So the first instruction of every installed stub must be CLD
+// (opcode FC): before the CALL, and on no conditional path.  SYSCALL bypasses
+// the IDT; IA32_FMASK must clear DF on every online CPU, and with it the other
+// flags ring 3 controls that the kernel must not run with: TF, IF, NT (IRETQ
+// raises #GP while it is set, Intel SDM Vol. 2A) and AC.  SYSENTER is
+// not used: with IA32_SYSENTER_CS = 0 it raises #GP (Intel SDM Vol. 2B).
+fn test_idt_stubs_clear_direction_flag() -> bool {
+    use crate::arch::x86_64::{apic, cpu_ctrl, idt};
+    const NAME: &str = "[ARCH/IDT] every kernel entry clears the direction flag";
+    const CLD: u8 = 0xFC;
+    // TF, IF, DF, NT, AC (Intel SDM Vol. 1, section 3.4.3).
+    const SYSCALL_MUST_CLEAR: u64 = 1 << 8 | 1 << 9 | 1 << 10 | 1 << 14 | 1 << 18;
+    test_header!(NAME);
+
+    let (mut gates, mut bad) = (0, 0);
+    for v in 0..=255u8 {
+        let Some(h) = idt::installed_handler(v) else { continue };
+        gates += 1;
+        // SAFETY: an installed handler is mapped kernel text.
+        let first = unsafe { core::ptr::read_volatile(h as *const u8) };
+        if first != CLD {
+            bad += 1;
+            let name = idt::GATES.iter().find(|g| g.vector == v).map_or("?", |g| g.name);
+            test_println!("  vector {:#x} ('{}'): stub starts with {:#04x}, not CLD", v, name, first);
+        }
+    }
+    for cpu in (0..apic::MAX_CPUS).filter(|&c| apic::is_cpu_online(c)) {
+        let fmask = cpu_ctrl::snapshot(cpu).map_or(0, |s| s.fmask);
+        let missing = SYSCALL_MUST_CLEAR & !fmask;
+        if missing != 0 {
+            bad += 1;
+            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear {:#x}", cpu, fmask, missing);
+        }
+    }
+    // SAFETY: IA32_SYSENTER_CS (174H) is architectural on every x86-64 CPU.
+    let sysenter_cs = unsafe { crate::hal::rdmsr(0x174) };
+    if sysenter_cs & 0xFFFC != 0 {
+        bad += 1;
+        test_println!("  SYSENTER is enabled (IA32_SYSENTER_CS={:#x})", sysenter_cs);
+    }
+    if bad != 0 {
+        test_fail!(NAME, "{} kernel entry path(s) can run with a user-set flag ({} gates checked)", bad, gates);
+        return false;
+    }
+    test_println!("  {} gates start with CLD; IA32_FMASK clears TF, IF, DF, NT and AC on every online CPU", gates);
+    test_pass!(NAME);
+    true
+}
+
 // ── Test 63b-1: idle-halt predicate truth table (spin-mitigation) ───────────
 //
 // Pins the pure, hardware-free core of the 63b idle-halt liveness fix
@@ -64600,7 +67588,8 @@ fn test_264_vfork_child_tls_layout() -> bool {
 
     // (e) Cleanup unmaps the page.
     const VFORK_TLS_SIZE: u64 = 4096;
-    crate::proc::vfork_isolated_tls_cleanup(parent_pid, base, VFORK_TLS_SIZE);
+    crate::proc::vfork_isolated_tls_cleanup(crate::proc::VforkRange {
+        cr3: parent_cr3, base, length: VFORK_TLS_SIZE });
     let post_cleanup = crate::mm::vmm::virt_to_phys_in(parent_cr3, base);
     if post_cleanup.is_some() {
         test_fail!("test264",
@@ -67011,7 +70000,10 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
     // Call sys_fstat (Aether path, crate::syscall::sys_fstat).
     // This is the handler PR #476 amend converts from MOUNTS.lock() to fs_at().
     let mut stat_buf = [0u8; 64];
-    let fstat_ret = crate::syscall::sys_fstat(rfd as usize, stat_buf.as_mut_ptr());
+    let fstat_ret = {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `stat_buf` is kernel-resident
+        crate::syscall::sys_fstat(rfd as usize, stat_buf.as_mut_ptr())
+    };
     if fstat_ret != 0 {
         test_fail!("VFS MOUNTS-lock deadlock regression",
             "sys_fstat(fd={}) returned {} (expected 0)", rfd, fstat_ret);
@@ -70594,7 +73586,7 @@ fn test_747_vfork_cleanup_removes_records_before_clearing() -> bool {
     let in_flight_before = crate::mm::vma::teardown_in_flight_count();
 
     // The real cleanup entry point, on a real address space.
-    crate::proc::vfork_isolated_stack_cleanup(pid, TEST_VA, LEN);
+    crate::proc::vfork_isolated_stack_cleanup(crate::proc::VforkRange { cr3, base: TEST_VA, length: LEN });
 
     let stale_after = crate::proc::teardown_stale_record_count();
     let unaccounted_after = crate::proc::teardown_unaccounted_count();

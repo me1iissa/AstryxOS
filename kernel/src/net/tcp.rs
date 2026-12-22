@@ -148,7 +148,11 @@ pub struct TcpConnection {
 
     // Data buffers
     pub recv_buffer: Vec<u8>,  // application receive queue
-    pub send_buffer: Vec<u8>,  // data pending window space
+    /// Bytes accepted from the application but not yet given sequence numbers,
+    /// oldest first.  They are the direct continuation of the stream at
+    /// SND.NXT, so everything that consumes sequence space — new data, the
+    /// FIN — goes behind them.  Only [`segmentize_queued`] removes bytes.
+    pub send_buffer: Vec<u8>,
 
     // Retransmit queue
     retransmit_queue: VecDeque<RetransmitEntry>,
@@ -849,13 +853,52 @@ fn syn_offers_sack(segment: &[u8], data_offset: u8) -> bool {
     false
 }
 
+/// What to do with a received RST — see [`check_rst`].
+enum RstAction { Close, Challenge, Drop }
+
+/// Decide whether a RST belongs to this connection as it stands now.
+///
+/// A reset answering a segment we sent earlier carries that segment's
+/// acknowledgment number, so by the time it arrives newer data may have moved
+/// RCV.NXT past it; obeying it would discard a live connection together with
+/// received data the application has not read yet.  The same check stops a
+/// third party from closing a connection by guessing only its 4-tuple.
+///
+///   * SYN-SENT: nothing received yet, so the reset must acknowledge our SYN
+///     (SND.UNA < SEG.ACK =< SND.NXT) — RFC 9293 §3.10.7.3.
+///   * Every other state: SEG.SEQ == RCV.NXT closes; elsewhere in the receive
+///     window draws a challenge ACK, which a peer that really has no such
+///     connection answers with a reset we do accept (`handle_tcp` does the
+///     same when we are that peer); outside the window is dropped silently —
+///     RFC 9293 §3.10.7.4, RFC 5961 §3.2.
+///   * Once the peer's FIN is consumed, a reset at the FIN's own number also
+///     closes.  A sender that does not count its FIN sends exactly that, and
+///     it is not stale: the peer sent it after everything we have received.
+fn check_rst(conn: &TcpConnection, hdr: &TcpHeader) -> RstAction {
+    if conn.state == TcpState::SynSent {
+        let acks_our_syn = hdr.flags & ACK != 0
+            && seq_gt(hdr.ack_num, conn.send_unack)
+            && seq_le(hdr.ack_num, conn.send_next);
+        return if acks_our_syn { RstAction::Close } else { RstAction::Drop };
+    }
+    // Offset into the receive window; 65535 is the window we always advertise.
+    match hdr.seq_num.wrapping_sub(conn.recv_next) {
+        0          => RstAction::Close,
+        1..=65534  => RstAction::Challenge,
+        u32::MAX if matches!(conn.state, TcpState::CloseWait | TcpState::LastAck)
+                   => RstAction::Close,
+        _          => RstAction::Drop,
+    }
+}
+
 /// Handle an incoming TCP segment dispatched from the IPv4 layer.
 pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
     let hdr = match TcpHeader::parse(data) { Some(h) => h, None => return };
     let hlen = hdr.header_len().min(data.len());
     let payload = &data[hlen..];
 
-    // RST: immediately close matching connection.
+    // RST: close the matching connection if `check_rst` finds the reset
+    // genuine.
     //
     // We MUST match against the connection's lifecycle state too — once a
     // TCB is already in `Closed`, a second RST arriving for the same
@@ -871,17 +914,28 @@ pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
     // to TimeWait via a graceful close: a late RST for that 4-tuple
     // should be silently dropped per RFC 9293 §3.10.7.4 (TIME-WAIT state
     // ignores anything that does not advance recv_next).
+    // LISTEN ignores resets altogether (§3.10.7.2).
     if hdr.flags & RST != 0 {
         let mut conns = TCP_CONNECTIONS.lock();
         if let Some(c) = conns.iter_mut().find(|c|
             c.local_port == hdr.dst_port &&
             c.remote_ip  == src_ip &&
             c.remote_port == hdr.src_port
-            && !matches!(c.state, TcpState::Closed | TcpState::TimeWait)
+            && !matches!(c.state, TcpState::Listen | TcpState::Closed | TcpState::TimeWait)
         ) {
-            crate::serial_println!("[TCP] RST: closing port {}", c.local_port);
-            mark_closed(c);
-            c.retransmit_queue.clear();
+            match check_rst(c, &hdr) {
+                RstAction::Close => {
+                    crate::serial_println!("[TCP] RST: closing port {}", c.local_port);
+                    mark_closed(c);
+                    c.retransmit_queue.clear();
+                }
+                RstAction::Challenge => {
+                    let (rip, ack) = (c.remote_ip, build_ack_reply(c, hdr.seq_num));
+                    drop(conns); // never transmit under the lock — see `OutSeg`
+                    super::ipv4::send_ipv4(rip, super::ipv4::PROTO_TCP, &ack);
+                }
+                RstAction::Drop => {}
+            }
         }
         return;
     }
@@ -924,6 +978,21 @@ pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
         }
         for o in out {
             super::ipv4::send_ipv4(o.remote_ip, super::ipv4::PROTO_TCP, &o.seg);
+        }
+        return;
+    }
+
+    // An acknowledgment for a connection we do not have: tell the sender, or
+    // it keeps its end open for ever (RFC 9293 §3.10.7.1; §3.10.7.2 says the
+    // same when a listener holds the port).  The reset takes its sequence
+    // number from SEG.ACK, so it is exactly the one the sender expects.  RFC
+    // 1122 §4.2.3.10: never answer a broadcast.  An entry still in its Closed
+    // grace period was matched above and stays silent.
+    if hdr.flags & ACK != 0 {
+        drop(conns);
+        if dst_ip != [255, 255, 255, 255] {
+            send_flags(dst_ip, hdr.dst_port, src_ip, hdr.src_port,
+                       hdr.ack_num, 0, RST);
         }
         return;
     }
@@ -1149,8 +1218,45 @@ fn process_segment(conn: &mut TcpConnection, hdr: &TcpHeader, payload: &[u8],
 
 // ── Send path ─────────────────────────────────────────────────────────────────
 
+/// Move up to `max_segs` segments from the front of `send_buffer` into the
+/// retransmit queue, as far as the congestion window and the peer's window
+/// allow.  Returns the sequence number and payload of each, in order, for the
+/// caller to transmit after dropping the `TCP_CONNECTIONS` lock.
+///
+/// This is the only place where stream data is assigned sequence numbers
+/// (RFC 9293 §3.4), so bytes leave in the order they entered `send_buffer`.
+fn segmentize_queued(conn: &mut TcpConnection, now: u64, max_segs: usize)
+    -> Vec<(u32, Vec<u8>)>
+{
+    let in_flight  = conn.send_next.wrapping_sub(conn.send_unack);
+    let eff_window = conn.cwnd.min(conn.peer_window.max(MSS));
+    let can = (eff_window.saturating_sub(in_flight) as usize).min(conn.send_buffer.len());
+
+    let mut segs = Vec::new();
+    let mut taken = 0usize;
+    while taken < can && segs.len() < max_segs {
+        let end   = (taken + MSS as usize).min(can);
+        let chunk = conn.send_buffer[taken..end].to_vec();
+        let seq   = conn.send_next;
+        conn.send_next = seq.wrapping_add(chunk.len() as u32);
+        conn.retransmit_queue.push_back(RetransmitEntry {
+            seq,
+            data:       chunk.clone(),
+            sent_ticks: now,
+            rto:        conn.rto,
+            retries:    0,
+        });
+        segs.push((seq, chunk));
+        taken = end;
+    }
+    conn.send_buffer.drain(..taken);
+    segs
+}
+
 /// Send data on an established connection.
-/// Respects congestion window; buffers excess in send_buffer.
+///
+/// The data joins the end of `send_buffer`, and as much of the buffer as the
+/// window allows is transmitted at once; `tcp_timer_tick` sends the rest.
 pub fn send_data(port: u16, data: &[u8]) -> Result<usize, &'static str> {
     send_data_inner(port, None, data)
 }
@@ -1177,6 +1283,7 @@ fn send_data_inner(port: u16, peer: Option<(Ipv4Address, u16)>, data: &[u8])
         seg:       Vec<u8>,
     }
     let mut to_send: Vec<PendingSend> = Vec::new();
+    let write_space_edge;
 
     {
         let mut conns = TCP_CONNECTIONS.lock();
@@ -1185,38 +1292,30 @@ fn send_data_inner(port: u16, peer: Option<(Ipv4Address, u16)>, data: &[u8])
                     && peer.map_or(true, |(rip, rp)| c.remote_ip == rip && c.remote_port == rp))
             .ok_or("no established connection on port")?;
 
+        // Never transmit `data` ahead of bytes queued by an earlier call: they
+        // come first in the stream.
+        let was_full = conn.send_buffer.len() as u32 >= conn.sndbuf;
+        conn.send_buffer.extend_from_slice(data);
         let ticks = crate::arch::x86_64::irq::get_ticks();
-        let in_flight   = conn.send_next.wrapping_sub(conn.send_unack);
-        let eff_window  = conn.cwnd.min(conn.peer_window.max(MSS));
-        let can_send    = if eff_window > in_flight { (eff_window - in_flight) as usize } else { 0 };
-
-        let mut offset = 0usize;
-        while offset < data.len() && offset < can_send {
-            let end   = (offset + MSS as usize).min(data.len()).min(offset + can_send - offset);
-            let chunk = &data[offset..end];
-            let seq   = conn.send_next;
-            let seg   = build_segment(
+        for (seq, chunk) in segmentize_queued(conn, ticks, usize::MAX) {
+            let seg = build_segment(
                 conn.local_port, conn.remote_port,
                 seq, conn.recv_next,
                 PSH | ACK,
                 conn.local_ip, conn.remote_ip,
-                chunk,
+                &chunk,
             );
-            conn.retransmit_queue.push_back(RetransmitEntry {
-                seq,
-                data:       chunk.to_vec(),
-                sent_ticks: ticks,
-                rto:        conn.rto,
-                retries:    0,
-            });
-            conn.send_next = conn.send_next.wrapping_add(chunk.len() as u32);
             to_send.push(PendingSend { remote_ip: conn.remote_ip, seg });
-            offset = end;
         }
-        // Buffer data that didn't fit in the window.
-        if offset < data.len() {
-            conn.send_buffer.extend_from_slice(&data[offset..]);
-        }
+        write_space_edge = was_full && (conn.send_buffer.len() as u32) < conn.sndbuf;
+    }
+
+    // Sending the queued tail can make a full buffer writable again.  The
+    // timer drain will not see that crossing, so wake `poll(POLLOUT)` waiters
+    // from here (see the same edge in `tcp_timer_tick`).
+    if write_space_edge {
+        crate::ipc::waitlist::ring_poll_bell_for(
+            crate::ipc::waitlist::PollBellSource::InetTx);
     }
 
     for ps in to_send {
@@ -1304,49 +1403,31 @@ pub fn tcp_timer_tick() {
             // Drain send_buffer if the window reopened.  Send at most one MSS
             // per tick per connection; the buffer empties over successive
             // ticks as ACKs grow cwnd (RFC 5681 slow start).
-            if !conn.send_buffer.is_empty() {
-                let in_flight  = conn.send_next.wrapping_sub(conn.send_unack);
-                let eff_window = conn.cwnd.min(conn.peer_window.max(MSS));
-                if eff_window > in_flight {
-                    let can  = (eff_window - in_flight) as usize;
-                    let take = can.min(conn.send_buffer.len()).min(MSS as usize);
-                    // Detect the *rising* write-space edge (RFC 9293 §3.7): if
-                    // the send buffer was at/over the `sndbuf` high-water mark
-                    // before this drain — so the NDE-24 backpressure gate had
-                    // de-asserted POLLOUT (see `send_space_available`) — and
-                    // dropping `take` octets puts it back below the mark, a
-                    // parked `poll(POLLOUT)` producer must be woken.  Ringing
-                    // only on this rising edge (not on every drain of an
-                    // already-non-full buffer) avoids a wake storm on a busy
-                    // connection.  Mirrors the AF_UNIX recv-side write-space
-                    // wake and the POSIX rule that a `send(2)` that would no
-                    // longer block makes the socket writable.  Gated on the
-                    // two states that can buffer outbound app data (the same
-                    // states `send_space_available` evaluates for POLLOUT).
-                    if matches!(conn.state,
-                                TcpState::Established | TcpState::CloseWait)
-                        && (conn.send_buffer.len() as u32) >= conn.sndbuf
-                        && ((conn.send_buffer.len() - take) as u32) < conn.sndbuf
-                    {
-                        write_space_edge = true;
-                    }
-                    let chunk: Vec<u8> = conn.send_buffer.drain(..take).collect();
-                    let seq = conn.send_next;
-                    conn.retransmit_queue.push_back(RetransmitEntry {
-                        seq,
-                        data:       chunk.clone(),
-                        sent_ticks: now,
-                        rto:        conn.rto,
-                        retries:    0,
-                    });
-                    conn.send_next = conn.send_next.wrapping_add(take as u32);
-                    jobs.push(SendJob {
-                        lip: conn.local_ip, lp: conn.local_port,
-                        rip: conn.remote_ip, rp: conn.remote_port,
-                        seq, ack: conn.recv_next, flags: PSH | ACK,
-                        payload: chunk,
-                    });
-                }
+            let len_before = conn.send_buffer.len() as u32;
+            for (seq, payload) in segmentize_queued(conn, now, 1) {
+                jobs.push(SendJob {
+                    lip: conn.local_ip, lp: conn.local_port,
+                    rip: conn.remote_ip, rp: conn.remote_port,
+                    seq, ack: conn.recv_next, flags: PSH | ACK,
+                    payload,
+                });
+            }
+            // Detect the *rising* write-space edge (RFC 9293 §3.7): if the
+            // send buffer was at/over the `sndbuf` high-water mark before this
+            // drain — so the NDE-24 backpressure gate had de-asserted POLLOUT
+            // (see `send_space_available`) — and is now below it, a parked
+            // `poll(POLLOUT)` producer must be woken.  Ringing only on this
+            // rising edge (not on every drain of an already-non-full buffer)
+            // avoids a wake storm on a busy connection.  Mirrors the AF_UNIX
+            // recv-side write-space wake and the POSIX rule that a `send(2)`
+            // that would no longer block makes the socket writable.  Gated on
+            // the two states that can buffer outbound app data (the same
+            // states `send_space_available` evaluates for POLLOUT).
+            if matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+                && len_before >= conn.sndbuf
+                && (conn.send_buffer.len() as u32) < conn.sndbuf
+            {
+                write_space_edge = true;
             }
 
             // Graceful close (RFC 9293 §3.5): a close requested while the send
@@ -1423,6 +1504,11 @@ pub struct ConnSnap {
     pub recv_len:    usize,
     /// Bytes queued in the send buffer (not yet on the wire).
     pub send_len:    usize,
+    /// SND.NXT — the acknowledgment number the peer owes us once it has
+    /// received everything sent so far (RFC 9293 §3.3.1).
+    pub send_next:   u32,
+    /// RCV.NXT — the next sequence number expected from the peer.
+    pub recv_next:   u32,
 }
 
 /// Return a snapshot of every connection in the TCP table.  Caller-owned
@@ -1437,6 +1523,8 @@ pub fn snapshot_connections() -> alloc::vec::Vec<ConnSnap> {
         state:       c.state,
         recv_len:    c.recv_buffer.len(),
         send_len:    c.send_buffer.len(),
+        send_next:   c.send_next,
+        recv_next:   c.recv_next,
     }).collect()
 }
 
@@ -1712,9 +1800,8 @@ fn drain_recv(conn: &mut TcpConnection, max_len: usize) -> Vec<u8> {
 /// windows are sane defaults.  Only the receive buffer is pre-populated
 /// from `recv_data`.
 ///
-/// Returns `Err` on duplicate 4-tuple.  Gated on `kdb` because that is
-/// the only build profile that pulls in the test runner that needs it.
-#[cfg(feature = "kdb")]
+/// Returns `Err` on duplicate 4-tuple.  Only the test runner needs it.
+#[cfg(any(feature = "kdb", feature = "test-mode"))]
 pub fn test_inject_established(local_port: u16, remote_ip: Ipv4Address,
                                 remote_port: u16, recv_data: &[u8])
     -> Result<(), &'static str>

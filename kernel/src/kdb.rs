@@ -538,6 +538,7 @@ fn proc_state_str(s: crate::proc::ProcessState) -> &'static str {
     match s {
         crate::proc::ProcessState::Active  => "active",
         crate::proc::ProcessState::Waiting => "waiting",
+        crate::proc::ProcessState::Exiting => "exiting",
         crate::proc::ProcessState::Zombie  => "zombie",
     }
 }
