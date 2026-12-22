@@ -16,6 +16,10 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
+use crate::mm::uaccess::{
+    copy_in_user, copy_out_user, put_user_u32, put_user_u64, zero_user, UserAccessError,
+};
+
 // ── memfd sealing side-table ─────────────────────────────────────────────────
 //
 // Tracks which inodes were created with MFD_ALLOW_SEALING and their current
@@ -521,6 +525,36 @@ macro_rules! user_cstr {
 #[inline(never)]
 fn in_own_frame(arm: impl FnOnce() -> i64) -> i64 {
     arm()
+}
+
+/// The value a system call returns whose last step is this user access.
+fn user_result(r: Result<(), UserAccessError>) -> i64 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
+}
+
+/// Store a structure made only of 8-byte fields (`long`, `time_t`, `rlim_t`:
+/// 8 bytes each and so without padding, System V AMD64 psABI §3.1.2) at user
+/// address `dst`, in one copy.  Returns 0 or `-EFAULT`.
+fn put_longs(dst: u64, fields: &[i64]) -> i64 {
+    // SAFETY: the bytes of an i64 slice are initialised and stay borrowed.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(fields.as_ptr() as *const u8, core::mem::size_of_val(fields))
+    };
+    user_result(copy_out_user(dst, bytes))
+}
+
+/// Read such a structure from user address `src`, in one copy.
+fn get_longs<const N: usize>(src: u64) -> Result<[i64; N], UserAccessError> {
+    let mut fields = [0i64; N];
+    // SAFETY: as in `put_longs`; any byte pattern is a valid i64.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(fields.as_mut_ptr() as *mut u8, core::mem::size_of::<[i64; N]>())
+    };
+    copy_in_user(bytes, src)?;
+    Ok(fields)
 }
 
 /// Read a null-terminated array of C string pointers (`char *argv[]`) from
@@ -4038,34 +4072,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 PR_SET_NAME => 0,   // ignore thread name
                 // PR_GET_NAME(*buf): per prctl(2), "the buffer should allow
                 // space for up to 16 bytes; the returned string will be
-                // null-terminated."  We range-check the user pointer for the
-                // same CWE-822/CWE-823 reason called out on the
-                // PR_GET_CHILD_SUBREAPER arm — SMAP AC=1 does not gate
-                // kernel-VA writes, so a sandboxed caller passing
-                // `arg2 = KERNEL_VIRT_BASE + off` would obtain a 16-byte
-                // arbitrary-write primitive.  Write the kernel name padded
-                // with NULs to fill the 16-byte buffer that callers
-                // (including tokio's worker-thread naming probe) allocate.
+                // null-terminated."  The kernel name is padded with NULs to
+                // the 16 bytes callers allocate.
                 PR_GET_NAME => {
-                    if arg2 == 0 { return -14; } // EFAULT
-                    if !crate::syscall::user_ptr_check_bypassed()
-                        && !crate::syscall::validate_user_ptr(arg2, 16)
-                    {
-                        return -14; // EFAULT
-                    }
                     let mut name = [0u8; 16];
-                    let src = b"astryx";
-                    name[..src.len()].copy_from_slice(src);
-                    // name[6..16] stays zero — NUL terminator + padding
-                    unsafe {
-                        let _g = crate::arch::x86_64::smap::UserGuard::new();
-                        core::ptr::copy_nonoverlapping(
-                            name.as_ptr(),
-                            arg2 as *mut u8,
-                            16,
-                        );
-                    }
-                    0
+                    name[..6].copy_from_slice(b"astryx");
+                    user_result(copy_out_user(arg2, &name))
                 }
                 PR_SET_DUMPABLE          => 0,
                 PR_GET_DUMPABLE          => 0,
@@ -4087,29 +4099,15 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         0
                     }
                 }
-                // PR_GET_PDEATHSIG(*intp): write the current pdeath signal into
-                // user-space.  We range-check the user pointer for the same
-                // reason as PR_GET_CHILD_SUBREAPER (SMAP AC=1 does not gate
-                // kernel-VA writes — see CWE-822 commentary on that arm).
+                // PR_GET_PDEATHSIG(*intp): store the current pdeath signal.
+                // Read under the lock, stored after it is dropped: the store
+                // may take a page fault, which needs the same lock.
                 PR_GET_PDEATHSIG         => {
-                    if arg2 != 0 {
-                        if !crate::syscall::user_ptr_check_bypassed()
-                            && !crate::syscall::validate_user_ptr(arg2, 4)
-                        {
-                            return -14; // EFAULT
-                        }
-                        let pid = crate::proc::current_pid_lockless();
-                        let procs = crate::proc::PROCESS_TABLE.lock();
-                        let sig = procs.iter()
-                            .find(|p| p.pid == pid)
-                            .map(|p| p.pdeath_signal as u32)
-                            .unwrap_or(0);
-                        unsafe {
-                            let _g = crate::arch::x86_64::smap::UserGuard::new();
-                            core::ptr::write_unaligned(arg2 as *mut u32, sig);
-                        }
-                    }
-                    0
+                    let pid = crate::proc::current_pid_lockless();
+                    let sig = crate::proc::PROCESS_TABLE.lock().iter()
+                        .find(|p| p.pid == pid)
+                        .map_or(0, |p| p.pdeath_signal as u32);
+                    user_result(put_user_u32(arg2, sig))
                 }
                 // PR_CAPBSET_READ(cap): per capabilities(7), return 1 if the
                 // capability is in the calling thread's bounding set, 0 if
@@ -4134,33 +4132,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     if arg2 > CAP_LAST_CAP { -22 } else { 0 }
                 }
                 PR_SET_CHILD_SUBREAPER   => 0, // stub: accept but no real subreaper support
-                PR_GET_CHILD_SUBREAPER   => {
-                    // Report "not a subreaper".  Range-check the user
-                    // pointer before the write: SMAP's AC=1 only blocks
-                    // CPL-0 access to PTE.U=1 user pages — it does NOT
-                    // gate kernel-VA writes (those pages have PTE.U=0
-                    // and SMAP is inactive on them), so a sandboxed
-                    // process passing `arg2 = KERNEL_VIRT_BASE + offset`
-                    // would obtain a 4-byte arbitrary-write primitive
-                    // mediated by this stub.  Per prctl(2) ERRORS,
-                    // EFAULT is the conformant response for a pointer
-                    // outside the caller's address space.
-                    //
-                    // CWE-822 (Untrusted Pointer Dereference) /
-                    // CWE-823 (Use of Out-of-range Pointer Offset).
-                    if arg2 != 0 {
-                        if !crate::syscall::user_ptr_check_bypassed()
-                            && !crate::syscall::validate_user_ptr(arg2, 4)
-                        {
-                            return -14; // EFAULT
-                        }
-                        unsafe {
-                            let _g = crate::arch::x86_64::smap::UserGuard::new();
-                            core::ptr::write_unaligned(arg2 as *mut u32, 0);
-                        }
-                    }
-                    0
-                }
+                PR_GET_CHILD_SUBREAPER   => user_result(put_user_u32(arg2, 0)), // never one
                 PR_SET_NO_NEW_PRIVS      => {
                     if arg2 == 1 {
                         let pid = crate::proc::current_pid_lockless();
@@ -4210,35 +4182,24 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         //
         // Cap at 128 bytes (1024 CPUs) — comfortably above MAX_CPUS=16.
         204 => {
-            let buf = arg3 as *mut u8;
-            let bufsiz = arg2 as usize;
             const KERNEL_CPUMASK_BYTES: usize = 128;
-            let written = bufsiz.min(KERNEL_CPUMASK_BYTES);
-            if buf == core::ptr::null_mut() || written == 0 {
-                // Nothing to write — preserve permissive 0 return for NULL/zero
-                // (real Linux returns -EFAULT here; glibc never invokes this path).
-                0
-            } else {
-                let ncpus = crate::arch::x86_64::apic::cpu_count() as usize;
-                let ncpus = ncpus.max(1); // always at least 1
-                // Zero the buffer, then set one bit per online CPU.
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::write_bytes(buf, 0, written);
-                    // Set bits 0..ncpus-1 in the cpuset bitmask (little-endian).
-                    // Each byte covers 8 CPUs.  We support up to written*8 CPUs.
-                    for cpu in 0..ncpus {
-                        let byte_idx = cpu / 8;
-                        let bit_idx  = cpu % 8;
-                        if byte_idx < written {
-                            let byte_ptr = buf.add(byte_idx);
-                            *byte_ptr |= 1u8 << bit_idx;
-                        }
-                    }
+            let written = (arg2 as usize).min(KERNEL_CPUMASK_BYTES);
+            in_own_frame(move || {
+                // One bit per online CPU, 0..ncpus (little-endian).
+                let ncpus = (crate::arch::x86_64::apic::cpu_count() as usize).max(1);
+                let mut mask = [0u8; KERNEL_CPUMASK_BYTES];
+                for cpu in 0..ncpus.min(KERNEL_CPUMASK_BYTES * 8) {
+                    mask[cpu / 8] |= 1u8 << (cpu % 8);
                 }
-                // Return bytes-copied: min(cpusetsize, sizeof(cpumask_t)).
-                written as i64
-            }
+                match copy_out_user(arg3, &mask[..written]) {
+                    // Bytes copied: min(cpusetsize, sizeof(cpumask_t)).  Known
+                    // deviation: a cpusetsize too small for the mask, 0
+                    // included, is EINVAL in sched_getaffinity(2), and here a
+                    // short count.
+                    Ok(()) => written as i64,
+                    Err(e) => e.errno(),
+                }
+            })
         }
         // 209: io_setup stub
         209 => -38,
@@ -4278,34 +4239,14 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let head = t.robust_list_head;
                 let len  = t.robust_list_len;
                 drop(threads);
-                // Write head pointer into *head_ptr (arg2 is **robust_list_head)
-                // and length into *len_ptr — both user pointers.  Each
-                // is range-checked before the write so a sandboxed
-                // process cannot supply `arg2 = KERNEL_VIRT_BASE + off`
-                // to obtain an 8-byte arbitrary-write primitive (SMAP
-                // only blocks CPL-0 writes to PTE.U=1 user pages;
-                // kernel-VA pages are PTE.U=0 and SMAP is inactive on
-                // them).  Per get_robust_list(2) ERRORS, EFAULT is the
-                // conformant response for an inaccessible pointer.
-                //
-                // CWE-822 / CWE-823.  Same threat class as the audit's
-                // C2 finding (iovec kernel-VA, closed in PR #242).
-                if arg2 != 0
-                    && !crate::syscall::user_ptr_check_bypassed()
-                    && !crate::syscall::validate_user_ptr(arg2, 8)
-                {
-                    return -14; // EFAULT
+                // Head pointer into *head_ptr (arg2 is **robust_list_head) and
+                // length into *len_ptr; a NULL is skipped.  EFAULT for one
+                // that cannot be written: get_robust_list(2) ERRORS.
+                if arg2 != 0 {
+                    if let Err(e) = put_user_u64(arg2, head) { return e.errno(); }
                 }
-                if arg3 != 0
-                    && !crate::syscall::user_ptr_check_bypassed()
-                    && !crate::syscall::validate_user_ptr(arg3, 8)
-                {
-                    return -14; // EFAULT
-                }
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    if arg2 != 0 { core::ptr::write(arg2 as *mut u64, head); }
-                    if arg3 != 0 { core::ptr::write(arg3 as *mut usize, len); }
+                if arg3 != 0 {
+                    if let Err(e) = put_user_u64(arg3, len as u64) { return e.errno(); }
                 }
                 0
             } else {
@@ -4318,38 +4259,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         281 => sys_epoll_wait(arg1 as usize, arg2, arg3 as usize, arg4 as i32),
         // 291: epoll_create1(flags)
         291 => sys_epoll_create1(arg1 as u32),
-        // 309: getcpu(cpu, node, cache) — stub.  Both `cpu` and `node`
-        // are user pointers that we range-check before writing; the
-        // third arg (`cache`) is deprecated and ignored per getcpu(2)
-        // NOTES (it has had no effect since Linux 2.6.24).
-        //
-        // Without the range check, a sandboxed process passing
-        // `arg1 = KERNEL_VIRT_BASE + off` obtains a 4-byte
-        // arbitrary-write primitive of the value 0 — SMAP's AC=1 only
-        // blocks CPL-0 writes to PTE.U=1 user pages and is inactive on
-        // kernel-VA pages (PTE.U=0).  Even a constant-zero write is a
-        // weaponisable primitive (clear an `enabled` flag, NULL a
-        // function pointer, blank an audit-record field).  CWE-822 /
-        // CWE-823; same threat class as the audit's C2 finding.
-        //
-        // Per getcpu(2) ERRORS, EFAULT is the conformant response.
+        // 309: getcpu(cpu, node, cache) — stub: always CPU 0, node 0.  Either
+        // pointer may be NULL; the third argument is unused (getcpu(2) NOTES).
         309 => {
-            if arg1 != 0
-                && !crate::syscall::user_ptr_check_bypassed()
-                && !crate::syscall::validate_user_ptr(arg1, 4)
-            {
-                return -14; // EFAULT
-            }
-            if arg2 != 0
-                && !crate::syscall::user_ptr_check_bypassed()
-                && !crate::syscall::validate_user_ptr(arg2, 4)
-            {
-                return -14; // EFAULT
-            }
-            unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                if arg1 != 0 { core::ptr::write(arg1 as *mut u32, 0); }
-                if arg2 != 0 { core::ptr::write(arg2 as *mut u32, 0); }
+            for ptr in [arg1, arg2] {
+                if ptr != 0 {
+                    if let Err(e) = put_user_u32(ptr, 0) { return e.errno(); }
+                }
             }
             0
         }
@@ -4417,17 +4333,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 Err(e) => -(e as usize as i64),
             }
         }),
-        // 96: gettimeofday(tv, tz) — user-mode entry gate on tv (CWE-823).
-        // Null tv is a valid no-op (handler returns 0 without writing).
-        96 => {
-            if !crate::syscall::user_ptr_check_bypassed()
-                && arg1 != 0
-                && !crate::syscall::validate_user_ptr(arg1, 16)
-            {
-                return -14;
-            }
-            sys_gettimeofday(arg1, arg2)
-        }
+        // 96: gettimeofday(tv, tz) — a NULL tv is a valid no-op
+        96 => sys_gettimeofday(arg1, arg2),
         // 102: getuid
         102 => crate::syscall::sys_getuid(),
         // 104: getgid
@@ -4464,44 +4371,37 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // Return all capabilities (root-equivalent) for the calling process.
             // struct __user_cap_data_struct: effective(u32), permitted(u32), inheritable(u32)
             // For version 3 (0x20080522), two consecutive structs are expected (64-bit caps).
-            if arg2 != 0 && crate::syscall::validate_user_ptr(arg2, 24) {
-                let pid = crate::proc::current_pid_lockless();
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                let (eff, perm) = procs.iter().find(|p| p.pid == pid)
-                    .map(|p| (p.cap_effective as u32, p.cap_permitted as u32))
-                    .unwrap_or((!0u32, !0u32));
-                drop(procs);
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    let p = arg2 as *mut u32;
-                    // struct 0: effective, permitted, inheritable
-                    core::ptr::write_unaligned(p,         eff);
-                    core::ptr::write_unaligned(p.add(1),  perm);
-                    core::ptr::write_unaligned(p.add(2),  0u32); // inheritable
-                    // struct 1: upper 32 bits (always 0 for us)
-                    core::ptr::write_unaligned(p.add(3),  0u32);
-                    core::ptr::write_unaligned(p.add(4),  0u32);
-                    core::ptr::write_unaligned(p.add(5),  0u32);
-                }
-            }
-            0
+            // A NULL datap is the version query of capget(2): nothing to store.
+            if arg2 == 0 { return 0; }
+            let pid = crate::proc::current_pid_lockless();
+            let (eff, perm) = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+                .map(|p| (p.cap_effective as u32, p.cap_permitted as u32))
+                .unwrap_or((!0u32, !0u32));
+            // struct 0: effective, permitted, inheritable (0); struct 1, the
+            // upper 32 bits of each set, is always 0 for us.
+            let mut data = [0u8; 24];
+            data[0..4].copy_from_slice(&eff.to_ne_bytes());
+            data[4..8].copy_from_slice(&perm.to_ne_bytes());
+            user_result(copy_out_user(arg2, &data))
         }
         // 126: capset(_capuser_header_t hdrp, const capuser_data_t datap)
         126 => {
             // Accept capability drops; update effective/permitted in PCB.
-            if arg2 != 0 && crate::syscall::validate_user_ptr(arg2, 12) {
-                let pid = crate::proc::current_pid_lockless();
-                let mut procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                    let dp = arg2 as *const u32;
-                    let (eff, perm) = unsafe {
-                        let _g = crate::arch::x86_64::smap::UserGuard::new();
-                        (core::ptr::read_unaligned(dp),
-                         core::ptr::read_unaligned(dp.add(1)))
-                    };
-                    p.cap_effective  = eff  as u64;
-                    p.cap_permitted  = perm as u64;
-                }
+            // Only capget has a use for a NULL datap (capget(2)).
+            //
+            // Known deviation: the header is not read, so its version is not
+            // known, and only the first struct (effective, permitted,
+            // inheritable), which every version supplies, is copied in.
+            // Versions 2 and 3 supply two; the second, capabilities 32 and up,
+            // is neither kept nor checked for a bad address.
+            let mut data = [0u8; 12];
+            if let Err(e) = copy_in_user(&mut data, arg2) { return e.errno(); }
+            let word = |i: usize| u32::from_ne_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+            let pid = crate::proc::current_pid_lockless();
+            let mut procs = crate::proc::PROCESS_TABLE.lock();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                p.cap_effective = word(0) as u64;
+                p.cap_permitted = word(4) as u64;
             }
             0
         }
@@ -4509,15 +4409,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         160 => {
             let resource = arg1 as usize;
             if resource >= 16 { return -22; } // EINVAL
-            if !crate::syscall::validate_user_ptr(arg2, 16) { return -14; } // EFAULT
-            let soft = unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                core::ptr::read_unaligned(arg2 as *const u64)
-            };
-            let pid = crate::proc::current_pid_lockless();
-            let mut procs = crate::proc::PROCESS_TABLE.lock();
-            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                p.rlimits_soft[resource] = soft;
+            match rlimit_soft_in(arg2) {
+                Ok(soft) => set_soft_rlimit(resource, soft),
+                Err(e) => return e.errno(),
             }
             0
         }
@@ -4549,17 +4443,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
             sys_set_tid_address(arg1)
         }
-        // 228: clock_gettime(clockid, tp) — user-mode entry gate on tp
-        // (CWE-823).  Null tp is rejected by the handler (EINVAL).
-        228 => {
-            if !crate::syscall::user_ptr_check_bypassed()
-                && arg2 != 0
-                && !crate::syscall::validate_user_ptr(arg2, 16)
-            {
-                return -14;
-            }
-            sys_clock_gettime(arg1, arg2)
-        }
+        // 228: clock_gettime(clockid, tp)
+        228 => sys_clock_gettime(arg1, arg2),
         // 231: exit_group(status) — terminate all threads in the process
         // exit_group() marks all sibling threads Dead, frees process memory,
         // and loops on schedule() until this thread is switched away; it
@@ -4594,27 +4479,28 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         262 => sys_newfstatat(arg1, arg2, arg3, arg4),
         // 302: prlimit64(pid, resource, new_limit, old_limit)
         302 => {
-            // GET old limit if requested
+            // Read the new limit before storing the old one (they may share a
+            // buffer), and store the old one before the new one takes effect
+            // (a call that fails must not have changed the limit).
+            let new = if arg3 != 0 {
+                match rlimit_soft_in(arg3) {
+                    Ok(soft) => Some(soft),
+                    Err(e) => return e.errno(),
+                }
+            } else {
+                None
+            };
             if arg4 != 0 {
                 let r = sys_getrlimit(arg2, arg4);
                 if r < 0 { return r; }
             }
-            // SET new limit if provided
-            if arg3 != 0 && (arg2 as usize) < 16 && crate::syscall::validate_user_ptr(arg3, 16) {
-                let soft = unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::read_unaligned(arg3 as *const u64)
-                };
-                let pid  = crate::proc::current_pid_lockless();
-                let mut procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                    p.rlimits_soft[arg2 as usize] = soft;
-                }
+            if let Some(soft) = new {
+                if (arg2 as usize) < 16 { set_soft_rlimit(arg2 as usize, soft); }
             }
             0
         }
         // 318: getrandom(buf, buflen, flags)
-        318 => crate::syscall::sys_getrandom(arg1 as *mut u8, arg2 as usize, arg3 as u32),
+        318 => crate::syscall::sys_getrandom(arg1, arg2 as usize, arg3 as u32),
         // 324: membarrier(cmd, flags, cpu_id) — per `man 2 membarrier` (Linux 4.3+).
         //
         // Command set per `<linux/membarrier.h>` (kernel UAPI):
@@ -4698,7 +4584,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 290: eventfd2(initval, flags) — takes EFD_NONBLOCK / EFD_CLOEXEC / EFD_SEMAPHORE
         290 => sys_eventfd_linux(arg1 as u64, arg2 as u32),
         // 293: pipe2(pipefd, flags) — like pipe but with O_CLOEXEC/O_NONBLOCK
-        293 => sys_pipe2_linux(arg1 as *mut u32, arg2 as u32),
+        293 => sys_pipe2_linux(arg1, arg2 as u32),
         // 435: clone3(clone_args *args, size_t size)
         // clone_args layout (offsets in bytes):
         //   0:  flags(u64), 8: pidfd(u64), 16: child_tid(u64), 24: parent_tid(u64),
@@ -5077,7 +4963,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // Fields ru_ixrss/ru_idrss/ru_isrss/ru_nswap/ru_msgsnd/ru_msgrcv/
         // ru_nsignals are documented as "currently unused on Linux" and
         // are left at zero.
-        98 => {
+        98 => in_own_frame(move || {
             const RUSAGE_CHILDREN: i64 = -1;
             const RUSAGE_SELF: i64     = 0;
             const RUSAGE_THREAD: i64   = 1;
@@ -5087,10 +4973,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
             // -EFAULT on NULL or kernel-VA / overflowing pointer.  Per
             // getrusage(2) ERRORS and POSIX.1-2017 §3.143 (EFAULT).
-            // UserGuard's AC=1 only blocks user-mode kernel-VA writes; in
-            // kernel mode (where we run with CPL=0) we must explicitly
-            // reject kernel-VA pointers to prevent the user from steering
-            // a kernel-page write.  CWE-822 (untrusted pointer dereference).
+            // Kept in front of the copy because it also refuses a kernel address
+            // under the in-kernel test dispatch, which the copy would accept.
             if !crate::syscall::validate_user_ptr(arg2, 144) {
                 return -14; // EFAULT
             }
@@ -5139,32 +5023,23 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 (utime_us, rss_kb, minflt, inb, oub)
             };
 
-            unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                // Zero the whole struct first (guarantees padding is clean).
-                core::ptr::write_bytes(arg2 as *mut u8, 0, 144);
-                let p = arg2 as *mut i64;
-                // ru_utime.tv_sec / tv_usec
-                *p          = (utime_us / 1_000_000) as i64;
-                *p.add(1)   = (utime_us % 1_000_000) as i64;
-                // ru_stime.tv_sec / tv_usec — left at zero (no per-PID kernel-
-                // time counter yet); future work would split user vs system.
-                // ru_maxrss at offset 32 (index 4)
-                *p.add(4)   = max_rss_kb as i64;
-                // ru_minflt at offset 64 (index 8)
-                *p.add(8)   = minflt as i64;
-                // ru_majflt — left at zero; no per-PID major-fault counter
-                // yet (would require distinguishing CoW/anon faults from
-                // file-backed page-ins in the page-fault handler).
-                *p.add(9)   = 0;
-                // ru_inblock at offset 88 (index 11)
-                *p.add(11)  = inblock as i64;
-                *p.add(12)  = oublock as i64; // ru_oublock at offset 96
-                // ru_nvcsw / ru_nivcsw at offsets 128, 136 — left at zero
-                // (no per-PID context-switch counter; safe minimum).
-            }
-            0
-        }
+            // struct rusage: 18 longs, the unset ones zero.
+            let mut ru = [0i64; 18];
+            ru[0] = (utime_us / 1_000_000) as i64; // ru_utime.tv_sec
+            ru[1] = (utime_us % 1_000_000) as i64; // ru_utime.tv_usec
+            // ru_stime (2, 3) — zero: no per-PID kernel-time counter yet;
+            // future work would split user vs system.
+            ru[4] = max_rss_kb as i64;             // ru_maxrss, offset 32
+            ru[8] = minflt as i64;                 // ru_minflt, offset 64
+            // ru_majflt (9) — zero: no per-PID major-fault counter yet (would
+            // require distinguishing CoW/anon faults from file-backed page-ins
+            // in the page-fault handler).
+            ru[11] = inblock as i64;               // ru_inblock, offset 88
+            ru[12] = oublock as i64;               // ru_oublock, offset 96
+            // ru_nvcsw / ru_nivcsw (16, 17) — zero: no per-PID context-switch
+            // counter.
+            put_longs(arg2, &ru)
+        }),
         // 99: sysinfo(info) — system statistics, per `man 2 sysinfo`.
         //
         // struct sysinfo on x86_64 is 112 bytes (NOT 64 as the legacy stub
@@ -5185,10 +5060,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         //                                       since 20 - 2*8 - 4 == 0.
         //
         // Returns -EFAULT on NULL pointer (sysinfo(2) ERRORS).
-        99 => {
+        99 => in_own_frame(move || {
             // -EFAULT on NULL, kernel-VA, or overflowing pointer.  Per
-            // sysinfo(2) ERRORS.  UserGuard alone is insufficient — see
-            // CWE-822; kernel-mode writes ignore SMAP AC=1.
+            // sysinfo(2) ERRORS.  Kept in front of the copy for the same reason
+            // as in getrusage above.
             if !crate::syscall::validate_user_ptr(arg1, 112) {
                 return -14; // EFAULT
             }
@@ -5218,24 +5093,16 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 .min(total_bytes);
             let procs       = crate::proc::process_count().min(u16::MAX as usize) as u16;
 
-            unsafe {
-                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                // Zero the whole struct first (clean padding bytes).
-                core::ptr::write_bytes(arg1 as *mut u8, 0, 112);
-                // Byte-precise field writes (avoid pointer-arithmetic
-                // index ambiguity that bit the previous version).
-                let base = arg1 as *mut u8;
-                core::ptr::write_unaligned(base.add(0)  as *mut i64,  uptime);
-                // loads[0..3] left at zero (no load-average estimator yet).
-                core::ptr::write_unaligned(base.add(32) as *mut u64, total_bytes);
-                core::ptr::write_unaligned(base.add(40) as *mut u64, free_bytes);
-                // sharedram, bufferram, totalswap, freeswap left at zero.
-                core::ptr::write_unaligned(base.add(80) as *mut u16, procs);
-                // totalhigh, freehigh left at zero (none on x86_64).
-                core::ptr::write_unaligned(base.add(104) as *mut u32, 1u32); // mem_unit = 1 byte
-            }
-            0
-        }
+            // loads, sharedram, bufferram, totalswap, freeswap, totalhigh and
+            // freehigh stay zero, as does the padding.
+            let mut info = [0u8; 112];
+            info[0..8].copy_from_slice(&uptime.to_ne_bytes());
+            info[32..40].copy_from_slice(&total_bytes.to_ne_bytes());
+            info[40..48].copy_from_slice(&free_bytes.to_ne_bytes());
+            info[80..82].copy_from_slice(&procs.to_ne_bytes());
+            info[104..108].copy_from_slice(&1u32.to_ne_bytes()); // mem_unit = 1 byte
+            user_result(copy_out_user(arg1, &info))
+        }),
         // 229: clock_getres(clk_id, res) — returns 1 ns resolution for all clocks.
         // POSIX.1-2017 clock_getres(): a NULL `res` is not written.  An
         // unwritable `res` (kernel half, unmapped, read-only, straddling a
@@ -5388,17 +5255,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         23 => sys_select_linux(arg1, arg2, arg3, arg4, arg5),
         // 25: mremap(old_addr, old_size, new_size, flags, [new_addr])
         25 => sys_mremap(arg1, arg2, arg3, arg4, arg5),
-        // 63: uname(buf)
-        // 63: uname(buf) — user-mode entry gate; writes 325 bytes
-        // (5 × 65-byte utsname fields).  CWE-823.
-        63 => {
-            if !crate::syscall::user_ptr_check_bypassed()
-                && !crate::syscall::validate_user_ptr(arg1, 325)
-            {
-                return -14;
-            }
-            crate::syscall::sys_uname(arg1 as *mut u8)
-        }
+        // 63: uname(buf) — writes 325 bytes (5 × 65-byte utsname fields)
+        63 => crate::syscall::sys_uname(arg1),
         // 76: truncate(path, length) — POSIX truncate(2): pathname is
         // interpreted relative to the calling process's working directory
         // when it is relative.  resolve_user_path_to_owned() applies the
@@ -5573,14 +5431,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 22: pipe(pipefd[2]) — create a pipe, writing int pipefd[2] (8 bytes)
         // to the user buffer.  pipe(2): https://man7.org/linux/man-pages/man2/pipe.2.html
         // The ABI is `int pipefd[2]` = 2 × 4-byte ints = 8 bytes total.
-        22 => {
-            if !crate::syscall::user_ptr_check_bypassed()
-                && !crate::syscall::validate_user_ptr(arg1, 8)
-            {
-                return -14;
-            }
-            crate::syscall::sys_pipe(arg1 as *mut u32)
-        }
+        22 => crate::syscall::sys_pipe(arg1),
         // 26: msync(addr, length, flags) — writeback not yet implemented.
         // Returning 0 silently is dangerous (caller believes data is durable).
         // Return ENOSYS until a real writeback path exists.
@@ -5619,15 +5470,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         95 => crate::syscall::sys_umask(arg1 as u32),
         // 100: times(buf) — CPU usage times; return zero struct
         100 => {
-            if arg1 != 0 && crate::syscall::validate_user_ptr(arg1, 32) {
-                #[cfg(feature = "firefox-test-core")]
+            // NULL is allowed: only the return value is wanted (times(2)).
+            if arg1 == 0 { return 0; }
+            #[cfg(feature = "firefox-test-core")]
+            if crate::syscall::validate_user_ptr(arg1, 32) {
                 crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Times, arg1 as *const u8, 32);
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::write_bytes(arg1 as *mut u8, 0, 32);
-                }
             }
-            0
+            user_result(zero_user(arg1, 32))
         }
         // 105: setuid(uid) — stub (always root in AstryxOS)
         105 => 0,
@@ -5644,12 +5493,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 118: getresuid(ruid, euid, suid) — all zero (root)
         118 => {
             for ptr in [arg1, arg2, arg3] {
-                if ptr != 0 && crate::syscall::validate_user_or_kdispatch_ptr(ptr, 4) {
-                    unsafe {
-                        let _g = crate::arch::x86_64::smap::UserGuard::new();
-                        core::ptr::write(ptr as *mut u32, 0u32);
-                    }
-                }
+                if let Err(e) = put_user_u32(ptr, 0) { return e.errno(); }
             }
             0
         }
@@ -5658,12 +5502,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 120: getresgid(rgid, egid, sgid) — all zero
         120 => {
             for ptr in [arg1, arg2, arg3] {
-                if ptr != 0 && crate::syscall::validate_user_or_kdispatch_ptr(ptr, 4) {
-                    unsafe {
-                        let _g = crate::arch::x86_64::smap::UserGuard::new();
-                        core::ptr::write(ptr as *mut u32, 0u32);
-                    }
-                }
+                if let Err(e) = put_user_u32(ptr, 0) { return e.errno(); }
             }
             0
         }
@@ -5765,26 +5604,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let wall_secs: i64 = crate::proc::vdso::wall_secs_at_boot()
                 .saturating_add(ticks / 100) as i64;
             if arg1 != 0 {
-                // Validate the user pointer before writing — a userspace
-                // caller passing a kernel address (or any non-writable
-                // user address) must observe EFAULT, not corrupt kernel
-                // memory or trigger a page fault inside the syscall arm.
-                if !crate::syscall::validate_user_ptr(arg1, 8) {
-                    return -14; // EFAULT
-                }
-                // SMAP bracket — the slice materialisation and the
-                // copy_from_slice write below both touch a user page
-                // (PTE.U=1).  Per Intel SDM Vol. 3A §4.6 the supervisor
-                // must hold EFLAGS.AC=1 to issue these stores.  UserGuard
-                // RAII issues STAC on construction and CLAC on drop, so
-                // the bracket covers the write regardless of fault unwind.
-                // glibc's `time(t)` vDSO fallback (man 2 time) takes this
-                // path whenever a userspace caller passes a non-NULL tloc.
-                unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    let buf = core::slice::from_raw_parts_mut(arg1 as *mut u8, 8);
-                    buf.copy_from_slice(&wall_secs.to_le_bytes());
-                }
+                // EFAULT for a tloc that cannot be written: time(2) ERRORS.
+                if let Err(e) = put_user_u64(arg1, wall_secs as u64) { return e.errno(); }
             }
             wall_secs
         }
@@ -6070,16 +5891,14 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
 /// Timer resolution: 100 Hz → 1 tick = 10 ms.
 fn sys_nanosleep_linux(req_ptr: u64, _rem_ptr: u64) -> i64 {
     if req_ptr == 0 {
-        // NULL req pointer — invalid, but yield the CPU first so callers that
+        // NULL req pointer — a bad address, but yield the CPU first so callers that
         // use nanosleep(NULL,NULL) as a cooperative yield hint don't busy-spin.
         crate::sched::yield_cpu();
-        return -22; // EINVAL
+        return -14; // EFAULT
     }
-    if !crate::syscall::validate_user_or_kdispatch_ptr(req_ptr, 16) { return -14; } // EFAULT
-    let (tv_sec, tv_nsec) = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        let p = req_ptr as *const i64;
-        (core::ptr::read_unaligned(p), core::ptr::read_unaligned(p.add(1)))
+    let [tv_sec, tv_nsec] = match get_longs(req_ptr) {
+        Ok(req) => req,
+        Err(e) => return e.errno(),
     };
     if tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1_000_000_000 {
         return -22; // EINVAL
@@ -6099,7 +5918,6 @@ fn sys_nanosleep_linux(req_ptr: u64, _rem_ptr: u64) -> i64 {
 /// getrlimit(resource, rlim) — fill `struct rlimit { rlim_cur, rlim_max }` (2×u64).
 /// Also called by prlimit64() for GET operations.
 fn sys_getrlimit(resource: u64, rlim_ptr: u64) -> i64 {
-    if !crate::syscall::validate_user_or_kdispatch_ptr(rlim_ptr, 16) { return -14; } // EFAULT
     const RLIM_INFINITY: u64 = u64::MAX;
     // Hard limits (max) are fixed; soft limits come from per-process rlimits_soft.
     let hard: u64 = match resource {
@@ -6117,13 +5935,23 @@ fn sys_getrlimit(resource: u64, rlim_ptr: u64) -> i64 {
     } else {
         RLIM_INFINITY
     };
-    unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        let p = rlim_ptr as *mut u64;
-        core::ptr::write_unaligned(p,        soft);
-        core::ptr::write_unaligned(p.add(1), hard);
+    put_longs(rlim_ptr, &[soft as i64, hard as i64])
+}
+
+/// Copy in a whole `struct rlimit` and return its soft limit; the hard limits
+/// are fixed.
+fn rlimit_soft_in(rlim_ptr: u64) -> Result<u64, UserAccessError> {
+    let [cur, _max] = get_longs(rlim_ptr)?;
+    Ok(cur as u64)
+}
+
+/// Set the calling process's soft limit for `resource` (< 16).
+fn set_soft_rlimit(resource: usize, soft: u64) {
+    let pid = crate::proc::current_pid_lockless();
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+        p.rlimits_soft[resource] = soft;
     }
-    0
 }
 
 /// select(nfds, readfds, writefds, exceptfds, timeout_tv)
@@ -8210,13 +8038,6 @@ pub fn sys_clock_gettime(clk_id: u64, tp: u64) -> i64 {
     const CLOCK_MONOTONIC_RAW:    u64 = 4;
     const CLOCK_REALTIME_COARSE:  u64 = 5;
     const CLOCK_MONOTONIC_COARSE: u64 = 6;
-    if tp == 0 {
-        return -22; // EINVAL
-    }
-    // Pointer validation is done at the user/kernel boundary
-    // (dispatch_body arm 228).  Kernel-internal callers (test_runner,
-    // futex absolute-deadline helpers) pass kernel-resident timespecs
-    // and bypass — see sys_open_linux for the rationale.
     let _ = CLOCK_MONOTONIC; // suppress unused warning
 
     // HRES paths use TSC-derived ns — identical to the vDSO fast path so
@@ -8270,12 +8091,9 @@ pub fn sys_clock_gettime(clk_id: u64, tp: u64) -> i64 {
         secs
     };
 
-    // SMAP bracket — `tp` is a user-VA timespec pointer.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let buf = unsafe { core::slice::from_raw_parts_mut(tp as *mut u8, 16) };
-    buf[0..8].copy_from_slice(&secs.to_le_bytes());
-    buf[8..16].copy_from_slice(&nsecs.to_le_bytes());
-    0
+    // A `tp` that cannot be written, NULL included, is EFAULT
+    // (clock_gettime(2) ERRORS).  Called at a high rate: no lock, no allocation.
+    put_longs(tp, &[secs as i64, nsecs as i64])
 }
 
 /// mprotect(addr, len, prot) — Change protection on memory region.
@@ -9141,9 +8959,6 @@ fn sys_gettimeofday(tv: u64, _tz: u64) -> i64 {
     if tv == 0 {
         return 0;
     }
-    // Pointer validation is done at the user/kernel boundary
-    // (dispatch_body arm 96).  Kernel-internal callers (none today, but
-    // possible) bypass — see sys_open_linux for the rationale.
     // TSC-derived ns for vDSO/syscall parity; falls back to tick
     // granularity before TSC calibration is published (pre-apic::init).
     //
@@ -9168,12 +8983,7 @@ fn sys_gettimeofday(tv: u64, _tz: u64) -> i64 {
         let secs = crate::proc::vdso::wall_secs_at_boot().saturating_add(mono_secs);
         (secs, sub_usecs)
     };
-    // SMAP bracket — `tv` is a user-VA timeval pointer.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let buf = unsafe { core::slice::from_raw_parts_mut(tv as *mut u8, 16) };
-    buf[0..8].copy_from_slice(&secs.to_le_bytes());
-    buf[8..16].copy_from_slice(&sub_usecs.to_le_bytes());
-    0
+    put_longs(tv, &[secs as i64, sub_usecs as i64])
 }
 
 /// getdents64(fd, dirp, count) — Read directory entries.
@@ -11017,84 +10827,16 @@ fn sys_eventfd_linux(initval: u64, flags: u32) -> i64 {
 /// flags may include:
 ///   O_CLOEXEC (0x0008_0000) — set close-on-exec (stored but not enforced yet)
 ///   O_NONBLOCK (0x0800)     — set non-blocking (stored but not enforced yet)
-fn sys_pipe2_linux(fds_out: *mut u32, flags: u32) -> i64 {
-    if fds_out.is_null() {
-        return -22; // EINVAL
-    }
-
-    let pipe_id = crate::ipc::pipe::create_pipe();
-    let pid = crate::proc::current_pid_lockless();
-
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3,
-    };
-
+fn sys_pipe2_linux(fds_out: u64, flags: u32) -> i64 {
     let extra_flags: u32 = flags & (0x0008_0000 | 0x0800); // cloexec | nonblock
-
-    let pipe_cloexec = (extra_flags & 0x0008_0000) != 0;
-    let read_fd = crate::vfs::FileDescriptor {
-        mount_idx: usize::MAX,
-        inode:     pipe_id,
-        offset:    0,
-        flags:     0x8000_0000 | extra_flags, // read end
-        is_console: false,
-        cloexec:   pipe_cloexec,
-        file_type: crate::vfs::FileType::Pipe,
-        open_path: alloc::string::String::new(),
-    };
-    let write_fd = crate::vfs::FileDescriptor {
-        mount_idx: usize::MAX,
-        inode:     pipe_id,
-        offset:    0,
-        flags:     0x8000_0001 | extra_flags, // write end
-        is_console: false,
-        cloexec:   pipe_cloexec,
-        file_type: crate::vfs::FileType::Pipe,
-        open_path: alloc::string::String::new(),
-    };
-
-    let mut read_idx  = None;
-    let mut write_idx = None;
-    for (i, f) in proc.file_descriptors.iter().enumerate() {
-        if f.is_none() {
-            if read_idx.is_none()       { read_idx  = Some(i); }
-            else if write_idx.is_none() { write_idx = Some(i); break; }
+    match crate::syscall::open_pipe(fds_out, extra_flags) {
+        Ok((ri, wi, _)) => {
+            crate::serial_println!("[PIPE2] pid={} read_fd={} write_fd={} flags={:#x}",
+                crate::proc::current_pid_lockless(), ri, wi, flags);
+            0
         }
+        Err(errno) => errno,
     }
-
-    // Extend fd table if needed
-    let ri = if let Some(i) = read_idx {
-        i
-    } else if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let i = proc.file_descriptors.len();
-        proc.file_descriptors.push(None);
-        i
-    } else {
-        return -24; // EMFILE
-    };
-    let wi = if let Some(i) = write_idx {
-        i
-    } else if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let i = proc.file_descriptors.len();
-        proc.file_descriptors.push(None);
-        i
-    } else {
-        return -24; // EMFILE
-    };
-
-    proc.file_descriptors[ri] = Some(read_fd);
-    proc.file_descriptors[wi] = Some(write_fd);
-
-    crate::serial_println!("[PIPE2] pid={} read_fd={} write_fd={} flags={:#x}", pid, ri, wi, flags);
-
-    unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::ptr::write_unaligned(fds_out,          ri as u32);
-        core::ptr::write_unaligned(fds_out.add(1),   wi as u32);
-    }
-    0
 }
 
 /// statfs(path, buf) — Report filesystem statistics.
@@ -12311,71 +12053,64 @@ fn sys_setitimer(which: u64, new_val_ptr: u64, old_val_ptr: u64) -> i64 {
         return -22; // EINVAL
     }
 
-    let pid = crate::proc::current_pid_lockless();
-    let now = crate::arch::x86_64::irq::get_ticks();
-
-    // Read the new itimerval before acquiring the process lock.
-    // SMAP discipline (Intel SDM Vol. 3A §4.6): the four `*(new_val_ptr + N)`
-    // dereferences below target a user-mapped page (PTE.U=1); without
-    // EFLAGS.AC=1 they fault and our handler escalates to KERNEL_PAGE_FAULT.
-    // UserGuard sets AC on construction and clears on drop / panic-unwind.
-    let (new_interval_ticks, new_value_ticks) = if new_val_ptr != 0 {
-        if !crate::syscall::validate_user_ptr(new_val_ptr, 32) { return -14; } // EFAULT
-        let (it_interval_sec, it_interval_usec, it_value_sec, it_value_usec) = unsafe {
-            let _g = crate::arch::x86_64::smap::UserGuard::new();
-            (
-                *( new_val_ptr       as *const i64) as u64,
-                *((new_val_ptr + 8)  as *const i64) as u64,
-                *((new_val_ptr + 16) as *const i64) as u64,
-                *((new_val_ptr + 24) as *const i64) as u64,
-            )
+    // Read the new itimerval before acquiring the process lock.  It is
+    // mandatory: NULL is EFAULT like any other bad address.
+    let [it_interval_sec, it_interval_usec, it_value_sec, it_value_usec] =
+        match get_longs(new_val_ptr) {
+            Ok(new) => new.map(|v| v as u64),
+            Err(e) => return e.errno(),
         };
+    let (new_interval_ticks, new_value_ticks) = {
         // Convert microseconds → ticks (round up, minimum 1 if non-zero).
         let interval_us = it_interval_sec * 1_000_000 + it_interval_usec;
         let value_us    = it_value_sec    * 1_000_000 + it_value_usec;
         let interval_ticks = if interval_us == 0 { 0 } else { (interval_us * TICKS_PER_SEC / 1_000_000).max(1) };
         let value_ticks    = if value_us    == 0 { 0 } else { (value_us    * TICKS_PER_SEC / 1_000_000).max(1) };
         (interval_ticks, value_ticks)
-    } else {
-        return -14; // EFAULT: new_value is mandatory for setitimer
     };
 
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3, // ESRCH
-    };
-
-    // Optionally return the old timer value.
-    if old_val_ptr != 0 && crate::syscall::validate_user_ptr(old_val_ptr, 32) {
-        let old_remaining_ticks = if proc.alarm_deadline_ticks > now {
-            proc.alarm_deadline_ticks - now
-        } else {
-            0
+    // Store the old setting BEFORE arming the new timer, so that a call that
+    // fails for a bad `old_value` (EFAULT, setitimer(2)) has not half-applied:
+    // the timer stays as it was.  The store may take a page fault, which needs
+    // PROCESS_TABLE, so it runs with the lock dropped; the timer is armed only
+    // if it is still the one that was reported, otherwise report it again.  A
+    // repeat means that another thread or an expiry changed the timer meanwhile.
+    let pid = crate::proc::current_pid_lockless();
+    let mut reported = None;
+    loop {
+        let now = crate::arch::x86_64::irq::get_ticks();
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let proc = match procs.iter_mut().find(|p| p.pid == pid) {
+            Some(p) => p,
+            None => return -3, // ESRCH
         };
-        let old_value_us    = old_remaining_ticks * 1_000_000 / TICKS_PER_SEC;
-        let old_interval_us = proc.alarm_interval_ticks * 1_000_000 / TICKS_PER_SEC;
-        // SMAP guard — kernel→user writes to itimerval-out struct.
-        unsafe {
-            let _g = crate::arch::x86_64::smap::UserGuard::new();
-            // it_interval
-            *( old_val_ptr       as *mut i64) = (old_interval_us / 1_000_000) as i64;
-            *((old_val_ptr +  8) as *mut i64) = (old_interval_us % 1_000_000) as i64;
-            // it_value
-            *((old_val_ptr + 16) as *mut i64) = (old_value_us / 1_000_000) as i64;
-            *((old_val_ptr + 24) as *mut i64) = (old_value_us % 1_000_000) as i64;
+        let current = (proc.alarm_deadline_ticks, proc.alarm_interval_ticks);
+        if old_val_ptr != 0 && reported != Some(current) {
+            drop(procs);
+            let r = put_longs(old_val_ptr, &itimerval_fields(current, now));
+            if r < 0 { return r; }
+            reported = Some(current);
+            continue;
         }
+        // Arm the new timer.
+        if new_value_ticks == 0 {
+            proc.alarm_deadline_ticks = 0; // disarm
+            proc.alarm_interval_ticks = 0;
+        } else {
+            proc.alarm_deadline_ticks = now + new_value_ticks;
+            proc.alarm_interval_ticks = new_interval_ticks;
+        }
+        return 0;
     }
+}
 
-    // Arm the new timer.
-    if new_value_ticks == 0 {
-        proc.alarm_deadline_ticks = 0; // disarm
-        proc.alarm_interval_ticks = 0;
-    } else {
-        proc.alarm_deadline_ticks = now + new_value_ticks;
-        proc.alarm_interval_ticks = new_interval_ticks;
-    }
-    0
+/// `struct itimerval` (it_interval, then it_value; seconds and microseconds)
+/// for a timer with this (deadline, interval) in ticks.
+fn itimerval_fields((deadline, interval): (u64, u64), now: u64) -> [i64; 4] {
+    let interval_us = interval * 1_000_000 / TICKS_PER_SEC;
+    let value_us = deadline.saturating_sub(now) * 1_000_000 / TICKS_PER_SEC;
+    [interval_us / 1_000_000, interval_us % 1_000_000, value_us / 1_000_000, value_us % 1_000_000]
+        .map(|v| v as i64)
 }
 
 /// getitimer(which, curr_value) — read current ITIMER_REAL state.
@@ -12384,33 +12119,14 @@ fn sys_getitimer(which: u64, val_ptr: u64) -> i64 {
     if which != ITIMER_REAL {
         return -22; // EINVAL
     }
-    if val_ptr == 0 || !crate::syscall::validate_user_ptr(val_ptr, 32) {
-        return -14; // EFAULT
-    }
     let pid = crate::proc::current_pid_lockless();
     let now = crate::arch::x86_64::irq::get_ticks();
-    let procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter().find(|p| p.pid == pid) {
-        Some(p) => p,
+    // Snapshot under the lock and store after it is dropped (see setitimer).
+    let current = match crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid) {
+        Some(p) => (p.alarm_deadline_ticks, p.alarm_interval_ticks),
         None => return -3,
     };
-    let remaining_ticks = if proc.alarm_deadline_ticks > now {
-        proc.alarm_deadline_ticks - now
-    } else {
-        0
-    };
-    let value_us    = remaining_ticks * 1_000_000 / TICKS_PER_SEC;
-    let interval_us = proc.alarm_interval_ticks * 1_000_000 / TICKS_PER_SEC;
-    // SMAP guard — kernel→user write to itimerval-out struct
-    // (Intel SDM Vol. 3A §4.6; getitimer(2)).
-    unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        *( val_ptr       as *mut i64) = (interval_us / 1_000_000) as i64;
-        *((val_ptr +  8) as *mut i64) = (interval_us % 1_000_000) as i64;
-        *((val_ptr + 16) as *mut i64) = (value_us / 1_000_000) as i64;
-        *((val_ptr + 24) as *mut i64) = (value_us % 1_000_000) as i64;
-    }
-    0
+    put_longs(val_ptr, &itimerval_fields(current, now))
 }
 
 /// Resolve a path relative to `dirfd` (or CWD when dirfd == AT_FDCWD).
