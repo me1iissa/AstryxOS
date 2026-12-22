@@ -93,10 +93,11 @@ static RENDER_DIRTY: AtomicBool = AtomicBool::new(false);
 ///
 /// There is never a window in which NO drainer is responsible for the pipe
 /// (the deadlock class #551 closed): the drain thread never exits — it parks
-/// when no exec is attached and re-snapshots `EXEC_STDOUT_PIPE`/`EXEC_RUNNING`
-/// on every wake — so "flag is true" ⟺ "a live drainer owns the pipe".  Before
-/// the thread is started (pre-first-launch) `poll_output()` remains the drainer
-/// and the inline backstop stays armed.
+/// when no exec is attached, sleeps while the attached pipe is at end-of-file,
+/// and re-snapshots `EXEC_STDOUT_PIPE`/`EXEC_RUNNING` on every wake — so "flag
+/// is true" ⟺ "a live drainer owns the pipe".  Before the thread is started
+/// (pre-first-launch) `poll_output()` remains the drainer and the inline
+/// backstop stays armed.
 static DRAIN_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// True once the dedicated drain thread owns byte consumption of the launcher
@@ -127,10 +128,18 @@ pub fn drain_thread_owns_pipe() -> bool {
 /// bytes away.  Drained text is mirrored to serial (for the harness) and, when
 /// a terminal window exists, appended to the grid; the throttled repaint stays
 /// with `poll_output()` via `RENDER_DIRTY`.
+///
+/// Every pass that moves no bytes gives up the CPU (see [`drain_step`]): kernel
+/// code is not preempted, so a pass that neither drains nor blocks would keep
+/// this CPU from every other thread, the reactor that detaches the pipe
+/// included.
 fn output_drain_thread() {
     crate::hal::enable_interrupts();
     let mut raw = [0u8; 4096];
     loop {
+        #[cfg(feature = "test-mode")]
+        drain_probe::exit_if_stop_requested();
+
         // Snapshot the live drain target from the authoritative atomics (NOT
         // `TERMINAL.running_exec`, which a GUI re-init can clear out from under
         // a live child — see `EXEC_STDOUT_PIPE`).
@@ -146,44 +155,193 @@ fn output_drain_thread() {
             });
             continue;
         }
+        drain_step(pipe_id, &mut raw);
+    }
+}
 
-        // REAL drain: frees ring space AND wakes any writer parked on a full
-        // pipe (POSIX write(2); man 7 pipe) — WITHOUT discarding the bytes.
-        let n = crate::ipc::pipe::pipe_read_and_wake(pipe_id, &mut raw).unwrap_or(0);
-        if n > 0 {
-            // Mirror the child's stdout/stderr to serial for the harness — the
-            // same child-output stream `poll_output()` emits, NOT a per-read
-            // diagnostic marker (kept off the fast-path spam budget).
-            #[cfg(any(feature = "xeyes-test", feature = "firefox-test-core"))]
-            {
-                let text = core::str::from_utf8(&raw[..n]).unwrap_or("\u{FFFD}");
-                crate::serial_println!("[CHILD-OUT] {}", text.trim_end_matches('\n'));
-            }
-            // Append to the terminal grid for display when a window exists
-            // (windowed Firefox runs with `TERMINAL == None`, in which case
-            // only the serial mirror + the load-bearing drain happen).
-            if let Some(state) = TERMINAL.lock().as_mut() {
-                let text = core::str::from_utf8(&raw[..n]).unwrap_or("\u{FFFD}");
-                state.write_ansi_str(text);
-            }
-            RENDER_DIRTY.store(true, Ordering::Release);
-            continue; // keep draining while data is flowing
+/// How long [`drain_step`] sleeps at end-of-file, in timer ticks (100 ms).
+/// Also how late the drain thread can notice the next launch's pipe.  That
+/// delays output but loses none: the pipe holds 1 MiB, a writer that fills it
+/// blocks, and [`drain_at_reap`] takes the rest if the child is reaped first.
+pub(crate) const DRAIN_EOF_IDLE_TICKS: u64 = 10;
+
+/// Longest [`drain_step`] parks on an empty pipe before looking again, so an
+/// exec swap or a missed wake cannot strand the drain thread.
+const DRAIN_PARK_TICKS: u64 = 100;
+
+/// What one [`drain_step`] did.  The drain loop ignores it; tests read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "test-mode"), allow(dead_code))]
+pub(crate) enum DrainStep {
+    /// Took this many bytes (now at the start of the caller's buffer).
+    Drained(usize),
+    /// Found the pipe empty, but data arrived before the thread could park.
+    /// Nothing was consumed and the thread did not block; the next step drains.
+    DataArrived,
+    /// Empty with a writer still open: blocked until a write, the last close,
+    /// or the [`DRAIN_PARK_TICKS`] resync.
+    Parked,
+    /// Empty with no writer left (or the pipe is gone): slept
+    /// [`DRAIN_EOF_IDLE_TICKS`].
+    EndOfFile,
+}
+
+/// Show output taken from the launcher pipe.
+fn deliver_output(bytes: &[u8]) {
+    // Mirror the child's stdout/stderr to serial for the harness — the
+    // same child-output stream `poll_output()` emits, NOT a per-read
+    // diagnostic marker (kept off the fast-path spam budget).
+    #[cfg(any(feature = "xeyes-test", feature = "firefox-test-core"))]
+    {
+        let text = core::str::from_utf8(bytes).unwrap_or("\u{FFFD}");
+        crate::serial_println!("[CHILD-OUT] {}", text.trim_end_matches('\n'));
+    }
+    // Append to the terminal grid for display when a window exists
+    // (windowed Firefox runs with `TERMINAL == None`, in which case
+    // only the serial mirror + the load-bearing drain happen).
+    if let Some(state) = TERMINAL.lock().as_mut() {
+        let text = core::str::from_utf8(bytes).unwrap_or("\u{FFFD}");
+        state.write_ansi_str(text);
+    }
+    RENDER_DIRTY.store(true, Ordering::Release);
+}
+
+/// Take and show everything left in the pipe of a child that has been reaped,
+/// before the read end is closed and the rest is freed.  The drain thread may
+/// still be asleep, so this can be all the child wrote.  Stops after one pipe
+/// capacity, in case a surviving descendant keeps writing.
+fn drain_at_reap(pipe_id: u64, raw: &mut [u8]) {
+    let mut left = crate::ipc::pipe::pipe_capacity(pipe_id).unwrap_or(0);
+    while left > 0 {
+        let n = crate::ipc::pipe::pipe_read_and_wake(pipe_id, raw).unwrap_or(0);
+        if n == 0 { break; }
+        deliver_output(&raw[..n]);
+        left = left.saturating_sub(n);
+    }
+}
+
+/// One pass of the drain loop over `pipe_id`: take what is buffered, or block.
+///
+/// End-of-file needs its own arm.  `wait_readable` answers `Ready` there, as
+/// read(2) and poll(2) need: a read of an empty pipe with no writers returns 0
+/// at once (POSIX.1-2017 read(); pipe(7)) and poll(2) reports `POLLHUP`.  A
+/// read(2) caller takes that 0 and leaves.  This thread stays attached until
+/// `poll_output()` reaps the child, so retrying on `Ready` would loop without
+/// ever blocking, and on the reactor's CPU the reap would never happen.
+pub(crate) fn drain_step(pipe_id: u64, raw: &mut [u8]) -> DrainStep {
+    use crate::ipc::pipe::{self, WaitOutcome};
+
+    // REAL drain: frees ring space AND wakes any writer parked on a full
+    // pipe (POSIX write(2); man 7 pipe) — WITHOUT discarding the bytes.
+    let n = pipe::pipe_read_and_wake(pipe_id, raw).unwrap_or(0);
+    if n > 0 {
+        #[cfg(feature = "test-mode")]
+        drain_probe::end_streak();
+        deliver_output(&raw[..n]);
+        return DrainStep::Drained(n);
+    }
+    #[cfg(feature = "test-mode")]
+    drain_probe::zero_read();
+
+    // Empty: park until the child's next write wakes us.
+    let now = crate::arch::x86_64::irq::get_ticks();
+    let step = match pipe::wait_readable(pipe_id, now + DRAIN_PARK_TICKS) {
+        WaitOutcome::Enqueued => {
+            crate::sched::schedule();
+            pipe::waiter_cleanup_reader(pipe_id, crate::proc::current_tid());
+            DrainStep::Parked
         }
+        // `pipe_is_eof` is false while bytes are buffered, so output written
+        // just before the last close is drained before the thread idles.
+        WaitOutcome::Ready if !pipe::pipe_is_eof(pipe_id) => return DrainStep::DataArrived,
+        WaitOutcome::Ready | WaitOutcome::Gone => {
+            // A plain sleep, not the poll bell.  The next child's first write
+            // would ring the bell, but so does all other pipe, socket and
+            // eventfd traffic, and waiting out the sleep loses no output (see
+            // `DRAIN_EOF_IDLE_TICKS`).
+            crate::proc::sleep_ticks(DRAIN_EOF_IDLE_TICKS);
+            DrainStep::EndOfFile
+        }
+    };
+    #[cfg(feature = "test-mode")]
+    drain_probe::note_block(step, now);
+    step
+}
 
-        // Empty: park until the child's next write wakes us (bounded by a
-        // 100-tick resync so an exec swap or a missed wake can never strand us).
-        let now = crate::arch::x86_64::irq::get_ticks();
-        match crate::ipc::pipe::wait_readable(pipe_id, now + 100) {
-            crate::ipc::pipe::WaitOutcome::Ready => continue,
-            crate::ipc::pipe::WaitOutcome::Gone => {
-                // Pipe vanished (exec teardown) — bounded idle, then re-snap.
-                crate::ipc::waitlist::wait_poll_event(now + 10, || false);
-            }
-            crate::ipc::pipe::WaitOutcome::Enqueued => {
-                crate::sched::schedule();
-                crate::ipc::pipe::waiter_cleanup_reader(
-                    pipe_id, crate::proc::current_tid());
-            }
+/// Test builds only: counts drain steps that read nothing, bounds a run of
+/// them that never blocks (so a regression fails a test instead of hanging the
+/// suite), and lets a test end the drain thread it started.
+#[cfg(feature = "test-mode")]
+pub(crate) mod drain_probe {
+    use super::*;
+
+    /// Zero-byte reads in a row without a block that count as a spin.
+    const SPIN_CAP: u64 = 100_000;
+
+    static ZERO_READS: AtomicU64 = AtomicU64::new(0);
+    static STREAK: AtomicU64 = AtomicU64::new(0);
+    static MAX_STREAK: AtomicU64 = AtomicU64::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn zero_read() {
+        ZERO_READS.fetch_add(1, Ordering::Relaxed);
+        let streak = STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+        MAX_STREAK.fetch_max(streak, Ordering::Relaxed);
+        if streak >= SPIN_CAP {
+            crate::serial_println!(
+                "[TERM-DRAIN/SPIN] {} zero-byte reads without blocking; forcing a sleep", streak);
+            crate::proc::sleep_ticks(DRAIN_EOF_IDLE_TICKS);
+            end_streak();
+        }
+    }
+
+    pub(super) fn end_streak() { STREAK.store(0, Ordering::Relaxed); }
+
+    /// End the streak if `step`, begun at tick `since`, waited out its time.
+    /// The clock decides, not the arm taken, so an arm that has lost its
+    /// blocking call still counts as a spin.  A park cut short by a write is
+    /// left to the read that follows it, which ends the streak itself.
+    pub(super) fn note_block(step: DrainStep, since: u64) {
+        let full = if step == DrainStep::Parked { DRAIN_PARK_TICKS } else { DRAIN_EOF_IDLE_TICKS };
+        if crate::arch::x86_64::irq::get_ticks().wrapping_sub(since) >= full { end_streak(); }
+    }
+
+    /// Zero the counters.  Call it with no drain step in progress.
+    pub(crate) fn reset() {
+        for c in [&ZERO_READS, &STREAK, &MAX_STREAK] { c.store(0, Ordering::Relaxed); }
+    }
+
+    /// (zero-byte reads, longest run of them without a block) since [`reset`].
+    pub(crate) fn counts() -> (u64, u64) {
+        (ZERO_READS.load(Ordering::Relaxed), MAX_STREAK.load(Ordering::Relaxed))
+    }
+
+    /// Attach the real drain thread to `pipe_id`, starting it if needed, as
+    /// `spawn_async` does for a launched child.
+    pub(crate) fn attach_thread(pipe_id: u64) {
+        test_set_console_drain_pipe(pipe_id);
+        ensure_output_drain_thread();
+    }
+
+    /// Claim or give up drain ownership with no thread behind it: to
+    /// `poll_output()` this is a drain thread that is asleep.
+    pub(crate) fn set_owned_by_sleeper(owned: bool) {
+        DRAIN_THREAD_STARTED.store(owned, Ordering::Release);
+    }
+
+    /// Detach the drain thread and ask it to exit.  It has given up ownership
+    /// once `drain_thread_owns_pipe()` is false.  Without this it would stay
+    /// for the rest of the suite, disarming the inline console drain and
+    /// parking on the poll bell, both of which other tests observe.
+    pub(crate) fn request_stop() {
+        test_set_console_drain_pipe(0);
+        STOP.store(true, Ordering::Release);
+    }
+
+    pub(super) fn exit_if_stop_requested() {
+        if STOP.swap(false, Ordering::AcqRel) {
+            DRAIN_THREAD_STARTED.store(false, Ordering::Release);
+            crate::proc::exit_thread(0);
         }
     }
 }
@@ -1675,17 +1833,10 @@ pub fn poll_output() {
     }
 
     if let Some((_reaped, code)) = exit_status {
-        // Drain any final bytes the child wrote before exiting, then close the
-        // read end.  These do not need TERMINAL.
-        let mut tail = [0u8; 4096];
-        let tn = crate::ipc::pipe::pipe_read_and_wake(pipe_id, &mut tail).unwrap_or(0);
+        // Drain the bytes the child wrote before exiting, then close the read
+        // end.
+        drain_at_reap(pipe_id, &mut raw);
         crate::ipc::pipe::pipe_close_reader(pipe_id);
-
-        #[cfg(any(feature = "xeyes-test", feature = "firefox-test-core"))]
-        if tn > 0 {
-            let text = core::str::from_utf8(&tail[..tn]).unwrap_or("\u{FFFD}");
-            crate::serial_println!("[CHILD-OUT] {}", text.trim_end_matches('\n'));
-        }
 
         // Tear down the exec-tracking atomics UNCONDITIONALLY (even with no
         // terminal window): the child is gone, so the next launch must start
@@ -1703,10 +1854,6 @@ pub fn poll_output() {
 
         // Best-effort grid update + prompt (cosmetic; skipped if no window).
         if let Some(state2) = TERMINAL.lock().as_mut() {
-            if tn > 0 {
-                let text = core::str::from_utf8(&tail[..tn]).unwrap_or("\u{FFFD}");
-                state2.write_ansi_str(text);
-            }
             if code != 0 {
                 state2.write_str_colored(
                     &alloc::format!("\r\n[exited: code {}]\r\n", code),

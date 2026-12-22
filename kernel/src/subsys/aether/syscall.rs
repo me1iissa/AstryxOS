@@ -242,6 +242,7 @@ pub fn dispatch(
         }
         SYS_EXEC => {
             // exec(path_ptr, path_len) — Aether ABI has no argv/envp
+            if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
             crate::syscall::sys_exec(arg1, arg2, 0, 0)
         }
         SYS_WAITPID => {
@@ -269,18 +270,22 @@ pub fn dispatch(
         }
         SYS_CHDIR => {
             // chdir(path_ptr, path_len) -> 0 or -errno
+            if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
             crate::syscall::sys_chdir(arg1 as *const u8, arg2 as usize)
         }
         SYS_MKDIR => {
             // mkdir(path_ptr, path_len) -> 0 or -errno
+            if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
             crate::syscall::sys_mkdir(arg1 as *const u8, arg2 as usize)
         }
         SYS_RMDIR => {
             // rmdir(path_ptr, path_len) -> 0 or -errno
+            if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
             crate::syscall::sys_rmdir(arg1 as *const u8, arg2 as usize)
         }
         SYS_STAT => {
             // stat(path_ptr, path_len, stat_buf) -> 0 or -errno
+            if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
             crate::syscall::sys_stat(arg1 as *const u8, arg2 as usize, arg3 as *mut u8)
         }
         SYS_FSTAT => {
@@ -331,6 +336,7 @@ pub fn dispatch(
         }
         SYS_UNLINK => {
             // unlink(path_ptr, path_len) -> 0 or -errno
+            if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
             crate::syscall::sys_unlink(arg1 as *const u8, arg2 as usize)
         }
         SYS_GETRANDOM => {
@@ -419,7 +425,14 @@ pub fn dispatch(
             let ip_packed = arg4 as u32;
             let port = arg5 as u16;
             if buf_len == 0 { return 0; }
-            let data = unsafe { core::slice::from_raw_parts(buf_ptr, buf_len) };
+            if !crate::syscall::user_buf_ok(arg2, buf_len) { return -14; } // EFAULT
+            // Copied under one SMAP bracket (Intel SDM Vol. 3A §4.6); the send
+            // itself runs outside it.
+            let data_owned = {
+                let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
+                unsafe { core::slice::from_raw_parts(buf_ptr, buf_len) }.to_vec()
+            };
+            let data: &[u8] = &data_owned;
             if ip_packed == 0 {
                 // No destination — use connected destination (like send())
                 match crate::net::socket::socket_send(socket_id, data) {
@@ -443,7 +456,9 @@ pub fn dispatch(
             // recvfrom(socket_id, buf_ptr, buf_len, _, _) -> bytes_received or -errno
             let socket_id = arg1;
             let buf_ptr = arg2 as *mut u8;
-            let buf_len = arg3 as usize;
+            let buf_len = (arg3 as usize).min(crate::syscall::MAX_RW_COUNT);
+            // Before the receive, so a refused call dequeues nothing.
+            if !crate::syscall::user_buf_ok(arg2, buf_len) { return -14; } // EFAULT
             // Distinguish "would block" (-EAGAIN) from "orderly EOF" (0) the
             // same way the Linux personality does — an empty receive on a
             // live socket must not read as a 0-byte EOF, or a polled reader
@@ -458,6 +473,7 @@ pub fn dispatch(
                     let copy_len = data.len().min(buf_len);
                     if copy_len > 0 {
                         unsafe {
+                            let _g = crate::arch::x86_64::smap::UserGuard::new();
                             core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, copy_len);
                         }
                     }
@@ -501,7 +517,13 @@ pub fn dispatch(
         // 158: arch_prctl(code, addr) — TLS/FS-base setup.
         // Handled here as a defensive fallback for Linux ELF processes that
         // race through the scheduler before the caller sets linux_abi=true.
-        158 => crate::subsys::linux::syscall::sys_arch_prctl(arg1, arg2),
+        158 => {
+            // ARCH_GET_FS / ARCH_GET_GS store the base at `addr`.
+            if matches!(arg1, 0x1003 | 0x1004) && !crate::syscall::user_buf_ok(arg2, 8) {
+                return -14; // EFAULT — arch_prctl(2)
+            }
+            crate::subsys::linux::syscall::sys_arch_prctl(arg1, arg2)
+        }
         _ => {
             crate::serial_println!("[SYSCALL] Unknown syscall: {}", num);
             -38 // ENOSYS
