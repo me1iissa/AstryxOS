@@ -406,6 +406,39 @@ impl SignalState {
         }
     }
 
+    /// The state a new process starts with: its creator's actions and blocked
+    /// set, no pending signal and no stop or continue to report
+    /// (POSIX.1-2017 fork(), clone(2)).
+    pub fn for_child(&self) -> Self {
+        Self {
+            pending: 0,
+            blocked: self.blocked,
+            actions: self.actions,
+            action_flags: self.action_flags,
+            action_mask: self.action_mask,
+            child_event: None,
+        }
+    }
+
+    /// Set every caught signal back to the default action; ignored ones stay
+    /// ignored.  For execve(2), because a handler is an address in the program
+    /// image that is gone (POSIX.1-2017 exec), and for CLONE_CLEAR_SIGHAND
+    /// (clone3(2)).  The blocked set is kept, and so are the pending signals,
+    /// except an unblocked one that the default action ignores.
+    pub fn reset_caught_for_pid(&mut self, pid: u64) {
+        for action in self.actions.iter_mut() {
+            if matches!(action, SigAction::Handler { .. }) {
+                *action = SigAction::Default;
+            }
+        }
+        // Set by the old program, for its own actions.
+        self.action_flags.fill(0);
+        self.action_mask.fill(0);
+        // Not through `set_action_for_pid`: that is sigaction(), which discards
+        // a blocked signal too.  This applies the rule stated at `pending`.
+        self.set_blocked_for_pid(self.blocked, pid);
+    }
+
     /// Is the action for `sig` to ignore it: SIG_IGN, or SIG_DFL for a signal
     /// ignored by default?  Never true of SIGKILL and SIGSTOP (sigaction(2)).
     fn is_ignored(&self, sig: u8) -> bool {

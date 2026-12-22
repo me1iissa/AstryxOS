@@ -3930,7 +3930,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             } else {
                 // Fork-style clone: new address space copy.
                 // Pass flags and child_tidptr for CLONE_CHILD_SETTID support.
-                crate::syscall::sys_fork_impl(flags, arg4)
+                // clone(2) has 32 flag bits; the higher ones are clone3(2)'s.
+                crate::syscall::sys_fork_impl(flags & 0xFFFF_FFFF, arg4)
             }
         }
         // 57: fork
@@ -4607,6 +4608,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             if !clone_user_ptrs_ok(clone_flags, parent_tidptr, child_tidptr, tls) {
                 return -14; // EFAULT
             }
+            // CLONE_CLEAR_SIGHAND (bit 32, clone3(2) only) cannot be combined
+            // with CLONE_SIGHAND, whatever kind of child is asked for.
+            const EXCLUSIVE: u64 = CLONE_CLEAR_SIGHAND | CLONE_SIGHAND;
+            if clone_flags & EXCLUSIVE == EXCLUSIVE { return -22; } // EINVAL
             // Test-only: park here, after the clone_args read, as a demand
             // fault on a file-backed clone_args page would.
             #[cfg(feature = "test-mode")]
@@ -4694,16 +4699,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     None => return -11, // EAGAIN
                 };
 
-                // CLONE_CLEAR_SIGHAND lives in the upper half of clone_args.flags
-                // (bit 32) per clone3(2).  It cannot be combined with CLONE_SIGHAND.
                 let is_vfork = clone_flags & CLONE_VFORK != 0;
-
-                // Reject the explicitly-illegal combination per clone3(2).
-                if clone_flags & CLONE_CLEAR_SIGHAND != 0
-                    && clone_flags & CLONE_SIGHAND != 0
-                {
-                    return -22; // EINVAL
-                }
 
                 crate::serial_println!("[CLONE3-VM] pid={} func={:#x} arg={:#x} rip={:#x} sp={:#x} clear_sighand={}",
                     pid, func, thread_arg, original_rip, sp,
@@ -4713,8 +4709,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     Some((child_pid, child_tid)) => {
                         // CLONE_CLEAR_SIGHAND: reset child's sigactions (SIG_IGN
                         // preserved, everything else → SIG_DFL).  Done AFTER
-                        // fork_process_share_vm so the child has its own fresh
-                        // SignalState to mutate.  Per clone3(2).
+                        // fork_process_share_vm so the child has its own copy
+                        // of the SignalState to mutate.  Per clone3(2).
                         if clone_flags & CLONE_CLEAR_SIGHAND != 0 {
                             crate::proc::clear_sighand(child_pid);
                         }
@@ -4862,7 +4858,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     None => -11 // EAGAIN
                 }
             } else {
-                dispatch(56, clone_flags, sp, parent_tidptr, child_tidptr, tls, 0)
+                // Fork-style, as in clone(56), with the flags only clone3 has.
+                crate::syscall::sys_fork_impl(clone_flags, child_tidptr)
             }
         }
 

@@ -5251,6 +5251,18 @@ pub fn install_fd(pid: Pid, fd: crate::vfs::FileDescriptor) -> i64 {
     install_fds(pid, [fd]).map_or_else(|errno| errno, |[n]| n as i64)
 }
 
+/// The signal state a new child of `parent_pid` starts with (see
+/// `SignalState::for_child`).  A clean one if the parent has none: a kernel
+/// process, or one that ended meanwhile.  Takes PROCESS_TABLE.
+///
+/// A function of its own because the state is over 2 KiB: it is copied straight
+/// into the new `Process`, not through another local on the kernel stack.
+fn signal_state_for_child(parent_pid: Pid) -> crate::signal::SignalState {
+    PROCESS_TABLE.lock().iter().find(|p| p.pid == parent_pid)
+        .and_then(|p| p.signal_state.as_ref())
+        .map_or_else(crate::signal::SignalState::new, |ss| ss.for_child())
+}
+
 /// Fork a process: create a child that is a copy of the parent.
 ///
 /// If the parent runs on a user address space, performs Copy-on-Write (CoW)
@@ -5443,7 +5455,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         supplementary_groups: parent_groups,
         umask: parent_umask,
         vm_space: child_vm_space,
-        signal_state: Some(crate::signal::SignalState::new()),
+        signal_state: Some(signal_state_for_child(parent_pid)),
         linux_abi: parent_linux_abi,
         handle_table: Some(crate::ob::handle::HandleTable::new()),
         subsystem: parent_subsystem,
@@ -5711,7 +5723,7 @@ pub fn fork_process_share_vm(
         // free_process_memory / free_vm_space short-circuit on None, so
         // child exit never touches the parent's page tables or frames.
         vm_space: None,
-        signal_state: Some(crate::signal::SignalState::new()),
+        signal_state: Some(signal_state_for_child(parent_pid)),
         linux_abi: parent_linux_abi,
         handle_table: Some(crate::ob::handle::HandleTable::new()),
         subsystem: parent_subsystem,
@@ -6358,34 +6370,14 @@ pub fn vfork_isolated_tls_cleanup(range: VforkRange) {
 /// Apply `CLONE_CLEAR_SIGHAND` semantics to a process's signal-action table.
 ///
 /// Per `clone3(2)`: every signal whose current handler is not `SIG_IGN` is
-/// reset to `SIG_DFL`.  `SIG_IGN` is preserved.  `sa_flags` and `sa_mask` are
-/// cleared for signals that get reset.
+/// reset to `SIG_DFL`.  `SIG_IGN` is preserved.
 ///
 /// Returns `true` if the process was found and modified; `false` otherwise.
-/// The signal-pending hint is recomputed to clear any stale bits implied by
-/// the reset.
 pub fn clear_sighand(pid: Pid) -> bool {
     let mut procs = PROCESS_TABLE.lock();
-    let p = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return false,
-    };
-    let ss = match p.signal_state.as_mut() {
-        Some(s) => s,
-        None => return false,
-    };
-    for sig in 0..(crate::signal::MAX_SIGNAL as usize) {
-        match ss.actions[sig] {
-            crate::signal::SigAction::Ignore => {
-                // SIG_IGN preserved across CLONE_CLEAR_SIGHAND.
-            }
-            _ => {
-                ss.set_action_for_pid(sig as u8, crate::signal::SigAction::Default, pid);
-                ss.action_flags[sig] = 0;
-                ss.action_mask[sig]  = 0;
-            }
-        }
-    }
+    let state = procs.iter_mut().find(|p| p.pid == pid).and_then(|p| p.signal_state.as_mut());
+    let Some(ss) = state else { return false };
+    ss.reset_caught_for_pid(pid);
     true
 }
 
@@ -6523,7 +6515,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         supplementary_groups: Vec::new(),
         umask: 0o022,
         vm_space: None, // No VmSpace — shares parent's page tables directly
-        signal_state: Some(crate::signal::SignalState::new()),
+        signal_state: Some(signal_state_for_child(parent_pid)),
         linux_abi: parent_linux_abi,
         handle_table: Some(crate::ob::handle::HandleTable::new()),
         subsystem: crate::win32::SubsystemType::Native,
