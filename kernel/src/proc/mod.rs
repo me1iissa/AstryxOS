@@ -781,7 +781,78 @@ pub fn signal_pending_hint_get(pid: Pid) -> u64 {
 }
 
 /// Process table.
+#[cfg(not(feature = "test-mode"))]
 pub static PROCESS_TABLE: Mutex<Vec<Process>> = Mutex::new(Vec::new());
+#[cfg(not(feature = "test-mode"))]
+pub type ProcessTableGuard = spin::MutexGuard<'static, Vec<Process>>;
+/// Process table.  Test builds record which thread holds it.
+#[cfg(feature = "test-mode")]
+pub static PROCESS_TABLE: process_table_owner::OwnedTable = process_table_owner::OwnedTable::new();
+#[cfg(feature = "test-mode")]
+pub use process_table_owner::Guard as ProcessTableGuard;
+
+/// Test builds only: [`PROCESS_TABLE`] with a record of the holding thread, so
+/// a test can ask whether the running thread holds the table at a point where
+/// the lock order forbids it.  The record is written after the lock is taken
+/// and cleared before it is released, so a thread reads its own key here only
+/// while it holds the lock.  It names the thread, not the CPU, because a page
+/// fault taken under the lock may block and resume on another CPU.
+#[cfg(feature = "test-mode")]
+pub mod process_table_owner {
+    use super::{Mutex, Process, Vec};
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const NOBODY: u64 = u64::MAX;
+    static OWNER: AtomicU64 = AtomicU64::new(NOBODY);
+
+    /// The running thread; TID 0 is shared by the idle contexts, so those are
+    /// told apart by CPU.
+    fn me() -> u64 {
+        match super::current_tid() {
+            0 => (1 << 63) | crate::arch::x86_64::apic::cpu_index() as u64,
+            tid => tid,
+        }
+    }
+
+    /// True if the running thread holds [`super::PROCESS_TABLE`].
+    pub fn held_by_current() -> bool {
+        OWNER.load(Ordering::Acquire) == me()
+    }
+
+    pub struct OwnedTable(Mutex<Vec<Process>>);
+
+    /// Guard for [`OwnedTable`].  Its `Drop` body clears the record before the
+    /// inner guard releases the lock (fields drop after the body).
+    pub struct Guard(spin::MutexGuard<'static, Vec<Process>>);
+
+    impl OwnedTable {
+        pub(super) const fn new() -> Self { Self(Mutex::new(Vec::new())) }
+        pub fn lock(&'static self) -> Guard { Self::guard(self.0.lock()) }
+        pub fn try_lock(&'static self) -> Option<Guard> { self.0.try_lock().map(Self::guard) }
+        fn guard(inner: spin::MutexGuard<'static, Vec<Process>>) -> Guard {
+            OWNER.store(me(), Ordering::Release);
+            Guard(inner)
+        }
+    }
+
+    /// Generic lock helpers (diagnostics) see the plain mutex; a hold taken
+    /// that way is not recorded.
+    impl Deref for OwnedTable {
+        type Target = Mutex<Vec<Process>>;
+        fn deref(&self) -> &Self::Target { &self.0 }
+    }
+    impl Deref for Guard {
+        type Target = Vec<Process>;
+        fn deref(&self) -> &Vec<Process> { &self.0 }
+    }
+    impl DerefMut for Guard {
+        fn deref_mut(&mut self) -> &mut Vec<Process> { &mut self.0 }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) { OWNER.store(NOBODY, Ordering::Release); }
+    }
+}
 /// Thread table.
 pub static THREAD_TABLE: Mutex<Vec<Thread>> = Mutex::new(Vec::new());
 
@@ -1006,7 +1077,7 @@ pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
 /// still serviceable by the ordinary ISR while that CPU spins.  The common
 /// (uncontended) case is `try_lock()` succeeding immediately — identical cost
 /// to a plain `lock()`; only on contention does the drain loop run.
-pub fn lock_process_table_draining() -> spin::MutexGuard<'static, Vec<Process>> {
+pub fn lock_process_table_draining() -> ProcessTableGuard {
     if let Some(guard) = PROCESS_TABLE.try_lock() {
         return guard;
     }
@@ -4579,6 +4650,27 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
         crate::ipc::pipe::pipe_close_writer(fd.inode);
     } else {
         crate::ipc::pipe::pipe_close_reader(fd.inode);
+    }
+}
+
+/// Drop the open-file-description reference of a descriptor that execve(2)
+/// (close-on-exec) or dup2(2) (replaced slot) has taken out of a descriptor
+/// table: an anonymous pipe end, an AF_UNIX socket or an eventfd.  The object
+/// goes away only with its last reference (POSIX `close()`), so one still open
+/// in another process is unaffected.  Other types carry no count here.
+///
+/// The caller must not hold `PROCESS_TABLE`: dropping a last reference wakes
+/// waiters and rings the poll bell, and the lock order is poll bell first,
+/// `PROCESS_TABLE` second (`ipc::waitlist::wait_poll_event`).
+pub fn release_detached_fd(fd: &crate::vfs::FileDescriptor) {
+    match fd.file_type {
+        crate::vfs::FileType::Pipe => close_pipe_fd(fd),
+        // An AF_INET socket lives in `crate::net::socket`'s own table and is
+        // not counted by the unix layer.
+        crate::vfs::FileType::Socket if fd.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
+            crate::net::unix::close(fd.inode),
+        crate::vfs::FileType::EventFd => crate::ipc::eventfd::close(fd.inode),
+        _ => {}
     }
 }
 

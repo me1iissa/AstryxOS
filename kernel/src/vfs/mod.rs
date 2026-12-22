@@ -2789,7 +2789,10 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
         FileType::SignalFd => {
             match crate::ipc::signalfd::read(inode, buf, count) {
                 Ok(n) => Ok(n),
-                Err(e) => Err(if e == -11 { VfsError::WouldBlock } else { VfsError::BadFd }),
+                Err(-11) => Err(VfsError::WouldBlock),
+                Err(-14) => Err(VfsError::Fault),
+                Err(-22) => Err(VfsError::InvalidArg),
+                Err(_) => Err(VfsError::BadFd),
             }
         }
         FileType::InotifyFd => {
@@ -3293,9 +3296,9 @@ fn generate_proc_status_impl(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
             for sig in 1..crate::signal::MAX_SIGNAL {
                 match ss.actions[sig as usize] {
                     crate::signal::SigAction::Ignore =>
-                        ign |= 1u64 << (sig - 1),
+                        ign |= crate::signal::sigbit(sig),
                     crate::signal::SigAction::Handler { .. } =>
-                        cgt |= 1u64 << (sig - 1),
+                        cgt |= crate::signal::sigbit(sig),
                     _ => {}
                 }
             }
