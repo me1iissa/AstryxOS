@@ -24,7 +24,8 @@ Exit codes:
     0  — PASS        complete suite, no failures (or only allow-listed ones)
     1  — FAIL        complete suite with a failure that gates: an unexpected
                      [FAIL], a failure-count mismatch (kernel count vs named
-                     an audit violation, or fewer tests than the floor
+                     an audit violation, fewer tests than the floor, or
+                     fewer CPUs online than --expect-cpus
     2  — HUNG        idle timeout with no new serial output
     3  — TIMEOUT     hard timeout (total runtime exceeded)
     4  — CRASH       QEMU exited with a status the kernel never produces
@@ -529,7 +530,8 @@ def main():
         allow_re, min_total=min_total, elapsed_s=elapsed,
         expected_skips=expected_skips,
         expect_commit=args.expect_commit,
-        expect_features=args.expect_features)
+        expect_features=args.expect_features,
+        expect_cpus=args.expect_cpus)
     exit_code = verdict["exit_code"]
 
     print()
@@ -544,6 +546,9 @@ def main():
                              f"elapsed {elapsed:.1f}s)"))
     print(_c(CYAN if exit_code == 0 else RED,
              f"[WATCH] reason: {verdict['reason']}"))
+    if args.expect_cpus is not None:
+        print(_c(CYAN, f"[WATCH] CPUs online: {verdict['online_cpus']}, "
+                       f"expected {args.expect_cpus}"))
     print(_c(CYAN, f"[WATCH] test-count floor applied: {min_total}"
                    + (" (disabled)" if min_total == 0 else "")))
     if verdict["allow_listed"]:

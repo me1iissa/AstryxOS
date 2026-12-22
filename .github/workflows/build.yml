@@ -362,6 +362,10 @@ jobs:
     name: kernel smoke (QEMU boot + test suite)
     runs-on: ubuntu-24.04
     needs: kernel-build
+    # Run even when kernel-build failed: this job builds the kernel itself and
+    # uses kernel-build only for its cache.  Without this it would be skipped,
+    # and a skipped job satisfies a required status check.
+    if: ${{ !cancelled() }}
     # Raised from 20 to cover the bounded retry below (up to 3 × 900s boots in
     # the worst all-flake case). The happy path is a single ~3–4 min attempt.
     timeout-minutes: 50
@@ -537,6 +541,7 @@ jobs:
       # --expect-commit / --expect-feature: the serial log must say it came
       # from THIS checkout built with test-mode, so a kernel left over in a
       # restored cache or staged from another build cannot decide the job.
+      # The script also requires ASTRYX_SMP CPUs to have come online.
       # `git rev-parse HEAD`, not the PR head sha: on pull_request events
       # actions/checkout checks out the merge commit.
       - name: Run headless test suite (SMP=1, bounded retry)
@@ -590,8 +595,11 @@ jobs:
   # runners now pass it: 10/10 single-attempt calibration runs on master
   # c5f3b7ef, 10/10 on each of the #792 and #793 branches, and every push to
   # master since #786 (a448fdb3), all with only allow-listed failures.
-  # Failure mode this prevents: a change that breaks only with two CPUs online
-  # (a cross-CPU race, a lost IPI) merging with green checks.
+  # Failure mode this prevents: a change that breaks two-CPU operation every
+  # time (the second CPU does not start, a cross-CPU test fails, every boot
+  # hangs) merging with green checks.  An intermittent hang or crash can still
+  # pass on a retry; it then shows as a warning, a summary row per attempt and
+  # an uploaded artifact, not as a red check.
   #
   # #714 stays the reference for that corruption: its cause has not been
   # identified.  If this job turns flaky, measure it with the calibration jobs
@@ -600,6 +608,7 @@ jobs:
     name: kernel smoke SMP=2 (QEMU boot + test suite)
     runs-on: ubuntu-24.04
     needs: kernel-build
+    if: ${{ !cancelled() }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v6
