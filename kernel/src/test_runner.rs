@@ -55530,7 +55530,10 @@ fn yield_until_ticks(ticks: u64, done: impl FnMut() -> bool) -> bool {
 /// Consecutive checks without the tick counter moving after which a wait
 /// gives up and reports a stalled clock.  A live clock advances every 10 ms;
 /// a check costs at least one scheduler pass, so even a fast host makes far
-/// fewer than this many checks in one tick.
+/// fewer than this many checks in one tick.  The cap counts checks, not time:
+/// where one check is expensive (a caller that adds its own spin or polls the
+/// network in the predicate), the stalled-clock report takes that much longer
+/// to arrive.
 const TICK_WAIT_STALL_CAP: u64 = 200_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55628,6 +55631,12 @@ fn tick_wait_with(mut budget: TickBudget, mut done: impl FnMut() -> bool) -> Tic
 /// one of their threads is dead, so a test that launches a program which forks
 /// leaves nothing allocating, polling or forking under later tests.  The check
 /// repeats, so a child forked during the sweep is ended too.
+///
+/// Known limit: the sweep can end a process from outside while one of its
+/// threads is part-way through its own exit on another CPU.  The group-exit
+/// path releases pipe, socket and eventfd references from a copy of the
+/// descriptor table, without emptying the slots or checking for an exit
+/// already in progress, so the two exits can each release the same reference.
 fn end_processes_from(first: crate::proc::Pid, ticks: u64) -> TickBudget {
     tick_wait(ticks, || {
         let live: alloc::vec::Vec<_> = crate::proc::PROCESS_TABLE.lock().iter()
