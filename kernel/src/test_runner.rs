@@ -49131,6 +49131,11 @@ fn test_serial_write_fifo_irq_window() -> bool {
         test_fail!("serial_fifo_irq", "interrupts are off on entry — nothing to measure");
         return false;
     }
+    // The counts below mean nothing if a window can open and close unseen.
+    if !WriteTrace::sees_brief_window() {
+        test_fail!("serial_fifo_irq", "the trace misses a window that closes again at once");
+        return false;
+    }
 
     let rdtsc = || -> u64 {
         let lo: u32; let hi: u32;

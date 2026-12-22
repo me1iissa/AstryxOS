@@ -163,9 +163,17 @@ static PER_CPU_IN_SERIAL: [AtomicBool; crate::arch::x86_64::apic::MAX_CPUS] =
 /// on the writer's own stack and is returned to it, so nothing another CPU,
 /// an interrupt handler or a preempting thread prints can change it.
 ///
-/// Everything is recorded where it happens (the LSR poll, the THR write, the
-/// step from one byte to the next) and window ends are read from RFLAGS.IF,
-/// so the counts follow what the code does, not how it is divided into calls.
+/// Everything is recorded at the port access itself (the LSR poll, the THR
+/// write).  An access belongs to a new window if interrupts were enabled since
+/// the previous one, which is known in two ways:
+///
+/// - `hal::enable_interrupts` was called on this CPU (`hal::irq_opens`).  This
+///   sees every such call, however soon interrupts are disabled again.  While
+///   they stay off nothing else runs on this CPU, so other output cannot
+///   change the count.
+/// - RFLAGS.IF read as set at a point between two bytes or after a chunk.  This
+///   is the only sign of a window opened by other means (a bare STI or POPF),
+///   and it misses one that is closed again before the next such point.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteTrace {
     /// Bytes written to the THR.
@@ -174,7 +182,7 @@ pub(crate) struct WriteTrace {
     /// Completed waits for LSR.THRE.
     #[cfg(feature = "test-mode")]
     pub polls: usize,
-    /// Interrupts-off windows in which at least one byte was sent.
+    /// Interrupts-off windows in which the port was polled or written.
     #[cfg(feature = "test-mode")]
     pub windows: usize,
     /// Most bytes sent inside one such window.
@@ -183,9 +191,12 @@ pub(crate) struct WriteTrace {
     /// Polls and THR writes done with interrupts enabled; must stay 0.
     #[cfg(feature = "test-mode")]
     pub unmasked: usize,
-    /// Bytes sent since interrupts were last seen enabled.
+    /// Bytes sent so far in the current window.
     #[cfg(feature = "test-mode")]
     in_window: usize,
+    /// The current window, as `hal::irq_opens::mark()`; `None` once it ended.
+    #[cfg(feature = "test-mode")]
+    window: Option<(usize, usize)>,
     /// The call hit the same-CPU re-entry guard, so it did not take the
     /// chunked path and the counts above are all zero.
     #[cfg(feature = "test-mode")]
@@ -193,13 +204,25 @@ pub(crate) struct WriteTrace {
 }
 
 impl WriteTrace {
+    /// The port is being used: is this still the same interrupts-off window?
+    #[cfg(feature = "test-mode")]
+    fn port_used(&mut self) {
+        self.unmasked += hal::interrupts_enabled() as usize;
+        let now = Some(hal::irq_opens::mark());
+        if self.window != now {
+            self.window = now;
+            self.windows += 1;
+            self.in_window = 0;
+        }
+    }
+
     /// A wait for LSR.THRE succeeded.
     #[inline(always)]
     fn polled(&mut self) {
         #[cfg(feature = "test-mode")]
         {
             self.polls += 1;
-            self.unmasked += hal::interrupts_enabled() as usize;
+            self.port_used();
         }
     }
 
@@ -209,8 +232,7 @@ impl WriteTrace {
         #[cfg(feature = "test-mode")]
         {
             self.bytes += 1;
-            self.unmasked += hal::interrupts_enabled() as usize;
-            self.windows += (self.in_window == 0) as usize;
+            self.port_used();
             self.in_window += 1;
             self.largest_window = self.largest_window.max(self.in_window);
         }
@@ -222,13 +244,14 @@ impl WriteTrace {
     fn window_end(&mut self) {
         #[cfg(feature = "test-mode")]
         if hal::interrupts_enabled() {
-            self.in_window = 0;
+            self.window = None;
         }
     }
 
-    /// Next byte of a burst.  Looks for a window end between the bytes; doing
-    /// it here, outside the loop body, means a cli/sti pair placed anywhere in
-    /// that body is seen.
+    /// Next byte of a burst.  Reads RFLAGS.IF between the bytes, so interrupts
+    /// left enabled by the loop body are seen however they were enabled.  A
+    /// window the body both opens and closes is not visible here; `port_used`
+    /// sees it, if it was opened with `hal::enable_interrupts`.
     #[inline(always)]
     fn next_byte(&mut self, burst: &mut core::slice::Iter<u8>) -> Option<u8> {
         self.window_end();
@@ -242,6 +265,23 @@ impl WriteTrace {
         {
             self.reentered = true;
         }
+    }
+
+    /// Does the trace tell one window from two when interrupts are enabled only
+    /// for an instant between two bytes?  Touches no port.  Call with
+    /// interrupts enabled.
+    #[cfg(feature = "test-mode")]
+    pub(crate) fn sees_brief_window() -> bool {
+        let mut t = Self::default();
+        hal::disable_interrupts();
+        t.sent();
+        t.sent();
+        let before = t.windows;
+        hal::enable_interrupts();
+        hal::disable_interrupts();
+        t.sent();
+        hal::enable_interrupts();
+        before == 1 && t.windows == 2 && t.largest_window == 2
     }
 }
 
