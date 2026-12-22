@@ -21,7 +21,9 @@
  * The first three must work and return sane values; they run last.  The others
  * must fail with EFAULT (POSIX.1-2017 XSH 2.3; the ERRORS section of each call's
  * man page), leave the process alive, and leave no side effect where the row has
- * a `state` function to look for one.
+ * a `state` or `seen` function to look for one.
+ *
+ * The files that some rows need are made in DIR and removed at the end.
  *
  * To add a call, add a row; nothing else needs to change.  An object may have at
  * most 2 pages, and an input at most OBJ_MAX bytes; bad_row() checks this before
@@ -55,6 +57,8 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
@@ -86,8 +90,11 @@ struct row {
     void (*fill)(void *p);              /* IN: build a valid object; one that
                                            would change `state`, if there is one */
     long (*state)(void);                /* must not change when the call fails */
-    int may_be_short;                   /* a byte stream: straddle may return a
-                                           count, but only of bytes delivered */
+    long (*seen)(void);                 /* the same, asked by the parent, which sees
+                                           what the caller itself cannot */
+    int may_be_short;                   /* a byte stream or whole records: straddle
+                                           may return a count, but only of bytes
+                                           delivered */
     int null_ok;                        /* NULL means "not wanted": it succeeds */
 };
 
@@ -154,6 +161,111 @@ CALL(c_uname, SYS_uname, p)
 CALL(c_random, SYS_getrandom, p, 16, 0)
 CALL(c_random_long, SYS_getrandom, p, 2 * PAGE, 0)
 
+/* ---- files, directories, locks and mappings --------------------------- */
+
+#define DIR "/tmp/uaccess.d"
+#define DATA "hello"                    /* contents of the file "held" */
+#define SHM_KEY 0x75616363
+#define SHM_SIZE (3 * PAGE)
+#define LISTING 2048u                   /* room for any of the directory listings */
+#define MAPPED (96 * PAGE)              /* what mincore is asked about */
+#define NENTRIES 8
+static int dir_fd = -1, proc_fd = -1, held_fd = -1, free_fd = -1, shm_id = -1;
+static unsigned char *shared, *target;
+
+struct how { uint64_t flags, mode, resolve; };  /* struct open_how, openat2(2) */
+
+CALL(c_shmctl, SYS_shmctl, shm_id, IPC_STAT, p)
+CALL(c_readlink, SYS_readlink, "/proc/self/cwd", p, 64)
+CALL(c_readlinkat, SYS_readlinkat, AT_FDCWD, "/proc/self/cwd", p, 8)
+CALL(c_statx, SYS_statx, AT_FDCWD, DIR "/held", 0, 0x7ff, p)
+CALL(c_stat, SYS_stat, DIR "/held", p)
+CALL(c_lstat, SYS_lstat, DIR "/held", p)
+CALL(c_fstat, SYS_fstat, held_fd, p)
+CALL(c_fstat_tty, SYS_fstat, 0, p)
+CALL(c_newfstatat, SYS_newfstatat, AT_FDCWD, DIR "/held", p, 0)
+CALL(c_newfstatat_dir, SYS_newfstatat, dir_fd, "held", p, 0)
+CALL(c_statfs, SYS_statfs, DIR, p)
+CALL(c_fstatfs, SYS_fstatfs, held_fd, p)
+CALL(c_mincore, SYS_mincore, shared, MAPPED, p)
+CALL(c_getcwd, SYS_getcwd, p, PAGE)
+CALL(c_getlk_held, SYS_fcntl, held_fd, F_GETLK, p)
+CALL(c_getlk_free, SYS_fcntl, free_fd, F_GETLK, p)
+CALL(c_setlk, SYS_fcntl, free_fd, F_SETLK, p)
+CALL(c_setlkw, SYS_fcntl, free_fd, F_SETLKW, p)
+
+/* Open DIR as `p` says: 0 if that worked and O_CLOEXEC was honoured. */
+static long open_as(const void *p, size_t size) {
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, DIR, p, size), cloexec;
+    if (fd < 0) return fd;
+    cloexec = fcntl(fd, F_GETFD) & FD_CLOEXEC;
+    close(fd);
+    return !cloexec == !(((const struct how *)p)->flags & O_CLOEXEC) ? 0 : -2;
+}
+static long c_openat2(void *p) { return open_as(p, sizeof(struct how)); }
+/* A longer structure is accepted if what the kernel does not know is zero.
+ * Then the size rules of openat2(2): EINVAL below the first version, E2BIG for a
+ * tail that is not zero. */
+static long c_openat2_long(void *p) {
+    unsigned char big[sizeof(struct how) + 200] = { 0 };
+    long r = open_as(p, sizeof(struct how) + 8);
+    if (r != 0) return r;
+    if (open_as(big, sizeof big) != 0) return -3;
+    big[sizeof big - 1] = 1;
+    if (open_as(big, sizeof big) != -1 || errno != E2BIG) return -4;
+    if (open_as(big, sizeof(struct how) - 1) != -1 || errno != EINVAL) return -5;
+    return 0;
+}
+
+/* List a directory with the first buffer at `p`.  Returns what that first call
+ * returned, or -2 if the calls after it do not deliver exactly the rest: an
+ * entry was lost, repeated or torn. */
+static long list(long nr, int fd, void *p) {
+    static unsigned char whole[LISTING], rest[LISTING];
+    long first, r, n = 0;
+    lseek(fd, 0, SEEK_SET);
+    first = syscall(nr, fd, p, LISTING);
+    if (first == -1) return first;
+    while ((r = syscall(nr, fd, rest + n, sizeof rest - (size_t)n)) > 0) n += r;
+    lseek(fd, 0, SEEK_SET);
+    r = syscall(nr, fd, whole, sizeof whole);
+    lseek(fd, 0, SEEK_SET);
+    return first + n == r && !memcmp(whole, p, (size_t)first)
+        && !memcmp(whole + first, rest, (size_t)n) ? first : -2;
+}
+static long c_getdents64(void *p) { return list(SYS_getdents64, dir_fd, p); }
+static long c_getdents64_proc(void *p) { return list(SYS_getdents64, proc_fd, p); }
+static long c_getdents(void *p) { return list(SYS_getdents, dir_fd, p); }
+
+/* Grow the two pages at `p` to four.  Pages three and four are in use, so the
+ * mapping has to move: to a place the kernel picks, or to `target`. */
+static int moving;                      /* `p` holds a pattern, see f_move */
+static long move(void *p, int fixed) {
+    unsigned char *q = (unsigned char *)((uintptr_t)p & ~(uintptr_t)(PAGE - 1));
+    void *stop = MAP_FAILED;
+    long r;
+    int err;
+    if (!q)                             /* nothing is mapped after a null pointer */
+        stop = mmap(q + 2 * PAGE, PAGE, PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    r = syscall(SYS_mremap, q, 2 * PAGE, 4 * PAGE, MREMAP_MAYMOVE | (fixed ? MREMAP_FIXED : 0), target);
+    err = errno;
+    if (r != -1) {                      /* put the pages back where they were */
+        if (r == (long)(uintptr_t)q) return -2;
+        mmap(q, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        memcpy(q, (void *)r, 2 * PAGE);
+        munmap((void *)r, 4 * PAGE);
+        r = 0;
+    }
+    if (fixed)                          /* gone even if the call failed, mremap(2) */
+        mmap(target, 4 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (stop != MAP_FAILED) munmap(stop, PAGE);
+    errno = err;
+    return r;
+}
+static long c_mremap(void *p) { return move(p, 0); }
+static long c_mremap_fixed(void *p) { return move(p, 1); }
+
 /* ---- valid inputs ---------------------------------------------------- */
 
 static long st_caps(void);
@@ -169,6 +281,12 @@ static void f_rlimit(void *p) {
 }
 static void f_nap(void *p)    { struct timespec t = { 0, 1000000 }; memcpy(p, &t, sizeof t); }
 static void f_timer(void *p)  { struct itimerval t = { { 0, 0 }, { 1000, 0 } }; memcpy(p, &t, sizeof t); }
+static void f_how(void *p)    { struct how h[2] = { { O_RDONLY | O_CLOEXEC, 0, 0 } }; memcpy(p, h, 32); }
+static void f_lock(void *p) {
+    struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    memcpy(p, &l, sizeof l);
+}
+static void f_move(void *p)   { memset(p, 0x3C, OBJ_MAX); moving = 1; }
 
 /* ---- believable results ---------------------------------------------- */
 
@@ -201,6 +319,35 @@ SANE(s_itimer, ret == 0 && !q[0] && !q[1] && !q[2] && !q[3])
 SANE(s_uname, ret == 0 && w[0] != 0xA5A5A5A5u && !strcmp((const char *)p + 4 * 65, "x86_64"))
 SANE(s_random, ret == 16 && (q[0] != 0xA5A5A5A5A5A5A5A5u || q[1] != 0xA5A5A5A5A5A5A5A5u))
 SANE(s_random_long, ret == 2 * PAGE && q[1023] != 0xA5A5A5A5A5A5A5A5u && q[1023] != q[0])
+/* shmctl(2) and the psABI: shm_perm is 48 bytes, then shm_segsz; shm_nattch is
+ * at 88.  The last two words are reserved. */
+SANE(s_shmid, ret == 0 && w[0] == SHM_KEY && q[6] == SHM_SIZE && q[11] == 0 && q[13] == 0)
+/* readlink(2): no null byte is added, and a long target is cut off. */
+#define SAME(p, n) (((const char *)(p))[n] == ((const char *)(p))[(n) + 1])
+SANE(s_link, ret == strlen(DIR) && !memcmp(p, DIR, strlen(DIR)) && SAME(p, strlen(DIR)))
+SANE(s_link8, ret == 8 && !memcmp(p, DIR, 8) && SAME(p, 8))
+SANE(s_statx, ret == 0 && (w[0] & 0x7ff) == 0x7ff && (w[7] & S_IFMT) == S_IFREG
+     && q[5] == strlen(DATA) && q[31] == 0)
+SANE(s_stat, ret == 0 && (w[6] & S_IFMT) == S_IFREG && q[6] == strlen(DATA) && q[17] == 0)
+SANE(s_stat_tty, ret == 0 && (w[6] & S_IFMT) == S_IFCHR && q[6] == 0 && q[17] == 0)
+SANE(s_statfs, ret == 0 && q[1] == PAGE && q[8] == 255 && q[14] == 0)
+SANE(s_cwd, ret > 0 && !strcmp(p, DIR))
+static int s_mincore(long ret, const void *p) {
+    const unsigned char *v = p;
+    for (unsigned i = 0; i < MAPPED / PAGE; i++) if (v[i] & 0xFE) return 0;
+    return ret == 0;
+}
+SANE(s_held, ret == 0 && (int16_t)w[0] == F_WRLCK && w[6] == (uint32_t)getppid())
+SANE(s_free, ret == 0 && (int16_t)w[0] == F_UNLCK)
+SANE(s_dir, ret > 0 && memmem(p, (size_t)ret, "entry7", 7))
+SANE(s_fds, ret > 0 && memmem(p, (size_t)ret, "..", 3))
+static int s_moved(long ret, const void *p) {
+    const unsigned char *b = p;
+    int was = moving;
+    moving = 0;
+    return ret == 0 && b[0] == (was ? 0x3C : 0) && b[OBJ_MAX - 1] == b[0]
+        && b[2 * PAGE - 1] == (was ? FILL : 0);
+}
 static int s_pipe(long ret, const void *p) {
     int fd[2], ok;
     char c = 0;
@@ -234,6 +381,28 @@ static long st_timer(void) {
     struct itimerval t = { { 0, 0 }, { 0, 0 } };
     syscall(SYS_getitimer, ITIMER_REAL, &t);
     return t.it_value.tv_sec != 0 || t.it_value.tv_usec != 0;
+}
+static long st_dirpos(void) { return lseek(dir_fd, 0, SEEK_CUR); }
+static long st_procpos(void) { return lseek(proc_fd, 0, SEEK_CUR); }
+/* Bytes of address space in use, from proc(5) /proc/PID/maps. */
+static long st_mapped(void) {
+    static char text[4 * PAGE];
+    int fd = open("/proc/self/maps", O_RDONLY);
+    ssize_t n = 0, r;
+    unsigned long lo, hi, sum = 0;
+    while ((r = read(fd, text + n, sizeof text - 1 - (size_t)n)) > 0) n += r;
+    close(fd);
+    text[n] = 0;
+    for (char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
+        if (sscanf(l, "%lx-%lx", &lo, &hi) == 2) sum += hi - lo;
+    return (long)sum;
+}
+/* A process does not see its own locks with F_GETLK; another one does. */
+static long seen_lock(void) {
+    struct flock l;
+    f_lock(&l);
+    if (fcntl(free_fd, F_GETLK, &l) != 0) return -1;
+    return l.l_type != F_UNLCK;
 }
 
 /* ---- the table -------------------------------------------------------- */
@@ -277,13 +446,42 @@ static const struct row rows[] = {
     { "pipe2", "pipefd", OUT, 8, c_pipe2, s_pipe, NULL, st_fds },
     { "uname", "buf", OUT, 325, c_uname, s_uname },
     { "getrandom(16)", "buf", OUT, 16, c_random, s_random },
-    { "getrandom(8192)", "buf", OUT, 2 * PAGE, c_random_long, s_random_long, NULL, NULL, 1 },
+    { "getrandom(8192)", "buf", OUT, 2 * PAGE, c_random_long, s_random_long, .may_be_short = 1 },
+    { "shmctl(IPC_STAT)", "buf", OUT, 112, c_shmctl, s_shmid },
+    { "readlink", "buf", OUT, sizeof DIR - 1, c_readlink, s_link },
+    { "readlinkat(8)", "buf", OUT, 8, c_readlinkat, s_link8 },
+    { "statx", "statxbuf", OUT, 256, c_statx, s_statx },
+    { "stat", "statbuf", OUT, 144, c_stat, s_stat },
+    { "lstat", "statbuf", OUT, 144, c_lstat, s_stat },
+    { "fstat", "statbuf", OUT, 144, c_fstat, s_stat },
+    { "fstat(terminal)", "statbuf", OUT, 144, c_fstat_tty, s_stat_tty },
+    { "newfstatat", "statbuf", OUT, 144, c_newfstatat, s_stat },
+    { "newfstatat(dirfd)", "statbuf", OUT, 144, c_newfstatat_dir, s_stat },
+    { "statfs", "buf", OUT, 120, c_statfs, s_statfs },
+    { "fstatfs", "buf", OUT, 120, c_fstatfs, s_statfs },
+    { "mincore", "vec", OUT, MAPPED / PAGE, c_mincore, s_mincore },
+    { "getcwd", "buf", OUT, sizeof DIR, c_getcwd, s_cwd },
+    { "openat2", "how", IN, 24, c_openat2, s_zero, f_how, st_fds },
+    { "openat2(long)", "how", IN, 32, c_openat2_long, s_zero, f_how, st_fds },
+    /* The kernel both reads and writes this one.  For `readonly` and `cow` it reads
+     * a structure of FILL bytes; it does not check l_type of an F_GETLK. */
+    { "fcntl(F_GETLK), held", "lock", OUT, 32, c_getlk_held, s_held, f_lock },
+    { "fcntl(F_GETLK), free", "lock", OUT, 32, c_getlk_free, s_free, f_lock },
+    { "fcntl(F_SETLK)", "lock", IN, 32, c_setlk, s_zero, f_lock, .seen = seen_lock },
+    { "fcntl(F_SETLKW)", "lock", IN, 32, c_setlkw, s_zero, f_lock, .seen = seen_lock },
+    { "getdents64", "dirp", OUT, 256, c_getdents64, s_dir, NULL, st_dirpos, .may_be_short = 1 },
+    { "getdents64(/proc/self/fd)", "dirp", OUT, 256, c_getdents64_proc, s_fds, NULL, st_procpos, .may_be_short = 1 },
+    { "getdents", "dirp", OUT, 128, c_getdents, s_dir, NULL, st_dirpos, .may_be_short = 1 },
+    /* EFAULT for `protnone` records what the kernel does, a known deviation: it
+     * copies the pages, and mremap(2) moves a mapping whatever its protection. */
+    { "mremap", "old_address", IN, OBJ_MAX, c_mremap, s_moved, f_move, st_mapped },
+    { "mremap(MREMAP_FIXED)", "old_address", IN, OBJ_MAX, c_mremap_fixed, s_moved, f_move, st_mapped },
 };
 #define NROWS ((int)(sizeof rows / sizeof rows[0]))
 
 /* ---- the probe -------------------------------------------------------- */
 
-static unsigned char *good, *unmapped, *protnone, *readonly, *edge, *shared;
+static unsigned char *good, *unmapped, *protnone, *readonly, *edge;
 static int failures;
 
 static unsigned char *map(size_t len, int prot) {
@@ -318,8 +516,9 @@ static int make_regions(void) {
     readonly = region(PROT_READ | PROT_WRITE);
     unmapped = region(PROT_NONE);
     edge = region(PROT_READ | PROT_WRITE);
+    target = region(PROT_NONE);
     shared = map(NROWS * SLOT, PROT_READ | PROT_WRITE);
-    if (!good || !unmapped || !protnone || !readonly || !edge || !shared) return -1;
+    if (!good || !unmapped || !protnone || !readonly || !edge || !target || !shared) return -1;
     memset(good, FILL, REGION);
     memset(readonly, FILL, REGION);
     memset(edge, FILL, REGION);
@@ -327,6 +526,37 @@ static int make_regions(void) {
     /* Holes of 2 pages; a new REGION of 4 does not fit. */
     return mprotect(readonly, REGION, PROT_READ)
          | munmap(unmapped + PAGE, 2 * PAGE) | munmap(edge + PAGE, 2 * PAGE);
+}
+
+/* The directory, its files, the shared memory segment, and a write lock on the
+ * file "held" that belongs to this process, not to the child. */
+static const char *make_files(void) {   /* returns the step that failed */
+#define NEED(step) if (!(step)) return #step
+    char name[] = DIR "/entry0";
+    struct flock l;
+    mkdir("/tmp", 0777);
+    NEED(mkdir(DIR, 0700) == 0);
+    NEED(chdir(DIR) == 0);
+    for (int i = 0; i < NENTRIES; i++, name[sizeof name - 2]++)
+        NEED(close(open(name, O_CREAT | O_WRONLY, 0600)) == 0);
+    NEED((held_fd = open(DIR "/held", O_CREAT | O_RDWR, 0600)) >= 0);
+    NEED((free_fd = open(DIR "/free", O_CREAT | O_RDWR, 0600)) >= 0);
+    NEED((dir_fd = open(DIR, O_RDONLY | O_DIRECTORY)) >= 0);
+    NEED((proc_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY)) >= 0);
+    NEED(write(held_fd, DATA, strlen(DATA)) == (ssize_t)strlen(DATA));
+    f_lock(&l);
+    NEED(fcntl(held_fd, F_SETLK, &l) == 0);
+    NEED((shm_id = shmget(SHM_KEY, SHM_SIZE, IPC_CREAT | 0600)) >= 0);
+    return NULL;
+}
+
+static void remove_files(void) {
+    char name[] = DIR "/entry0";
+    for (int i = 0; i < NENTRIES; i++, name[sizeof name - 2]++) unlink(name);
+    unlink(DIR "/held");
+    unlink(DIR "/free");
+    if (chdir("/") != 0 || rmdir(DIR) != 0) write(1, "[UACCESS] note: " DIR " not removed\n", 44);
+    if (shm_id >= 0) shmctl(shm_id, IPC_RMID, NULL);
 }
 
 /* Bytes of the object that lie on the good page in the straddle case. */
@@ -426,6 +656,7 @@ static int run_case(int row, int c) {
     const struct order q = { row, c };
     char what[200], line[320];
     struct outcome o;
+    long before = r->seen ? r->seen() : 0;
     int ok = 0;
 
     if (worker < 0 && start_worker() != 0) {
@@ -443,6 +674,11 @@ static int run_case(int row, int c) {
                      WIFSIGNALED(status) ? WTERMSIG(status) : 0, status);
         } else {
             int leaked = c == COW && !all_fill(slot(row), SLOT);
+            if (r->seen) {              /* a good call must show, a failed one not */
+                long now = r->seen();
+                if (c < GOOD) o.side_effect |= now != before;
+                else o.sane &= now != 0;
+            }
             snprintf(what, sizeof what, "ret=%ld errno=%d%s%s%s%s", o.ret, o.err,
                      o.sane ? "" : " implausible result",
                      o.intact ? "" : " READ-ONLY PAGE WRITTEN",
@@ -471,6 +707,7 @@ static int run_case(int row, int c) {
 
 int main(void) {
     const struct timespec pause = { 0, 20000000 };
+    const char *step;
     char line[160];
     int n;
 
@@ -483,8 +720,8 @@ int main(void) {
         write(1, line, (size_t)n);
         return 1;
     }
-    if (make_regions() != 0) {
-        n = snprintf(line, sizeof line, "[UACCESS] FAIL set-up errno %d\n", errno);
+    if ((step = make_regions() ? "make_regions()" : make_files())) {
+        n = snprintf(line, sizeof line, "[UACCESS] FAIL set-up errno %d: %.100s\n", errno, step);
         write(1, line, (size_t)n);
         return 1;
     }
@@ -508,9 +745,10 @@ int main(void) {
             clean &= run_case(i, c);
         }
         /* The fresh page made an all-zero input; later rows start without it. */
-        if (r->dir == IN && r->state && worker > 0) stop_worker();
+        if (r->dir == IN && (r->state || r->seen) && worker > 0) stop_worker();
     }
     if (worker > 0) stop_worker();
+    remove_files();
     n = snprintf(line, sizeof line, "[UACCESS] done rows=%d failures=%d\n", NROWS, failures);
     write(1, line, (size_t)n);
     return failures != 0;
