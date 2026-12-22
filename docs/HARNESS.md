@@ -121,6 +121,32 @@ Options:
   Required to use any Tier 2 subcommand.
 - `--gdb-wait` — start QEMU frozen (`-S`); the kernel will not execute until a
   debugger sends `continue`. Implies `--gdb-port`.
+- `--kdb-host-port PORT` — host port for the guest's kdb server.  Without
+  it, the first free port from a sid-derived start in 9990..10989.
+- `--vga std|vmware|cirrus|virtio` — display adapter, without a window or
+  the `ASTRYX_VNC` variable.  The desktop is made for `vmware`.
+- `--tablet` — give the guest an absolute pointer, so that `mouse` takes
+  screen pixels.
+- `--serial-input` — make the serial port two-way, for `send`.
+- `--no-debug-exit` — leave out QEMU's `isa-debug-exit` device.  Demo
+  kernels end by writing its port, which stops QEMU; without the device
+  that write does nothing and the guest stays up, for example to take a
+  picture.  The CPU that ran the demo does no more work, so on one CPU kdb
+  no longer answers.  No effect on a kernel that ends in another way.
+- `--no-livelock-reap` — keep a session that the livelock guard would stop.
+  The guard acts when pid 1's system-call count grows past
+  `--livelock-reap-sc` (default 50,000,000) while the deepest Firefox gate
+  has not moved for `--livelock-reap-secs` (default 180).  Use the option
+  for a long desktop session.
+- `--protect-data-img` — refuse to launch if a QEMU argument names the data
+  image, by any path or link, other than as a `snapshot=on` or `readonly=on`
+  drive.
+
+`start` returns once QEMU has set itself up (`qemu_ready: true`).  If a host
+port that the session needs is taken, or QEMU exits while starting, it prints
+`{"ok": false, "reason": "host_port_in_use" | "qemu_exited", "ports_in_use":
+[...], "error": ...}` with QEMU's own message where there is one, exits 1 and
+leaves no session behind.
 
 The kernel prints one `[BUILD] commit=... dirty=... tree=... features=...
 profile=...` line at boot.  `status`, `wait` and the event stream report it
@@ -196,12 +222,24 @@ python3 scripts/qemu-harness.py tail abc123def456 --bytes 2048
 
 ### `send`
 
-Write text to the QEMU serial input via QMP `chardev-write`. Requires QEMU
-7.0 or later; returns `{"ok": false}` on older versions.
+Write bytes to the guest's serial port.  The session must have been started
+with `--serial-input`; without it, or when the guest does not take the bytes
+within `--timeout-ms`, the reply is `{"ok": false, "error": ...}` and the exit
+code is 1.
 
 ```bash
 python3 scripts/qemu-harness.py send abc123def456 "ls /"
+# {"ok": true, "sent": 5}
+python3 scripts/qemu-harness.py send abc123def456 --escapes --no-newline '\x03'
 ```
+
+A newline is added unless `--no-newline` is given.  `--escapes` decodes
+`\n \r \t \e \0 \\ \xNN`; `--byte-ms` sets the pause after each byte.
+
+`ok` means that the serial port took every byte, not that a program read it.
+What reads the port today is the kernel's own shell, at the `astryx/>` prompt.
+The desktop does not, and it is not yet a terminal for Linux programs: for
+those, type with `key`.
 
 ### `events`
 
@@ -319,6 +357,128 @@ python3 scripts/qemu-harness.py results abc123def456 \
 
 ---
 
+## Acting like a person
+
+Each command is one call that prints JSON and exits 1 on failure.  Keys and
+pointer events go through QEMU's `send-key` and `input-send-event` (QEMU QMP
+reference); a paused guest is reported as an error, because QEMU drops input
+events then.
+
+### `key`
+
+```bash
+python3 scripts/qemu-harness.py key <sid> ret
+python3 scripts/qemu-harness.py key <sid> ctrl-c alt-tab
+python3 scripts/qemu-harness.py key <sid> --text 'echo "Hi" | cat' --enter
+# {"ok": true, "pressed": 18}
+```
+
+Key names are QEMU's (`QKeyCode`), plus common aliases such as `enter`,
+`space` and `del`; `-` joins keys that are held together.  `--text` types a
+string on a US layout, with Shift where a character needs it; a character
+without a key is an error and nothing is typed.  The order is KEYs, `--text`,
+`--enter`; `--repeat N` does it all N times.  `--hold-ms` and `--gap-ms` set
+how long a key is held and the pause after it.
+
+### `mouse`
+
+```bash
+python3 scripts/qemu-harness.py mouse <sid> --move 598 664 --click left
+# {"ok": true, "pointer": "absolute", "device": "QEMU Virtio Tablet", "screen": [1920, 1080], "events_sent": 3}
+python3 scripts/qemu-harness.py mouse <sid> --move 1400 36 --drag 1300 640
+python3 scripts/qemu-harness.py mouse <sid> --click left --double
+python3 scripts/qemu-harness.py mouse <sid> --wheel -2
+```
+
+With an absolute pointer (`start --tablet`) X and Y are screen pixels, and a
+place outside the screen is an error.  With the PS/2 mouse alone they are a
+movement, positive to the right and down.  `pointer` in the reply says which.
+
+### `screenshot`
+
+`screenshot <sid> <file.png>` saves the guest's screen; the reply has `width`
+and `height`.  `screendump` is the older name of the same command.
+
+### `steps` and the scenario format
+
+```bash
+python3 scripts/qemu-harness.py steps <sid> 'line:help' sleep:1 shot:/tmp/help.png
+python3 scripts/qemu-harness.py steps <sid> --file scripts/scenarios/shell-hello.json --out-dir /tmp/run
+```
+
+On the command line a step is `text:STR`, `line:STR` (text and Enter),
+`key:KEY`, `wait:REGEX`, `sleep:SECONDS`, `shot:PNG` or `send:STR`.  A file
+holds a JSON list of steps, or an object:
+
+```json
+{
+  "name": "shell-hello",
+  "start": {"vga": "vmware"},
+  "steps": [
+    {"wait": "Ascension init complete", "timeout_ms": 120000, "name": "boot"},
+    {"text": "exec /disk/bin/hello", "enter": true},
+    {"wait": "exit_group\\(0\\)"},
+    {"screenshot": "after.png"}
+  ]
+}
+```
+
+| Step | Value | Options |
+|---|---|---|
+| `text` | string to type | `enter`, `hold_ms`, `gap_ms` |
+| `key` | a key, or a list | `repeat`, `hold_ms`, `gap_ms` |
+| `mouse` | object: `move`, `click`, `double`, `drag`, `wheel` | `gap_ms` |
+| `send` | string for the serial port | `escapes`, `newline`, `byte_ms`, `timeout_ms` |
+| `wait` | regular expression, one line of the serial log | `timeout_ms` (30000), `from_start` |
+| `sleep` | seconds | |
+| `screenshot` | file name | |
+
+Every step may have a `name`.  Short forms are allowed in a file too.  A
+misspelt option or a step that would do nothing is an error, and every step
+is checked before the first runs.
+
+The first `wait` looks at the whole log.  A later one looks only at what came
+after the previous match, and never at text older than the first input step
+since then, so output from before a command cannot pass for its result.
+`from_start` looks at the whole log again.
+
+The reply is a transcript: `ok`, `failed_step`, and for each step `ok`, `ms`,
+the matched `line` or the `error`.  After a failure the rest is `skipped`
+unless `--keep-going` is given.
+
+### `gate`
+
+```bash
+python3 scripts/qemu-harness.py gate scripts/scenarios/shell-hello.json \
+    --boots 3 --smp 1,2 --jobs 2 --out /tmp/gate1
+# {"ok": true, "by_smp": {"1": {"pass": 3, "of": 3, "steps": [...]}, "2": {...}}, ...}
+```
+
+Plays the scenario on N fresh boots for each CPU count, with at most `--jobs`
+guests at once.  It builds the kernel once (`--no-build` boots the staged one)
+and fails a boot whose staged kernel is not the one the first boot had.  A
+boot passes when every step passed and, after the last step, the guest is
+still up or has ended in a known good way: `exit_cause` is
+`suite_finished:passed`, `runner_finished:*` or `firefox_exited_clean*`.  A
+kernel that halted, a guest that vanished and a livelock stop are failures.
+An error on the host fails that boot only, with the reason in `error`.  The
+scenario's `start` object chooses the guest: `features`, `trace`, `vga`,
+`tablet`, `serial_input`, `no_debug_exit`, `no_livelock_reap`, `ff_url`,
+`ff_gui`, `firefox_variant`, `cpu`.
+
+`--out` must be new or empty.  It receives `scenario.json`, `result.json` and
+one folder per boot (`smp1-boot1/`, ...) with `serial.log`, `boot.json` (the
+transcript), `events.jsonl`, `qemu.stderr` and the pictures.
+
+Sessions live in a private harness directory, so other sessions are not
+touched.  The data image is never rebuilt, and a guest that could write it is
+not launched.  On SIGINT, SIGTERM or SIGHUP the gate stops its guests, still
+prints the result (`interrupted: true`) and exits with 128 + the signal
+number.  `guests_left` lists guests that could not be stopped; it should be
+empty.
+
+---
+
 ## Diagnostics — syscall traces and exit classification
 
 Three correlated signals make kernel-side application debugging
@@ -359,10 +519,19 @@ serial log, in this priority order:
 | `bugcheck:0xNNNN`        | `BUGCHECK 0xNNNN` |
 | `scheduler_deadlock`     | `SCHEDULER_DEADLOCK` |
 | `panic`                  | `PANIC:` or `panicked at` |
+| `firefox_crashed:relaunches=N` | `[FFTEST] Firefox crashed ... budget exhausted (N/M)` |
+| `firefox_timeout`        | `[FFTEST] Timeout after` |
+| `firefox_exited_clean:code=C` | `[GATE] ff-exit-clean code=C` |
 | `firefox_exited_clean`   | `[FFTEST] DONE` |
 | `firefox_exited:ticks=N` | `[FFTEST] Firefox exited after N ticks` |
-| `running`                | QEMU process still alive |
+| `suite_finished:passed`, `suite_finished:failed` | `[TEST SUITE] ✓` or `✗` |
+| `runner_finished:NAME`   | `[NAME] DONE`, the end of a demo kernel's runner; read the log for its result |
+| `running`                | QEMU process still alive (the log is not read) |
 | `unknown_exit`           | none of the above, process gone |
+
+`exit_info` next to it is `{ff_launches, ff_crashes}` over the whole log, or
+null while running and for a kernel that launched no browser.  A clean
+`exit_cause` with `ff_crashes` above 0 means that a relaunch succeeded.
 
 Common invocations:
 

@@ -76,6 +76,11 @@ Tier 1 — session management:
                                           [--gdb-port PORT] [--gdb-wait]
                                           [--firefox-variant musl|glibc]
                                           [--snapshottable]
+                                          [--vga std|vmware|cirrus|virtio]
+                                          [--tablet] [--serial-input]
+                                          [--kdb-host-port PORT]
+                                          [--no-debug-exit]
+                                          [--protect-data-img]
                                           [--pcap] [--no-pcap]
                                           [--livelock-reap-sc N]
                                           [--livelock-reap-secs SECS]
@@ -132,7 +137,18 @@ Tier 1 — session management:
     python3 scripts/qemu-harness.py list [--running-only]   # read-only
     python3 scripts/qemu-harness.py wait <sid> <regex> [--ms MS]
     python3 scripts/qemu-harness.py grep <sid> <regex> [--tail N]
-    python3 scripts/qemu-harness.py send <sid> <text>
+    python3 scripts/qemu-harness.py send <sid> <text> [--escapes] [--no-newline]
+                                          [--byte-ms MS]   # start --serial-input
+    python3 scripts/qemu-harness.py key <sid> [KEY ...] [--text STR] [--enter]
+                                          [--repeat N] [--hold-ms MS] [--gap-ms MS]
+    python3 scripts/qemu-harness.py mouse <sid> [--move X Y] [--click left|middle|right]
+                                          [--double] [--drag X Y] [--wheel N]
+    python3 scripts/qemu-harness.py screenshot <sid> <file.png>
+    python3 scripts/qemu-harness.py steps <sid> [STEP ...] [--file scenario.json]
+    python3 scripts/qemu-harness.py gate <scenario.json> --out DIR [--boots N]
+                                          [--smp 1,2] [--jobs N] [--no-build]
+        One scenario over N fresh boots per CPU count.  These five and the
+        scenario format: docs/HARNESS.md, "Acting like a person".
     python3 scripts/qemu-harness.py tail <sid> [--bytes B] [--since LINE]
     python3 scripts/qemu-harness.py status <sid>
     python3 scripts/qemu-harness.py events <sid> [--tail N] [--follow]
@@ -263,6 +279,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -274,6 +291,8 @@ from typing import Optional
 # invoked from the scripts/ dir or elsewhere.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import astryx_qemu  # noqa: E402
+import harness_gate   # noqa: E402  — `gate`: one scenario over many boots
+import harness_input  # noqa: E402  — keys, pointer, serial input, steps
 import ci_verdict   # noqa: E402  — shared pass/fail rule (ci-run, watch-test.py)
 
 # ── Tier 2: GDB Remote Serial Protocol client ────────────────────────────────
@@ -936,7 +955,9 @@ class QMP:
                 except json.JSONDecodeError:
                     pass
             buf = lines[-1]
-        return {"return": {}}
+        # Closed before it answered: QEMU went away, so this did not succeed.
+        return {"error": {"class": "ConnectionClosed",
+                          "desc": "QEMU closed the QMP connection"}}
 
     def close(self):
         if self._s:
@@ -2324,6 +2345,84 @@ def _freeze_session_esp(sid: str, src_esp_dir: Path) -> dict:
 
 # ── QEMU launch (harness variant) ────────────────────────────────────────────
 
+def _names_file(arg: str, image: str, cwd: str) -> bool:
+    """True if the QEMU argument `arg` names the file `image`, by any path
+    (relative to `cwd`, QEMU's working directory) or link."""
+    if image in arg or os.path.realpath(image) in arg:
+        return True
+    # The whole argument, each option's value (",," is a literal comma) and
+    # each string of a JSON argument; also without a "file:" style prefix.
+    parts = [arg, *re.split(r'["\s]+', arg)]
+    for opt in re.split(r"(?<!,),(?!,)", arg):
+        parts += [opt, opt.partition("=")[2].replace(",,", ",")]
+    for part in parts:
+        while part:
+            with contextlib.suppress(OSError, ValueError):
+                if os.path.samefile(os.path.join(cwd, part), image):
+                    return True
+            part = part.partition(":")[2]
+    return False
+
+
+def _writable_image_args(cmd: list, image: str, cwd: str) -> list:
+    """The arguments of `cmd` that name `image` other than as a drive the
+    guest cannot write: `snapshot=on` sends guest writes to a temporary file,
+    `readonly=on` refuses them (qemu(1), -drive)."""
+    def harmless(drive):
+        # The last of a repeated option is the one that counts.
+        opts = dict(o.partition("=")[::2] for o in drive.split(","))
+        return "on" in (opts.get("snapshot"), opts.get("readonly"))
+    return [arg for prev, arg in zip([""] + cmd, cmd)
+            if _names_file(arg, image, cwd)
+            and not (prev == "-drive" and harmless(arg))]
+
+
+def _port_is_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        # As QEMU does for a forwarded port: a closed connection's TIME_WAIT
+        # does not count as taken, a listener does.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _derive_port(base: int, span: int, sid: str) -> int:
+    """A host port in base..base+span-1: the slot `sid` hashes to, or the next
+    free one after it."""
+    first = int(sid, 16) % span
+    for i in range(span):
+        port = base + (first + i) % span
+        if _port_is_free(port):
+            return port
+    return base + first        # all taken: QEMU's refusal is then reported
+
+
+QEMU_READY_TIMEOUT_S = 20.0
+
+
+def _qemu_startup(proc, qmp_sock: str,
+                  timeout: float = QEMU_READY_TIMEOUT_S) -> Optional[bool]:
+    """Wait for QEMU to finish setting itself up.  True: it carried out a QMP
+    command, which its main loop does only after every device, port and disk
+    has been opened (the greeting alone can come earlier).
+    False: it exited.  None: neither within `timeout` (a loaded host)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if proc.poll() is not None:
+            return False
+        qmp = QMP(qmp_sock)
+        with contextlib.suppress(OSError), contextlib.closing(qmp):
+            if qmp.connect(timeout=0.2) and \
+                    "return" in qmp.execute("query-status"):
+                return True
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
 def _launch_qemu_harness(sid: str, serial_log: str, qmp_sock: str,
                           ovmf_vars_dst: str,
                           gdb_port: int = 0,
@@ -2341,6 +2440,11 @@ def _launch_qemu_harness(sid: str, serial_log: str, qmp_sock: str,
                           data_overlay: Optional[str] = None,
                           vmstate_qcow2: Optional[str] = None,
                           data_img_override: Optional[str] = None,
+                          protect_data_img: bool = False,
+                          serial_input_sock: str = "",
+                          debug_exit: bool = True,
+                          vga: Optional[str] = None,
+                          tablet: bool = False,
                           ) -> subprocess.Popen:
     """
     Launch QEMU with a per-session serial log and QMP socket.
@@ -2363,6 +2467,9 @@ def _launch_qemu_harness(sid: str, serial_log: str, qmp_sock: str,
         `build/esp`. Used by cmd_start to point at the session-scoped frozen
         copy under `~/.astryx-harness/<sid>.esp/`, isolating the running QEMU
         from concurrent rebuilds in the in-tree ESP.
+    protect_data_img: refuse (ValueError) to launch a QEMU that could write
+        the data image; see `_writable_image_args`.
+    serial_input_sock, debug_exit, vga, tablet: see astryx_qemu.build_qemu_cmd.
     """
     wt = _get_watch_test()
     ROOT     = wt.ROOT
@@ -2420,7 +2527,16 @@ def _launch_qemu_harness(sid: str, serial_log: str, qmp_sock: str,
         snapshottable=snapshottable,
         data_overlay=data_overlay,
         vmstate_qcow2=vmstate_qcow2,
+        serial_input_sock=serial_input_sock or None,
+        debug_exit=debug_exit,
+        vga=vga,
+        tablet=tablet,
     )
+    if protect_data_img:
+        writable = _writable_image_args(cmd, str(DATA_IMG), str(ROOT))
+        if writable:
+            raise ValueError("--protect-data-img: this QEMU command line could "
+                             f"write {DATA_IMG}: {' '.join(writable)}")
 
     # Override -smp count if caller asked for non-default. astryx_qemu.py
     # honours ASTRYX_SMP env on its own; here we patch the pre-built argv
@@ -2803,7 +2919,11 @@ def _regen_data_img(root_dir: Path,
 # parsing `firefox_variant_info.restage_extra_flags` see the resolved
 # argv tail and can audit it.
 _DEMO_BIN_SPEC = [
-    # (cargo-feature, create-data-disk-flag, env-var-name)
+    # (cargo-feature, create-data-disk-flag, env-var-name); a feature that
+    # needs two stages has two rows.
+    ("busybox-test",       "--busybox", "ASTRYXOS_BUSYBOX"),
+    ("wget-test",          "--busybox", "ASTRYXOS_BUSYBOX"),
+    ("tls-test",           "--busybox", "ASTRYXOS_BUSYBOX"),   # busybox wget over TLS
     ("oracle-test",        "--oracle", "ASTRYXOS_ORACLE"),
     # oracle-daemon-test reuses the same staged binary as oracle-test
     # (same /usr/bin/oracle + glibc + libssl3 DT_NEEDED closure); the
@@ -2859,6 +2979,8 @@ def _resolve_demo_binary_flags(features: "list[str]",
     sources: dict = {}
     for feat_name, flag, env_var in _DEMO_BIN_SPEC:
         env_val = (env.get(env_var) or "").strip().lower()
+        if flag in flags:
+            continue               # an earlier row already asked for it
         if env_val in truthy:
             flags.append(flag)
             env_out[env_var] = "1"
@@ -4313,9 +4435,8 @@ def cmd_start(args):
     gdb_wait = getattr(args, "gdb_wait", False)
 
     # Derive a per-session kdb host port when --features includes `kdb`.
-    # We hash the sid into the 9990..10989 range — 1000 slots, collision
-    # resolved by a linear-probe in the derivation itself (not bindable
-    # ports are just forwarded; only the SLIRP side binds inside QEMU).
+    # We hash the sid into the 9990..10989 range and take the first free port
+    # from there; --kdb-host-port names one instead.
     features_str = (args.features or "")
     feats = _split_features(features_str)
 
@@ -4396,11 +4517,11 @@ def cmd_start(args):
                 f"features={features_str}\n"
             )
 
-    kdb_host_port = 0
-    if "kdb" in feats:
+    kdb_host_port = int(getattr(args, "kdb_host_port", 0) or 0)
+    if kdb_host_port == 0 and "kdb" in feats:
         # Derive deterministically from sid so reruns are stable and two
         # concurrent sessions almost certainly land on distinct ports.
-        kdb_host_port = 9990 + (int(sid, 16) % 1000)
+        kdb_host_port = _derive_port(9990, 1000, sid)
 
     # PIVOT-C (2026-05-23): when `httpd-test` is in the feature set the
     # kernel binds an in-kernel HTTP responder on TCP/8080; expose a host
@@ -4410,7 +4531,7 @@ def cmd_start(args):
     # certainly land on distinct ports.  Override with --http-host-port N.
     http_host_port = int(getattr(args, "http_host_port", 0) or 0)
     if http_host_port == 0 and "httpd-test" in feats:
-        http_host_port = 8800 + (int(sid, 16) % 1000)
+        http_host_port = _derive_port(8800, 1000, sid)
 
     # PIVOT-D (2026-05-23): when `sshd-test` is in the feature set the
     # guest runs dropbear listening on TCP/22; expose a host port via SLIRP
@@ -4420,7 +4541,19 @@ def cmd_start(args):
     # ports.  Override with --ssh-host-port N.
     ssh_host_port = int(getattr(args, "ssh_host_port", 0) or 0)
     if ssh_host_port == 0 and "sshd-test" in feats:
-        ssh_host_port = 2200 + (int(sid, 16) % 100)
+        ssh_host_port = _derive_port(2200, 100, sid)
+
+    # Before the build, so that it fails at once.  QEMU itself would not
+    # always refuse: with the GDB port taken on 127.0.0.1 it listens on [::]
+    # alone, and `regs` or `autopsy` then talk to whatever holds the port.
+    host_ports = [p for p in (gdb_port, kdb_host_port, http_host_port,
+                              ssh_host_port) if p > 0]
+    taken = [p for p in host_ports if not _port_is_free(p)]
+    if taken and not getattr(args, "build_only", False):
+        _out({"ok": False, "reason": "host_port_in_use", "ports_in_use": taken,
+              "error": "host port(s) already in use: "
+                       + ", ".join(map(str, taken))})
+        sys.exit(1)
 
     # QGA transport (Phase QGA-1): when the kernel was built with the `qga`
     # feature, expose a virtio-serial port + matching host Unix socket so
@@ -5087,6 +5220,11 @@ def cmd_start(args):
     )
 
     extra_qemu_args = list(getattr(args, "extra_qemu_args", None) or [])
+    vga = getattr(args, "vga", None)
+    tablet = bool(getattr(args, "tablet", False))
+    no_debug_exit = bool(getattr(args, "no_debug_exit", False))
+    serial_in_sock = (str(HARNESS_DIR / f"{sid}.serial.sock")
+                      if getattr(args, "serial_input", False) else "")
 
     # ── --ff-url: append the fw_cfg argv token (validated early above) ───────
     # Delivers the URL through the QEMU `opt/astryx/cmdline` fw_cfg blob the
@@ -5139,6 +5277,7 @@ def cmd_start(args):
     # (plus `-vnc`) in the base argv, so skip the injection in that case to
     # avoid a duplicate `-vga` (QEMU rejects two VGA cards).
     if ("xeyes-test" in feats or ff_gui) \
+            and not vga \
             and not any(a == "-vga" for a in extra_qemu_args) \
             and not os.environ.get("ASTRYX_VNC"):
         # The windowed (--ff-gui) Firefox path drives the in-kernel Xastryx
@@ -5205,22 +5344,43 @@ def cmd_start(args):
         _snap_base_img = _prebuilt_data_img or str(wt_for_di.DATA_IMG)
         snap_topology = _make_snap_topology(sid, _snap_base_img)
 
+    def _abandon(info: dict):
+        """Report a guest that never ran; leave no session behind."""
+        _session_dirs_cleanup(sid, {"serial_input_sock": serial_in_sock})
+        for path in (ovmf_vars, _session_path(sid)):
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        if oracle_stub_pid:
+            _signal_session_pid(
+                {"pid": oracle_stub_pid,
+                 "pid_start_time": oracle_stub_pid_start_time}, grace_s=2.0)
+        _out({"ok": False, **info})
+        sys.exit(1)
+
     _touch_starting_session(sid)
-    proc = _launch_qemu_harness(sid, serial_log, qmp_sock, ovmf_vars,
-                                 gdb_port=gdb_port, gdb_wait=gdb_wait,
-                                 kdb_host_port=kdb_host_port,
-                                 http_host_port=http_host_port,
-                                 ssh_host_port=ssh_host_port,
-                                 kvm=kvm_arg,
-                                 smp=smp,
-                                 cpu_model=cpu_model,
-                                 esp_dir_override=esp_paths["session_esp_dir"],
-                                 qga_sock=qga_sock,
-                                 extra_qemu_args=extra_qemu_args,
-                                 snapshottable=snapshottable,
-                                 data_overlay=(snap_topology or {}).get("data_overlay"),
-                                 vmstate_qcow2=(snap_topology or {}).get("vmstate_qcow2"),
-                                 data_img_override=_prebuilt_data_img)
+    try:
+        proc = _launch_qemu_harness(sid, serial_log, qmp_sock, ovmf_vars,
+                                     gdb_port=gdb_port, gdb_wait=gdb_wait,
+                                     kdb_host_port=kdb_host_port,
+                                     http_host_port=http_host_port,
+                                     ssh_host_port=ssh_host_port,
+                                     kvm=kvm_arg,
+                                     smp=smp,
+                                     cpu_model=cpu_model,
+                                     esp_dir_override=esp_paths["session_esp_dir"],
+                                     qga_sock=qga_sock,
+                                     extra_qemu_args=extra_qemu_args,
+                                     snapshottable=snapshottable,
+                                     data_overlay=(snap_topology or {}).get("data_overlay"),
+                                     vmstate_qcow2=(snap_topology or {}).get("vmstate_qcow2"),
+                                     data_img_override=_prebuilt_data_img,
+                                     protect_data_img=bool(
+                                         getattr(args, "protect_data_img", False)),
+                                     serial_input_sock=serial_in_sock,
+                                     debug_exit=not no_debug_exit,
+                                     vga=vga, tablet=tablet)
+    except ValueError as e:
+        _abandon({"error": str(e), "reason": "data_img_writable"})
 
     session = {
         "sid":        sid,
@@ -5230,6 +5390,11 @@ def cmd_start(args):
         "serial_log": serial_log,
         "qmp_sock":   qmp_sock,
         "qga_sock":   qga_sock,
+        # Additive: serial input socket ("" = the port is output only).
+        "serial_input_sock": serial_in_sock,
+        "no_debug_exit": no_debug_exit,
+        "vga":        vga,
+        "tablet":     tablet,
         "ovmf_vars":  ovmf_vars,
         "started_at": time.time(),
         "features":   args.features or "",
@@ -5354,6 +5519,7 @@ def cmd_start(args):
             "kvm_arg":    kvm_arg,
             "gdb_port":   gdb_port,
             "kdb_host_port": kdb_host_port,
+            "no_debug_exit": no_debug_exit, "vga": vga, "tablet": tablet,
         } if snapshottable else None,
         # Session-scoped kernel binary (concurrent-rebuild clobber fix).
         # NOTE: snapshot files saved via `qemu-harness.py snap save` are tied
@@ -5364,7 +5530,23 @@ def cmd_start(args):
         # expected_build / staged_build / staged_matches_tree (additive).
         **build_fields,
     }
+    # Saved before the wait below: if `start` is interrupted there, `list` and
+    # `stop` still find the guest.
     _save_session(session)
+
+    qemu_ready = _qemu_startup(proc, qmp_sock)
+    if qemu_ready is False:
+        try:
+            said = _qemu_stderr_path(sid).read_text(errors="replace").strip()
+        except OSError:
+            said = ""
+        taken = [p for p in host_ports if not _port_is_free(p)]
+        _abandon({
+            "error": f"QEMU exited while starting (exit code {proc.returncode}): "
+                     + (said[-800:] or "it printed nothing"),
+            "reason": "host_port_in_use" if taken else "qemu_exited",
+            "ports_in_use": taken, "exit_code": proc.returncode,
+            "qemu_stderr_path": str(_qemu_stderr_path(sid))})
 
     # Start background watcher as a detached subprocess.
     # It re-invokes this script with the private _watch subcommand so that
@@ -5433,6 +5615,10 @@ def cmd_start(args):
           "gdb_port": gdb_port, "kdb_host_port": kdb_host_port,
           "http_host_port": http_host_port,
           "ssh_host_port": ssh_host_port,
+          # Additive: False only if QEMU had not finished setting itself up
+          # when `start` stopped waiting for it (it had not exited either).
+          "qemu_ready": bool(qemu_ready),
+          "serial_input_sock": serial_in_sock,
           # Host-side capture: path ("" when disabled) is the source of truth;
           # `pcap_enabled` mirrors bool(path); `pcap_reason` is the rule that
           # fired ("ff-default" | "pcap-forced" | "no-pcap-optout" |
@@ -5490,7 +5676,9 @@ def _session_dirs_cleanup(sid: str, sess: Optional[dict] = None) -> list:
     sess = sess or {}
     removed = []
     for key, default in (("qmp_sock", HARNESS_DIR / f"{sid}.qmp.sock"),
-                         ("qga_sock", None)):
+                         ("qga_sock", None),
+                         ("serial_input_sock",
+                          HARNESS_DIR / f"{sid}.serial.sock")):
         path = sess.get(key) or default
         if path and Path(path).exists() and not Path(path).is_dir():
             try:
@@ -5688,39 +5876,30 @@ def cmd_grep(args):
     _out(matches[-tail_n:])
 
 
-def cmd_send(args):
-    sess   = _load_session(args.sid)
-    qmp_sock = sess["qmp_sock"]
-    text   = args.text
+def _serial_input_sock(sess: dict) -> str:
+    sock = sess.get("serial_input_sock") or ""
+    if not sock:
+        raise harness_input.InputError(
+            "this session's serial port is output only; start it with "
+            "--serial-input")
+    return sock
 
-    # Use QMP human-monitor-command to send text to the serial console.
-    # QEMU's human monitor `sendkey` sends single keystrokes; for arbitrary
-    # text we use `chardev-write` on the backend if available, otherwise
-    # fall back to the `cont` / `sendkey` approach.
-    #
-    # The most reliable approach for serial input is to write via a second
-    # chardev pty.  Here we use `human-monitor-command` with a
-    # `chardev-write` HMP command as a best-effort mechanism.
-    result = _qmp_command(
-        qmp_sock,
-        "human-monitor-command",
-        {"command-line": f"chardev-send-break ser0"},
-        connect_timeout=3.0,
-    )
-    # Actually write using the chardev-write QMP command (QEMU >= 7.0)
-    import base64
-    payload = base64.b64encode((text + "\n").encode()).decode()
-    result = _qmp_command(
-        qmp_sock,
-        "chardev-write",
-        {"id": "ser0", "data": payload},
-        connect_timeout=3.0,
-    )
-    if "error" in result:
-        # chardev-write may not be available on older QEMU; note it
-        _out({"ok": False, "qmp_error": result["error"]})
-        return
-    _out({"ok": True})
+
+def cmd_send(args):
+    """Write bytes to the guest's serial port (needs `start --serial-input`).
+    ok means the port has taken every byte, not that a program has read it."""
+    sess = _load_session(args.sid)
+    try:
+        data = (harness_input.decode_escapes(args.text) if args.escapes
+                else args.text.encode())
+        if not args.no_newline:
+            data += b"\n"
+        sent = harness_input.serial_send(_serial_input_sock(sess), data,
+                                         args.byte_ms, args.timeout_ms)
+    except harness_input.InputError as e:
+        _out({"ok": False, "error": str(e)})
+        sys.exit(1)
+    _out({"ok": True, "sent": sent})
 
 
 def cmd_tail(args):
@@ -5871,6 +6050,11 @@ def _guest_halted_cause(serial_log: str):
     return None
 
 
+_FF_CRASHED_OUT_RE = re.compile(
+    r"\[FFTEST\] Firefox crashed after \d+ ticks.*budget exhausted \((\d+)/\d+\)")
+_FF_TIMEOUT_RE = re.compile(r"\[FFTEST\] Timeout after \d+ ticks")
+
+
 def _classify_exit_cause(serial_log: str, running: bool) -> str:
     """
     Walk the serial log tail and classify why (or whether) QEMU stopped.
@@ -5879,14 +6063,23 @@ def _classify_exit_cause(serial_log: str, running: bool) -> str:
       1. `BUGCHECK 0xNNNN` → `bugcheck:0xNNNN`
       2. `SCHEDULER_DEADLOCK` → `scheduler_deadlock`
       3. `PANIC:` / `panicked at` → `panic`
-      4. `[GATE] ff-exit-clean code=C` → `firefox_exited_clean:code=C`
+      4. `[FFTEST] Firefox crashed ... relaunch budget exhausted (N/M)` →
+         `firefox_crashed:relaunches=N`, and `[FFTEST] Timeout after` →
+         `firefox_timeout`.  The launcher prints `[FFTEST] DONE` after these
+         too, so they come before it.
+      5. `[GATE] ff-exit-clean code=C` → `firefox_exited_clean:code=C`
          (authoritative kernel marker on the pid-1 group exit; fires on the
          fast `firefox-test-core` profile, where the prose lines below may be
          compiled out)
-      5. `[FFTEST] DONE` → `firefox_exited_clean`
-      6. `[FFTEST] Firefox exited after N ticks` → `firefox_exited:ticks=N`
-      7. Still running (process alive) → `running`
-      8. Nothing of the above → `unknown_exit`
+      6. `[FFTEST] DONE` → `firefox_exited_clean`
+      7. `[FFTEST] Firefox exited after N ticks` → `firefox_exited:ticks=N`
+      8. `[TEST SUITE] ✓` / `✗` → `suite_finished:passed` / `:failed`
+      9. `[NAME] DONE`, the last line of a demo kernel's runner →
+         `runner_finished:NAME`.  The runner ended; whether its checks passed
+         is for the caller to read from the log.
+     10. Nothing of the above → `unknown_exit`
+
+    `running` is returned without reading the log while the process is alive.
 
     We read only the last ~256 KiB of the log; the causal marker is always
     near the end. Reading from the tail keeps latency O(1) regardless of
@@ -5910,6 +6103,11 @@ def _classify_exit_cause(serial_log: str, running: bool) -> str:
         return "scheduler_deadlock"
     if re.search(r"PANIC:|panicked at", tail):
         return "panic"
+    m = _FF_CRASHED_OUT_RE.search(tail)
+    if m:
+        return f"firefox_crashed:relaunches={m.group(1)}"
+    if _FF_TIMEOUT_RE.search(tail):
+        return "firefox_timeout"
     m = re.search(r"\[GATE\]\s+ff-exit-clean\s+code=(-?\d+)", tail)
     if m:
         return f"firefox_exited_clean:code={m.group(1)}"
@@ -5918,7 +6116,33 @@ def _classify_exit_cause(serial_log: str, running: bool) -> str:
     m = re.search(r"\[FFTEST\]\s+Firefox exited after\s+(\d+)\s+ticks", tail)
     if m:
         return f"firefox_exited:ticks={m.group(1)}"
+    m = re.findall(r"^\[TEST SUITE\] ([✓✗])", tail, re.M)
+    if m:
+        return "suite_finished:" + ("passed" if m[-1] == "✓" else "failed")
+    m = re.findall(r"^\[([A-Z0-9-]+)\] DONE\b", tail, re.M)
+    if m:
+        return f"runner_finished:{m[-1]}"
     return "unknown_exit"
+
+
+def _exit_info(serial_log: str, running: bool) -> Optional[dict]:
+    """How often the browser was launched and crashed, over the whole log:
+    {ff_launches, ff_crashes}.  A clean exit_cause can follow crashes.  None
+    while running, and when the kernel launched no browser."""
+    if running:
+        return None
+    launches = crashes = 0
+    try:
+        with open(serial_log, "rb") as fh:
+            for ln in fh:
+                if ln.startswith(b"[FFTEST] "):
+                    launches += ln.startswith(b"[FFTEST] Launching ")
+                    crashes += ln.startswith((b"[FFTEST] FF crashed ",
+                                              b"[FFTEST] Firefox crashed "))
+    except OSError:
+        return None
+    return ({"ff_launches": launches, "ff_crashes": crashes}
+            if launches or crashes else None)
 
 
 _FF_GATES_PATH = _SCRIPTS_DIR / "ff_gates.yaml"
@@ -6773,6 +6997,8 @@ def cmd_status(args):
         "uptime_s":        round(uptime, 1),
         "features":        sess.get("features"),
         "exit_cause":      exit_cause,
+        # Additive: see _exit_info.
+        "exit_info":       _exit_info(sess["serial_log"], alive),
         # Authoritative terminal cause: `livelock-autoreap` when the watcher
         # reaped a spinning boot, else the classified exit cause once dead,
         # else None while still running.  Additive — never renames exit_cause.
@@ -7220,6 +7446,9 @@ def cmd_snap_gate(args):
             snapshottable=True,
             data_overlay=overlay,
             vmstate_qcow2=vmstate,
+            debug_exit=not launch.get("no_debug_exit"),
+            vga=launch.get("vga"),
+            tablet=bool(launch.get("tablet")),
         )
 
         # Wait for QMP to actually ACCEPT a connection (the socket file can
@@ -12784,7 +13013,7 @@ def cmd_results(args):
     last_syscall: Optional[dict] = None
     ff_exit_code: Optional[int] = None
     ff_exit_ticks: Optional[int] = None
-    ff_clean_exit = False
+    ff_clean_exit = ff_gave_up = False
     total_ticks = 0
     ff_trace_seen = False
 
@@ -12819,7 +13048,9 @@ def cmd_results(args):
                         }
                     # Firefox lifecycle markers.
                     if _FF_EXIT_CLEAN_RE.search(line):
-                        ff_clean_exit = True
+                        ff_clean_exit = not ff_gave_up
+                    if _FF_CRASHED_OUT_RE.search(line) or _FF_TIMEOUT_RE.search(line):
+                        ff_gave_up = True
                     m = _FF_EXIT_TICKS_RE.search(line)
                     if m:
                         ff_exit_ticks = int(m.group(1))
@@ -12858,6 +13089,7 @@ def cmd_results(args):
 
     _out({
         "exit_cause":     exit_cause,
+        "exit_info":      _exit_info(serial_log, alive),
         "total_ticks":    total_ticks,
         "test_results": {
             "total":          len(tests),
@@ -14362,6 +14594,13 @@ STREAM_MIN_LINES_PER_S = 10.0
 STREAM_MAX_COLLECT_MS_DEFAULT = 600000
 
 
+def _natural(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return n
+
+
 def _positive_ms(value: str) -> int:
     """argparse type for --stall-ms / --max-collect-ms: whole ms > 0."""
     try:
@@ -15489,66 +15728,178 @@ def _ppm_to_png_bytes(ppm: bytes) -> bytes:
     return sig + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
+def _save_screenshot(qmp_sock: str, dst: str) -> dict:
+    """Write the guest's screen to the PNG file `dst`; describe it."""
+    # QMP writes the PPM itself, at a path on this host.
+    with tempfile.NamedTemporaryFile(suffix=".ppm") as tmp:
+        with _input_qmp(qmp_sock) as qmp:
+            harness_input.execute(qmp, "screendump", {"filename": tmp.name})
+        ppm = Path(tmp.name).read_bytes()
+    width, height = harness_input.ppm_size(ppm)
+    png = _ppm_to_png_bytes(ppm)
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    dst_path.write_bytes(png)
+    return {"path": str(dst_path.resolve()), "width": width, "height": height,
+            "png_bytes": len(png), "ppm_bytes": len(ppm)}
+
+
 def cmd_screendump(args):
     """
-    Capture the QEMU framebuffer via QMP `screendump` and write a PNG to <dst>.
-
-    Requires the session to have been started with a VGA card (xeyes-test
-    feature auto-injects `-vga vmware`; gui-test / firefox-test enable it
-    via astryx_qemu._display_args).  Returns JSON describing the capture.
+    `screenshot` (and its older name `screendump`): save the guest's screen as
+    a PNG at <dst> with QMP `screendump`.  Works on every session: QEMU always
+    gives the guest a display adapter, whether or not a window shows it.
     """
-    import tempfile
-
-    sess     = _load_session(args.sid)
-    qmp_sock = sess["qmp_sock"]
-    dst      = args.dst
-
-    # QMP writes the PPM at a server-visible path.  Use a host temp file —
-    # QEMU shares the host's filesystem (no isolation).
-    with tempfile.NamedTemporaryFile(suffix=".ppm", delete=False) as tmp:
-        ppm_path = tmp.name
+    sess = _load_session(args.sid)
     try:
-        resp = _qmp_command(qmp_sock, "screendump", {"filename": ppm_path})
-        if "error" in resp:
-            _out({"ok": False, "error": "qmp_error",
-                  "qmp_response": resp})
-            sys.exit(1)
-        # screendump may return before the file is fully flushed on some QEMU
-        # builds; poll briefly for non-zero size to avoid a torn read.
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            try:
-                if Path(ppm_path).stat().st_size > 0:
-                    break
-            except OSError:
-                pass
-            time.sleep(0.05)
-        ppm_bytes = Path(ppm_path).read_bytes()
-        if not ppm_bytes:
-            _out({"ok": False, "error": "ppm_empty",
-                  "hint": "VGA card not attached?  xeyes-test injects "
-                          "-vga vmware; check the session's -vga args."})
-            sys.exit(1)
-        try:
-            png_bytes = _ppm_to_png_bytes(ppm_bytes)
-        except Exception as exc:
-            _out({"ok": False, "error": f"ppm_to_png_failed: {exc}",
-                  "ppm_bytes": len(ppm_bytes)})
-            sys.exit(1)
-        dst_path = Path(dst)
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        dst_path.write_bytes(png_bytes)
-        _out({
-            "ok":         True,
-            "path":       str(dst_path.resolve()),
-            "png_bytes":  len(png_bytes),
-            "ppm_bytes":  len(ppm_bytes),
-        })
+        _out({"ok": True, **_save_screenshot(sess["qmp_sock"], args.dst)})
+        return
+    except harness_input.InputError as e:
+        _out({"ok": False, "detail": str(e),
+              **({"error": "qmp_error", "qmp_response": e.reply} if e.reply
+                 else {"error": "ppm_empty"})})
+    except ValueError as e:
+        _out({"ok": False, "error": f"ppm_to_png_failed: {e}"})
+    except OSError as e:
+        _out({"ok": False, "error": str(e)})
+    sys.exit(1)
+
+
+@contextlib.contextmanager
+def _input_qmp(qmp_sock: str):
+    """A QMP connection for one input action.  Not kept between actions: the
+    socket serves one client at a time, and the watcher needs it too."""
+    qmp = QMP(qmp_sock)
+    if not qmp.connect(timeout=3.0):
+        raise harness_input.InputError(
+            "QEMU does not answer on its QMP socket (has the guest exited?)",
+            {"error": "QMP socket not available"})
+    try:
+        yield qmp
     finally:
-        try:
-            Path(ppm_path).unlink()
-        except OSError:
-            pass
+        qmp.close()
+
+
+def _press(sess: dict, chords: list, hold_ms: int, gap_ms: int) -> dict:
+    with _input_qmp(sess["qmp_sock"]) as qmp:
+        harness_input.require_running(qmp)
+        return {"pressed": harness_input.press(qmp, chords, hold_ms, gap_ms)}
+
+
+def _point(sess: dict, act: dict, gap_ms: int) -> dict:
+    with _input_qmp(sess["qmp_sock"]) as qmp:
+        harness_input.require_running(qmp)
+        return harness_input.pointer(qmp, act, gap_ms)
+
+
+def cmd_key(args):
+    """Press keys on the guest's keyboard: KEYS, then --text, then --enter."""
+    sess = _load_session(args.sid)
+    try:
+        chords = [harness_input.parse_chord(k) for k in args.keys]
+        chords += harness_input.text_chords(args.text or "")
+        chords += [["ret"]] if args.enter else []
+        if not chords or args.repeat < 1:
+            raise harness_input.InputError(
+                "nothing to press: give KEYS, --text or --enter")
+        _out({"ok": True, **_press(sess, chords * args.repeat,
+                                   args.hold_ms, args.gap_ms)})
+    except (harness_input.InputError, OSError) as e:
+        _out({"ok": False, "error": str(e)})
+        sys.exit(1)
+
+
+def cmd_mouse(args):
+    """Move the pointer, click, drag, turn the wheel; see harness_input.pointer."""
+    sess = _load_session(args.sid)
+    act = {k: getattr(args, k) for k in ("move", "click", "double", "drag", "wheel")
+           if getattr(args, k)}
+    if args.move:
+        act["move"] = args.move          # [0, 0] is a place too
+    try:
+        _out({"ok": True, **_point(sess, act, args.gap_ms)})
+    except (harness_input.InputError, OSError) as e:
+        _out({"ok": False, "error": str(e)})
+        sys.exit(1)
+
+
+def cmd_steps(args):
+    """Play a list of steps at a running guest and print the transcript."""
+    sess = _load_session(args.sid)
+    hi = harness_input
+    try:
+        steps = []
+        if args.file:
+            text = (sys.stdin.read() if args.file == "-"
+                    else Path(args.file).read_text())
+            steps = hi.load_scenario(text)["steps"]
+        steps += [hi.parse_step(s) for s in args.steps]
+        if not steps:
+            raise hi.InputError("no steps: give STEPs or --file")
+    except (hi.InputError, OSError, UnicodeDecodeError) as e:
+        _out({"ok": False, "error": str(e)})
+        sys.exit(1)
+    hold = lambda s: (s.get("hold_ms", hi.HOLD_MS), s.get("gap_ms", hi.GAP_MS))
+
+    def key(s):
+        specs = s["value"] if isinstance(s["value"], list) else [s["value"]]
+        return _press(sess, [hi.parse_chord(k) for k in specs]
+                      * s.get("repeat", 1), *hold(s))
+
+    def send(s):
+        data = (hi.decode_escapes(s["value"]) if s.get("escapes")
+                else s["value"].encode())
+        return {"sent": hi.serial_send(
+            _serial_input_sock(sess),
+            data + (b"\n" if s.get("newline", True) else b""),
+            s.get("byte_ms", 5), s.get("timeout_ms", hi.SEND_MS))}
+
+    result = hi.run_steps(steps, {
+        "text": lambda s: _press(sess, hi.text_chords(s["value"])
+                                 + ([["ret"]] if s.get("enter") else []), *hold(s)),
+        "key": key,
+        "mouse": lambda s: _point(sess, s["value"], s.get("gap_ms", hi.GAP_MS)),
+        "send": send,
+        "screenshot": lambda s: _save_screenshot(
+            sess["qmp_sock"], os.path.join(args.out_dir, s["value"])),
+    }, hi.LogCursor(sess["serial_log"], lambda: _session_pid_check(sess)[0]),
+        keep_going=args.keep_going)
+    _out(result)
+    if not result["ok"]:
+        sys.exit(1)
+
+
+def cmd_gate(args):
+    """Play a scenario file over fresh boots and count; see harness_gate.py."""
+    try:
+        text = Path(args.scenario).read_text()
+        scenario = harness_input.load_scenario(text)
+        scenario["name"] = scenario["name"] or Path(args.scenario).stem
+        harness_gate.check_scenario(scenario)
+        smps = sorted({int(n) for n in args.smp.split(",")})
+        if smps[0] < 1 or args.boots < 1 or args.jobs < 1:
+            raise ValueError("--smp, --boots and --jobs must be at least 1")
+        out = Path(args.out).resolve()
+        if out.exists() and (not out.is_dir() or any(out.iterdir())):
+            raise ValueError(f"--out {out} exists and is not an empty folder")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "scenario.json").write_text(text)
+        private = tempfile.mkdtemp(prefix="gate-", dir=HARNESS_DIR)
+    except (harness_input.InputError, OSError, ValueError) as e:
+        _out({"ok": False, "error": str(e)})
+        sys.exit(1)
+    start_args = (["--no-kvm"] if args.no_kvm else []) + (
+        [f"--data-img={args.data_img}"] if args.data_img else [])
+    result = harness_gate.Gate(
+        [sys.executable, os.path.abspath(__file__)], scenario, out, args.boots,
+        smps, args.jobs, start_args, private).run(build=not args.no_build)
+    try:
+        (out / "result.json").write_text(json.dumps(result, indent=1) + "\n")
+    except OSError as e:
+        result.update(ok=False, error=result["error"] or f"result.json: {e}")
+    _out(result)
+    if not result["ok"]:
+        sys.exit(128 + result["signal"] if result["signal"] else 1)
 
 
 def cmd_input(args):
@@ -15738,6 +16089,38 @@ def main():
                                "`curl http://127.0.0.1:PORT/` reaches the "
                                "in-kernel HTTP responder. 0 = derive "
                                "deterministically from sid in 8800..9799.")
+    p_start.add_argument("--kdb-host-port", dest="kdb_host_port", type=int,
+                          default=0, metavar="PORT",
+                          help="Host TCP port (loopback) forwarded to the "
+                               "guest's kdb server. 0 = with the kdb feature, "
+                               "the first free port from a sid-derived start "
+                               "in 9990..10989.")
+    p_start.add_argument("--vga", dest="vga", default=None,
+                          choices=("std", "vmware", "cirrus", "virtio"),
+                          help="Display adapter, without a window or VNC. The "
+                               "kernel's desktop is made for 'vmware'. "
+                               "Default: QEMU's own (std), or what the "
+                               "session's other options need.")
+    p_start.add_argument("--tablet", dest="tablet", action="store_true",
+                          help="Give the guest an absolute pointer "
+                               "(virtio-tablet), so `mouse` takes screen "
+                               "pixels. The PS/2 mouse stays.")
+    p_start.add_argument("--serial-input", dest="serial_input",
+                          action="store_true",
+                          help="Make the guest's serial port two-way, for "
+                               "`send`. The serial log is kept as before.")
+    p_start.add_argument("--no-debug-exit", dest="no_debug_exit",
+                          action="store_true",
+                          help="Leave out the isa-debug-exit device, so that a "
+                               "demo kernel that ends by writing its port "
+                               "keeps the guest running. The CPU that ran the "
+                               "demo then only idles.")
+    p_start.add_argument("--protect-data-img", dest="protect_data_img",
+                          action="store_true",
+                          help="Refuse to launch if a QEMU argument names the "
+                               "data image, by any path or link, other than "
+                               "as a snapshot=on or readonly=on drive. Combine "
+                               "with --no-regen-data-img (as `gate` does).")
     p_start.add_argument("--ssh-host-port", dest="ssh_host_port", type=int,
                           default=0, metavar="PORT",
                           help="When --features includes 'sshd-test' (PIVOT-D, "
@@ -15994,9 +16377,21 @@ def main():
                          help="Return last N matching lines (default 50)")
 
     # send
-    p_send = sub.add_parser("send", help="Write text to QEMU serial input")
+    p_send = sub.add_parser("send", help="Write text to the guest's serial port "
+                                         "(needs `start --serial-input`)")
     p_send.add_argument("sid")
-    p_send.add_argument("text")
+    p_send.add_argument("text", help="Text; a newline is added. Put -- before "
+                                     "text that starts with a dash.")
+    p_send.add_argument("--escapes", action="store_true",
+                        help=r"Decode \n \r \t \e \0 \\ \xNN in TEXT "
+                             r"(\x03 is Ctrl-C).")
+    p_send.add_argument("--no-newline", dest="no_newline", action="store_true")
+    p_send.add_argument("--byte-ms", dest="byte_ms", type=_natural, default=5,
+                        metavar="MS", help="Pause after each byte (default 5).")
+    p_send.add_argument("--timeout-ms", dest="timeout_ms", type=_natural,
+                        default=harness_input.SEND_MS, metavar="MS",
+                        help="How long the port may take to accept the bytes "
+                             f"(default {harness_input.SEND_MS}).")
 
     # tail
     p_tail = sub.add_parser("tail", help="Return last N bytes of serial log")
@@ -16996,6 +17391,80 @@ def main():
     p_screendump.add_argument("sid")
     p_screendump.add_argument("dst", help="Host-side destination path for the PNG")
 
+    p_shot = sub.add_parser(
+        "screenshot", help="Save the guest's screen as a PNG; the reply has "
+                           "its width and height.")
+    p_shot.add_argument("sid")
+    p_shot.add_argument("dst", metavar="PNG")
+
+    def _timing(p, hold=True):
+        if hold:
+            p.add_argument("--hold-ms", dest="hold_ms", type=_natural,
+                           default=harness_input.HOLD_MS, metavar="MS",
+                           help=f"Hold each key (default {harness_input.HOLD_MS}).")
+        p.add_argument("--gap-ms", dest="gap_ms", type=_natural,
+                       default=harness_input.GAP_MS, metavar="MS",
+                       help=f"Pause after each event (default {harness_input.GAP_MS}).")
+
+    p_key = sub.add_parser(
+        "key", help="Press keys on the guest's keyboard. Examples: "
+                    "key SID ret; key SID ctrl-c alt-tab; "
+                    "key SID --text 'ls /' --enter")
+    p_key.add_argument("sid")
+    p_key.add_argument("keys", nargs="*", metavar="KEY",
+                       help="QEMU key names; '-' joins keys held together.")
+    p_key.add_argument("--text", help="Type this string (US layout), after "
+                                      "KEYs. Write --text=-x for a leading dash.")
+    p_key.add_argument("--enter", action="store_true", help="Press Enter last.")
+    p_key.add_argument("--repeat", type=int, default=1, metavar="N",
+                       help="Do the whole sequence N times.")
+    _timing(p_key)
+
+    p_mouse = sub.add_parser(
+        "mouse", help="Move, click, drag, turn the wheel, in that order. X Y "
+                      "are screen pixels with an absolute pointer (`start "
+                      "--tablet`), else a movement; the reply says which.")
+    p_mouse.add_argument("sid")
+    p_mouse.add_argument("--move", nargs=2, type=int, metavar=("X", "Y"))
+    p_mouse.add_argument("--click", choices=harness_input.BUTTONS)
+    p_mouse.add_argument("--double", action="store_true", help="Click twice.")
+    p_mouse.add_argument("--drag", nargs=2, type=int, metavar=("X", "Y"),
+                         help="Hold the left button from here to X Y.")
+    p_mouse.add_argument("--wheel", type=int, default=0, metavar="N",
+                         help="Turn N notches; positive is up.")
+    _timing(p_mouse, hold=False)
+
+    p_steps = sub.add_parser(
+        "steps", help="Play steps in order and report each. STEP is text:STR "
+                      "line:STR key:KEY wait:REGEX sleep:SEC shot:PNG or "
+                      "send:STR; --file takes the JSON scenario format.")
+    p_steps.add_argument("sid")
+    p_steps.add_argument("steps", nargs="*", metavar="STEP")
+    p_steps.add_argument("--file", metavar="JSON", help="Read steps from a "
+                         "file ('-' = standard input); STEPs follow them.")
+    p_steps.add_argument("--out-dir", dest="out_dir", default=".", metavar="DIR",
+                         help="Where relative screenshot names go (default .).")
+    p_steps.add_argument("--keep-going", dest="keep_going", action="store_true",
+                         help="Do the remaining steps after a failure.")
+
+    p_gate = sub.add_parser(
+        "gate", help="Play a scenario file over fresh boots and count passes "
+                     "per CPU count and per step.")
+    p_gate.add_argument("scenario", metavar="JSON")
+    p_gate.add_argument("--out", required=True, metavar="DIR",
+                        help="New or empty folder for logs and pictures.")
+    p_gate.add_argument("--boots", type=int, default=3, metavar="N",
+                        help="Boots per CPU count (default 3).")
+    p_gate.add_argument("--smp", default="1,2", metavar="LIST",
+                        help="CPU counts, comma-separated (default 1,2).")
+    p_gate.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="Guests running at once, at most (default 1).")
+    p_gate.add_argument("--no-build", dest="no_build", action="store_true",
+                        help="Boot the staged kernel as it is.")
+    p_gate.add_argument("--no-kvm", dest="no_kvm", action="store_true")
+    p_gate.add_argument("--data-img", dest="data_img", metavar="PATH",
+                        help="Boot this image (never written).")
+
     # input — inject an absolute pointer move / click via QMP input-send-event
     p_input = sub.add_parser(
         "input",
@@ -17278,6 +17747,11 @@ def main():
         "screendump": cmd_screendump,
         "phases":     cmd_phases,
         "input":      cmd_input,
+        "screenshot": cmd_screendump,
+        "key":        cmd_key,
+        "mouse":      cmd_mouse,
+        "steps":      cmd_steps,
+        "gate":       cmd_gate,
         # Shared session context
         "context": cmd_context,
         # Linux reference strace (ABI conformance)

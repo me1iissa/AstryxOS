@@ -187,10 +187,13 @@ def _machine_args() -> list[str]:
     return ["-machine", mach]
 
 
-def _serial_args(serial_path: str) -> list[str]:
+def _serial_args(serial_path: str,
+                 serial_input_sock: Optional[str] = None) -> list[str]:
     """
-    File-backed serial chardev named `ser0`. The chardev id is
-    important: `qemu-harness.py send` targets it via QMP `chardev-write`.
+    Serial chardev named `ser0`: a file by default, which is output only.
+    With `serial_input_sock` it is a Unix-socket server that types into the
+    port, and `logfile=` keeps the same serial log whether or not a client is
+    connected (qemu(1), "Character device options").
 
     NOTE: we pass ``-no-reboot`` to prevent infinite reset loops on
     triple-fault, but we do NOT pass ``-no-shutdown``.  ``-no-shutdown``
@@ -201,8 +204,12 @@ def _serial_args(serial_path: str) -> list[str]:
     30 s.  Removing ``-no-shutdown`` lets the isa-debug-exit device cause
     the expected ``qemu-system-x86_64`` process exit.
     """
+    chardev = f"file,id=ser0,path={serial_path},append=off"
+    if serial_input_sock:
+        chardev = (f"socket,id=ser0,path={serial_input_sock},server=on,"
+                   f"wait=off,logfile={serial_path},logappend=off")
     return [
-        "-chardev", f"file,id=ser0,path={serial_path},append=off",
+        "-chardev", chardev,
         "-serial", "chardev:ser0",
         "-no-reboot",
     ]
@@ -358,7 +365,8 @@ def _vmstate_disk_args(vmstate_qcow2: Optional[str]) -> list[str]:
     ]
 
 
-def _display_args(mode: str, show_window: bool) -> list[str]:
+def _display_args(mode: str, show_window: bool,
+                  vga: Optional[str] = None) -> list[str]:
     """
     Display subsystem.
 
@@ -371,21 +379,22 @@ def _display_args(mode: str, show_window: bool) -> list[str]:
       keyboard/mouse to the guest's PS/2 devices). Mirrors the ASTRYX_MEM_MIB
       override; additive and localhost-bound. Accepts a bare display number
       ("0") or a full host:display / :display spec.
+    - `vga` names the adapter in every one of these cases.
     """
     vnc = os.environ.get("ASTRYX_VNC")
     if vnc:
         spec = vnc if (":" in vnc or "." in vnc) else f"127.0.0.1:{vnc}"
-        return ["-vga", "vmware", "-vnc", spec]
+        return ["-vga", vga or "vmware", "-vnc", spec]
     if show_window:
         # Always pick vmware VGA in windowed mode so the GUI compositor
         # has a framebuffer it understands.
-        return ["-vga", "vmware"]
-    if mode in ("gui-test", "firefox-test"):
-        return ["-vga", "vmware", "-display", "none"]
+        return ["-vga", vga or "vmware"]
+    if vga or mode in ("gui-test", "firefox-test"):
+        return ["-vga", vga or "vmware", "-display", "none"]
     return ["-display", "none"]
 
 
-def _input_args(mode: str, show_window: bool) -> list[str]:
+def _input_args(mode: str, show_window: bool, tablet: bool = False) -> list[str]:
     """
     Absolute pointing device for the GUI / VNC paths.
 
@@ -394,12 +403,13 @@ def _input_args(mode: str, show_window: bool) -> list[str]:
     QMP `input-send-event move-abs` deliver, and what the relative-only PS/2
     mouse cannot satisfy.  The in-kernel `virtio_input` driver claims it and
     drives the cursor from it.  Added only when a framebuffer is present
-    (windowed, VNC, or the headless-but-vmware gui/firefox modes); PS/2 is
-    left in place as a fallback.  Additive and harmless when no VNC client
-    connects.
+    (windowed, VNC, or the headless-but-vmware gui/firefox modes) or when
+    `tablet` asks for it; PS/2 is left in place as a fallback.  Additive and
+    harmless when no VNC client connects.
     """
     has_fb = (
-        bool(os.environ.get("ASTRYX_VNC"))
+        tablet
+        or bool(os.environ.get("ASTRYX_VNC"))
         or show_window
         or mode in ("gui-test", "firefox-test")
     )
@@ -489,6 +499,10 @@ def build_qemu_cmd(
     snapshottable: bool = False,
     data_overlay: Optional[str] = None,
     vmstate_qcow2: Optional[str] = None,
+    serial_input_sock: Optional[str] = None,
+    debug_exit: bool = True,
+    vga: Optional[str] = None,
+    tablet: bool = False,
 ) -> list[str]:
     """
     Return the full argv for `qemu-system-x86_64` for an AstryxOS test run.
@@ -527,6 +541,11 @@ def build_qemu_cmd(
         `snapshot=on` temp overlay.  Required for cross-`stop` `loadvm`.
       vmstate_qcow2: Path to an orphan qcow2 device that holds the savevm
         RAM/CPU blob.  Attached with `if=none` and no `-device`.
+      serial_input_sock: Unix socket path; makes the serial port two-way.
+      debug_exit: False leaves out isa-debug-exit, so a kernel that ends its
+        demo by writing that port keeps the guest running instead.
+      vga:         QEMU `-vga` adapter name, in place of the mode's own.
+      tablet:      Add the absolute pointer (virtio-tablet-pci) in any mode.
 
     The returned list is safe to pass to `subprocess.Popen` without
     shell quoting.
@@ -548,12 +567,13 @@ def build_qemu_cmd(
     cmd += _cpu_args(mode, kvm, cpu_override)
     cmd += _memory_args(mode)
     cmd += _smp_args()
-    cmd += _serial_args(serial_path)
-    cmd += _ISA_DEBUG_EXIT
+    cmd += _serial_args(serial_path, serial_input_sock)
+    if debug_exit:
+        cmd += _ISA_DEBUG_EXIT
     cmd += _qmp_args(qmp_sock)
     cmd += _qga_args(qga_sock)
-    cmd += _display_args(mode, show_window)
-    cmd += _input_args(mode, show_window)
+    cmd += _display_args(mode, show_window, vga)
+    cmd += _input_args(mode, show_window, tablet)
     cmd += _firmware_args(ovmf_code, ovmf_vars, snapshottable=snapshottable)
     cmd += _boot_disk_args(esp_dir, snapshottable=snapshottable)
     # Orphan qcow2 vmstate device FIRST among the qcow2 block devices.

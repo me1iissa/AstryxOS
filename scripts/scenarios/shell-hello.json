@@ -1,0 +1,10 @@
+{
+  "name": "shell-hello",
+  "start": {"vga": "vmware"},
+  "steps": [
+    {"wait": "Phase 11: Ascension init complete", "timeout_ms": 120000, "name": "boot"},
+    {"text": "exec /disk/bin/hello", "enter": true, "name": "type a command"},
+    {"wait": "\\[PROC\\] PID \\d+ exit_group\\(0\\)", "timeout_ms": 60000, "name": "program exits 0"},
+    {"screenshot": "after.png"}
+  ]
+}
