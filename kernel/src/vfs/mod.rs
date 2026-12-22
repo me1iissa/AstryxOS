@@ -114,7 +114,7 @@ pub enum FileType {
     TimerFd,
     /// signalfd — signal delivery via fd.
     SignalFd,
-    /// inotify — filesystem event notification fd (stub: no events delivered).
+    /// inotify — filesystem event notification fd (`ipc::inotify`).
     InotifyFd,
     /// PTY master side (/dev/ptmx).  Payload = PTY pair index stored in fd.open_path.
     PtyMaster,
@@ -2798,9 +2798,12 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
             }
         }
         FileType::InotifyFd => {
-            match crate::ipc::inotify::read(inode, buf, count) {
+            match crate::ipc::inotify::read_to_user(inode, buf as u64, count) {
                 Ok(n) => Ok(n),
-                Err(e) => Err(if e == -11 { VfsError::WouldBlock } else if e == -22 { VfsError::InvalidArg } else { VfsError::BadFd }),
+                Err(-11) => Err(VfsError::WouldBlock),
+                Err(-14) => Err(VfsError::Fault),
+                Err(-22) => Err(VfsError::InvalidArg),
+                Err(_) => Err(VfsError::BadFd),
             }
         }
         FileType::PtyMaster => {

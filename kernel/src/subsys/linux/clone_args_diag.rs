@@ -125,7 +125,7 @@ struct CloneRingEntry {
     /// `mov %rcx,(%rsi)` before the syscall — `%rsi` was already biased
     /// by `sub $8`, so the kernel's view of `new_stack` IS the slot).
     /// For clone3(435) this is the synthesized `(func, arg)` pair carried
-    /// via `t.user_entry_rdx` / `r8` — there is no in-memory args struct;
+    /// in the child's RDX / R8 — there is no in-memory args struct;
     /// we record `args_va = 0` to flag that.
     args_va: u64,
     /// Resolved physical frame backing `args_va` under the calling CR3.

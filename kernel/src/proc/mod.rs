@@ -150,18 +150,21 @@ impl Default for CpuContext {
     }
 }
 
-/// Thread Control Block (TCB).
-/// User-mode callee-saved registers captured at fork() time.
-/// The fork child restores these before iretq so that the parent's
-/// stack frame (e.g. glibc's __fork epilogue) looks identical in the child.
+/// The creator's user registers at its fork/vfork/clone system call; the child
+/// enters user mode with the same values.
 ///
-/// `#[repr(C)]` is required because `jump_to_user_mode`'s naked asm reads
-/// the six fields via fixed byte offsets (0, 8, 16, 24, 32, 40).  Changing
-/// field order without updating the offsets in `usermode.rs` would silently
-/// corrupt the fork child's register state.  See POSIX clone(2):
-/// "The contents of [callee-saved registers] are unchanged in the child."
-/// (https://man7.org/linux/man-pages/man2/clone.2.html)
-#[derive(Clone, Copy, Default)]
+/// A system call destroys only RCX and R11 and returns its result in RAX
+/// (System V x86-64 psABI, appendix A.2.1), and the child of fork(2) or
+/// clone(2) continues after the call as a copy of its creator.  So this holds
+/// every general register except those three (RAX is 0 in the child) and RSP,
+/// which is `Thread::user_entry_rsp`.  C libraries rely on the argument
+/// registers too: `clone` keeps the thread function in R9, `clone3` keeps the
+/// function in RDX and its argument in R8, and `vfork` keeps its own return
+/// address in RDX, because the child overwrites the stack slot it came from.
+///
+/// All zero (the default) for the first thread of a new program.
+/// `#[repr(C)]`: `usermode::jump_to_user_mode` reads the fields by offset.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ForkUserRegs {
     pub rbp: u64,
@@ -170,32 +173,12 @@ pub struct ForkUserRegs {
     pub r13: u64,
     pub r14: u64,
     pub r15: u64,
-    /// Parent's R9 at the syscall site.
-    ///
-    /// musl libc's `__clone` (clone2 ABI, x86-64) stashes the thread entry
-    /// function pointer in R9 across the `syscall` instruction:
-    ///
-    /// ```text
-    ///   mov    %rdi,%r11        // r11 = func (caller's rdi)
-    ///   mov    %rdx,%rdi        // ...
-    ///   mov    %r11,%r9         // r9  = func (preserved across syscall)
-    ///   syscall                  // → kernel
-    ///   test   %eax,%eax
-    ///   jnz    1f
-    ///   xor    %ebp,%ebp
-    ///   pop    %rdi              // arg from new stack
-    ///   call   *%r9              // ← must hold parent's R9 (= func)
-    /// ```
-    ///
-    /// Per POSIX clone(2) and the Linux kernel x86-64 syscall ABI, all
-    /// caller-saved registers except RAX/RCX/R11 must survive a syscall
-    /// in both the parent and child paths.  Linux's `start_thread` for a
-    /// clone child returns from the syscall via IRETQ with the parent's
-    /// register snapshot intact (RAX zeroed for the child).  When the
-    /// kernel zeros R9 in the child, musl's `call *%r9` jumps to NULL.
-    ///
-    /// See: <https://git.musl-libc.org/cgit/musl/tree/src/thread/x86_64/clone.s>
     pub r9: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub r8: u64,
+    pub r10: u64,
 }
 
 /// The per-CPU idle role a thread plays, if any.
@@ -259,12 +242,6 @@ pub struct Thread {
     pub user_entry_rip: u64,
     /// User-mode entry RSP (for user_mode_bootstrap / fork_child_return).
     pub user_entry_rsp: u64,
-    /// Extra registers for clone3 children: RDX = func, R8 = arg.
-    /// glibc 2.34+ passes the thread function in RDX and argument in R8
-    /// (saved from RCX before the syscall) rather than on the child stack.
-    /// Zero for clone2-style threads (they get fn/arg from the stack).
-    pub user_entry_rdx: u64,
-    pub user_entry_r8:  u64,
     /// Current scheduling priority (0–31; higher = higher priority).
     pub priority: u8,
     /// Base priority to decay back to after a boost.
@@ -329,10 +306,8 @@ pub struct Thread {
     /// Virtual address to clear (write 0 + futex-wake) on thread exit.
     /// Set by CLONE_CHILD_CLEARTID flag in clone(). 0 = not set.
     pub clear_child_tid: u64,
-    /// User callee-saved registers at fork time.  Written by sys_fork_impl
-    /// after fork_process() and read by fork_child_entry() to restore the
-    /// parent's register state before iretq (so glibc's __fork epilogue,
-    /// which reads [rbp-0x38] for the stack canary, uses the correct frame).
+    /// The creator's user registers at its fork/clone call; loaded once, by
+    /// `usermode::user_mode_bootstrap`, for the first entry to user mode.
     pub fork_user_regs: ForkUserRegs,
     /// vfork completion: TID of the parent thread to wake when this child
     /// calls execve() or exit().  None = not a vfork child.
@@ -448,8 +423,6 @@ impl Thread {
             fpu_state: None,
             user_entry_rip: 0,
             user_entry_rsp: 0,
-            user_entry_rdx: 0,
-            user_entry_r8: 0,
             priority,
             base_priority: priority,
             tls_base: 0,
@@ -1921,8 +1894,6 @@ pub fn init() -> u64 {
         fpu_state: None,
         user_entry_rip: 0,
         user_entry_rsp: 0,
-        user_entry_rdx: 0,
-        user_entry_r8:  0,
         priority: PRIORITY_IDLE,
         base_priority: PRIORITY_IDLE,
         tls_base: 0,
@@ -2396,8 +2367,6 @@ fn create_kernel_process_inner(name: &str, entry_point: u64, initial_state: Thre
         fpu_state: None,
         user_entry_rip: 0,
         user_entry_rsp: 0,
-        user_entry_rdx: 0,
-        user_entry_r8:  0,
         priority: PRIORITY_HIGH,
         base_priority: PRIORITY_HIGH,
         tls_base: 0,
@@ -2470,8 +2439,6 @@ pub fn create_thread(pid: Pid, name: &str, entry_point: u64) -> Option<Tid> {
         fpu_state: None,
         user_entry_rip: 0,
         user_entry_rsp: 0,
-        user_entry_rdx: 0,
-        user_entry_r8:  0,
         priority: PRIORITY_NORMAL,
         base_priority: PRIORITY_NORMAL,
         tls_base: 0,
@@ -2548,8 +2515,6 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
         fpu_state: None,
         user_entry_rip: 0,
         user_entry_rsp: 0,
-        user_entry_rdx: 0,
-        user_entry_r8:  0,
         priority: PRIORITY_NORMAL,
         base_priority: PRIORITY_NORMAL,
         tls_base: 0,
@@ -3586,15 +3551,28 @@ pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64
     true
 }
 
-/// Time limit of a vfork(2) parent's wait for its child: 500 ticks (~5 s at
-/// `TICK_HZ = 100`), measured once from the start of the wait.
+/// Time limit of a CLONE_VFORK parent's wait for a child that was given a stack
+/// of its own: 500 ticks (~5 s at `TICK_HZ = 100`), measured once from the start
+/// of the wait.  clone(2) sets no limit; this is a last resort against a child
+/// that neither execs nor ends.  Reaching it is always logged, also when the
+/// child's record has been reaped by then.
 ///
-/// vfork(2) sets no limit, and resuming a parent whose child still runs in
-/// its address space is unsafe, so this is a last resort.  It is kept because
-/// the wait does not look at signals: while a child neither execs nor ends, its
-/// parent could be neither resumed nor killed without the limit.  Reaching it
-/// is always logged, also when the child's record has been reaped by then.
+/// A child without a stack of its own (vfork(2)) runs on its parent's, so its
+/// parent must not run user code before the child is done, however long that
+/// takes: that wait has no limit (`deadline` = `None` below), and only a fatal
+/// signal ends it early, by ending the parent.
 pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
+
+/// How often a parent that waits without a limit looks for a fatal signal:
+/// posting a signal does not make a thread in this wait runnable.
+const VFORK_SIGNAL_CHECK_TICKS: u64 = 50;
+
+/// The `deadline` of a CLONE_VFORK parent's wait that starts now.
+/// `child_stack`: the stack the caller passed for the child, 0 for none.
+pub fn vfork_wait_deadline(child_stack: u64) -> Option<u64> {
+    (child_stack != 0).then(|| crate::arch::x86_64::irq::get_ticks()
+        .saturating_add(VFORK_PARENT_TIMEOUT_TICKS))
+}
 
 /// What one look at a vfork(2) parent's wait condition decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3608,6 +3586,9 @@ pub enum VforkWait {
     TimedOut,
     /// Another thread marked the parent `Dead`; it must not wait or run on.
     Killed,
+    /// The parent shares its stack with the child and has this fatal signal
+    /// pending: it must end without returning to user mode.
+    Fatal(u8),
 }
 
 /// Per CPU: the last killed thread that found nothing else to run here.  It is
@@ -3707,22 +3688,31 @@ pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline:
 
 /// Check whether the vfork child `child_tid` of the calling thread
 /// `parent_tid` is done, and park the parent (`Blocked` until `deadline`, an
-/// absolute tick) if it is not.  The completion token is the child's
+/// absolute tick; `None` = no limit, see [`VFORK_PARENT_TIMEOUT_TICKS`]) if it
+/// is not.  The completion token is the child's
 /// `vfork_parent_tid`, which `complete_vfork` clears before it wakes the
 /// parent, under THREAD_TABLE: check and park are one critical section here,
-/// so a completion between them cannot be missed.  Takes THREAD_TABLE only.
+/// so a completion between them cannot be missed.  Takes PROCESS_TABLE (without a
+/// limit only) and then THREAD_TABLE, one after the other.
 ///
 /// A missing child record means the child is off every CPU, so resuming is
 /// safe.  Before the deadline that counts as `Completed`; from the deadline on
 /// it is `TimedOut`, so that a wait that took the whole limit is never silent.
 /// (A child that completed and was reaped just before the deadline can be
 /// logged this way too; the parent resumes in either case.)
-pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
+pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: Option<u64>) -> VforkWait {
     #[cfg(feature = "test-mode")]
     exit_test_hook::group_exit_at(exit_test_hook::AT_VFORK_ROUND);
     let now = crate::arch::x86_64::irq::get_ticks();
+    let fatal = if deadline.is_none() {
+        let pid = current_pid_lockless();
+        PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .and_then(|p| p.signal_state.as_ref()?.fatal_pending())
+    } else {
+        None
+    };
     let mut threads = THREAD_TABLE.lock();
-    let late = now >= deadline;
+    let late = deadline.map_or(false, |d| now >= d);
     // (state, token still held) of the child, if its record still exists.
     let child = threads.iter().find(|t| t.tid == child_tid)
         .map(|t| (t.state, t.vfork_parent_tid.is_some()));
@@ -3730,17 +3720,21 @@ pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> Vfork
     let expired = !completed && late;
     match threads.iter_mut().find(|t| t.tid == parent_tid) {
         Some(p) if p.state != ThreadState::Dead => {
-            if !completed && !expired {
+            let runs_on = completed || expired || fatal.is_some();
+            if !runs_on {
                 // As in `sleep_ticks`: a peer CPU that sees a wake before our
                 // `schedule()` has saved this context must not use a stale RSP.
                 p.ctx_rsp_valid.store(false, Ordering::Release);
             }
-            commit_vfork_parent_wait(p, completed || expired, deadline);
+            commit_vfork_parent_wait(p, runs_on,
+                deadline.unwrap_or(now + VFORK_SIGNAL_CHECK_TICKS));
         }
         _ => return VforkWait::Killed,
     }
     if completed {
         VforkWait::Completed
+    } else if let Some(sig) = fatal {
+        VforkWait::Fatal(sig)
     } else if expired {
         // The parent stops waiting, so take the token back: a later execve or
         // exit of the child must not wake it out of some unrelated wait.
@@ -3764,7 +3758,12 @@ pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> Vfork
 /// may deliver that wake-up late, into this wait.  So the condition is checked
 /// again after every return, with the same absolute `deadline`.  Never returns
 /// `Parked`.  Call with no lock held.
-pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
+///
+/// A fatal signal that ends a wait without a limit ends the process here: on
+/// the way back to user mode a handler for another pending signal could run
+/// first, on the stack the child is using.  The child keeps the address space
+/// until it is done with it (`live_borrower`).
+pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, deadline: Option<u64>) -> VforkWait {
     loop {
         #[cfg(feature = "test-mode")]
         let died = exit_test_hook::die_with_scheduler_off(exit_test_hook::AT_VFORK_SCHEDULE);
@@ -3773,6 +3772,7 @@ pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, deadline: u64) -> V
         if died { exit_test_hook::killed_thread_must_not_get_here("returned from schedule()"); }
         match vfork_wait_round(parent_tid, child_tid, deadline) {
             VforkWait::Parked => {}
+            VforkWait::Fatal(sig) => exit_group_signaled(sig, -(sig as i64)),
             done => return done,
         }
         if !crate::sched::is_active() {
@@ -5021,7 +5021,7 @@ pub(crate) fn fire_cleartid_for_group(pid: Pid) {
     }
 }
 
-/// Store the parent's user-mode callee-saved registers in the fork child's
+/// Store the parent's user-mode registers in the fork child's
 /// thread entry so fork_child_entry() can restore them before iretq.
 pub fn set_fork_user_regs(pid: Pid, tid: Tid, regs: ForkUserRegs) {
     let mut threads = THREAD_TABLE.lock();
@@ -5089,7 +5089,7 @@ fn inc_pipe_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
     }
 }
 
-/// Bump the eventfd open-file-description refcount for every eventfd fd
+/// Bump the open-file-description refcount for every eventfd and inotify fd
 /// the child inherits via fork/vfork/clone-without-`CLONE_FILES`.  Same
 /// rationale as `inc_socket_refs_for_fork` / `inc_pipe_refs_for_fork`:
 /// per POSIX.1-2017 §2.14 and `fork(2)`, the duplicated descriptors refer
@@ -5099,10 +5099,12 @@ fn inc_pipe_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
 /// the parent's live counter slot — the parent's next `write(2)` to its
 /// own fd then fails EBADF, and a later `eventfd2(2)` recycles the slot
 /// out from under the stale id (CWE-416 class via slot reuse).
-fn inc_eventfd_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
+fn inc_slot_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
     for fd in fds.iter().filter_map(|f| f.as_ref()) {
-        if fd.file_type == crate::vfs::FileType::EventFd {
-            crate::ipc::eventfd::inc_ref(fd.inode);
+        match fd.file_type {
+            crate::vfs::FileType::EventFd => crate::ipc::eventfd::inc_ref(fd.inode),
+            crate::vfs::FileType::InotifyFd => crate::ipc::inotify::inc_ref(fd.inode),
+            _ => {}
         }
     }
 }
@@ -5133,7 +5135,8 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
 
 /// Drop the open-file-description reference of a descriptor that execve(2)
 /// (close-on-exec), dup2(2) (replaced slot) or a process exit has taken out of
-/// a descriptor table: an anonymous pipe end, an AF_UNIX socket or an eventfd.
+/// a descriptor table: an anonymous pipe end, an AF_UNIX socket, an eventfd or
+/// an inotify instance.
 /// The object goes away only with its last reference (POSIX `close()`), so one
 /// still open in another process is unaffected.  Other types carry no count
 /// here.
@@ -5149,6 +5152,7 @@ pub fn release_detached_fd(fd: &crate::vfs::FileDescriptor) {
         crate::vfs::FileType::Socket if fd.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
             crate::net::unix::close(fd.inode),
         crate::vfs::FileType::EventFd => crate::ipc::eventfd::close(fd.inode),
+        crate::vfs::FileType::InotifyFd => crate::ipc::inotify::close(fd.inode),
         _ => {}
     }
 }
@@ -5160,7 +5164,7 @@ fn take_if_counted(slot: &mut Option<crate::vfs::FileDescriptor>) -> Option<crat
     let counted = match f.file_type {
         // Anonymous pipe ends only, as in `close_pipe_fd`.
         FileType::Pipe => f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0,
-        FileType::EventFd => true,
+        FileType::EventFd | FileType::InotifyFd => true,
         FileType::Socket => f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0,
         _ => false,
     };
@@ -5344,9 +5348,9 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
     // purges its CLOEXEC fd, so parent's `read` would see premature EOF
     // (or worse, refcount underflow on the second close).
     inc_pipe_refs_for_fork(&fds);
-    // And eventfd slots — the child's pre-exec close-on-exec scrub must
+    // And eventfd and inotify slots — the child's pre-exec close-on-exec scrub must
     // not free a counter the parent still posts to (AudioIPC waker case).
-    inc_eventfd_refs_for_fork(&fds);
+    inc_slot_refs_for_fork(&fds);
 
     // Read the parent's user-mode return address, stack pointer, and TLS base
     // from the parent's thread struct / kernel stack.
@@ -5468,8 +5472,6 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         fpu_state: None,
         user_entry_rip: user_rip, // clone3 handler overrides with original_rip + func/arg
         user_entry_rsp: user_rsp,
-        user_entry_rdx: 0,
-        user_entry_r8:  0,
         priority: PRIORITY_NORMAL,
         base_priority: PRIORITY_NORMAL,
         tls_base: parent_tls_base, // inherit parent's FS.base so fork child has working TLS
@@ -5480,12 +5482,6 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         mirror_slot: None,
         ctx_rsp_valid: alloc::boxed::Box::new(core::sync::atomic::AtomicBool::new(true)),
         clear_child_tid: 0,
-        // Propagate parent's callee-saved regs (RBP/RBX/R12-R15) into the child.
-        // glibc's _Fork@@GLIBC_2.34 epilogue reads `-0x18(%rbp)` for its stack
-        // canary check immediately after the clone3 syscall — if %rbp is zero
-        // in the child the load faults at -0x18 and the child dies before any
-        // IPC handshake.  Per POSIX clone(2), callee-saved registers must be
-        // unchanged in the child relative to the parent's clone() callsite.
         fork_user_regs: *parent_regs,
         vfork_parent_tid: None,
         gs_base: 0,
@@ -5564,9 +5560,8 @@ fn publish_borrower(child: Process, mut thread: Thread) -> bool {
 /// after — at which point a fresh VmSpace replaces the shared one.
 ///
 /// The caller is responsible for:
-///  - Overriding `user_entry_rip`, `user_entry_rsp`, `user_entry_rdx`,
-///    `user_entry_r8` on the child thread before unblocking, so the child
-///    lands at the clone3 return site with the new stack and helper-fn args.
+///  - Overriding `user_entry_rsp` on the child thread before unblocking, if
+///    the caller supplied a stack.
 ///  - Setting `vfork_parent_tid` and blocking the parent when `CLONE_VFORK`
 ///    is also set.
 pub fn fork_process_share_vm(
@@ -5622,8 +5617,8 @@ pub fn fork_process_share_vm(
     // (and any other inherited pipe end) survives until BOTH the parent's
     // copy AND the child's copy are closed.  See `inc_pipe_refs_for_fork`.
     inc_pipe_refs_for_fork(&fds);
-    // And eventfd open-file-description refs (see `inc_eventfd_refs_for_fork`).
-    inc_eventfd_refs_for_fork(&fds);
+    // And eventfd and inotify references (see `inc_slot_refs_for_fork`).
+    inc_slot_refs_for_fork(&fds);
 
     // Allocate a fresh kernel stack for the child.  Kernel stacks are never
     // shared — only user-mode memory follows `CLONE_VM`.
@@ -5745,8 +5740,6 @@ pub fn fork_process_share_vm(
         fpu_state: None,
         user_entry_rip: user_rip, // overridden by clone3 dispatcher
         user_entry_rsp: user_rsp,
-        user_entry_rdx: 0,
-        user_entry_r8:  0,
         priority: PRIORITY_NORMAL,
         base_priority: PRIORITY_NORMAL,
         // TLS base starts at 0 here so a CLONE_VM|CLONE_VFORK child cannot
@@ -6421,8 +6414,8 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
     inc_socket_refs_for_fork(&fds);
     // And pipe fd refcounts.
     inc_pipe_refs_for_fork(&fds);
-    // And eventfd open-file-description refs (see `inc_eventfd_refs_for_fork`).
-    inc_eventfd_refs_for_fork(&fds);
+    // And eventfd and inotify references (see `inc_slot_refs_for_fork`).
+    inc_slot_refs_for_fork(&fds);
 
     // Get parent's TLS base from thread struct.
     let parent_tls = {
@@ -6554,8 +6547,6 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         fpu_state: None,
         user_entry_rip: child_rip, // skip clone child path → land on `ret`
         user_entry_rsp: user_rsp,  // parent's stack (shared vfork)
-        user_entry_rdx: 0,         // RAX=0 (fork child return) set by jump_to_user_mode
-        user_entry_r8: 0,
         priority: PRIORITY_NORMAL,
         base_priority: PRIORITY_NORMAL,
         tls_base: parent_tls,
@@ -6566,9 +6557,6 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         mirror_slot: None,
         ctx_rsp_valid: alloc::boxed::Box::new(core::sync::atomic::AtomicBool::new(true)),
         clear_child_tid: 0,
-        // Propagate parent callee-saved regs into the vfork child for the same
-        // reason as fork_process: glibc's clone wrapper / `_Fork` epilogue
-        // touches %rbp on return.  Per POSIX clone(2).
         fork_user_regs: *parent_regs,
         vfork_parent_tid: None,
         gs_base: 0,

@@ -498,6 +498,23 @@ impl SignalState {
         (self.pending & !self.blocked) != 0
     }
 
+    /// The lowest deliverable signal that will end the process: SIGKILL, or one
+    /// whose action is the default and whose default is to terminate.
+    pub fn fatal_pending(&self) -> Option<u8> {
+        let mut deliverable = self.pending & !self.blocked;
+        while let Some(sig) = lowest_signal(deliverable) {
+            deliverable &= !sigbit(sig);
+            let default_ends = matches!(Self::default_action(sig),
+                SigDefault::Terminate | SigDefault::CoreDump);
+            if sig == SIGKILL
+                || (default_ends && matches!(self.actions[sig as usize], SigAction::Default))
+            {
+                return Some(sig);
+            }
+        }
+        None
+    }
+
     /// Get the default action for a signal (signal(7), POSIX.1-2017
     /// `<signal.h>`).  Job control is not implemented: `Stop` only records
     /// [`crate::proc::ProcessState::Waiting`] and suspends no thread, so it

@@ -234,11 +234,10 @@ fn vfork_canary_snapshot(label: &str, pid: u32, parent_tid: u64) {
     // (`__stack_chk_guard`).  We snapshot it via the kernel-visible
     // virtual address (fs_base + 0x28) under SMAP brackets.
     let canary_addr = fs_base.wrapping_add(0x28);
-    let fs28: Option<u64> = if crate::syscall::validate_user_ptr(canary_addr, 8) {
-        unsafe { crate::syscall::user_read_u64(canary_addr) }
-    } else {
-        None
-    };
+    //
+    // The program chooses FS_BASE and its stack, so none of the user reads in
+    // this function may assume a mapped page: they go through `mm::uaccess`.
+    let fs28: Option<u64> = crate::mm::uaccess::get_user_u64(canary_addr).ok();
 
     // Window above the parent's user RSP.  Empirically the #GP at
     // `__stack_chk_fail` fires from a libxul `posix_spawn` caller frame
@@ -248,12 +247,15 @@ fn vfork_canary_snapshot(label: &str, pid: u32, parent_tid: u64) {
     // plausible `[rbp-8]` canary locations for libxul-shaped callers.
     let win_base = parent_user_rsp;
     let win_size: usize = 0x2000;
-    let mut stack_bytes: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    if win_base != 0 && crate::syscall::validate_user_ptr(win_base, win_size) {
-        if let Some(buf) = unsafe { crate::syscall::user_slice_snapshot(win_base, win_size) } {
-            stack_bytes = buf;
-        }
-    }
+    // The window ends early where the stack does: a caller near the top of its
+    // stack has less than 8 KiB above it.
+    let mut stack_bytes: alloc::vec::Vec<u8> = alloc::vec![0; win_size];
+    let copied = match copy_in_user(&mut stack_bytes, win_base) {
+        Ok(()) => win_size,
+        Err(UserAccessError::Fault { not_copied }) => win_size - not_copied,
+        Err(UserAccessError::BadRange) => 0,
+    };
+    stack_bytes.truncate(copied);
 
     let read_slot = |off: usize| -> u64 {
         if stack_bytes.len() >= off + 8 {
@@ -283,11 +285,7 @@ fn vfork_canary_snapshot(label: &str, pid: u32, parent_tid: u64) {
     // and its first word is the TCB self-pointer.  If FS_BASE doesn't
     // point at a valid TCB the read either faults (None) or returns a
     // value that doesn't equal FS_BASE — both informative.
-    let tcb_self: Option<u64> = if crate::syscall::validate_user_ptr(fs_base, 8) {
-        unsafe { crate::syscall::user_read_u64(fs_base) }
-    } else {
-        None
-    };
+    let tcb_self: Option<u64> = crate::mm::uaccess::get_user_u64(fs_base).ok();
 
     // Wave 14 R-A: compute rbp_diff for post-wake calls.  On a pre_block
     // label the diff is reported as "pre" (the field is informational only
@@ -1333,6 +1331,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
     // the clone / clone3 / fork-style branches share a single source of truth
     // instead of redeclaring them in every match arm.  Values per
     // `include/uapi/linux/sched.h`.
+    const SIGCHLD:             u64 = 17; // exit signal, in the low byte
+    const CLONE_VM:            u64 = 0x00000100;
     const CLONE_SIGHAND:       u64 = 0x00000800;
     const CLONE_VFORK:         u64 = 0x00004000;
     const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
@@ -1358,7 +1358,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         3 => {
             let fd = arg1 as usize;
             let pid = crate::proc::current_pid_lockless();
-            // A pipe end, AF_UNIX socket or eventfd is one reference on an
+            // A pipe end, AF_UNIX socket, eventfd or inotify fd is one reference on an
             // object that fork(2), dup(2) or SCM_RIGHTS may have shared.  Empty
             // the slot first: only the thread that did drops the reference, so
             // an exit of the process at this point does not drop it again.  The
@@ -1374,15 +1374,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
                 crate::net::socket::socket_close(socket_id);
             }
-            // Free timerfd / signalfd / inotifyfd slots.
+            // Free timerfd / signalfd slots.
             if crate::syscall::is_timerfd_fd(pid, fd) {
                 crate::ipc::timerfd::close(crate::syscall::get_timerfd_id(pid, fd));
             }
             if crate::syscall::is_signalfd_fd(pid, fd) {
                 crate::ipc::signalfd::close(crate::syscall::get_signalfd_id(pid, fd));
-            }
-            if crate::syscall::is_inotify_fd(pid, fd) {
-                crate::ipc::inotify::close(crate::syscall::get_inotify_id(pid, fd));
             }
             // If it's an epoll fd, remove the EpollInstance — but ONLY
             // when this close is dropping the LAST FileDescriptor that
@@ -2592,6 +2589,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                                 // the batch is never received.
                                                 crate::ipc::eventfd::inc_ref(
                                                     fdesc.inode);
+                                            } else if fdesc.file_type
+                                                == crate::vfs::FileType::InotifyFd
+                                            {
+                                                // As for an eventfd.
+                                                crate::ipc::inotify::inc_ref(
+                                                    fdesc.inode);
                                             }
                                         }
                                         cloned
@@ -3593,7 +3596,6 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let new_stack = arg2;
             let tls = arg5;   // r8 → arg5 (NOT arg4 which is ctid/r10)
             const CLONE_THREAD: u64 = 0x00010000;
-            const CLONE_VM:     u64 = 0x00000100;
             const CLONE_SETTLS: u64 = 0x00080000;
             if !clone_user_ptrs_ok(flags, arg3, arg4, tls) { return -14; } // EFAULT
             if flags & CLONE_THREAD != 0 && flags & CLONE_VM != 0 {
@@ -3603,7 +3605,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let pid = crate::proc::current_pid_lockless();
                 let parent_tidptr = arg3; // rdx = parent_tid
                 let child_tidptr  = arg4; // r10 = child_tid
-                match crate::proc::usermode::create_user_thread(pid, user_rip, new_stack, tls_val, 0, 0) {
+                match crate::proc::usermode::create_user_thread(pid, user_rip, new_stack, tls_val) {
                     Some(tid) => {
                         // Per-thread clone trace (fires once per pthread_create);
                         // gate behind the full-trace profile so the lean
@@ -3803,8 +3805,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // so since it was unblocked above; the first round
                         // checks for that under the lock that parks.
                         if is_vfork {
-                            let deadline = crate::arch::x86_64::irq::get_ticks()
-                                .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
+                            let deadline = crate::proc::vfork_wait_deadline(new_stack);
                             let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
                             if wait == crate::proc::VforkWait::Killed {
                                 return -3; // as below
@@ -3934,6 +3935,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         }
         // 57: fork
         57 => crate::syscall::sys_fork(),
+        // 58: vfork — vfork(2): clone(2) with these flags and no stack of its own.
+        // The child returns into the caller's frame, on the caller's stack.
+        58 => dispatch(56, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0, 0),
         // 74: fsync(fd) — flush file data to storage (stub: VFS has no dirty state yet)
         74 => 0,
         // 75: fdatasync(fd) — flush file data (no metadata) to storage (stub)
@@ -4201,7 +4205,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 }
             })
         }
-        // 209: io_setup stub
+        // 209: io_submit stub
         209 => -38,
         // 213: epoll_create(size) — same semantics as epoll_create1(0)
         213 => sys_epoll_create1(0),
@@ -4584,7 +4588,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         //
         // glibc 2.34+ __clone3_wrapper passes thread fn in rdx (arg3) and thread arg
         // in r8 (arg5) through the syscall; the child does:  mov rdi, r8; call *rdx.
-        // We must preserve these into the new thread's registers via user_entry_rdx/r8.
+        // The child has them because it starts with all of its creator's registers.
         435 => {
             // CLONE_ARGS_SIZE_VER0 = 64 bytes (covers flags..tls).  Anything
             // smaller cannot supply a tls offset; reject per clone(2).
@@ -4614,7 +4618,6 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             );
             let sp = if stack_ptr != 0 { stack_ptr + stack_size } else { 0 };
             const CLONE_THREAD: u64 = 0x00010000;
-            const CLONE_VM:     u64 = 0x00000100;
             const CLONE_SETTLS: u64 = 0x00080000;
             if clone_flags & CLONE_THREAD != 0 && clone_flags & CLONE_VM != 0 {
                 // pthread_create via clone3: glibc passes func in rdx (arg3), arg in r8 (arg5).
@@ -4627,7 +4630,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     "[CLONE3] CLONE_THREAD pid={} rip={:#x} sp={:#x} tls={:#x} func={:#x} arg={:#x}",
                     pid, user_rip, sp, tls_val, func, thread_arg
                 );
-                match crate::proc::usermode::create_user_thread(pid, user_rip, sp, tls_val, func, thread_arg) {
+                match crate::proc::usermode::create_user_thread(pid, user_rip, sp, tls_val) {
                     Some(tid) => {
                         crate::serial_println!("[CLONE3] Thread TID {} spawned in PID {}", tid, pid);
                         // CLONE-ARGS-DIAG: clone3 passes func/arg in registers
@@ -4679,8 +4682,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 // posix_spawn(3) fast-path "spawnix" implementation contract.
                 //
                 // glibc's __clone3 passes func in RDX and arg in R8/RCX.
-                // The child path does: mov rdi, r8; call *rdx.
-                // We must set entry_rdx/entry_r8 BEFORE unblocking the child.
+                // The child path does: mov rdi, r8; call *rdx.  It has both from
+                // `parent_regs`; here they are only logged.
                 let func = arg3; // RDX at clone3 = func pointer
                 let thread_arg = arg5; // R8 at clone3 = arg pointer (via RCX→R8)
                 let original_rip = unsafe { crate::syscall::get_user_rip() };
@@ -4735,12 +4738,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 .map(|t| t.tls_base).unwrap_or(0)
                         };
 
-                        // Set func/arg and original RIP BEFORE unblocking
+                        // Set the original RIP and the stack BEFORE unblocking
                         {
                             let mut threads = crate::proc::THREAD_TABLE.lock();
                             if let Some(t) = threads.iter_mut().find(|t| t.tid == child_tid) {
-                                t.user_entry_rdx = func;
-                                t.user_entry_r8 = thread_arg;
                                 t.user_entry_rip = original_rip; // clone3 child uses call *rdx
                                 if sp != 0 {
                                     t.user_entry_rsp = sp; // use the new_stack from clone3
@@ -4772,8 +4773,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // Suspend the parent until the child execs or exits —
                         // see the clone(56) site above.
                         if is_vfork {
-                            let deadline = crate::arch::x86_64::irq::get_ticks()
-                                .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
+                            let deadline = crate::proc::vfork_wait_deadline(sp);
                             let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
                             if wait == crate::proc::VforkWait::Killed {
                                 return -3; // as below
@@ -5228,10 +5228,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         288 => dispatch(43, arg1, arg2, arg3, arg4, 0, 0),
         // 289: signalfd4(fd, mask, sizemask, flags)
         289 => sys_signalfd4(arg1, arg2, arg3, arg4 as u32),
-        // 253: inotify_add_watch(fd, pathname, mask)
-        253 => sys_inotify_add_watch(arg1, arg2, arg3 as u32),
-        // 254: inotify_rm_watch(fd, wd)
-        254 => sys_inotify_rm_watch(arg1, arg2 as i32),
+        // 253: inotify_init()
+        253 => sys_inotify_init1(0),
+        // 254: inotify_add_watch(fd, pathname, mask)
+        254 => sys_inotify_add_watch(arg1, arg2, arg3 as u32),
+        // 255: inotify_rm_watch(fd, wd)
+        255 => sys_inotify_rm_watch(arg1, arg2 as i32),
         // 294: inotify_init1(flags)
         294 => sys_inotify_init1(arg1 as u32),
         // 319: memfd_create(name, flags) — create an anonymous in-memory file
@@ -5326,8 +5328,15 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let procs = crate::proc::PROCESS_TABLE.lock();
             procs.iter().find(|p| p.pid == target).map(|p| p.pgid as i64).unwrap_or(-3)
         }
-        // 122: getsid(pid) — return session id
-        122 => {
+        // 122: setfsuid(fsuid), 123: setfsgid(fsgid) — both return the previous id
+        // whether or not they changed it, setfsuid(2).  File access here goes by
+        // the effective ids and there is no separate file-system id to set, so the
+        // previous id is the effective one, and a caller that asks again sees that
+        // nothing changed.
+        122 => crate::syscall::sys_geteuid(),
+        123 => crate::syscall::sys_getegid(),
+        // 124: getsid(pid) — return session id
+        124 => {
             let target = if arg1 == 0 { crate::proc::current_pid_lockless() } else { arg1 };
             let procs = crate::proc::PROCESS_TABLE.lock();
             procs.iter().find(|p| p.pid == target).map(|p| p.sid as i64).unwrap_or(-3)
@@ -5432,8 +5441,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         105 => 0,
         // 106: setgid(gid) — stub
         106 => 0,
-        // 114: setreuid(ruid, euid) — stub
-        114 => 0,
+        // 113: setreuid(ruid, euid), 114: setregid(rgid, egid) — stubs
+        113 | 114 => 0,
         // 115: getgroups(size, list) — no supplemental groups
         115 => 0,
         // 116: setgroups(size, list) — stub success
@@ -5491,11 +5500,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let data   = core::str::from_utf8(&data_raw).unwrap_or("");
             crate::vfs::sys_mount(source, target, fstype, flags, data)
         }),
-        // 166: umount(target)
+        // 166: umount2(target, flags)
         166 => in_own_frame(move || {
             user_cstr!(target_raw, arg1);
             let target = core::str::from_utf8(&target_raw).unwrap_or("");
-            crate::vfs::sys_umount(target, 0)
+            crate::vfs::sys_umount(target, arg2)
         }),
         // 167: swapon — stub ENOSYS (no swap on AstryxOS)
         167 => -38, // ENOSYS
@@ -5505,13 +5514,6 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             crate::serial_println!("[SYSCALL] swapoff (168) not implemented — ENOSYS");
             -38 // ENOSYS
         }
-        // 169: umount2(target, flags)
-        169 => in_own_frame(move || {
-            user_cstr!(target_raw, arg1);
-            let target = core::str::from_utf8(&target_raw).unwrap_or("");
-            let flags  = arg2;
-            crate::vfs::sys_umount(target, flags)
-        }),
         // 185: security (LSM hook entry point) — UAPI 185; previously mis-assigned to rt_sigaction.
         // No application legitimately calls rt_sigaction via 185; real rt_sigaction is syscall 13.
         185 => {
@@ -5646,13 +5648,16 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
         }),
         // 436: close_range(first, last, flags) — close a range of fds
-        // (also mapped at 355 for backwards compat, but 436 is the correct x86_64 number)
-        436 | 355 => {
+        436 => {
             let pid = crate::proc::current_pid_lockless();
             let first = arg1 as usize;
             let last = (arg2 as usize).min(4095);
             for fd in first..=last {
-                let _ = crate::vfs::close(pid, fd);
+                // As close(2): a counted object is released by its last holder.
+                match crate::proc::detach_counted_fd(pid, fd) {
+                    Some(f) => crate::proc::release_detached_fd(&f),
+                    None => { let _ = crate::vfs::close(pid, fd); }
+                }
             }
             0
         }
@@ -5741,8 +5746,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             };
             sys_epoll_wait(arg1 as usize, arg2, arg3 as usize, timeout_ms)
         }
-        // 443-445: landlock_* — ENOSYS
-        443 | 444 | 445 => -38,
+        // 444-446: landlock_* — ENOSYS
+        444 | 445 | 446 => -38,
 
         // 85: creat(pathname, mode) — trivially: open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)
         85 => {
@@ -5812,7 +5817,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
 
         // Explicit ENOSYS for syscalls that would silently fail otherwise
         // (give the process a chance to fall back rather than misinterpreting 0)
-        210 | 211 | 214 | 215 | 216 | 237 | 255 => -38, // ENOSYS
+        210 | 211 | 214 | 215 | 216 | 237 => -38, // ENOSYS
 
         _ => {
             crate::serial_println!("[SYSCALL/Linux] Unknown Linux syscall: {}", num);
@@ -6707,11 +6712,21 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
             Err(e) => e,
         };
     } else if crate::syscall::is_inotify_fd(pid, fd as usize) {
-        let inotify_id = crate::syscall::get_inotify_id(pid, fd as usize);
-        return match crate::ipc::inotify::read(inotify_id, buf_ptr, count) {
-            Ok(n) => n as i64,
-            Err(e) => e,
-        };
+        // inotify(7): without an event the read blocks, unless the descriptor
+        // is non-blocking.  The descriptor is looked up again after each wait:
+        // another thread may have closed it.
+        while crate::syscall::is_inotify_fd(pid, fd as usize) {
+            let id = crate::syscall::get_inotify_id(pid, fd as usize);
+            match crate::ipc::inotify::read_to_user(id, buf_ptr as u64, count) {
+                Ok(n) => return n as i64,
+                Err(-11) if !fd_is_nonblocking(pid, fd as usize) => {}
+                Err(e) => return e,
+            }
+            if signal_pending(pid) { return -4; } // EINTR
+            crate::ipc::waitlist::wait_poll_event(u64::MAX,
+                || crate::ipc::inotify::is_readable(id) || signal_pending(pid));
+        }
+        return -9; // EBADF
     }
 
     // ── VFS file descriptors (covers ALL fds including 0/1/2) ──────────────
@@ -11113,8 +11128,8 @@ pub(crate) fn epoll_poll_events(pid: u64, fd: usize) -> u32 {
         Some((inode, _flags, false, false, crate::vfs::FileType::SignalFd, _)) => {
             if crate::ipc::signalfd::is_readable(inode) { EPOLLIN } else { 0 }
         }
-        Some((_inode, _flags, false, false, crate::vfs::FileType::InotifyFd, _)) => {
-            0 // stub: never delivers events
+        Some((inode, _flags, false, false, crate::vfs::FileType::InotifyFd, _)) => {
+            if crate::ipc::inotify::is_readable(inode) { EPOLLIN } else { 0 }
         }
         Some((inode, _flags, false, false, crate::vfs::FileType::PtyMaster, _)) => {
             if crate::drivers::pty::master_readable(inode as u8) { EPOLLIN | EPOLLOUT } else { EPOLLOUT }
@@ -11768,13 +11783,19 @@ fn sys_signalfd4(fd_num: u64, mask_ptr: u64, sizemask: u64, _flags: u32) -> i64 
 // inotify syscalls
 // ============================================================================
 
-/// `inotify_init1(flags)` — create an inotify file descriptor.
-fn sys_inotify_init1(_flags: u32) -> i64 {
+/// `inotify_init1(flags)` — create an inotify file descriptor.  EINVAL for a
+/// flag other than IN_CLOEXEC (= O_CLOEXEC) and IN_NONBLOCK (= O_NONBLOCK).
+fn sys_inotify_init1(flags: u32) -> i64 {
+    const IN_CLOEXEC:  u32 = 0x0008_0000;
+    const IN_NONBLOCK: u32 = 0x0000_0800;
+    if flags & !(IN_CLOEXEC | IN_NONBLOCK) != 0 { return -22; }
     let slot_id = crate::ipc::inotify::create();
     if slot_id == u64::MAX { return -24; } // EMFILE
 
     let pid = crate::proc::current_pid_lockless();
-    let fd = crate::vfs::FileDescriptor::inotify_fd(slot_id);
+    let mut fd = crate::vfs::FileDescriptor::inotify_fd(slot_id);
+    fd.cloexec = flags & IN_CLOEXEC != 0;
+    fd.flags |= flags & IN_NONBLOCK;
     let n = crate::proc::install_fd(pid, fd);
     if n < 0 { crate::ipc::inotify::close(slot_id); }
     n

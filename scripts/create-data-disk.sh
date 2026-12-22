@@ -1185,6 +1185,7 @@ build_test_prog musl exec_cloexec_test
 build_test_prog musl exit_release_test -pthread
 build_test_prog musl entry_df_test
 build_test_prog musl vfork_wait_test
+build_test_prog musl proc_create_test
 if [ "${FIREFOX_VARIANT}" = glibc ]; then
     build_test_prog glibc glibc_hello
 else
