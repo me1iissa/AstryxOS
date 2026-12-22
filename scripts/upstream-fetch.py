@@ -5,9 +5,10 @@ upstream-fetch.py - the only way a script here downloads an upstream artefact.
 Every artefact has one line in scripts/upstream.lock (URL, SHA-256, size); the
 format is described at the top of that file.  A file is handed to the caller
 only after its size and SHA-256 match the lock, whether it was just downloaded
-or was already in a cache.  Python standard library only; every operation is
-one non-interactive invocation that prints JSON on stdout and messages on
-stderr.
+or was already in a cache, and whichever source it came from: when the locked
+URL cannot be reached or has been retired, the entry's alternates are tried in
+order.  Python standard library only; every operation is one non-interactive
+invocation that prints JSON on stdout and messages on stderr.
 
   get ID|URL --dest FILE [--refresh]     verified file at FILE
                                          (--unpack gzip|deflate: how to decode a
@@ -23,6 +24,10 @@ stderr.
                                          and file contents match the locked
                                          packages; otherwise it is rebuilt
   verify                                 state of every cache entry, no network
+  verify-sources ID...                   download the entries from every source
+                                         they have and report on each; keeps no
+                                         file.  State ok, mismatch, unreachable or
+                                         gone (HTTP 404/410)
   lint                                   lock schema + raw-download ratchet
   update ID [--url U]                    record a new digest on purpose
   update-set SET --used-by F --cache D [PKG...]
@@ -39,8 +44,9 @@ waives a digest that IS recorded.
 
 Exit status: 0 ok; 2 usage; 3 refused (digest, size or signature, not what the
 lock says, the locked artefact is no longer served, or a set that could not be
-installed or checked); 4 network failure.  Callers may tolerate 4; they must
-never tolerate 3.
+installed or checked); 4 network failure.  If no
+source delivers: 3 if the locked URL is retired or any source served other bytes,
+else 4.  Callers may tolerate 4; they must never tolerate 3.
 """
 import argparse
 import contextlib
@@ -55,8 +61,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
@@ -64,11 +72,22 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 LOCK = REPO / "scripts" / "upstream.lock"
 RATCHET_ALLOW = "ci/raw-download-allow.json"
-KEYS = ("origin", "range", "unpack", "src", "file", "sets", "root_of", "used_by", "cache", "reason")
+KEYS = ("origin", "mirror", "range", "unpack", "src", "file", "sets", "root_of", "used_by", "cache",
+        "reason")
 ORIGINS = ("held", "publisher", "unpinned")
 REFUSED, NETWORK = 3, 4
 ALPINE = "https://dl-cdn.alpinelinux.org/alpine/v3.20"
 UNPACK = {"gzip": 31, "deflate": -15}        # zlib wbits
+# Ubuntu's snapshot service and Launchpad both keep every published package.
+SNAPSHOT_DEB = re.compile(r"https://snapshot\.ubuntu\.com/ubuntu/\w+/pool/\S+/([^/\s]+\.deb)")
+LAUNCHPAD = "https://launchpad.net/ubuntu/+archive/primary/+files/"
+# Seconds one address of a host, or one read, may take: with somewhere else to
+# go, and without.  A source gets up to five attempts, PAUSES apart; an attempt has
+# twice the timeout to be answered, and none starts after 2.5 times the timeout
+# without data.  So a host that cannot be reached costs less than 45 s (33 s if it
+# has one address) when there is an alternate.
+HURRIED, ALONE, PAUSES = 10, 60, (1, 2, 4, 8)
+GIVEN_UP = set()        # hosts that used all that: this process asks them once per file
 
 
 class Fail(Exception):
@@ -102,6 +121,17 @@ class Entry:
 
     def many(self, key):
         return [v for v in self.kv.get(key, "").split(",") if v]
+
+    @property
+    def derived(self):
+        """The alternate that follows from the locked URL and needs no mirror=."""
+        m = SNAPSHOT_DEB.fullmatch(self.url)
+        return [LAUNCHPAD + m[1]] if m else []
+
+    @property
+    def sources(self):
+        """URLs to try, in order.  Only a digest makes an alternate acceptable."""
+        return [self.url] + (self.many("mirror") + self.derived if self.sha else [])
 
     @property
     def file(self):
@@ -178,21 +208,50 @@ def digest(path):
     return h.hexdigest(), os.path.getsize(path)
 
 
-def download(url, tmp, limit=None, rng=None, tries=3):
+def host(url):
+    return urllib.parse.urlsplit(url).hostname
+
+
+def urlopen(req, timeout):
+    """The response, if it begins within twice the timeout.  A socket timeout covers
+    neither name resolution nor the sum over a host's addresses, so the request
+    runs in a thread that is left behind when it takes longer."""
+    got = []
+
+    def run():
+        try:
+            got.append(urllib.request.urlopen(req, timeout=timeout))
+        except Exception as e:          # for the caller, in its own thread
+            got.append(e)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(2 * timeout)
+    if not got:
+        raise TimeoutError(f"no answer within {2 * timeout} s")
+    if isinstance(got[0], Exception):
+        raise got[0]
+    return got[0]
+
+
+def download(url, tmp, limit=None, rng=None, timeout=None):
     """Write url to tmp.  Raises Fail(NETWORK), or HTTPError for 404/410."""
-    for attempt in range(1, tries + 1):
+    timeout = timeout or ALONE
+    pauses, idle = () if host(url) in GIVEN_UP else PAUSES, 0
+    for attempt in range(1, len(pauses) + 2):
+        heard = time.monotonic()
         try:
             req = urllib.request.Request(url)
             if rng:
                 first, length = map(int, rng.split("+"))
                 req.add_header("Range", f"bytes={first}-{first + length - 1}")
-            with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            with urlopen(req, timeout) as r, open(tmp, "wb") as f:
                 if rng and r.status != 206:
                     raise Fail(REFUSED, f"{url}: server ignored the byte range")
                 want, got = r.headers.get("Content-Length"), 0
                 while chunk := r.read(1 << 20):
                     f.write(chunk)
                     got += len(chunk)
+                    heard = time.monotonic()
                     if limit is not None and got > limit:
                         return          # already too big: the size check refuses it
                 if want and got < int(want):
@@ -204,18 +263,22 @@ def download(url, tmp, limit=None, rng=None, tries=3):
             err = e
         except (OSError, http.client.HTTPException) as e:
             err = e
-        if attempt < tries:
-            time.sleep(attempt)
-    raise Fail(NETWORK, f"{url}: download failed after {tries} attempts: {err}")
+        if attempt > len(pauses):
+            break
+        idle += time.monotonic() - heard + pauses[attempt - 1]
+        if idle > 2.5 * timeout:
+            break
+        time.sleep(pauses[attempt - 1])
+    raise Fail(NETWORK, f"{url}: download failed after {attempt} attempts: {err}")
 
 
-def retrieve(e, url, tmp):
+def retrieve(e, url, tmp, timeout=None):
     """Download entry e from url to tmp and undo its unpack= encoding."""
     unpack = e.kv.get("unpack")
     if not unpack:
-        return download(url, tmp, e.size, e.kv.get("range"))
+        return download(url, tmp, e.size, e.kv.get("range"), timeout)
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(tmp)) as packed:
-        download(url, packed.name, None, e.kv.get("range"))
+        download(url, packed.name, None, e.kv.get("range"), timeout)
         z = zlib.decompressobj(wbits=UNPACK[unpack])
         with open(packed.name, "rb") as f, open(tmp, "wb") as out:
             try:
@@ -249,9 +312,9 @@ def apk_index(repo_url):
             return tar.extractfile("APKINDEX").read().decode()
 
 
-def gone(e, code):
+def gone(e, status):
     """The locked URL is no longer served: say what moved and how to bump."""
-    msg = f"{e.id}: the locked file is no longer served (HTTP {code})\n    {e.url}"
+    msg = f"{e.id}: the locked file is no longer served ({status})\n    {e.url}"
     if e.id.startswith("apk:"):
         repo, name = e.url.rsplit("/", 1)[0], e.id[4:]
         try:
@@ -264,6 +327,50 @@ def gone(e, code):
     else:
         msg += f"\n    bump on purpose: upstream-fetch.py update {e.id} --url NEW_URL"
     return Fail(REFUSED, msg)
+
+
+def try_source(e, url, tmp, timeout=None):
+    """Download e from url to tmp: (state, reason), "ok" only if it is verified
+    (or, for an entry without a digest, if it arrived)."""
+    try:
+        retrieve(e, url, tmp, timeout)
+        if e.sha:
+            check(e, tmp, f"what {url} serves")
+        return "ok", None
+    except urllib.error.HTTPError as h:
+        return "gone", f"HTTP {h.code}"
+    except Fail as f:
+        return "unreachable" if f.code == NETWORK else "mismatch", str(f)
+
+
+def obtain(e, tmp):
+    """Put e at tmp from its first source that delivers it.  Returns the URL and
+    the sources that failed before it.  Other bytes at the locked URL end the
+    search: a release that was replaced in place is what the lock is there to
+    catch, and an alternate would hide it.  A retired URL (404/410) does not, but
+    the warning says how to bump it."""
+    failed, urls = [], e.sources
+    for n, url in enumerate(urls):
+        say(f"downloading {url}" + (f" (alternate {n} of {len(urls) - 1} for {e.id})" if n else ""))
+        if n == len(urls) - 1:
+            GIVEN_UP.discard(host(url))         # nowhere else to go: all the patience
+        state, why = try_source(e, url, tmp, HURRIED if len(urls) > 1 else None)
+        if state == "ok":
+            for f in failed:
+                say(f"WARNING: {f['state']}: {f['reason']}")
+            return url, failed
+        if state == "unreachable":
+            GIVEN_UP.add(host(url))
+        elif state == "gone":
+            why = str(gone(e, why)) if e.sha and not n else f"{url}: {why}"
+        failed.append({"url": url, "state": state, "reason": why})
+        if state == "mismatch" and not n:
+            break
+    refuse = failed[0]["state"] == "gone" and e.sha or "mismatch" in [f["state"] for f in failed]
+    why = failed[0]["reason"] if len(failed) == 1 else "\n    ".join(
+        [f"{e.id}: none of its {len(urls)} sources delivered the locked file"]
+        + [f"{f['state']}: {f['reason']}" for f in failed])
+    raise Fail(REFUSED if refuse else NETWORK, why)
 
 
 def fetch(lock, key, dest, refresh, allow, unpack=None):
@@ -280,7 +387,7 @@ def fetch(lock, key, dest, refresh, allow, unpack=None):
                                 "'upstream-fetch.py update', or pass --allow-unpinned / "
                                 "ASTRYXOS_FETCH_ALLOW_UNPINNED=1 to accept it unverified")
         say(f"WARNING: UNVERIFIED: {key} {why}; accepted because of the escape flag")
-    state = "cached"
+    state, source, failed = "cached", None, []
     if dest.exists():
         try:
             if pinned:
@@ -300,14 +407,7 @@ def fetch(lock, key, dest, refresh, allow, unpack=None):
         fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.")
         os.close(fd)
         try:
-            say(f"downloading {url}")
-            try:
-                retrieve(e or Entry(f"- - - {url} unpack={unpack or ''}"), url, tmp)
-            except urllib.error.HTTPError as h:
-                raise (gone(e, h.code) if pinned else
-                       Fail(NETWORK, f"{url}: HTTP {h.code}")) from None
-            if pinned:
-                check(e, tmp, "downloaded file")
+            source, failed = obtain(e or Entry(f"- - - {url} unpack={unpack or ''}"), tmp)
             os.chmod(tmp, 0o644)
             os.replace(tmp, dest)
         finally:
@@ -317,7 +417,8 @@ def fetch(lock, key, dest, refresh, allow, unpack=None):
     if not pinned:
         say(f"WARNING: UNVERIFIED: {dest} sha256 {sha} size {size}")
     return {"id": e.id if e else None, "path": str(dest), "sha256": sha,
-            "size": size, "state": state, "verified": pinned}
+            "size": size, "state": state, "verified": pinned,
+            "source": source, "failed_sources": failed}
 
 
 # ── Alpine package sets ─────────────────────────────────────────────────────
@@ -536,6 +637,8 @@ def cmd_update_set(lock, a):
                                     f"the package (exit {rc})\n    file     {dest}\n"
                                     "    remove it to download it again")
             new.sha, new.size = digest(dest)
+            if old:
+                drop_mirrors(new, (old.url, old.sha, old.size))
             new.kv["origin"] = "held"
             new.kv["src"] = apk_db(index, "o:").get(name, name)
             if new.kv["src"] == name:
@@ -597,6 +700,37 @@ def cmd_verify(lock, a):
     return REFUSED if counts.get("cached-wrong") else 0
 
 
+def cmd_verify_sources(lock, a):
+    """Does each source hold the file?  A slow one does, so it gets all the time an
+    only source has."""
+    rows = []
+    with tempfile.TemporaryDirectory(prefix="astryx-sources-") as t:
+        for e in map(lock.need, a.ids):
+            if not e.sha:
+                raise Fail(REFUSED, f"{e.id}: no recorded digest to compare its source with")
+            got = []
+            for n, url in enumerate(e.sources):
+                say(f"checking {url}")
+                state, why = try_source(e, url, str(Path(t, "file")))
+                kind = "locked" if not n else "derived" if url in e.derived else "mirror"
+                got.append({"url": url, "kind": kind, "state": state, "reason": why})
+            rows.append({"id": e.id, "sha256": e.sha, "size": e.size, "sources": got})
+    states = {s["state"] for r in rows for s in r["sources"]}
+    print(json.dumps({"ok": states == {"ok"}, "entries": rows}, indent=1))
+    return REFUSED if states & {"mismatch", "gone"} else NETWORK if "unreachable" in states else 0
+
+
+def drop_mirrors(e, old):
+    """Forget the alternates of an entry whose URL or digest is no longer old's:
+    they serve the old file.  Returns them."""
+    had = e.many("mirror") if (e.url, e.sha, e.size) != old else []
+    if had:
+        del e.kv["mirror"]
+        say(f"WARNING: {e.id}: alternates dropped, they are for the old file: {' '.join(had)}"
+            f"\n    add mirror= for the new one and run verify-sources {e.id}")
+    return had
+
+
 def cmd_update(lock, a):
     e = lock.need(a.id)
     old = {"sha256": e.sha, "size": e.size, "url": e.url}
@@ -610,8 +744,10 @@ def cmd_update(lock, a):
         e.sha, e.size = digest(t.name)
     e.url, e.kv["origin"] = url, "held"
     e.kv.pop("reason", None)
+    dropped = drop_mirrors(e, (old["url"], old["sha256"], old["size"]))
     lock.save()
-    emit({"id": e.id, "old": old, "new": {"sha256": e.sha, "size": e.size, "url": url}})
+    emit({"id": e.id, "old": old, "new": {"sha256": e.sha, "size": e.size, "url": url},
+          "dropped_mirrors": dropped})
 
 
 def lint_lock(lock, root):
@@ -642,6 +778,19 @@ def lint_lock(lock, root):
             err("need a lower-case hex sha256 and a positive size")
         if e.kv.get("unpack", "gzip") not in UNPACK:
             err(f"unpack must be one of {tuple(UNPACK)}")
+        if "mirror" in e.kv:
+            if not e.many("mirror"):
+                err("mirror is empty")
+            if not e.sha:
+                err("mirror needs a recorded digest")
+            if any(not re.fullmatch(r"https://[\w.-]+/\S+", u) for u in e.many("mirror")):
+                err("mirror must be https")
+            every = [e.url, *e.many("mirror"), *e.derived]
+            if len(set(every)) < len(every):
+                err("mirror repeats a source of this entry")
+            # The offsets and the encoding belong to the locked URL's own file.
+            if e.kv.get("range") or e.kv.get("unpack"):
+                err("mirror cannot be combined with range or unpack")
         if e.id.startswith("apk:") and not e.file.startswith(e.id[4:] + "-"):
             err("file name does not match the package")
         elif e.id.startswith("apk:"):
@@ -739,7 +888,11 @@ def cmd_lint(lock, a):
     bad = lint_lock(lock, a.root) + lint_ratchet(a.root)
     unpinned = [e.id for e in lock.entries if not e.sha]
     print(json.dumps({"ok": not bad, "entries": len(lock.entries),
-                      "unpinned": unpinned, "problems": bad}, indent=1))
+                      "unpinned": unpinned, "problems": bad, "alternates": {
+                          "recorded": sum(len(e.many("mirror")) for e in lock.entries),
+                          "derived": sum(len(e.derived) for e in lock.entries),
+                          "entries_without": sum(len(e.sources) == 1 for e in lock.entries)}},
+                     indent=1))
     return 1 if bad else 0
 
 
@@ -789,6 +942,7 @@ def main(argv=None):
         p.add_argument("--allow-unpinned", action="store_true", default=os.environ.get(
             "ASTRYXOS_FETCH_ALLOW_UNPINNED", "0") in ("1", "true"))
     cmd("verify", cmd_verify)
+    cmd("verify-sources", cmd_verify_sources).add_argument("ids", nargs="+", metavar="ID")
     cmd("lint", cmd_lint).add_argument("--root", default=REPO)
     cmd("update", cmd_update, "id").add_argument("--url")
     uset = cmd("update-set", cmd_update_set, "set")

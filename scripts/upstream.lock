@@ -15,12 +15,21 @@
 #             exactly these.
 #   src=      Alpine source package, if named differently; all packages built from
 #             one source must be locked at one version
+#   mirror=   URL[,URL...]: alternates, tried in order when the locked URL cannot be
+#             reached or is retired (HTTP 404/410).  Size and digest stay those of
+#             this line, so an alternate cannot change what is accepted; other
+#             bytes at the locked URL itself are refused without trying them.  Not
+#             for an unpinned entry, nor with range= or unpack=.  Prefer a service
+#             that keeps old versions, and prove it: upstream-fetch.py
+#             verify-sources ID.  A .deb in snapshot.ubuntu.com's pool needs no
+#             mirror=: its alternate on launchpad.net is derived from the file name
 #   range=    OFFSET+LENGTH: only these bytes of the remote file are fetched
 #   unpack=   gzip or deflate: decompress after download; digest, size and the
 #             cached file are those of the decompressed content
 #   reason=   why it is unpinned (last key; runs to the end of the line)
 #
 # Bumping is a deliberate act.  One file:   upstream-fetch.py update ID [--url U]
+# (which drops the old file's mirror=)
 # An Alpine set (re-resolves the whole dependency closure against the mirror),
 # for example the default musl Firefox:
 #   upstream-fetch.py update-set firefox-esr --used-by install-firefox-musl.sh \
@@ -33,7 +42,7 @@
 # snapshot.ubuntu.com, which keeps every published version.
 
 # C library, BusyBox and Firefox release files
-musl-src a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 1080786 https://musl.libc.org/releases/musl-1.2.5.tar.gz origin=held sets=guest-musl used_by=build-musl.sh,guest-libc.sh cache=build/musl-src,~/.cache/astryxos-guest-libc/downloads
+musl-src a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 1080786 https://musl.libc.org/releases/musl-1.2.5.tar.gz origin=held mirror=https://sources.buildroot.net/musl/musl-1.2.5.tar.gz,https://launchpad.net/ubuntu/+archive/primary/+files/musl_1.2.5.orig.tar.gz sets=guest-musl used_by=build-musl.sh,guest-libc.sh cache=build/musl-src,~/.cache/astryxos-guest-libc/downloads
 busybox-src b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 2525473 https://busybox.net/downloads/busybox-1.36.1.tar.bz2 origin=held used_by=build-busybox.sh cache=BusyBox
 firefox-glibc 6fc5a19831f29e599ee75c349be226e7c7a434c83025be121296b87b4cff3494 80447388 https://ftp.mozilla.org/pub/firefox/releases/115.15.0esr/linux-x86_64/en-US/firefox-115.15.0esr.tar.bz2 origin=held used_by=install-firefox.sh cache=~/.cache/astryxos-firefox
 firefox-glibc-libxul-sym 8c5a8fd29a9940775c35a169831929b5cd10501ee0735e663839481d1d73437d 723779469 https://ftp.mozilla.org/pub/firefox/candidates/115.15.0esr-candidates/build1/linux-x86_64/en-US/firefox-115.15.0esr.crashreporter-symbols.zip origin=held range=246431325+135889978 unpack=deflate file=libxul.so.sym used_by=inject-libxul-symbols.sh cache=~/.cache/astryxos-firefox/dbg-symbols

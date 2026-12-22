@@ -6,11 +6,13 @@ loopback HTTP server started here.
 
     python3 -m unittest discover -s scripts/tests -v
 """
+import contextlib
 import fcntl
 import functools
 import gzip
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -21,8 +23,11 @@ import tarfile
 import tempfile
 import threading
 import time
+import types
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 HELPER = REPO / "scripts" / "upstream-fetch.py"
@@ -81,12 +86,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         Handler.hits.append(self.path)
         rng = self.headers.get("Range")
-        if self.path == "/short":           # declares more than it sends
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(GOOD)))
-            self.end_headers()
-            self.wfile.write(GOOD[:1000])
-        elif rng and self.path == "/zip":
+        if rng and self.path == "/zip":
             first, last = map(int, rng[len("bytes="):].split("-"))
             body = Path(self.directory, "zip").read_bytes()[first:last + 1]
             self.send_response(206)
@@ -156,10 +156,7 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(list(self.cache.iterdir()), [])    # nothing left behind
 
     def test_truncated_download_refused(self):
-        self.write(f"art {SHA} {len(GOOD)} {self.base}/short origin=held")
-        r = self.get()
-        self.assertEqual(r.returncode, 4)
-        self.assertIn("1000 of", r.stderr)
+        # (one that declares it: SourcesTest.test_truncated_download_is_a_network_failure)
         # A server that does not declare the length: the size check catches it.
         (self.www / "good").write_bytes(GOOD[:1000])
         self.write(f"art {SHA} {len(GOOD)} {self.base}/good origin=held")
@@ -327,6 +324,17 @@ class FetchTest(unittest.TestCase):
             self.assertEqual(json.loads(r.stdout)["roots"], [roots])
         self.assertRegex(self.lock.read_text(), r"/lib-2-r0.apk .* sets=a,b root_of=b ")
 
+    def test_update_set_drops_the_alternates_of_a_replaced_package(self):
+        self.publish_set_a()
+        text = self.lock.read_text()
+        self.lock.write_text(text.replace("sets=a,b", "mirror=https://a.example.org/lib sets=a,b")
+                             .replace("src=lib sets=c", "mirror=https://a.example.org/t src=lib sets=c"))
+        r = self.update_set("lib")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("apk:lib: alternates dropped", r.stderr)
+        self.assertNotIn("mirror=https://a.example.org/lib", self.lock.read_text())
+        self.assertIn("mirror=https://a.example.org/t src=lib", self.lock.read_text())
+
     def assertRefusal(self, r, status, *wants):
         self.assertEqual(r.returncode, status, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
@@ -442,6 +450,231 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.run_("update", "other").returncode, 3)
 
 
+class SourcesTest(unittest.TestCase):
+    """The order in which the sources of an entry are tried, and what each answer
+    means.  Runs in this process with a stand-in for urllib and a clock that
+    only moves when the code sleeps or a request takes time."""
+    LOCKED, ONE, TWO = "https://locked.test/f", "https://one.test/f", "https://two.test/f"
+    DOWN = urllib.error.URLError(OSError(101, "Network is unreachable"))
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="upstream-sources-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.lock, self.dest = self.tmp / "test.lock", self.tmp / "cache/f"
+        self.write(f"mirror={self.ONE},{self.TWO}")
+        spec = importlib.util.spec_from_file_location("upstream_fetch", HELPER)
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.now, self.took, self.answers, self.asked = 0, 0, {}, []
+
+        def sleep(seconds):
+            self.now += seconds
+        self.mod.time = types.SimpleNamespace(sleep=sleep, monotonic=lambda: self.now)
+        patch = mock.patch("urllib.request.urlopen", self.answer)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write(self, kv="", url=LOCKED, sha=SHA, size=len(GOOD), id_="art"):
+        self.lock.write_text(f"# header\n{id_} {sha} {size} {url} origin=held {kv}".strip() + "\n")
+
+    def answer(self, req, timeout=None):
+        """answers[url] is one answer, or a list whose last one repeats: bytes, an
+        HTTP status, an exception, or (bytes, declared length)."""
+        url = req.full_url
+        self.asked.append(url)
+        self.timeouts.add(timeout)
+        self.now += self.took
+        got = self.answers.get(url, self.DOWN)
+        if isinstance(got, list):
+            got = got.pop(0) if len(got) > 1 else got[0]
+        if isinstance(got, int):
+            raise urllib.error.HTTPError(url, got, "status", {}, io.BytesIO())
+        if isinstance(got, Exception):
+            raise got
+        body, length = got if isinstance(got, tuple) else (got, len(got))
+        r = io.BytesIO(body)
+        r.status, r.headers = 200, {"Content-Length": str(length)}
+        return r
+
+    def run_(self, *args):
+        self.asked.clear()
+        self.timeouts = set()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = self.mod.main(["--lock", str(self.lock), *args])
+        self.err = err.getvalue()
+        return rc, json.loads(out.getvalue() or "null")
+
+    def get(self):
+        return self.run_("get", "art", "--dest", str(self.dest))
+
+    def assertServed(self, url, asked):
+        rc, out = self.get()
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual((out["state"], out["verified"], out["source"]), ("downloaded", True, url))
+        self.assertEqual(self.dest.read_bytes(), GOOD)
+        self.assertEqual(list(dict.fromkeys(self.asked)), asked)
+        self.assertIn(f"downloading {url}", self.err)
+        return out
+
+    def assertFailed(self, status, *wants):
+        rc, out = self.get()
+        self.assertEqual((rc, out), (status, None), self.err)
+        self.assertEqual(self.err.count("ERROR:"), 1, self.err)
+        for want in wants:
+            self.assertIn(want, self.err)
+        self.assertEqual([p for p in self.tmp.rglob("*") if p.is_file()], [self.lock])
+
+    def test_unreachable_locked_url_uses_the_first_alternate_that_works(self):
+        for down in (self.DOWN, TimeoutError("timed out"), 500, 503, 504, 429):
+            with self.subTest(down=down):
+                self.answers = {self.LOCKED: down, self.TWO: GOOD}
+                out = self.assertServed(self.TWO, [self.LOCKED, self.ONE, self.TWO])
+                self.assertEqual([(f["url"], f["state"]) for f in out["failed_sources"]],
+                                 [(self.LOCKED, "unreachable"), (self.ONE, "unreachable")])
+                self.dest.unlink()
+                self.mod.GIVEN_UP.clear()
+        self.assertServed(self.TWO, [self.LOCKED, self.ONE, self.TWO])
+        rc, out = self.get()                # a cached file came from no source now
+        self.assertEqual((rc, out["state"], out["source"]), (0, "cached", None))
+
+    def test_locked_url_that_recovers_is_used(self):
+        self.answers = {self.LOCKED: [self.DOWN, 503, GOOD], self.ONE: GOOD}
+        out = self.assertServed(self.LOCKED, [self.LOCKED])
+        self.assertEqual((len(self.asked), out["failed_sources"]), (3, []))
+
+    def test_retired_locked_url_is_served_by_an_alternate_with_a_warning(self):
+        for status in (404, 410):
+            self.answers = {self.LOCKED: status, self.ONE: GOOD}
+            out = self.assertServed(self.ONE, [self.LOCKED, self.ONE])
+            self.assertEqual(out["failed_sources"][0]["state"], "gone")
+            for want in ("WARNING", f"no longer served (HTTP {status})", "update art --url"):
+                self.assertIn(want, self.err)
+            self.dest.unlink()
+
+    def test_every_source_failing_names_each_with_its_reason(self):
+        self.answers = {self.LOCKED: 503, self.ONE: 404}
+        self.assertFailed(4, f"{self.LOCKED}: download failed after", "HTTP Error 503",
+                          f"{self.ONE}: HTTP 404", f"{self.TWO}: download failed", "unreachable")
+        # The locked file is gone and nothing replaces it: refused, as without alternates.
+        self.answers = {self.LOCKED: 404}
+        self.assertFailed(3, "no longer served (HTTP 404)", "update art --url", self.ONE, self.TWO)
+
+    def test_alternate_with_other_bytes_is_reported_and_never_accepted(self):
+        evil = hashlib.sha256(EVIL).hexdigest()
+        self.answers = {self.ONE: EVIL, self.TWO: GOOD}
+        out = self.assertServed(self.TWO, [self.LOCKED, self.ONE, self.TWO])
+        self.assertEqual(out["failed_sources"][1]["state"], "mismatch")
+        self.assertIn(evil, self.err)
+        self.dest.unlink()
+        for other in (GOOD + b"x", GOOD[:-1], EVIL):
+            self.answers = {self.ONE: other}
+            self.assertFailed(3, self.ONE, "does not match", SHA, self.TWO)
+
+    def test_locked_url_with_other_bytes_is_refused_outright(self):
+        self.answers = {self.LOCKED: EVIL, self.ONE: GOOD, self.TWO: GOOD}
+        self.assertFailed(3, "does not match", hashlib.sha256(EVIL).hexdigest())
+        self.assertEqual(self.asked, [self.LOCKED])
+
+    def test_truncated_download_is_a_network_failure(self):
+        self.write()
+        self.answers = {self.LOCKED: (GOOD[:1000], len(GOOD))}
+        self.assertFailed(4, "1000 of")
+
+    def test_patience_per_source_is_bounded(self):
+        # Little when there is an alternate.  An only source keeps 60 s a request:
+        # a slow host is better than none.
+        for kv, n, cases in ((f"mirror={self.ONE}", 2, ((0, 5, 15), (10, 3, 33), (20, 2, 41))),
+                             ("", 1, ((0, 5, 15), (60, 3, 183), (120, 2, 241)))):
+            self.write(kv)
+            for took, attempts, total in cases:
+                self.now, self.took = 0, took
+                self.assertFailed(4, f"after {attempts} attempts", "Network is unreachable")
+                self.assertEqual((len(self.asked), self.now), (n * attempts, n * total))
+                self.assertEqual(self.timeouts, {10 if kv else 60})
+                self.mod.GIVEN_UP.clear()
+
+    def test_a_request_that_does_not_answer_is_abandoned(self):
+        # Name resolution, or one address after another: no socket timeout covers it.
+        never = threading.Event()
+        self.addCleanup(never.set)
+        self.mod.ALONE = 0.01
+        with mock.patch("urllib.request.urlopen", lambda *a, **k: never.wait(3)):
+            self.write()
+            self.assertFailed(4, "no answer within")
+
+    def test_a_host_given_up_on_is_asked_once_for_later_files(self):
+        line = f"%s {SHA} {len(GOOD)} https://locked.test/%s origin=held sets=s mirror=%s"
+        self.lock.write_text("\n".join(line % (n, n, f"https://one.test/{n}") for n in "ab") + "\n")
+        self.answers = {f"https://one.test/{n}": GOOD for n in "ab"}
+        rc, out = self.run_("get-set", "s", "--cache", str(self.tmp / "cache"))
+        self.assertEqual((rc, len(out["files"])), (0, 2), self.err)
+        self.assertEqual(self.asked, ["https://locked.test/a"] * 5 + ["https://one.test/a"]
+                         + ["https://locked.test/b", "https://one.test/b"])
+
+    def test_snapshot_deb_has_a_derived_alternate(self):
+        name = "libstdc++6_14.2.0-4ubuntu2~24.04.2_amd64.deb"
+        url = f"https://snapshot.ubuntu.com/ubuntu/20261221T230000Z/pool/main/g/gcc-14/{name}"
+        derived = f"https://launchpad.net/ubuntu/+archive/primary/+files/{name}"
+        self.write(url=url)
+        self.answers = {derived: GOOD}
+        self.assertServed(derived, [url, derived])
+        self.write(url=url.replace("snapshot.ubuntu.com", "elsewhere.test"))
+        self.dest.unlink()
+        self.assertFailed(4, "elsewhere.test")
+
+    def test_unpinned_entry_never_uses_an_alternate(self):
+        self.write(f"mirror={self.ONE} reason=r", sha="-", size="-")
+        self.answers = {self.ONE: GOOD}
+        rc, _ = self.run_("get", "art", "--dest", str(self.dest), "--allow-unpinned")
+        self.assertEqual((rc, set(self.asked)), (4, {self.LOCKED}))
+
+    def test_verify_sources_reports_every_source(self):
+        self.answers = {self.LOCKED: GOOD, self.ONE: GOOD, self.TWO: GOOD}
+        rc, out = self.run_("verify-sources", "art")
+        self.assertEqual((rc, out["ok"]), (0, True), self.err)
+        self.assertEqual([(s["url"], s["state"]) for s in out["entries"][0]["sources"]],
+                         [(u, "ok") for u in (self.LOCKED, self.ONE, self.TWO)])
+        for one, state, status in ((EVIL, "mismatch", 3), (404, "gone", 3),
+                                   (self.DOWN, "unreachable", 4)):
+            self.answers = {self.LOCKED: GOOD, self.ONE: one, self.TWO: GOOD}
+            rc, out = self.run_("verify-sources", "art")
+            self.assertEqual((rc, out["ok"]), (status, False))
+            self.assertEqual([s["state"] for s in out["entries"][0]["sources"]],
+                             ["ok", state, "ok"])
+            self.assertTrue(out["entries"][0]["sources"][1]["reason"])
+        self.answers = {self.LOCKED: EVIL, self.ONE: GOOD, self.TWO: GOOD}  # the rest still run
+        self.assertEqual([s["state"] for s in self.run_("verify-sources", "art")[1]
+                          ["entries"][0]["sources"]], ["mismatch", "ok", "ok"])
+        self.assertEqual(self.run_("verify-sources", "nope")[0], 3)
+        self.write("reason=r", sha="-", size="-")
+        self.assertEqual(self.run_("verify-sources", "art")[0], 3)
+        self.assertEqual([p for p in self.tmp.rglob("*") if p.is_file()], [self.lock])
+
+    def test_update_drops_the_alternates_of_the_old_file(self):
+        before = self.lock.read_text()
+        self.answers = {self.LOCKED: GOOD, self.ONE: GOOD}
+        rc, out = self.run_("update", "art")            # nothing changed: they stay
+        self.assertEqual((rc, out["dropped_mirrors"]), (0, []))
+        self.assertEqual(self.lock.read_text(), before)
+        for data, args in ((EVIL, ()), (GOOD, ("--url", "https://new.test/f"))):
+            self.lock.write_text(before)
+            self.answers = {self.LOCKED: data, "https://new.test/f": data}
+            rc, out = self.run_("update", "art", *args)
+            self.assertEqual((rc, out["dropped_mirrors"]), (0, [self.ONE, self.TWO]))
+            self.assertNotIn("mirror=", self.lock.read_text())
+            self.assertIn("WARNING", self.err)
+
+    def test_mirror_round_trips(self):
+        kv = f"mirror={self.ONE},{self.TWO} sets=s"
+        self.write(kv)
+        before = self.lock.read_text()
+        lock = self.mod.Lock(self.lock)
+        self.assertEqual(lock.entries[0].sources, [self.LOCKED, self.ONE, self.TWO])
+        lock.save()
+        self.assertEqual(self.lock.read_text(), before)
+
+
 class LintTest(unittest.TestCase):
     """The committed tree is clean, and each kind of damage is reported."""
 
@@ -462,6 +695,7 @@ class LintTest(unittest.TestCase):
     def problems(self):
         r = subprocess.run([sys.executable, str(HELPER), "--lock", str(self.lock),
                             "lint", "--root", str(self.root)], capture_output=True, text=True)
+        self.sources = json.loads(r.stdout).get("alternates")
         out = json.loads(r.stdout)["problems"]
         self.assertEqual(r.returncode, 1 if out else 0, r.stderr)
         return " ".join(out)
@@ -494,6 +728,37 @@ class LintTest(unittest.TestCase):
                             ("s,t,x", "root_of names sets it is not in: ['x']")):
             self.lock.write_text(apk % ("ssl", "ssl-2-r0", roots, "s,t") + "\n")
             self.assertIn(want, self.problems())
+
+    def test_mirrors(self):
+        def lint(mirror, line=self.line):
+            self.lock.write_text(f"{line} mirror={mirror}\n")
+            return self.problems()
+        a, b = "https://a.example.org/x", "https://b.example.org/x"
+        self.assertEqual(lint(f"{a},{b}"), "")
+        for mirror, want in ((a.replace("https", "http"), "mirror must be https"),
+                             (f"{a},{b},{a}", "repeats a source"), ("", "mirror is empty"),
+                             ("https://example.org/x", "repeats a source")):
+            self.assertIn(want, lint(mirror), mirror)
+        for key in ("range=0+5", "unpack=gzip"):
+            self.assertIn("mirror cannot be combined with", lint(a, f"{self.line} {key}"))
+        unpinned = f"x - - {b} origin=unpinned used_by=a.sh cache=b"
+        self.lock.write_text(f"{unpinned} mirror={a} reason=r\n")
+        self.assertIn("mirror needs a recorded digest", self.problems())
+        # The derived alternate counts as a source; listing it too is a repeat.
+        deb = self.line.replace("example.org/x", "snapshot.ubuntu.com/ubuntu/1Z/pool/m/x_1_all.deb")
+        launchpad = "https://launchpad.net/ubuntu/+archive/primary/+files/x_1_all.deb"
+        self.assertIn("repeats a source", lint(launchpad, deb))
+        self.assertEqual(lint(a, deb), "")
+        self.assertEqual(self.sources, {"recorded": 1, "derived": 1, "entries_without": 0})
+
+    def test_committed_guest_libraries_have_an_alternate(self):
+        # Without them no image is built, so one unreachable host must not be enough.
+        spec = importlib.util.spec_from_file_location("upstream_fetch", HELPER)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        lock = mod.Lock(mod.LOCK)
+        for e in lock.in_set("guest-musl") + lock.in_set("guest-glibc"):
+            self.assertGreater(len({mod.host(u) for u in e.sources}), 1, e.id)
 
     def test_ratchet(self):
         bad = self.root / "scripts/new.sh"
