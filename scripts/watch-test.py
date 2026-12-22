@@ -23,15 +23,21 @@ timeout, crash or incomplete run is never downgraded.
 Exit codes:
     0  — PASS        complete suite, no failures (or only allow-listed ones)
     1  — FAIL        complete suite with a failure that gates: an unexpected
-                     [FAIL], a failure-count mismatch (kernel count vs named
-                     an audit violation, or fewer tests than the floor
+                     [FAIL] or [SKIP], a failure or skip count that does not
+                     match what the log names, an audit violation, fewer
+                     tests than the floor, or a different number of CPUs
+                     online than --expect-cpus
     2  — HUNG        idle timeout with no new serial output
     3  — TIMEOUT     hard timeout (total runtime exceeded)
     4  — CRASH       QEMU exited with a status the kernel never produces
     5  — BUILD_FAIL  build failed
     6  — INCOMPLETE  run ended without complete end-of-suite evidence
                      (bugcheck exit, QEMU exit before/mid suite, end marker
-                     inconsistent with the results line or exit status)
+                     inconsistent with the results line or exit status),
+                     or the log is not from the kernel named by
+                     --expect-commit / --expect-feature, or --expect-cpus
+                     is given and the log does not say how many CPUs came
+                     online
 
 The verdict is printed as one '[CI-VERDICT] {json}' line and, with
 --verdict-json PATH, also written to PATH.
@@ -448,6 +454,7 @@ def main():
                              "on it fails the run; a listed skip that did not "
                              "occur is a warning (default: "
                              "ci/expected-skip.json)")
+    ci_verdict.add_identity_arguments(parser)
     args = parser.parse_args()
 
     # Validate the allow regex and floor up front, before any build or boot.
@@ -461,6 +468,12 @@ def main():
                      else args.min_total)
     except ValueError as e:
         print(_c(RED, f"[WATCH] test-count floor: {e}"))
+        sys.exit(1)
+    try:
+        if args.expect_commit is not None:
+            ci_verdict.check_expected_commit(args.expect_commit)
+    except ValueError as e:
+        print(_c(RED, f"[WATCH] --expect-commit: {e}"))
         sys.exit(1)
     if min_total < 0:
         print(_c(RED, "[WATCH] --min-total must be >= 0"))
@@ -518,7 +531,10 @@ def main():
     verdict = ci_verdict.decide(
         ci_verdict.read_log_text(SERIAL_LOG), qemu_rc, watcher_class,
         allow_re, min_total=min_total, elapsed_s=elapsed,
-        expected_skips=expected_skips)
+        expected_skips=expected_skips,
+        expect_commit=args.expect_commit,
+        expect_features=args.expect_features,
+        expect_cpus=args.expect_cpus)
     exit_code = verdict["exit_code"]
 
     print()
@@ -533,6 +549,9 @@ def main():
                              f"elapsed {elapsed:.1f}s)"))
     print(_c(CYAN if exit_code == 0 else RED,
              f"[WATCH] reason: {verdict['reason']}"))
+    if args.expect_cpus is not None:
+        print(_c(CYAN, f"[WATCH] CPUs online: {verdict['online_cpus']}, "
+                       f"expected {args.expect_cpus}"))
     print(_c(CYAN, f"[WATCH] test-count floor applied: {min_total}"
                    + (" (disabled)" if min_total == 0 else "")))
     if verdict["allow_listed"]:

@@ -137,10 +137,9 @@ fi
 
 if [ "${SKIP_DOWNLOAD}" = false ]; then
     ARCHIVE="${SOURCES_DIR}/firefox-${FIREFOX_ESR_VER}.source.tar.xz"
-    if [ ! -f "${ARCHIVE}" ]; then
-        echo "[DOWNLOAD] Fetching Firefox ESR ${FIREFOX_ESR_VER} source (~350 MB)..."
-        wget -q --show-progress -O "${ARCHIVE}" "${FIREFOX_URL}"
-    fi
+    echo "[DOWNLOAD] Firefox ESR ${FIREFOX_ESR_VER} source (~500 MB unless cached)..."
+    python3 "${ROOT_DIR}/scripts/upstream-fetch.py" \
+        get "${FIREFOX_URL}" --dest "${ARCHIVE}"
     if [ ! -d "${FF_DIR}" ]; then
         echo "[EXTRACT] Extracting Firefox source..."
         mkdir -p "${FF_DIR}"

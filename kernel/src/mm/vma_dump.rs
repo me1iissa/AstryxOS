@@ -91,10 +91,9 @@ static VMA_DUMP_EMISSIONS: AtomicU32 = AtomicU32::new(0);
 /// `pid` is the trapping process; `cr3` is the live CR3 read in ISR
 /// context (always equal to the trapping process's PML4 phys).
 ///
-/// For CLONE_VM children whose own `vm_space` is `None` (see
-/// `signal::emit_fault_phys_for_fatal` for the matching pattern), we
-/// fall back to the parent's VmSpace — that is the address space the
-/// child is actually executing in.
+/// For CLONE_VM children whose own `vm_space` is `None` we use the owner's
+/// VmSpace (`proc::address_space_owner`) — that is the address space the child
+/// is actually executing in.
 pub fn dump_for_fault(pid: u64, cr3: u64) {
     // Bounded emission: bump the counter; if we exceed the cap, bail
     // before touching PROCESS_TABLE.  `fetch_add` semantics: we always
@@ -128,23 +127,10 @@ pub fn dump_for_fault(pid: u64, cr3: u64) {
     let rows: alloc::vec::Vec<Row> = {
         use crate::mm::vma::VmBacking;
         let procs = crate::proc::PROCESS_TABLE.lock();
-        let p = procs.iter().find(|p| p.pid == pid);
-        let direct_space = p.and_then(|p| p.vm_space.as_ref());
-        // CLONE_VM fallback: a child with shared CR3 and no own VmSpace
-        // runs in the parent's address space; report the parent's VMAs.
-        // Mirrors `signal::emit_fault_phys_for_fatal`'s lookup.
-        let space = if direct_space.is_some() {
-            direct_space
-        } else if let Some(c) = p {
-            let parent_pid = c.parent_pid;
-            let cr3_child = c.cr3;
-            procs
-                .iter()
-                .find(|q| q.pid == parent_pid && q.cr3 == cr3_child && cr3_child != 0)
-                .and_then(|q| q.vm_space.as_ref())
-        } else {
-            None
-        };
+        // A CLONE_VM child runs in another process's address space; report that
+        // one's VMAs.
+        let space = crate::proc::address_space_owner(&procs, pid)
+            .and_then(|i| procs[i].vm_space.as_ref());
 
         let mut out: alloc::vec::Vec<Row> = alloc::vec::Vec::new();
         if let Some(space) = space {

@@ -51,9 +51,6 @@ APK_STATIC="${CACHE_DIR}/apk-tools/sbin/apk.static"
 ROOTFS="${CACHE_DIR}/rootfs"
 ALPINE_KEYS="${ROOTFS}/etc/apk/keys"
 
-ALPINE_VERSION="v3.20"
-ALPINE_MAIN="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_VERSION}/main"
-
 FORCE=false
 for arg in "$@"; do
     case "${arg}" in
@@ -71,17 +68,15 @@ fi
 
 # ── Step 1: install busybox-static into the shared rootfs (idempotent) ───────
 BB_STATIC="${ROOTFS}/bin/busybox.static"
-if [ ! -x "${BB_STATIC}" ] || [ "${FORCE}" = true ]; then
-    echo "[BUSYBOX-CLI] Installing busybox-static via apk into ${ROOTFS} ..."
-    "${APK_STATIC}" \
-        --repository "${ALPINE_MAIN}" \
-        --keys-dir "${ALPINE_KEYS}" \
-        --root "${ROOTFS}" \
-        --arch x86_64 \
-        --no-scripts \
-        --update-cache \
-        add busybox-static 2>&1 | sed 's/^/[BUSYBOX-CLI]   /'
-fi
+# Installs the locked package set (scripts/upstream.lock) from verified files;
+# does nothing when exactly those versions are already in the rootfs.
+# The rootfs is Firefox's: after a --latest build it is not locked either.
+LATEST=""
+case "${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}" in 1|true) LATEST="--latest" ;; esac
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add \
+    --set busybox-cli --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" --no-scripts \
+    $([ "${FORCE}" = true ] && echo --force --refresh) ${LATEST} \
+    busybox-static 2>&1 | sed 's/^/[BUSYBOX-CLI]   /'
 
 if [ ! -x "${BB_STATIC}" ]; then
     echo "[BUSYBOX-CLI] ERROR: ${BB_STATIC} still missing after apk add"

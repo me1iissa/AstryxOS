@@ -282,7 +282,7 @@ def take_screenshot(display: int, out_path: str, info: dict) -> None:
 def cmd_setup(args: argparse.Namespace) -> int:
     """
     Prepare the reference rootfs.  Mostly a verification step — the heavy
-    lifting (Alpine bootstrap + apk add firefox-esr) is done by
+    lifting (Alpine bootstrap, firefox-esr package set) is done by
     install-firefox-musl.sh as part of the regular AstryxOS build.
 
     If --bootstrap is passed and no rootfs exists, we delegate to that

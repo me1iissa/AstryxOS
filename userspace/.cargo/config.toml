@@ -1,0 +1,5 @@
+# Cargo configuration for the crates under userspace/.  It sets nothing.
+#
+# The file exists so that cargo can watch it: a setting added here can change
+# the kernel binary, and kernel/build-identity.sh lists this directory as an
+# input of the kernel's [BUILD] line.  Keep it even while it is empty.

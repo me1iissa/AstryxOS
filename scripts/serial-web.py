@@ -37,10 +37,11 @@ serial logs (read-only; safe alongside live boots).
   python3 scripts/serial-web.py [--port 8088] [--host 0.0.0.0]
 
 All endpoints are read-only and one-shot (the harness convention): each request
-reads the on-disk serial log / session json, computes, and returns. No state is
-kept server-side; the client keeps the rolling sparkline buffers.
+reads the on-disk serial log / session json, computes, and returns. The only
+state kept server-side is the last metrics record of each process (_pm_seen);
+the client keeps the rolling sparkline buffers.
 """
-import os, sys, json, time, glob, argparse, re
+import os, sys, json, time, glob, argparse, re, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -369,26 +370,47 @@ def read_context(path, line, ctx):
 # ── Guest metrics: latest [PROC-METRICS] per pid + global [HB] ────────────────
 # [PROC-METRICS] tick=306000 pid=5 name=… sc=2184 (vm=1254 file=690 net=7 sync=38
 #   proc=70 sig=40 other=85) pf=10076 disk=R1801216/W0 rreq=2174 net=R0/W100
-#   STUCK_IN_NR=7@190912t      (older logs) / cur_nr=5@25t (newer)
+#   STUCK_IN_NR=7@190912t      (older logs) / cur_nr=5@25t (newer) / exited=1
+# A process is printed when its counters moved, while it is inside a system call
+# and once after it left it, and once more after it exited; one that is missing
+# from a report is unchanged (or, rarely, did not fit: see the omitted= line).
 _PM_RE = re.compile(
     r"\[PROC-METRICS\] tick=(?P<tick>\d+) pid=(?P<pid>\d+) name=(?P<name>\S+) "
     r"sc=(?P<sc>\d+) \((?P<bd>[^)]*)\) pf=(?P<pf>\d+) "
     r"disk=R(?P<dr>\d+)/W(?P<dw>\d+) rreq=(?P<rreq>\d+) "
     r"net=R(?P<nr>\d+)/W(?P<nw>\d+)"
+    r"(?P<exited> exited=1)?"
     r"(?:.*?(?:STUCK_IN_NR|cur_nr)=(?P<stuck>\d+)@(?P<stuckt>\d+)t)?"
 )
+# The kernel's own lines for a process leaving the process table.
+_REAPED_RE = re.compile(r"\[PROC\] (?:waitpid: reaped|auto-reaped orphan zombie) PID (\d+)")
+# path -> ((device, inode), size at last scan, {pid: record}): an unchanged process is not
+# printed again, so its last line can scroll out of the tail window while it
+# still holds.  The server is threaded; _pm_lock covers a whole scan, so that a
+# late request cannot put back an older view.
+_pm_seen = {}
+_pm_lock = threading.Lock()
+# A process inside a system call is printed in every report (500 ticks), so a
+# tag that was not repeated for this long no longer says where it is now.
+_PM_TAG_STALE_TICKS = 1000
 _HB_RE = re.compile(r"\[HB\] tick=(\d+) cpu=(\d+) pf=(\d+) sc=(\d+)")
 
 
-def scan_metrics(path, size):
+def scan_metrics(path):
     """Latest guest-metrics sample: the most-recent [PROC-METRICS] line for each
-    pid (within the tail window) + the most-recent [HB] global heartbeat. Returns
-    raw counters; the client derives rates from successive polls (it keeps the
+    pid (remembered across calls; the first call sees the tail window) + the
+    most-recent [HB] global heartbeat. Returns raw counters; the client derives rates from successive polls (it keeps the
     rolling buffer). 'mem' is a pf-pressure PROXY against 2 GiB — there is no
     exact used-bytes counter in the serial log."""
+    with _pm_lock:
+        return _scan_metrics_locked(path)
+
+
+def _scan_metrics_locked(path):
     try:
         with open(path, "rb") as f:
-            f.seek(max(0, size - METRICS_SCAN_BYTES))
+            st = os.fstat(f.fileno())
+            f.seek(max(0, st.st_size - METRICS_SCAN_BYTES))
             text = f.read().decode("latin-1", "replace")
     except OSError:
         return {}
@@ -398,9 +420,15 @@ def scan_metrics(path, size):
         hb = {"tick": int(m.group(1)), "cpu": int(m.group(2)),
               "pf": int(m.group(3)), "sc": int(m.group(4))}
     # latest PROC-METRICS per pid (keep order of last-seen tick)
-    pids = {}
+    file_id = (st.st_dev, st.st_ino)
+    prev_id, prev_size, seen = _pm_seen.get(path, (file_id, 0, {}))
+    # Another file, or the same one cut short, is a new boot.
+    pids = dict(seen) if file_id == prev_id and st.st_size >= prev_size else {}
     for m in _PM_RE.finditer(text):
         pid = int(m.group("pid"))
+        name = m.group("name").rsplit("/", 1)[-1][:28]
+        if name == "?" and pid in pids:     # process table was busy just then
+            name = pids[pid]["name"]
         bd = {}
         for part in m.group("bd").split():
             if "=" in part:
@@ -412,7 +440,7 @@ def scan_metrics(path, size):
         pids[pid] = {
             "pid": pid,
             "tick": int(m.group("tick")),
-            "name": m.group("name").rsplit("/", 1)[-1][:28],
+            "name": name,
             "sc": int(m.group("sc")),
             "bd": bd,
             "pf": int(m.group("pf")),
@@ -422,8 +450,14 @@ def scan_metrics(path, size):
             "net_r": int(m.group("nr")),
             "net_w": int(m.group("nw")),
             "stuck_nr": int(m.group("stuck")) if m.group("stuck") else None,
+            "exited": bool(m.group("exited")),
         }
-    plist = sorted(pids.values(), key=lambda p: p["pid"])
+    for m in _REAPED_RE.finditer(text):     # PIDs are never reused within a boot
+        pids.pop(int(m.group(1)), None)
+    _pm_seen[path] = (file_id, st.st_size, pids)
+    now = max([hb["tick"] if hb else 0] + [p["tick"] for p in pids.values()])
+    plist = [dict(p, stuck_nr=None) if now - p["tick"] > _PM_TAG_STALE_TICKS else p
+             for _, p in sorted(pids.items())]
     # aggregate totals across pids (for the top-line IO/IOPS gauges)
     agg = {"sc": 0, "pf": 0, "disk_r": 0, "disk_w": 0,
            "rreq": 0, "net_r": 0, "net_w": 0}
@@ -1374,11 +1408,7 @@ class H(BaseHTTPRequestHandler):
             p = self._log_path(q.get("sid", [""])[0])
             if not p:
                 self._hdr(404, "text/plain"); self.wfile.write(b"no log"); return
-            try:
-                size = os.path.getsize(p)
-            except OSError:
-                size = 0
-            self._json(scan_metrics(p, size))
+            self._json(scan_metrics(p))
         elif u.path == "/api/blkmap":
             p = self._log_path(q.get("sid", [""])[0])
             if not p:

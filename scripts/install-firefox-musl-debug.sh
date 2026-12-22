@@ -120,6 +120,10 @@
 #
 #   ASTRYXOS_FIREFOX_DEBUG=1   set by create-data-disk.sh when the caller wants
 #                              the debug companions included in data.img.
+#   ASTRYXOS_FIREFOX_ALLOW_LATEST=1
+#                              set it when the browser was installed with
+#                              --latest (create-data-disk.sh does); otherwise the
+#                              shared rootfs is rebuilt at the locked versions.
 #
 # References (public)
 # -------------------
@@ -234,16 +238,15 @@ echo "[FF-MUSL-DBG] Staging Alpine debug companions: ${DBG_PKGS[*]}"
 # guaranteed to match the binary versions exactly (apk's solver picks the
 # same release).
 #
-# We intentionally do NOT pass --no-cache here so apk re-uses any downloads
-# left behind by install-firefox-musl.sh; for forced runs the script's
-# upstream --force handling already wipes the rootfs.
-"${APK_BIN}" \
-    --root="${ROOTFS}" \
-    --arch=x86_64 \
-    --no-progress \
-    add "${DBG_PKGS[@]}" 2>&1 \
-    | sed 's/^/[FF-MUSL-DBG apk] /' \
-    | tail -40 || true
+# They are locked by version and SHA-256 in scripts/upstream.lock.
+DBG_SETS=(--set dbg-musl)
+[ "${MUSL_ONLY}" = true ] || DBG_SETS+=(--set dbg-gtk)
+[[ " ${DBG_PKGS[*]} " == *" firefox-dbg "* ]] && DBG_SETS+=(--set dbg-firefox)
+[ "${FORCE}" = true ] && DBG_SETS+=(--force --refresh)
+case "${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}" in 1|true) DBG_SETS+=(--latest) ;; esac
+python3 "${ROOT_DIR}/scripts/upstream-fetch.py" apk-add "${DBG_SETS[@]}" \
+    --root "${ROOTFS}" --cache "${CACHE_DIR}/apks" "${DBG_PKGS[@]}" 2>&1 \
+    | sed 's/^/[FF-MUSL-DBG apk] /'
 
 # Verify musl-dbg landed (canonical marker; the rest are best-effort because
 # Alpine's solver may resolve different transitive deps on different days).

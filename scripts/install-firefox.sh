@@ -63,21 +63,9 @@ fi
 
 # ── Step 2: Download if not on host and not already cached ───────────────────
 if [ -z "${HOST_FF_DIR}" ]; then
-    mkdir -p "${CACHE_DIR}"
-    if [ ! -f "${TARBALL}" ] || [ "${FORCE}" = true ]; then
-        echo "[FIREFOX] Downloading ${MOZILLA_URL}..."
-        if command -v curl &>/dev/null; then
-            curl -L --max-time 300 -o "${TARBALL}" "${MOZILLA_URL}"
-        elif command -v wget &>/dev/null; then
-            wget -q --timeout=300 -O "${TARBALL}" "${MOZILLA_URL}"
-        else
-            echo "[FIREFOX] ERROR: curl/wget not found — cannot download Firefox"
-            exit 1
-        fi
-        echo "[FIREFOX] Downloaded $(du -sh "${TARBALL}" | cut -f1)"
-    else
-        echo "[FIREFOX] Using cached ${TARBALL} ($(du -sh "${TARBALL}" | cut -f1))"
-    fi
+    # A cached tarball is re-verified on every use; --force replaces a bad one.
+    python3 "${ROOT_DIR}/scripts/upstream-fetch.py" \
+        get "${MOZILLA_URL}" --dest "${TARBALL}" $([ "${FORCE}" = true ] && echo --refresh)
 fi
 
 # ── Step 3: Extract / copy to build/disk/opt/firefox/ ────────────────────────

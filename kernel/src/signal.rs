@@ -30,6 +30,9 @@ pub const SIGCHLD: u8 = 17;
 pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
 pub const SIGTSTP: u8 = 20;
+pub const SIGTTIN: u8 = 21;
+pub const SIGTTOU: u8 = 22;
+pub const SIGURG: u8 = 23;
 pub const SIGWINCH: u8 = 28;
 // Per signal(7) on x86_64 Linux, _NSIG = 64 (32 standard + 32 real-time).
 // glibc uses signal numbers 32 (SIGCANCEL) and 33 (SIGSETXID) for its internal
@@ -39,6 +42,39 @@ pub const SIGWINCH: u8 = 28;
 // matches the public POSIX/Linux ABI without changing on-the-wire behaviour:
 // `pending` and `blocked` are u64 so all 64 valid signal bits already fit.
 pub const MAX_SIGNAL: u8 = 64;
+
+// ── Signal sets ─────────────────────────────────────────────────────────────
+//
+// Every set of signals in the kernel — pending, blocked, `sa_mask`, a
+// signalfd's mask, the mask saved in a signal frame — is a `u64` holding
+// signal N at bit N-1.  That is the x86-64 `sigset_t` layout sigsetops(3)
+// builds, so sets cross the user boundary unchanged.  `sigbit` and
+// `lowest_signal` are the only places that convert between a signal number
+// and a bit; do not open-code the shift.
+
+/// The set containing only signal `sig`, or the empty set if `sig` is not a
+/// signal number (0, or above 64).
+pub const fn sigbit(sig: u8) -> u64 {
+    if sig == 0 || sig > 64 { 0 } else { 1u64 << (sig - 1) }
+}
+
+/// The lowest-numbered signal in `set`; the inverse of [`sigbit`].
+pub const fn lowest_signal(set: u64) -> Option<u8> {
+    if set == 0 { None } else { Some(set.trailing_zeros() as u8 + 1) }
+}
+
+/// The signal number in a system-call argument register, or `None` if it is not
+/// one.  The argument is a C `int` (kill(2)), so only the low 32 bits count, but
+/// all of them do: narrowing straight to `u8` would turn 266 into SIGUSR1.
+/// 0 is returned as is; it means "no signal" to kill(2).
+pub const fn signal_arg(arg: u64) -> Option<u8> {
+    let sig = arg as u32;
+    if sig > 64 { None } else { Some(sig as u8) }
+}
+
+/// Signals that can be neither blocked nor taken through a signalfd
+/// (sigprocmask(2), signalfd(2)).
+pub const UNBLOCKABLE_SIGNALS: u64 = sigbit(SIGKILL) | sigbit(SIGSTOP);
 
 /// Signal whose default action describes a user-mode CPU exception the kernel
 /// cannot hand to a handler, by IDT vector (Intel SDM Vol. 3A §6.15).  Used to
@@ -249,6 +285,12 @@ const _SIGNAL_FRAME_SIZE_CHECK: () = {
 pub(crate) fn is_user_writable_range(cr3: u64, base: u64, len: u64) -> bool {
     use crate::mm::vmm::{lookup_pte_in, virt_to_phys_in,
                           PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER};
+    // A frame is only ever built below the user limit.  The page walk alone
+    // cannot decide this: it accepts a large-page leaf without its U/S bit, and
+    // the kernel half, mapped in every address space, contains such leaves.
+    if !crate::syscall::validate_user_ptr(base, len as usize) {
+        return false;
+    }
     // Iterate every page covered by [base, base+len).  Loop bound is
     // ceil((base & 0xfff) + len, 4096) — at most 2 pages for the 712-
     // byte SA_SIGINFO frame, but we keep the loop general so the same
@@ -311,9 +353,14 @@ pub enum SigAction {
 
 /// Per-process signal state.
 pub struct SignalState {
-    /// Bitmask of pending signals (bit N = signal N is pending).
+    /// Set of pending signals (see [`sigbit`]).  Never holds a signal that is
+    /// both unblocked and ignored, so `pending & !blocked` means "something is
+    /// going to happen to this process" and a blocking call may return EINTR
+    /// for it.  `send`, `set_blocked` and `set_action_for_pid` keep that true;
+    /// change `pending`, `blocked` or `actions` through them.
     pub pending: u64,
-    /// Bitmask of blocked signals.
+    /// Set of blocked signals (see [`sigbit`]).  Assign it through
+    /// [`SignalState::set_blocked`], which keeps SIGKILL and SIGSTOP out.
     pub blocked: u64,
     /// Action table indexed by signal number (0..MAX_SIGNAL).
     pub actions: [SigAction; MAX_SIGNAL as usize],
@@ -342,44 +389,97 @@ impl SignalState {
         }
     }
 
-    /// Queue a signal (set its pending bit).
-    pub fn send(&mut self, sig: u8) {
-        if sig > 0 && sig < MAX_SIGNAL {
-            // Explicit u64 literal: with MAX_SIGNAL=64, `sig` reaches 63 and a
-            // bare `1 << 63` would overflow the default i32 inference.
-            self.pending |= 1u64 << sig;
+    /// Is the action for `sig` to ignore it: SIG_IGN, or SIG_DFL for a signal
+    /// ignored by default?  Never true of SIGKILL and SIGSTOP (sigaction(2)).
+    fn is_ignored(&self, sig: u8) -> bool {
+        if sigbit(sig) & UNBLOCKABLE_SIGNALS != 0 {
+            return false;
+        }
+        match self.actions[sig as usize] {
+            SigAction::Ignore => true,
+            SigAction::Default => Self::default_action(sig) == SigDefault::Ignore,
+            SigAction::Handler { .. } => false,
         }
     }
 
-    /// Queue a signal and update the fast-path hint for `pid`.
-    pub fn send_for_pid(&mut self, sig: u8, pid: u64) {
-        if sig > 0 && sig < MAX_SIGNAL {
-            self.pending |= 1u64 << sig;
-            crate::proc::signal_pending_hint_set(pid, self.pending);
+    /// Generate a signal.  Every posting path ends here.
+    ///
+    /// An ignored signal is discarded on the spot unless it is blocked
+    /// (POSIX.1-2017 XSH 2.4.1).  POSIX leaves the blocked case open; it is
+    /// kept pending because sigpending(2), sigwaitinfo(2) and signalfd(2) are
+    /// defined on blocked pending signals, and a program that takes SIGCHLD
+    /// from a signalfd need never install a handler for it.
+    pub fn send(&mut self, sig: u8) {
+        if sig == 0 || sig >= MAX_SIGNAL {
+            return;
         }
+        if self.blocked & sigbit(sig) == 0 && self.is_ignored(sig) {
+            return;
+        }
+        self.pending |= sigbit(sig);
+    }
+
+    /// Generate a signal and update the fast-path hint for `pid`.
+    pub fn send_for_pid(&mut self, sig: u8, pid: u64) {
+        self.send(sig);
+        crate::proc::signal_pending_hint_set(pid, self.pending);
+    }
+
+    /// Install the action for `sig` and update the fast-path hint for `pid`.
+    /// If the new action is to ignore the signal, a pending instance is
+    /// discarded, blocked or not (XSH 2.4.3, sigaction()).
+    pub fn set_action_for_pid(&mut self, sig: u8, action: SigAction, pid: u64) {
+        self.actions[sig as usize] = action;
+        if self.is_ignored(sig) {
+            self.pending &= !sigbit(sig);
+        }
+        crate::proc::signal_pending_hint_set(pid, self.pending);
     }
 
     /// Dequeue the highest-priority deliverable signal.
     /// Returns the signal number if one is pending and not blocked.
     pub fn dequeue(&mut self) -> Option<u8> {
-        let deliverable = self.pending & !self.blocked;
-        if deliverable == 0 {
-            return None;
-        }
-        // Find lowest set bit
-        let sig = deliverable.trailing_zeros() as u8;
-        self.pending &= !(1u64 << sig);
+        let sig = lowest_signal(self.pending & !self.blocked)?;
+        self.pending &= !sigbit(sig);
         Some(sig)
     }
 
     /// Dequeue and clear the fast-path hint for `pid`.
     pub fn dequeue_for_pid(&mut self, pid: u64) -> Option<u8> {
-        let deliverable = self.pending & !self.blocked;
-        if deliverable == 0 { return None; }
-        let sig = deliverable.trailing_zeros() as u8;
-        self.pending &= !(1u64 << sig);
+        let sig = lowest_signal(self.pending & !self.blocked)?;
+        self.pending &= !sigbit(sig);
         crate::proc::signal_pending_hint_set(pid, self.pending);
         Some(sig)
+    }
+
+    /// Replace the blocked set.  SIGKILL and SIGSTOP are silently left out
+    /// (sigprocmask(2)).  A pending signal this unblocks is discarded here if
+    /// its action is to ignore it: it would be dropped at delivery anyway, and
+    /// until then it would make a blocking call return EINTR.
+    pub fn set_blocked(&mut self, set: u64) {
+        self.blocked = set & !UNBLOCKABLE_SIGNALS;
+        let mut deliverable = self.pending & !self.blocked;
+        while let Some(sig) = lowest_signal(deliverable) {
+            deliverable &= !sigbit(sig);
+            if self.is_ignored(sig) {
+                self.pending &= !sigbit(sig);
+            }
+        }
+    }
+
+    /// [`SignalState::set_blocked`], updating the fast-path hint for `pid`.
+    pub fn set_blocked_for_pid(&mut self, set: u64, pid: u64) {
+        self.set_blocked(set);
+        crate::proc::signal_pending_hint_set(pid, self.pending);
+    }
+
+    /// Block what must stay blocked while the handler for `sig` runs: `sig`
+    /// itself and the `sa_mask` it was installed with (sigaction(2)).  The
+    /// caller has already saved the previous set in the signal frame, from
+    /// which sigreturn restores it.  SA_NODEFER is not honoured yet: `sig` is
+    /// always blocked.
+    fn block_for_handler(&mut self, sig: u8) {
+        self.set_blocked(self.blocked | self.action_mask[sig as usize] | sigbit(sig));
     }
 
     /// Check if any signal is pending and not blocked.
@@ -387,11 +487,14 @@ impl SignalState {
         (self.pending & !self.blocked) != 0
     }
 
-    /// Get the default action for a signal.
+    /// Get the default action for a signal (signal(7), POSIX.1-2017
+    /// `<signal.h>`).  Job control is not implemented: `Stop` only records
+    /// [`crate::proc::ProcessState::Waiting`] and suspends no thread, so it
+    /// cannot leave a process stopped with nothing able to continue it.
     pub fn default_action(sig: u8) -> SigDefault {
         match sig {
-            SIGCHLD | SIGWINCH | SIGCONT => SigDefault::Ignore,
-            SIGSTOP | SIGTSTP => SigDefault::Stop,
+            SIGCHLD | SIGWINCH | SIGCONT | SIGURG => SigDefault::Ignore,
+            SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => SigDefault::Stop,
             SIGQUIT | SIGILL | SIGABRT | SIGFPE | SIGBUS | SIGSEGV | SIGTRAP => SigDefault::CoreDump,
             _ => SigDefault::Terminate,
         }
@@ -489,6 +592,15 @@ pub fn init() {
     crate::serial_println!("[SIGNAL] Signal subsystem initialized");
 }
 
+/// [`kill`] for a signal number taken unchecked from a system-call argument:
+/// EINVAL if it is out of range (kill(2)).
+pub fn kill_arg(target_pid: u64, sig: u64) -> i64 {
+    match signal_arg(sig) {
+        Some(sig) => kill(target_pid, sig),
+        None => -22, // EINVAL
+    }
+}
+
 /// Send a signal to a process by PID.
 /// Returns 0 on success, negative errno on failure.
 pub fn kill(target_pid: u64, sig: u8) -> i64 {
@@ -541,23 +653,39 @@ pub fn kill(target_pid: u64, sig: u8) -> i64 {
     };
 
     let mut zombie_parent = None;
+    let mut run_exit = false;
     if let Some(ref mut sig_state) = proc.signal_state {
         sig_state.send_for_pid(sig, target_pid);
     } else {
         // No signal state — handle default action directly
         match SignalState::default_action(sig) {
-            SigDefault::Terminate | SigDefault::CoreDump => {
-                proc.state = crate::proc::ProcessState::Zombie;
-                proc.exit_code = -(sig as i32);
-                proc.term_signal = sig;
-                zombie_parent = Some(proc.parent_pid);
+            SigDefault::Terminate | SigDefault::CoreDump
+                if !proc.state.is_terminating() =>
+            {
+                if proc.vm_space.is_some() {
+                    run_exit = true;
+                } else {
+                    proc.state = crate::proc::ProcessState::Zombie;
+                    proc.exit_code = -(sig as i32);
+                    proc.term_signal = sig;
+                    crate::proc::proc_metrics::mark_exited(target_pid);
+                    zombie_parent = Some(proc.parent_pid);
+                }
             }
             _ => {}
         }
     }
     drop(procs);
-    // This arm makes the target a zombie without passing through the exit
-    // paths, which are what normally wake a parent parked in wait4/waitid.
+    // A process that owns an address space must release it before it becomes a
+    // zombie: run the full group exit on its behalf.
+    if run_exit {
+        if target_pid == crate::proc::current_pid_lockless() {
+            crate::proc::exit_group_signaled(sig, -(sig as i64));
+        }
+        crate::proc::exit_group_pid_signaled(target_pid, sig, -(sig as i64));
+    }
+    // A kernel process has none; it is made a zombie without passing through
+    // the exit paths, which normally wake a parent parked in wait4/waitid.
     if let Some(parent) = zombie_parent {
         crate::proc::wake_child_waiters(parent);
     }
@@ -609,9 +737,6 @@ pub fn check_signals() -> bool {
 
     // SIGKILL and SIGSTOP cannot be caught or ignored
     if sig == SIGKILL {
-        proc.state = crate::proc::ProcessState::Zombie;
-        proc.exit_code = -(sig as i32);
-        proc.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL", pid);
         drop(procs);
         // Per `signal(7)` ("Standard signals"): a lethal signal terminates
@@ -624,8 +749,7 @@ pub fn check_signals() -> bool {
         // never wakes (CWE-833 Deadlock).  Helper from PR #375 already
         // covers `exit_group(2)`; this is the K1 audit's lethal-signal
         // companion (F1b).
-        crate::proc::fire_cleartid_for_group(pid);
-        crate::proc::exit_thread(-(sig as i64));
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
     }
 
     match sig_state.actions[sig as usize] {
@@ -636,20 +760,19 @@ pub fn check_signals() -> bool {
         SigAction::Default => {
             match SignalState::default_action(sig) {
                 SigDefault::Terminate | SigDefault::CoreDump => {
-                    proc.state = crate::proc::ProcessState::Zombie;
-                    proc.exit_code = -(sig as i32);
-                    proc.term_signal = sig;
                     crate::serial_println!("[SIGNAL] Process {} terminated by signal {}", pid, sig);
                     drop(procs);
                     // See SIGKILL branch above: a default-action terminate
                     // (`signal(7)` "Term"/"Core") is also a group exit per
                     // POSIX-1.2017 `_exit(2)` / `kill(2)` and Linux
                     // `clone(2)`; CLEARTID for every sibling is required.
-                    crate::proc::fire_cleartid_for_group(pid);
-                    crate::proc::exit_thread(-(sig as i64));
+                    crate::proc::exit_group_signaled(sig, -(sig as i64));
                 }
                 SigDefault::Stop => {
-                    proc.state = crate::proc::ProcessState::Waiting;
+                    // Never take an exit another thread has begun back.
+                    if !proc.state.is_terminating() {
+                        proc.state = crate::proc::ProcessState::Waiting;
+                    }
                     crate::serial_println!("[SIGNAL] Process {} stopped by signal {}", pid, sig);
                     true
                 }
@@ -842,9 +965,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 
     // SIGKILL — terminate immediately.
     if sig == SIGKILL {
-        proc_entry.state = crate::proc::ProcessState::Zombie;
-        proc_entry.exit_code = -(sig as i32);
-        proc_entry.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL (syscall return)", pid);
         drop(procs);
         // Mirror of the `check_signals()` SIGKILL branch.  Per `signal(7)`
@@ -853,8 +973,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         // `pthread_join(3)` waiters on this group block indefinitely
         // (CWE-833).  See `clone(2)` CLONE_CHILD_CLEARTID and `futex(2)`
         // NOTES on task-exit semantics.
-        crate::proc::fire_cleartid_for_group(pid);
-        crate::proc::exit_thread(-(sig as i64));
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
     }
 
     let action = sig_state.actions[sig as usize];
@@ -864,9 +983,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         SigAction::Default => {
             match SignalState::default_action(sig) {
                 SigDefault::Terminate | SigDefault::CoreDump => {
-                    proc_entry.state = crate::proc::ProcessState::Zombie;
-                    proc_entry.exit_code = -(sig as i32);
-                    proc_entry.term_signal = sig;
                     crate::serial_println!(
                         "[SIGNAL] Process {} terminated by signal {} (syscall return)",
                         pid, sig
@@ -874,11 +990,13 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                     drop(procs);
                     // Default-action terminate is also a group exit; see
                     // the SIGKILL branch above for the full citation.
-                    crate::proc::fire_cleartid_for_group(pid);
-                    crate::proc::exit_thread(-(sig as i64));
+                    crate::proc::exit_group_signaled(sig, -(sig as i64));
                 }
                 SigDefault::Stop => {
-                    proc_entry.state = crate::proc::ProcessState::Waiting;
+                    // As in `check_signals`: an exit already begun stands.
+                    if !proc_entry.state.is_terminating() {
+                        proc_entry.state = crate::proc::ProcessState::Waiting;
+                    }
                     0
                 }
                 SigDefault::Continue => {
@@ -991,9 +1109,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                                  options(nomem, nostack, preserves_flags));
             }
             if !is_user_writable_range(cr3, new_rsp, total) {
-                proc_entry.state = crate::proc::ProcessState::Zombie;
-                proc_entry.exit_code = -(sig as i32);
-                proc_entry.term_signal = sig;
                 crate::serial_println!(
                     "[SIGNAL] Process {} signal {} delivery aborted: user stack \
                      {:#x}+{} not writable; terminating (POSIX.1-2017 sigaction(2) \
@@ -1001,8 +1116,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                     pid, sig, new_rsp, total
                 );
                 drop(procs);
-                crate::proc::fire_cleartid_for_group(pid);
-                crate::proc::exit_thread(-(sig as i64));
+                crate::proc::exit_group_signaled(sig, -(sig as i64));
             }
 
             // Write the signal frame to user memory.
@@ -1118,10 +1232,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 *frame.add(16) = handler_addr; // RIP  → handler
             }
 
-            // Block the current signal during handler execution.
-            sig_state.blocked |= 1u64 << sig;
-            // SIGKILL/SIGSTOP can never be blocked.
-            sig_state.blocked &= !((1u64 << SIGKILL) | (1u64 << SIGSTOP));
+            sig_state.block_for_handler(sig);
 
             crate::serial_println!(
                 "[SIGNAL] Delivering signal {} to PID {} handler={:#x} frame={:#x} siginfo={}",
@@ -1489,9 +1600,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
         *p_rdx = ucontext_ptr as u64;   // RDX = &ucontext_t (arg3, SA_SIGINFO only)
     }
 
-    // Block this signal during handler execution (re-enabled by sigreturn).
-    sig_state.blocked |= 1u64 << signo;
-    sig_state.blocked &= !((1u64 << SIGKILL) | (1u64 << SIGSTOP));
+    sig_state.block_for_handler(signo);
 
     // Drop PROCESS_TABLE before the serial writes — COM1 is slow and should
     // never block other CPUs from looking up their own process entry.
@@ -2268,28 +2377,16 @@ pub fn emit_fault_phys_for_fatal(pid: u64, user_rip: u64, cr2: u64, cr3: u64) {
     //
     // For a CLONE_VM child (`vm_space == None`, shared CR3 with parent —
     // see `clone(2)` "CLONE_VM" + `vfork(2)`) the child's own VMA list is
-    // empty by design.  Fall back to the parent's VmSpace so the
+    // empty by design.  Use the owner's VmSpace so the
     // `[FAULT/PHYS]` diagnostic reports `vma_offset=<off>` instead of
     // `vma_offset=NO_VMA` when the fault lies inside a parent-mapped
-    // segment (library text, anon code page, etc.).  The PFH itself
-    // already does this fallback for the actual fault path — see
-    // `arch/x86_64/idt.rs::handle_page_fault` (the target_pid switch).
+    // segment (library text, anon code page, etc.).  The PFH resolves the
+    // actual fault by the same rule (`proc::address_space_owner`).
     let snap = {
         let procs = crate::proc::PROCESS_TABLE.lock();
-        let child = procs.iter().find(|p| p.pid == pid);
-        let direct_space = child.and_then(|p| p.vm_space.as_ref());
-        if let Some(space) = direct_space {
-            signal_vma_snapshot(Some(space), user_rip, cr2)
-        } else if let Some(c) = child {
-            let parent_pid = c.parent_pid;
-            let cr3_child = c.cr3;
-            let parent_space = procs.iter()
-                .find(|p| p.pid == parent_pid && p.cr3 == cr3_child && cr3_child != 0)
-                .and_then(|p| p.vm_space.as_ref());
-            signal_vma_snapshot(parent_space, user_rip, cr2)
-        } else {
-            signal_vma_snapshot(None, user_rip, cr2)
-        }
+        let space = crate::proc::address_space_owner(&procs, pid)
+            .and_then(|i| procs[i].vm_space.as_ref());
+        signal_vma_snapshot(space, user_rip, cr2)
     };
     emit_fault_phys_diagnostic(pid, user_rip, Some(cr2), cr3, &snap);
 }

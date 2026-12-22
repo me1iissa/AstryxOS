@@ -742,6 +742,41 @@ class SkipAndOutcomeTests(unittest.TestCase):
         entries = cv.load_expected_skips()
         self.assertTrue(all(e.get("reason") for e in entries))
 
+    def test_max_cpus_entry_applies_only_up_to_that_cpu_count(self):
+        expected = [{"name": "needs an AP", "max_cpus": 1}]
+
+        def judge(online, skips=(), **kw):
+            return cv.decide(_online(online) + suite_v2(skips=list(skips)),
+                             None, cv.CLASS_END_KILL, ALLOW, FLOOR,
+                             expected_skips=expected, **kw)
+        # One CPU: the skip is expected, and its absence is worth a warning.
+        self.assertEqual(judge(1, ["needs an AP"])["exit_code"], 0)
+        self.assertTrue(judge(1)["warnings"])
+        # Two CPUs: the test must run, and running it is not worth a warning.
+        v = judge(2, ["needs an AP"])
+        self.assertEqual((v["exit_code"], v["unexpected_skips"]),
+                         (1, ["needs an AP"]))
+        self.assertEqual(judge(2)["warnings"], [])
+        # The expected count decides, not the one the guest reached.
+        v = judge(1, ["needs an AP"], expect_cpus=2)
+        self.assertEqual(v["unexpected_skips"], ["needs an AP"])
+
+    def test_max_cpus_must_be_a_positive_integer(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.json"
+            for bad in (0, "1", True):
+                f.write_text(json.dumps({"entries": [{"name": "a",
+                                                      "max_cpus": bad}]}))
+                with self.assertRaises(ValueError):
+                    cv.load_expected_skips(f)
+
+    def test_committed_cpu_count_skips_are_not_excused_on_two_cpus(self):
+        # Every entry whose reason is the CPU count, and only those.
+        for e in cv.load_expected_skips():
+            with self.subTest(entry=e["name"]):
+                self.assertEqual(e.get("max_cpus"), 1 if
+                                 e["reason"].startswith("CPU count:") else None)
+
     def test_offline_cli_applies_the_expected_skip_file(self):
         with tempfile.TemporaryDirectory() as d:
             ex = Path(d) / "skips.json"
@@ -770,6 +805,152 @@ def _load_watch_test():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+# ── Online CPU count: --expect-cpus ─────────────────────────────────────────
+
+def _online(n):
+    return f"[SMP] AP bootstrap complete: {n} CPU(s) online (BSP=0)\n"
+
+
+class ExpectCpusTests(unittest.TestCase):
+    """A run that lost a CPU is not a run of the configuration under test."""
+
+    def _d(self, text, cpus=2, klass=cv.CLASS_END_KILL):
+        return cv.decide(text, None, klass, ALLOW, FLOOR, expect_cpus=cpus)
+
+    def test_matching_count_passes(self):
+        for n in (1, 2):
+            v = self._d(_online(n) + suite(), cpus=n)
+            self.assertEqual((v["exit_code"], v["online_cpus"]), (0, n),
+                             v["reason"])
+
+    def test_lost_ap_fails_and_is_not_retried(self):
+        v = self._d(_online(1) + suite())
+        self.assertEqual(v["exit_code"], cv.EXIT_FAIL)
+        self.assertIn("1 CPU(s) online, expected 2", v["reason"])
+
+    def test_unknown_count_is_incomplete(self):
+        v = self._d(suite())
+        self.assertEqual(v["exit_code"], cv.EXIT_INCOMPLETE)
+        self.assertIn("AP bootstrap complete", v["reason"])
+
+    def test_hang_and_crash_keep_their_class_and_name_the_lost_ap(self):
+        v = self._d(_online(1) + partial(30), klass=cv.CLASS_IDLE)
+        self.assertEqual(v["exit_code"], cv.EXIT_HUNG)
+        self.assertIn("expected 2", v["reason"])
+        v = self._d(_online(1) + partial(30) + BUGCHECK)
+        self.assertEqual(v["exit_code"], cv.EXIT_INCOMPLETE)
+        self.assertIn("expected 2", v["reason"])
+
+    def test_not_checked_by_default(self):
+        self.assertEqual(self._d(suite(), cpus=None)["exit_code"], 0)
+
+    def test_offline_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "s.log"
+            log.write_text(_online(1) + suite())
+            for n, want in (("1", 0), ("2", 1)):
+                with fixture_floor(), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(cv.main([str(log), "--allow-fail", ALLOW,
+                                              "--expect-cpus", n]), want)
+
+
+# ── [BUILD] identity: --expect-commit / --expect-feature ────────────────────
+
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _build_line(commit=COMMIT, dirty=0, features="default,test-mode"):
+    return (f"[BUILD] commit={commit} dirty={dirty} tree=0123456789ab "
+            f"features={features} profile=release\n")
+
+
+class BuildIdentityTests(unittest.TestCase):
+
+    def _decide(self, text, rc=1, klass=cv.CLASS_EXITED, commit=COMMIT,
+                features=("test-mode",)):
+        return cv.decide(text, rc, klass, ALLOW, FLOOR,
+                         expect_commit=commit, expect_features=features)
+
+    def test_parse(self):
+        b = cv.parse_build_line("noise\n" + _build_line())
+        self.assertEqual(b, {
+            "line": _build_line().strip(), "commit": COMMIT, "dirty": False,
+            "tree": "0123456789ab",
+            "features": ["default", "test-mode"], "profile": "release"})
+        b = cv.parse_build_line("[BUILD] commit=unknown dirty=1 tree=unknown "
+                                "features= profile=debug")
+        self.assertEqual((b["commit"], b["dirty"], b["features"]),
+                         ("unknown", True, []))
+        self.assertIsNone(cv.parse_build_line("[BUILD] commit=0123"))
+
+    def test_parse_interleaved_output(self):
+        ln = _build_line().rstrip("\n")
+        hb = "[HB] tick=500 cpu=1 pf=12 sc=0\n"
+        for text in (f"[APIC] AP 1 onl{ln}ine\n",      # glued on both sides
+                     ln[:40] + hb + ln[40:] + "\r\n",  # heartbeat inside
+                     ln[:40] + "[HB] tick=500 cpu=1 pf=12 sc=0\r\n" + ln[40:]):
+            b = cv.parse_build_line(text)
+            self.assertIsNotNone(b, text)
+            self.assertEqual(b["line"], ln)
+        # Damage that cannot be undone reads as no identity, never a wrong one.
+        self.assertIsNone(cv.parse_build_line(
+            ln[:40] + "other cpu" + ln[40:]))
+
+    def test_match(self):
+        v = self._decide(_build_line() + suite())
+        self.assertEqual((v["exit_code"], v["reason"]), (0, "ok"))
+        self.assertEqual(v["build"]["commit"], COMMIT)
+        self.assertEqual(
+            self._decide(_build_line() + suite(), commit=COMMIT[:12])
+            ["exit_code"], 0)
+
+    def test_wrong_commit(self):
+        v = self._decide(_build_line(commit="f" * 40) + suite())
+        self.assertEqual(v["exit_code"], 6)
+        self.assertIn("f" * 40, v["reason"])
+        # A failing suite from the wrong kernel is not a real failure either.
+        v = self._decide(_build_line(commit="f" * 40) + suite(fails=["x"]),
+                         rc=3)
+        self.assertEqual(v["exit_code"], 6)
+        # Nor is its hang the hang of the commit under test.
+        v = self._decide(_build_line(commit="f" * 40), None, cv.CLASS_IDLE)
+        self.assertEqual(v["exit_code"], 6)
+
+    def test_dirty_kernel_is_not_the_commit(self):
+        v = self._decide(_build_line(dirty=1) + suite())
+        self.assertEqual(v["exit_code"], 6)
+        self.assertIn("modified", v["reason"])
+
+    def test_missing_line(self):
+        self.assertEqual(self._decide(suite())["exit_code"], 6)
+        # A guest that hung before printing it is still a hang.
+        v = self._decide("BdsDxe: starting\n", None, cv.CLASS_IDLE)
+        self.assertEqual(v["exit_code"], 2)
+        self.assertIn("[BUILD]", v["reason"])
+
+    def test_missing_feature(self):
+        v = self._decide(_build_line(features="default,test-mode-trace")
+                         + suite(), commit=None)
+        self.assertEqual(v["exit_code"], 6)
+        self.assertIn("test-mode", v["reason"])
+
+    def test_every_boot_in_the_log_must_match(self):
+        v = self._decide(_build_line() + _build_line(commit="f" * 40)
+                         + suite())
+        self.assertEqual(v["exit_code"], 6)
+
+    def test_arguments_absent(self):
+        for text in (suite(), _build_line(commit="f" * 40) + suite()):
+            v = cv.decide(text, 1, cv.CLASS_EXITED, ALLOW, FLOOR)
+            self.assertEqual((v["exit_code"], v["reason"]), (0, "ok"))
+
+    def test_empty_or_short_commit_is_an_error_not_a_disabled_check(self):
+        for bad in ("", "abc", "HEAD"):
+            with self.assertRaises(ValueError):
+                self._decide(suite(), commit=bad)
 
 
 class FakeQemu:
@@ -869,6 +1050,31 @@ class WatchTestCliTests(unittest.TestCase):
         while proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(wt._observed_status(proc, proc.poll()), None)
+
+    def test_cli_expected_build(self):
+        want = ("--expect-commit", COMMIT, "--expect-feature", "test-mode")
+        code, _ = self._run(_build_line() + suite(), rc=1, extra=want)
+        self.assertEqual(code, 0)
+        code, v = self._run(suite(), rc=1, extra=want)
+        self.assertEqual((code, v["verdict"]), (6, "INCOMPLETE"))
+
+    def test_cli_expected_cpus(self):
+        want = ("--expect-cpus", "2")
+        code, _ = self._run(_online(2) + suite(), rc=1, extra=want)
+        self.assertEqual(code, 0)
+        code, _ = self._run(_online(1) + suite(), rc=1, extra=want)
+        self.assertEqual(code, 1)
+
+    def test_cli_empty_expected_commit_fails_before_boot(self):
+        wt = _load_watch_test()
+        with mock.patch.object(wt, "launch_qemu") as launch, \
+                mock.patch.object(sys, "argv", [
+                    "watch-test.py", "--no-build", "--expect-commit", ""]), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                self.assertRaises(SystemExit) as cm:
+            wt.main()
+        self.assertEqual(cm.exception.code, 1)
+        launch.assert_not_called()
 
     def test_cli_unexpected_skip_fails(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1023,7 +1229,7 @@ sys.exit(rc)
 
 class CiKernelSmokeScriptTests(unittest.TestCase):
 
-    def _run(self, rcs, attempts=3, extra=()):
+    def _run(self, rcs, attempts=3, extra=(), smp="2"):
         import shutil
         import subprocess
         with tempfile.TemporaryDirectory() as d:
@@ -1033,12 +1239,14 @@ class CiKernelSmokeScriptTests(unittest.TestCase):
             (Path(d) / "rcs").write_text(" ".join(map(str, rcs)))
             summ, outp = Path(d) / "summary.md", Path(d) / "gh_output"
             env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summ),
-                       GITHUB_OUTPUT=str(outp))
+                       GITHUB_OUTPUT=str(outp), ASTRYX_SMP=smp)
             p = subprocess.run(
                 ["bash", "scripts/ci-kernel-smoke.sh", "--attempts",
                  str(attempts), "--allow-fail", "x", "--out-dir", "out",
                  "--label", "smoke", *extra],
                 cwd=d, env=env, capture_output=True, text=True)
+            if not (Path(d) / "argv.0").exists():
+                return p.returncode   # refused before the first boot
             self.argv0 = (Path(d) / "argv.0").read_text().split("\n")
             recs = [json.loads(ln) for ln in
                     (Path(d) / "out" / "attempts.jsonl").read_text().split("\n")
@@ -1076,6 +1284,25 @@ class CiKernelSmokeScriptTests(unittest.TestCase):
         self._run([0], extra=("--expected-skip", "other.json"))
         i = self.argv0.index("--expected-skip")
         self.assertEqual(self.argv0[i + 1], "other.json")
+
+    def test_expected_build_reaches_the_watcher(self):
+        self._run([0])
+        self.assertNotIn("--expect-commit", self.argv0)
+        self._run([0], extra=("--expect-commit", COMMIT,
+                              "--expect-feature", "test-mode"))
+        i = self.argv0.index("--expect-commit")
+        self.assertEqual(self.argv0[i:i + 4], ["--expect-commit", COMMIT,
+                                               "--expect-feature", "test-mode"])
+
+    def test_vcpu_count_reaches_the_watcher(self):
+        for n in ("1", "2"):
+            self._run([0], smp=n)
+            i = self.argv0.index("--expect-cpus")
+            self.assertEqual(self.argv0[i + 1], n)
+
+    def test_unset_or_bad_vcpu_count_is_refused(self):
+        for bad in ("", "0", "two"):
+            self.assertEqual(self._run([0], smp=bad), 64)
 
     def test_exhausted(self):
         rc, out, recs, logs, summ, gho = self._run([2, 2, 6])
