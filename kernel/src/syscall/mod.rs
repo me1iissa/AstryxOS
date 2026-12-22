@@ -5664,98 +5664,81 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
 /// and POSIX.1-2017.  The previous `*mut u64` signature wrote 16 bytes
 /// (2 × u64), which overran the caller's 8-byte buffer (CWE-787).
 ///
-/// `fds_out` must point to a buffer of at least 8 bytes (2 × sizeof(int)).
-/// Pointer validation is performed at the user/kernel boundary
-/// (Linux dispatch arm 22; Aether dispatch); kernel-internal callers
-/// bypass — see sys_open_linux for the rationale.
-pub(crate) fn sys_pipe(fds_out: *mut u32) -> i64 {
-    if fds_out.is_null() {
-        return -22; // EINVAL
+/// A `fds_out` that cannot be written, NULL included, is EFAULT.
+pub(crate) fn sys_pipe(fds_out: u64) -> i64 {
+    match open_pipe(fds_out, 0) {
+        Ok((ri, wi, pipe_id)) => {
+            crate::serial_println!("[SYSCALL] pipe() -> [{}, {}] (pipe_id={})", ri, wi, pipe_id);
+            0
+        }
+        Err(errno) => errno,
     }
+}
 
+/// Create a pipe, store its two descriptor numbers at user address `fds_out`
+/// and open the descriptors.  Returns (read fd, write fd, pipe ID), or an errno
+/// with neither a descriptor nor the pipe left behind (pipe(2), pipe2(2)).
+/// `extra_flags` holds O_CLOEXEC (0x0008_0000) and O_NONBLOCK (0x0800).
+pub(crate) fn open_pipe(fds_out: u64, extra_flags: u32) -> Result<(usize, usize, u64), i64> {
     let pipe_id = crate::ipc::pipe::create_pipe();
+    match install_pipe(pipe_id, fds_out, extra_flags) {
+        Ok((ri, wi)) => Ok((ri, wi, pipe_id)),
+        Err(errno) => {
+            // The reader last: that is the close that frees the pipe.
+            crate::ipc::pipe::pipe_close_writer(pipe_id);
+            crate::ipc::pipe::pipe_close_reader(pipe_id);
+            Err(errno)
+        }
+    }
+}
+
+/// The descriptor half of [`open_pipe`].
+///
+/// The numbers are stored BEFORE the descriptors are opened: descriptors that
+/// were already open could be used, closed or replaced by another thread
+/// before a failed store took them back.  The store may take a page fault,
+/// which needs PROCESS_TABLE, so it runs with the lock dropped; if another
+/// thread took one of the two slots meanwhile, choose and store again.
+fn install_pipe(pipe_id: u64, fds_out: u64, extra_flags: u32) -> Result<(usize, usize), i64> {
+    let end = |which: u32| crate::vfs::FileDescriptor {
+        mount_idx: usize::MAX,
+        inode: pipe_id,
+        offset: 0,
+        flags: 0x8000_0000 | which | extra_flags, // which: 0 read end, 1 write end
+        is_console: false,
+        cloexec: extra_flags & 0x0008_0000 != 0,
+        file_type: crate::vfs::FileType::Pipe,
+        open_path: alloc::string::String::new(),
+    };
     let pid = crate::proc::current_pid_lockless();
-
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3, // ESRCH
-    };
-
-    // Create read-end FD
-    let read_fd = crate::vfs::FileDescriptor {
-        mount_idx: usize::MAX,
-        inode: pipe_id,
-        offset: 0,
-        flags: 0x8000_0000, // Pipe read end
-        is_console: false,
-        cloexec: false,
-        file_type: crate::vfs::FileType::Pipe,
-        open_path: alloc::string::String::new(),
-    };
-
-    // Create write-end FD
-    let write_fd = crate::vfs::FileDescriptor {
-        mount_idx: usize::MAX,
-        inode: pipe_id,
-        offset: 0,
-        flags: 0x8000_0001, // Pipe write end
-        is_console: false,
-        cloexec: false,
-        file_type: crate::vfs::FileType::Pipe,
-        open_path: alloc::string::String::new(),
-    };
-
-    // Find two free FD slots
-    let mut read_idx = None;
-    let mut write_idx = None;
-    for i in 0..proc.file_descriptors.len() {
-        if proc.file_descriptors[i].is_none() {
-            if read_idx.is_none() {
-                read_idx = Some(i);
-            } else if write_idx.is_none() {
-                write_idx = Some(i);
-                break;
-            }
+    let mut stored = None;
+    loop {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let proc = procs.iter_mut().find(|p| p.pid == pid).ok_or(-3i64)?; // ESRCH
+        let fds = &mut proc.file_descriptors;
+        // The two lowest free slots, in or just past the table.
+        let mut free = (0..crate::vfs::MAX_FDS_PER_PROCESS)
+            .filter(|&i| fds.get(i).map_or(true, |f| f.is_none()));
+        let (ri, wi) = match (free.next(), free.next()) {
+            (Some(r), Some(w)) => (r, w),
+            _ => return Err(-24), // EMFILE
+        };
+        drop(free);
+        if stored != Some((ri, wi)) {
+            drop(procs);
+            // int pipefd[2] = 8 bytes.
+            let mut out = [0u8; 8];
+            out[..4].copy_from_slice(&(ri as u32).to_ne_bytes());
+            out[4..].copy_from_slice(&(wi as u32).to_ne_bytes());
+            crate::mm::uaccess::copy_out_user(fds_out, &out).map_err(|e| e.errno())?;
+            stored = Some((ri, wi));
+            continue;
         }
+        while fds.len() <= wi { fds.push(None); }
+        fds[ri] = Some(end(0));
+        fds[wi] = Some(end(1));
+        return Ok((ri, wi));
     }
-
-    // Extend if needed
-    if read_idx.is_none() {
-        if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-            read_idx = Some(proc.file_descriptors.len());
-            proc.file_descriptors.push(None);
-        } else {
-            return -24; // EMFILE
-        }
-    }
-    if write_idx.is_none() {
-        if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-            write_idx = Some(proc.file_descriptors.len());
-            proc.file_descriptors.push(None);
-        } else {
-            return -24; // EMFILE
-        }
-    }
-
-    let ri = read_idx.unwrap();
-    let wi = write_idx.unwrap();
-
-    proc.file_descriptors[ri] = Some(read_fd);
-    proc.file_descriptors[wi] = Some(write_fd);
-
-    // Write exactly 8 bytes: int pipefd[2] per pipe(2) ABI.
-    // write_unaligned is used defensively; the caller's pipefd[] may not be
-    // 4-byte aligned (musl/glibc do not guarantee stack-frame alignment of
-    // individual locals beyond their declared type).
-    unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::ptr::write_unaligned(fds_out,        ri as u32);
-        core::ptr::write_unaligned(fds_out.add(1), wi as u32);
-    }
-
-    crate::serial_println!("[SYSCALL] pipe() -> [{}, {}] (pipe_id={})", ri, wi, pipe_id);
-    0
 }
 
 /// Check if a file descriptor is a pipe.
@@ -6186,15 +6169,9 @@ pub(crate) fn alloc_unix_socket_fd(pid: u64, unix_id: u64, cloexec: bool, nonblo
 /// The Linux-compatible release embeds an "-astryx" suffix so the OS is
 /// still self-identifying, and the version field carries the AstryxOS
 /// branding for any caller that prints it.  Per POSIX `uname(2)`.
-pub(crate) fn sys_uname(buf: *mut u8) -> i64 {
+pub(crate) fn sys_uname(buf: u64) -> i64 {
     const FIELD_LEN: usize = 65;
     const TOTAL_LEN: usize = FIELD_LEN * 5; // 325 bytes (5 × utsname fields)
-
-    // Pointer validation is done at the user/kernel boundary (the Linux
-    // dispatch_body arm for syscall 63, and the Aether dispatch arm for
-    // syscall 0x32).  Internal kernel callers (test_runner, etc.) pass
-    // kernel-resident buffers and must bypass the strict user check —
-    // see the same pattern in sys_open_linux.
 
     let fields: [&[u8]; 5] = [
         b"Linux",                       // sysname
@@ -6204,20 +6181,18 @@ pub(crate) fn sys_uname(buf: *mut u8) -> i64 {
         b"x86_64",                      // machine
     ];
 
-    // SMAP bracket — `buf` is a user-VA for the syscall path.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, TOTAL_LEN) };
-    for b in out.iter_mut() {
-        *b = 0;
-    }
-
+    let mut out = [0u8; TOTAL_LEN];
     for (i, field) in fields.iter().enumerate() {
         let offset = i * FIELD_LEN;
         let len = field.len().min(FIELD_LEN - 1);
         out[offset..offset + len].copy_from_slice(&field[..len]);
     }
 
-    0
+    // Both ABIs (Linux 63, native 25) end here; EFAULT is uname(2)'s error.
+    match crate::mm::uaccess::copy_out_user(buf, &out) {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
 }
 
 pub(crate) fn sys_nanosleep(milliseconds: u64) -> i64 {
@@ -6522,11 +6497,13 @@ pub(crate) fn sys_sigreturn() -> i64 {
 /// callers with a false sense of compliance.  Failing-closed on unknown
 /// bits forces the question to surface as an explicit ABI update.
 ///
-/// Implementation: attempt RDRAND up to 10 retries per 8-byte word; if
-/// RDRAND is unavailable or consistently fails (CF=0), fall back to a
-/// xorshift64 PRNG seeded from the TSC.  Either path fills exactly `count`
-/// bytes and returns `count`.
-pub(crate) fn sys_getrandom(buf: *mut u8, count: usize, flags: u32) -> i64 {
+/// Implementation: the bytes are made a chunk at a time in a kernel buffer
+/// ([`fill_random`]) and copied out.  A fault part-way returns the number of
+/// bytes in the chunks already delivered, or EFAULT if there are none.  The
+/// chunk is 256 bytes because getrandom(2) promises that a request of up to 256
+/// bytes is never answered with a short count: such a request is one chunk, so
+/// it succeeds in full or fails.
+pub(crate) fn sys_getrandom(buf: u64, count: usize, flags: u32) -> i64 {
     // Reject unknown flag bits — per getrandom(2) ERRORS and the Linux
     // kernel implementation (drivers/char/random.c::sys_getrandom).
     // GRND_NONBLOCK=0x01 | GRND_RANDOM=0x02 | GRND_INSECURE=0x04.
@@ -6534,76 +6511,78 @@ pub(crate) fn sys_getrandom(buf: *mut u8, count: usize, flags: u32) -> i64 {
     if flags & !GRND_KNOWN_MASK != 0 {
         return -22; // EINVAL
     }
-    if buf.is_null() || count == 0 {
+    if count == 0 {
         return -22; // EINVAL
     }
-    // Range-validate the destination buffer is wholly in user space.
+    // Range-validate that the WHOLE destination is in user space before
+    // delivering any of it (NULL included; EFAULT per getrandom(2)).
     // Without this check a process can pass a kernel address (e.g. the
     // kernel heap base) and obtain a kernel-mode write primitive whose
     // contents are attacker-influenceable via repeated calls — CWE-119
     // (Improper Restriction of Operations within the Bounds of a Memory
     // Buffer); see also CWE-823 (Use of Out-of-range Pointer Offset).
-    if !validate_user_or_kdispatch_ptr(buf as u64, count) {
+    if !validate_user_or_kdispatch_ptr(buf, count) {
         return -14; // EFAULT
     }
 
     #[cfg(feature = "firefox-test-core")]
-    crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Getrandom, buf, count);
+    crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Getrandom, buf as *const u8, count);
 
-    // Record/replay: fill from the deterministic kernel PRNG instead of
-    // RDRAND / TSC-seeded xorshift.  This is the same chokepoint that
-    // ASLR and AT_RANDOM funnel through via `security::rand::rand_u64`,
-    // so the bytes returned here are byte-stable across runs with the
-    // same `astryx.rng_seed=` cmdline value.  See
-    // `crate::record_replay` for the protocol.
-    #[cfg(feature = "record-replay")]
-    {
-        let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-        let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
-        let mut i = 0;
-        while i < count {
-            let val = crate::security::rand::rand_u64();
-            let bytes = val.to_le_bytes();
-            let n = (count - i).min(8);
-            out[i..i + n].copy_from_slice(&bytes[..n]);
-            i += n;
+    let mut chunk = [0u8; 256];
+    let mut prng = None;
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(chunk.len());
+        fill_random(&mut chunk[..n], &mut prng);
+        if let Err(e) = crate::mm::uaccess::copy_out_user(buf + done as u64, &chunk[..n]) {
+            return if done > 0 { done as i64 } else { e.errno() };
         }
-        return count as i64;
+        done += n;
     }
+    count as i64
+}
 
-    // SMAP bracket — every iteration below writes through `out` which
-    // backs the user buffer.  Held for the full fill so RDRAND and the
-    // xorshift fallback both run with AC=1.  CPUID / RDRAND themselves
-    // do not touch memory, so the AC region is purely the user write
-    // surface.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
+/// Fill `out` with random bytes for [`sys_getrandom`].
+///
+/// Record/replay: use the deterministic kernel PRNG instead of RDRAND / the
+/// TSC-seeded xorshift.  This is the same chokepoint that ASLR and AT_RANDOM
+/// funnel through via `security::rand::rand_u64`, so the bytes are stable
+/// across runs with the same `astryx.rng_seed=` cmdline value.  See
+/// `crate::record_replay` for the protocol.
+#[cfg(feature = "record-replay")]
+fn fill_random(out: &mut [u8], _prng: &mut Option<u64>) {
+    for word in out.chunks_mut(8) {
+        let n = word.len();
+        word.copy_from_slice(&crate::security::rand::rand_u64().to_le_bytes()[..n]);
+    }
+}
 
-    // Detect RDRAND support via CPUID leaf 1, ECX bit 30.
-    let has_rdrand = unsafe {
-        let mut ecx: u32;
-        // rbx is reserved by LLVM as the PIC base; save/restore manually.
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "pop rbx",
-            in("eax") 1u32,
-            lateout("ecx") ecx,
-            out("edx") _,
-        );
-        ecx & (1 << 30) != 0
-    };
-
-    // Try RDRAND with a bounded retry budget.  Intel recommends up to 10
-    // retries; if all fail the hardware RNG is busy or absent.  Fall back to
-    // the TSC-seeded xorshift rather than spinning forever.
-    let mut rdrand_succeeded = false;
-    if has_rdrand {
-        let mut i = 0;
-        'fill: while i < count {
-            let mut filled = false;
+/// Fill `out` with random bytes for [`sys_getrandom`]: RDRAND with up to 10
+/// attempts per 8-byte word, or, once that is found absent or exhausted, a
+/// xorshift64 PRNG seeded from the TSC.  `prng` is that generator's state, kept
+/// by the caller for the rest of the request; `None` while RDRAND works.
+#[cfg(not(feature = "record-replay"))]
+fn fill_random(out: &mut [u8], prng: &mut Option<u64>) {
+    if prng.is_none() {
+        // Detect RDRAND support via CPUID leaf 1, ECX bit 30.
+        let has_rdrand = unsafe {
+            let mut ecx: u32;
+            // rbx is reserved by LLVM as the PIC base; save/restore manually.
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                in("eax") 1u32,
+                lateout("ecx") ecx,
+                out("edx") _,
+            );
+            ecx & (1 << 30) != 0
+        };
+        // Intel recommends up to 10 retries; if all fail the hardware RNG is
+        // busy or absent.  Fall back rather than spin forever.
+        if has_rdrand && out.chunks_mut(8).all(|word| {
             for _ in 0..10 {
-                let mut val: u64;
+                let val: u64;
                 let ok: u8;
                 unsafe {
                     core::arch::asm!(
@@ -6614,49 +6593,38 @@ pub(crate) fn sys_getrandom(buf: *mut u8, count: usize, flags: u32) -> i64 {
                     );
                 }
                 if ok != 0 {
-                    let bytes = val.to_le_bytes();
-                    let n = (count - i).min(8);
-                    out[i..i + n].copy_from_slice(&bytes[..n]);
-                    i += n;
-                    filled = true;
-                    break;
+                    let n = word.len();
+                    word.copy_from_slice(&val.to_le_bytes()[..n]);
+                    return true;
                 }
             }
-            if !filled {
-                // RDRAND exhausted retries — abandon and fall back.
-                break 'fill;
-            }
-        }
-        if i >= count {
-            rdrand_succeeded = true;
+            false
+        }) {
+            return;
         }
     }
 
-    if !rdrand_succeeded {
-        // xorshift64 seeded from the TSC.  Mix in a pointer address for
-        // additional entropy across calls in the same TSC window.
-        let mut state: u64 = unsafe {
+    let mut state = prng.unwrap_or_else(|| {
+        let tsc: u64 = unsafe {
             let lo: u32;
             let hi: u32;
             core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi);
             ((hi as u64) << 32) | lo as u64
         };
-        // XOR with the output buffer address to differentiate concurrent
-        // callers that happen to read the TSC at the same tick.
-        state ^= buf as u64;
-        if state == 0 {
-            state = 0xDEAD_BEEF_CAFE_BABE;
+        // XOR with the buffer address to differentiate concurrent callers
+        // that happen to read the TSC at the same tick.
+        match tsc ^ out.as_ptr() as u64 {
+            0 => 0xDEAD_BEEF_CAFE_BABE,
+            seed => seed,
         }
-        for byte in out.iter_mut() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = state as u8;
-        }
+    });
+    for byte in out.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
     }
-
-    // Per getrandom(2): return the number of bytes filled on success.
-    count as i64
+    *prng = Some(state);
 }
 
 // ===== Linux Syscall ABI Compatibility Layer ================================

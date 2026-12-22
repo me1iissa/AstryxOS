@@ -1107,6 +1107,29 @@ if [ -f "${SIGABI_TEST_SRC}" ]; then
     fi
 fi
 
+# ── Compile uaccess_test (musl static ELF) ────────────────────────────────────
+# Bad user pointers must make a system call fail with EFAULT.  Run by the kernel
+# test runner as /disk/bin/uaccess_test.
+UACCESS_TEST_SRC="${ROOT_DIR}/userspace/uaccess_test.c"
+UACCESS_TEST_BIN="${BUILD_DIR}/uaccess_test"
+if [ -f "${UACCESS_TEST_SRC}" ]; then
+    if [ ! -f "${UACCESS_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${UACCESS_TEST_SRC}" -nt "${UACCESS_TEST_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -o "${UACCESS_TEST_BIN}" "${UACCESS_TEST_SRC}"
+            echo "[DATA-DISK] Compiled uaccess_test (musl static ELF, $(stat -c%s "${UACCESS_TEST_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/uaccess_test will be absent"
+        fi
+    fi
+fi
+
 # ── Compile timerfd_poll_test (musl static ELF) ──────────────────────────────
 # timerfd wake-ups through poll(2) / epoll_wait(2) (timerfd_create(2)).  Run by
 # the kernel test runner as /disk/bin/timerfd_poll_test.
@@ -1307,7 +1330,7 @@ printf 'AstryxOS documentation placeholder.\n' \
 #                              destination we skip the copy (same inode is fine).
 USERSPACE="${ROOT_DIR}/userspace"
 # glibc_hello is the oracle binary for all glibc compat work
-TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test sigabi_test timerfd_poll_test syscall_state_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
+TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test sigabi_test uaccess_test timerfd_poll_test syscall_state_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
 for bin in "${TEST_BINS[@]}"; do
     SRC=""
     if [ -f "${BUILD_DIR}/${bin}" ]; then
