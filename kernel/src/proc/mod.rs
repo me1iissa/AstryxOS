@@ -3103,12 +3103,16 @@ pub mod exit_test_hook {
         }
     }
 
-    /// clone(CLONE_THREAD) finished creating `tid`: count it if its process
-    /// is terminating (or gone) and the thread was not marked Dead.
-    pub fn after_clone(pid: super::Pid, tid: super::Tid) {
-        let ending = super::PROCESS_TABLE.lock().iter()
-            .find(|p| p.pid == pid).map_or(true, |p| p.state.is_terminating());
-        if ending && !super::current_is_dead(tid) {
+    /// clone(CLONE_THREAD) finished creating `tid`: count it if the process's
+    /// exit has already marked its threads Dead, the calling one included, and
+    /// left this one able to run.  Not decided from the process state: between
+    /// the claim of an exit and that marking, a live `tid` is no error.
+    pub fn after_clone(tid: super::Tid) {
+        let caller = super::current_tid();
+        let threads = super::THREAD_TABLE.lock();
+        let state = |tid| threads.iter().find(|t| t.tid == tid).map(|t| t.state);
+        let dead = Some(super::ThreadState::Dead);
+        if state(caller) == dead && !matches!(state(tid), None | Some(super::ThreadState::Dead)) {
             LATE_THREADS.fetch_add(1, Ordering::SeqCst);
         }
     }

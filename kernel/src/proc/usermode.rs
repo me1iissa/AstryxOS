@@ -86,7 +86,7 @@ pub fn create_user_thread(
     }
 
     #[cfg(feature = "test-mode")]
-    proc::exit_test_hook::after_clone(pid, tid);
+    proc::exit_test_hook::after_clone(tid);
 
     // Per-thread clone-create trace: fires once per pthread_create, so it
     // spikes during Firefox thread-churn phases.  Diagnostic only — gate it
