@@ -6031,28 +6031,20 @@ fn test_exec_fork() -> bool {
             }
             test_println!("  Process count increased {} → {} ✓", proc_count_before, proc_count_after);
 
-            // 5) Let the child run + exit, then waitpid.
-            let was_active = crate::sched::is_active();
-            if !was_active { crate::sched::enable(); }
-            for _ in 0..20 {
-                crate::sched::yield_cpu();
-            }
-            if !was_active { crate::sched::disable(); }
+            // 5) fork_process leaves the child Blocked (its caller releases it),
+            // and a child of this kernel thread has no user image to run, so it
+            // never exits by itself, however long we wait.  End it here.
+            const CHILD_EXIT: i32 = 7;
+            crate::proc::exit_group_pid(child_pid, CHILD_EXIT as i64);
 
-            // 6) Test waitpid reaps the zombie child.
-            match crate::proc::waitpid(parent_pid, child_pid as i64) {
-                Some((reaped_pid, exit_code)) => {
-                    test_println!("  waitpid reaped PID {} (exit={})", reaped_pid, exit_code);
-                    if reaped_pid != child_pid {
-                        test_fail!("exec/fork", "Reaped wrong PID");
-                        return false;
-                    }
-                    test_println!("  waitpid correct ✓");
-                }
-                None => {
-                    test_println!("  waitpid returned None (child may not have exited yet) — acceptable");
-                }
+            // 6) waitpid must reap that child, with its exit code.
+            let reaped = crate::proc::waitpid(parent_pid, child_pid as i64);
+            if reaped != Some((child_pid, CHILD_EXIT)) {
+                test_fail!("exec/fork", "waitpid returned {:?}, want {:?}",
+                    reaped, Some((child_pid, CHILD_EXIT)));
+                return false;
             }
+            test_println!("  waitpid reaped PID {} (exit={}) ✓", child_pid, CHILD_EXIT);
         }
         None => {
             test_fail!("exec/fork", "fork_process returned None");
@@ -36414,8 +36406,6 @@ fn test_firefox_launch_progress() -> bool {
     let ff_exit = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == ff_pid).map(|p| p.exit_code);
     let gone = end_processes_from(ff_pid, 500);
-    test_println!("  processes left by the launch: {}",
-        if gone.met() { alloc::string::String::from("none") } else { gone.why() });
 
     if !was_active {
         crate::sched::disable();
@@ -36427,6 +36417,18 @@ fn test_firefox_launch_progress() -> bool {
 
     test_println!();
     test_println!("  [FIREFOX-ORACLE] syscalls reached: {}", syscall_count);
+
+    // These two are faults of the suite or the kernel, not of Firefox, so they
+    // are reported under names of their own ("firefox_oracle" is allow-listed).
+    if !gone.met() {
+        test_fail!("firefox_oracle cleanup",
+            "processes of the launch are still running: {}", gone.why());
+        return false;
+    }
+    if budget.end == Some(TickWaitEnd::ClockStalled) {
+        test_fail!("firefox_oracle wait", "{}", budget.why());
+        return false;
+    }
 
     if !exited {
         // Still running at timeout — likely stuck in GTK/X11/D-Bus init
@@ -41311,14 +41313,14 @@ fn test_loopback_udp_echo() -> bool {
     // Drain the deferred RX queue — feeds the IP packet back into
     // ipv4::handle_ipv4 → udp::handle_udp → bound port queue.
     let mut got = None;
-    poll_net_until(|| { got = udp::recv(PORT); got.is_some() });
+    let wait = poll_net_until(|| { got = udp::recv(PORT); got.is_some() });
 
     // Datagram should now be on the bound port.
     let dg = match got {
         Some(d) => d,
         None => {
             udp::unbind(PORT);
-            test_fail!("loopback_udp_echo", "no datagram received on port {}", PORT);
+            test_fail!("loopback_udp_echo", "no datagram received on port {}: {}", PORT, wait.why());
             return false;
         }
     };
@@ -41387,9 +41389,7 @@ fn test_loopback_tcp_handshake() -> bool {
     // Drive the handshake to completion.  Each net::poll() drains
     // outstanding loopback packets which may produce reply packets that
     // are themselves enqueued for the next tick (SYN → SYN-ACK → ACK).
-    for _ in 0..6 {
-        crate::net::poll();
-    }
+    poll_tcp_established(client_port, SERVER_PORT);
 
     // Locate both TCBs.
     let snap = tcp::snapshot_connections();
@@ -41477,7 +41477,7 @@ fn test_tcp_lock_released_before_send() -> bool {
     };
 
     // Drive the 3WHS to completion through the loopback drain.
-    for _ in 0..6 { crate::net::poll(); }
+    poll_tcp_established(client_port, SERVER_PORT);
 
     if tcp::get_state(client_port) != Some(tcp::TcpState::Established) {
         test_fail!("tcp_lock_release", "client TCB not Established after 3WHS");
@@ -41494,7 +41494,7 @@ fn test_tcp_lock_released_before_send() -> bool {
         test_fail!("tcp_lock_release", "send_data_to failed");
         return false;
     }
-    for _ in 0..6 { crate::net::poll(); }
+    poll_tcp_received(client_port, SERVER_PORT, DATA.len());
 
     // (1) Lock-discipline invariant: TCP_CONNECTIONS must be free now.
     // Pre-fix the reply ACK was built and sent *inside* the lock, so a
@@ -41600,11 +41600,8 @@ fn test_273_tcp_medium_payload_loopback() -> bool {
     };
 
     // Drive the 3WHS to Established on both sides.  Loopback packets are
-    // queued by ipv4::send_ipv4 and drained on net::poll(); SYN → SYN-ACK
-    // → ACK takes 3 ticks but we give 6 for slack.
-    for _ in 0..6 {
-        crate::net::poll();
-    }
+    // queued by ipv4::send_ipv4 and drained on net::poll().
+    poll_tcp_established(client_port, SERVER_PORT);
 
     // Locate both TCBs and verify Established.
     let snap = tcp::snapshot_connections();
@@ -41657,12 +41654,8 @@ fn test_273_tcp_medium_payload_loopback() -> bool {
         return false;
     }
 
-    // Drive the segment + ACK round-trip.  Loopback round-trip is one
-    // tick out + one tick back; 6 ticks is generous so a future ACK
-    // deferral or coalesce doesn't make this test flake.
-    for _ in 0..6 {
-        crate::net::poll();
-    }
+    // Drive the segment to the server child.
+    poll_tcp_received(client_port, SERVER_PORT, PAYLOAD_LEN);
 
     // Drain the server child's receive buffer.  Match on the same 4-tuple
     // that send_data_to addressed, so a sibling Established TCB (e.g. one
@@ -41755,9 +41748,7 @@ fn test_276_tcp_send_buffer_drain() -> bool {
     };
 
     // Drive the 3-way handshake to Established.
-    for _ in 0..8 {
-        crate::net::poll();
-    }
+    poll_tcp_established(client_port, SERVER_PORT);
 
     // Verify Established on both sides.
     let snap = tcp::snapshot_connections();
@@ -41816,11 +41807,8 @@ fn test_276_tcp_send_buffer_drain() -> bool {
     // (advancing SND.UNA + opening cwnd), and tcp_timer_tick() drains
     // send_buffer.  This is the path that was BROKEN in NDE-5: without
     // net::poll() in sys_epoll_wait, ACKs never arrived and send_buffer never
-    // drained.  We use 16 poll ticks — generous enough for two round-trips
-    // even under heavy kernel load (each loopback tick = 1 poll call).
-    for _ in 0..16 {
-        crate::net::poll();
-    }
+    // drained.
+    poll_tcp_received(client_port, SERVER_PORT, PAYLOAD_LEN);
 
     // Drain the server child's receive buffer.
     let server_remote_ip = server_child.remote_ip;
@@ -42515,7 +42503,7 @@ fn test_523_tcp_graceful_close_fin_defer() -> bool {
     };
 
     // Drive the 3-way handshake to Established on both sides.
-    for _ in 0..8 { crate::net::poll(); }
+    poll_tcp_established(client_port, SERVER_PORT);
 
     let snap = tcp::snapshot_connections();
     let server_child = snap.iter().find(|c|
@@ -42590,9 +42578,10 @@ fn test_523_tcp_graceful_close_fin_defer() -> bool {
 
     // Drive ACK round-trips + timer-driven drain.  Each poll tick services the
     // loopback path and tcp_timer_tick; the buffer empties one MSS per tick as
-    // cwnd grows, then the deferred FIN fires.  Allow generous ticks for the
-    // 3+ segments plus the FIN handshake.
-    for _ in 0..48 { crate::net::poll(); }
+    // cwnd grows, then the deferred FIN fires and moves the server child out
+    // of ESTABLISHED.
+    poll_tcp_pair(client_port, SERVER_PORT, |_, s| s.map_or(true, |s|
+        s.recv_len >= PAYLOAD_LEN && s.state != tcp::TcpState::Established));
 
     // (a) Full body must have arrived intact — no truncation.
     let received = tcp::read_from(SERVER_PORT, server_child.remote_ip, client_port, usize::MAX);
@@ -43008,12 +42997,19 @@ fn test_loopback_address_coverage() -> bool {
         return false;
     }
     let mut dg = None;
-    poll_net_until(|| { dg = udp::recv(PORT); dg.is_some() });
+    let wait = poll_net_until(|| { dg = udp::recv(PORT); dg.is_some() });
     udp::unbind(PORT);
-    if dg.is_none() || dg.as_ref().unwrap().data != PAYLOAD {
-        test_fail!("loopback_addr_coverage",
-            "127.255.255.254 datagram did not arrive at bound port");
-        return false;
+    match dg {
+        Some(d) if d.data == PAYLOAD => {}
+        Some(d) => {
+            test_fail!("loopback_addr_coverage", "payload mismatch: {} bytes", d.data.len());
+            return false;
+        }
+        None => {
+            test_fail!("loopback_addr_coverage",
+                "127.255.255.254 datagram did not arrive at bound port: {}", wait.why());
+            return false;
+        }
     }
 
     test_pass!("Loopback (lo) — 127/8 coverage and 128.0.0.0/8 rejection");
@@ -43194,7 +43190,7 @@ fn test_getsockname_getpeername_connected_pair() -> bool {
     // Drive the 3WHS to completion so the client's TCB transitions out
     // of SynSent — important for lookup_local_ip selecting the
     // connection's recorded local_ip.
-    for _ in 0..6 { crate::net::poll(); }
+    poll_tcp_established(socket::socket_local_addr(cid).1, SERVER_PORT);
 
     let (local_ip, local_port) = socket::socket_local_addr(cid);
     let peer = socket::socket_peer_addr(cid);
@@ -43272,10 +43268,15 @@ fn test_recvfrom_udp_returns_sender_4tuple() -> bool {
     // src_ip=127.0.0.1 once net::poll() drains the queue.
     udp::send([127, 0, 0, 1], CLIENT_PORT, SERVER_PORT, PAYLOAD);
     let mut got = Ok((alloc::vec::Vec::new(), [0; 4], 0));
-    poll_net_until(|| {
+    let wait = poll_net_until(|| {
         got = socket::socket_recvfrom(id, usize::MAX);
         !matches!(&got, Ok((d, _, _)) if d.is_empty())
     });
+    if !wait.met() {
+        socket::socket_close(id);
+        test_fail!("recvfrom_udp", "no datagram arrived: {}", wait.why());
+        return false;
+    }
 
     let (data, src_ip, src_port) = match got {
         Ok(t) => t,
@@ -43329,7 +43330,7 @@ fn test_recvfrom_tcp_returns_peer_4tuple() -> bool {
         test_fail!("recvfrom_tcp", "connect failed: {}", e);
         return false;
     }
-    for _ in 0..6 { crate::net::poll(); }
+    poll_tcp_established(socket::socket_local_addr(cid).1, SERVER_PORT);
 
     // recvfrom on the (just-connected, no data yet) client must still
     // report the peer 4-tuple — the address out-param is independent of
@@ -43390,11 +43391,15 @@ fn test_recvfrom_null_addr_ok() -> bool {
     }
     udp::send([127, 0, 0, 1], 50032, PORT, PAYLOAD);
     let mut result = Ok((alloc::vec::Vec::new(), [0; 4], 0));
-    poll_net_until(|| {
+    let wait = poll_net_until(|| {
         result = socket::socket_recvfrom(id, usize::MAX);
         !matches!(&result, Ok((d, _, _)) if d.is_empty())
     });
     socket::socket_close(id);
+    if !wait.met() {
+        test_fail!("recvfrom_null", "no datagram arrived: {}", wait.why());
+        return false;
+    }
 
     match result {
         Ok((data, _, _)) if data == PAYLOAD => {
@@ -45937,7 +45942,7 @@ fn test_pipe_blocking_write_semantics() -> bool {
         1 /*write*/, wfd4, atomic_buf.as_ptr() as u64, ATOMIC as u64, 0, 0, 0);
 
     DRAIN_STOP.store(1, Ordering::SeqCst);
-    tick_wait(300, || DRAINED_TOTAL.load(Ordering::SeqCst) >= (PREFILL + ATOMIC) as u64);
+    let drained4 = tick_wait(300, || DRAINED_TOTAL.load(Ordering::SeqCst) >= (PREFILL + ATOMIC) as u64);
     let leaked4 = crate::ipc::pipe::debug_writer_waiter_count(pipe_id4);
     let parked = ATOMIC_PARK_OBSERVED.load(Ordering::SeqCst);
     crate::syscall::dispatch_linux_kernel(3, rfd4, 0, 0, 0, 0, 0);
@@ -45952,6 +45957,12 @@ fn test_pipe_blocking_write_semantics() -> bool {
     if an != ATOMIC as i64 {
         test_fail!("pipe_blocking_write",
             "blocking ATOMIC write returned {} (expected {} — whole record after park+drain, never short/0)", an, ATOMIC);
+        if !was_active { crate::sched::disable(); }
+        return false;
+    }
+    if !drained4.met() {
+        test_fail!("pipe_blocking_write", "drainer read {} of {} bytes after the atomic write: {}",
+            DRAINED_TOTAL.load(Ordering::SeqCst), PREFILL + ATOMIC, drained4.why());
         if !was_active { crate::sched::disable(); }
         return false;
     }
@@ -46051,12 +46062,9 @@ fn test_pipe_blocking_write_semantics() -> bool {
     crate::proc::unblock_process(wb_pid);
 
     // Let both writers attempt their writes before the reader drains, to
-    // maximise the interleave window the old separate-lock code would lose on.
-    for _ in 0..64u32 {
-        crate::sched::yield_cpu();
-        crate::hal::enable_interrupts();
-        for _ in 0..200u32 { core::hint::spin_loop(); }
-    }
+    // maximise the interleave window the old separate-lock code would lose on:
+    // both records do not fit, so one writer parks once the other's is in.
+    let parked5 = tick_wait(300, || crate::ipc::pipe::debug_writer_waiter_count(pipe_id5) >= 1);
 
     // Reader: drain the whole pipe via real read(2), reconstructing the byte
     // stream so we can verify each record is contiguous.
@@ -46095,6 +46103,9 @@ fn test_pipe_blocking_write_semantics() -> bool {
         }
     }
 
+    // The last byte can be read before its writer has stored its result.
+    let done5 = tick_wait(300, || W5_A_DONE.load(Ordering::SeqCst) == 1
+        && W5_B_DONE.load(Ordering::SeqCst) == 1);
     let a_ret = W5_A_RET.load(Ordering::SeqCst) as i64;
     let b_ret = W5_B_RET.load(Ordering::SeqCst) as i64;
     let leaked5 = crate::ipc::pipe::debug_writer_waiter_count(pipe_id5);
@@ -46102,6 +46113,13 @@ fn test_pipe_blocking_write_semantics() -> bool {
     crate::syscall::dispatch_linux_kernel(3, wfd5, 0, 0, 0, 0, 0);
     if !was_active { crate::sched::disable(); }
 
+    if !done5.met() {
+        test_fail!("pipe_blocking_write",
+            "concurrent writers did not finish (a done={} b done={}, {} bytes drained): {}",
+            W5_A_DONE.load(Ordering::SeqCst), W5_B_DONE.load(Ordering::SeqCst),
+            stream.len(), done5.why());
+        return false;
+    }
     if a_ret != REC as i64 || b_ret != REC as i64 {
         test_fail!("pipe_blocking_write",
             "concurrent writers returned a={} b={} (expected {} each — a short return means a partial atomic record)", a_ret, b_ret, REC);
@@ -46133,6 +46151,11 @@ fn test_pipe_blocking_write_semantics() -> bool {
     if leaked5 != 0 {
         test_fail!("pipe_blocking_write",
             "{} stale writer(s) on PIPE_WRITE_WAITERS after concurrent completion", leaked5);
+        return false;
+    }
+    if !parked5.met() {
+        test_fail!("pipe_blocking_write",
+            "neither concurrent writer parked, so the writes never overlapped: {}", parked5.why());
         return false;
     }
     test_println!("  concurrent two-writer atomicity: 2 contiguous {}B records, no interleave ✓", REC);
@@ -46469,10 +46492,10 @@ fn test_qga_daemon_ping_qga2() -> bool {
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
 
-    // Give the daemon a head start so it can open /dev/vport0p0 and reach
-    // the read() loop before we inject input.  ~50 scheduler yields is more
-    // than enough: open() + write(stdout banner) + first read() returns
-    // EAGAIN cleanly, then the daemon is parked polling.
+    // Give the daemon a head start so it usually reaches its read() loop
+    // before we inject input.  Nothing depends on it: an injected frame stays
+    // in the rx ring until the daemon reads it, and the wait for the reply
+    // below is bounded in ticks.
     for _ in 0..50 {
         crate::sched::yield_cpu();
     }
@@ -54828,7 +54851,9 @@ fn test_fpu_ring3_new_thread_state() -> bool {
     // Polluter: loads the `scramble` state (MXCSR 9F80H, FCW 027FH, its own
     // XMM pattern) and keeps yielding.
     let polluter = fpu_probe_spawn(&["fpu_pollute", "p"]);
-    for _ in 0..20 { crate::sched::yield_cpu(); }
+    // Its first system call is that yield, after the state is loaded.
+    let polluting = tick_wait(300, || polluter
+        .and_then(crate::proc::proc_metrics::snapshot).map_or(false, |m| m.sc_total > 0));
 
     // Hold the same control state in this thread's registers, so a child's
     // first dispatch follows a scrambled CPU whichever thread runs before it.
@@ -54897,7 +54922,13 @@ fn test_fpu_ring3_new_thread_state() -> bool {
     for pid in [polluter, forker].into_iter().flatten() {
         let _ = crate::signal::kill(pid as u64, 9);
     }
-    for _ in 0..20 { crate::sched::yield_cpu(); }
+    let ended = tick_wait(300, || {
+        let mine = |pid| Some(pid) == polluter || Some(pid) == forker;
+        crate::proc::PROCESS_TABLE.lock().iter()
+            .all(|p| !mine(p.pid) || p.state == crate::proc::ProcessState::Zombie)
+            && crate::proc::THREAD_TABLE.lock().iter()
+                .all(|t| !mine(t.pid) || t.state == crate::proc::ThreadState::Dead)
+    });
     unsafe { crate::arch::x86_64::fpu_load_init(); }
     if !was_active {
         crate::sched::disable();
@@ -54920,6 +54951,13 @@ fn test_fpu_ring3_new_thread_state() -> bool {
     test_println!("  new thread: {:?} — {}", thread_code, why(thread_code));
     test_println!("  execve    : {:?} — {} (staged={})", exec_code, why(exec_code), staged);
 
+    if !polluting.met() || !ended.met() {
+        test_fail!("FPU Ring-3 state", "{}: {}",
+            if !polluting.met() { "the polluter never reached its yield loop" }
+            else { "the polluter or the fork parent outlived SIGKILL" },
+            if !polluting.met() { polluting.why() } else { ended.why() });
+        return false;
+    }
     if probe_code != Some(0) || fork_code != Some(0) || thread_code != Some(0)
         || exec_code != Some(0)
     {
@@ -55605,8 +55643,40 @@ fn end_processes_from(first: crate::proc::Pid, ticks: u64) -> TickBudget {
 /// `recv` returns data or 1 s has passed.  One poll is not enough with a second
 /// CPU: another thread's poll may have taken the packet off the loopback queue
 /// and not have put it on the socket yet.
-fn poll_net_until(mut recv: impl FnMut() -> bool) -> bool {
-    tick_wait(100, || { crate::net::poll(); recv() }).met()
+fn poll_net_until(mut recv: impl FnMut() -> bool) -> TickBudget {
+    tick_wait(100, || { crate::net::poll(); recv() })
+}
+
+/// [`poll_net_until`] for a loopback TCP connection: poll until `done` holds
+/// for the (client, server child) pair, `None` for an end not in the table.
+/// The caller asserts the state itself; an expired wait prints its reason just
+/// above.  The 1 s bound ends before the 2 s initial retransmission timeout, so
+/// a retransmission cannot hide a segment that was lost.
+fn poll_tcp_pair(
+    client_port: u16, server_port: u16,
+    mut done: impl FnMut(Option<crate::net::tcp::ConnSnap>, Option<crate::net::tcp::ConnSnap>) -> bool,
+) {
+    let wait = poll_net_until(|| {
+        let snap = crate::net::tcp::snapshot_connections();
+        let end = |local, remote| snap.iter()
+            .find(|c| c.local_port == local && c.remote_port == remote).copied();
+        done(end(client_port, server_port), end(server_port, client_port))
+    });
+    if !wait.met() {
+        test_println!("  TCP {} -> {}: {}", client_port, server_port, wait.why());
+    }
+}
+
+/// Complete a loopback TCP three-way handshake: both ends Established.
+fn poll_tcp_established(client_port: u16, server_port: u16) {
+    use crate::net::tcp::TcpState::Established;
+    poll_tcp_pair(client_port, server_port, |c, s|
+        c.map_or(false, |c| c.state == Established) && s.map_or(false, |s| s.state == Established));
+}
+
+/// Deliver `len` bytes to the receive buffer of the server's end.
+fn poll_tcp_received(client_port: u16, server_port: u16, len: usize) {
+    poll_tcp_pair(client_port, server_port, |_, s| s.map_or(false, |s| s.recv_len >= len));
 }
 
 /// The test suite's bounded wait ends on elapsed ticks, not on a yield count:
@@ -58925,16 +58995,20 @@ fn test_large_tid_threads_run() -> bool {
     let mut covered: alloc::vec::Vec<Tid> = alloc::vec::Vec::new();
     let mut held: alloc::vec::Vec<(Tid, u64)> = alloc::vec::Vec::new();
     while covered.last().map_or(true, |&t| t < last) {
-        let pid = crate::proc::create_kernel_process("large_tid_worker", worker as u64);
+        // Suspended until its record has been read: on another CPU the thread
+        // could run, die and be reaped before the lookup below.
+        let pid = crate::proc::create_kernel_process_suspended("large_tid_worker", worker as u64);
         let (tid, base) = {
             let threads = crate::proc::THREAD_TABLE.lock();
             threads.iter().find(|t| t.pid == pid)
                 .map(|t| (t.tid, t.kernel_stack_base)).unwrap_or((0, 0))
         };
         covered.push(tid);
+        crate::proc::unblock_process(pid);
         // Run to completion within 5 s.
-        if !yield_until_ticks(500, || ran(tid) && zombie(pid).is_some()) {
-            test_fail!(NAME, "kernel thread tid={} (pid {}) never ran to exit within 500 ticks", tid, pid);
+        let wait = tick_wait(500, || ran(tid) && zombie(pid).is_some());
+        if !wait.met() {
+            test_fail!(NAME, "kernel thread tid={} (pid {}) never ran to exit: {}", tid, pid, wait.why());
             return finish(false);
         }
         // Reap the process immediately (before the reaper has had a pass);
@@ -58952,9 +59026,10 @@ fn test_large_tid_threads_run() -> bool {
             held.push((tid, base));
             continue;
         }
-        if !yield_until_ticks(100, || kstack_released(base)) {
-            test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused)",
-                tid, base);
+        let wait = tick_wait(100, || kstack_released(base));
+        if !wait.met() {
+            test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused): {}",
+                tid, base, wait.why());
             return finish(false);
         }
     }
@@ -58964,15 +59039,17 @@ fn test_large_tid_threads_run() -> bool {
         return finish(false);
     }
     for &(tid, base) in &held {
-        if !yield_until_ticks(300, || !record_present(tid)) {
+        let wait = tick_wait(300, || !record_present(tid));
+        if !wait.met() {
             test_fail!(NAME, "Dead thread tid={} was never reaped (current on a CPU: {}, on a \
-                CPU's kernel stack: {})", tid, crate::proc::is_tid_current_on_any_cpu(tid),
-                crate::proc::is_tid_on_stack_any_cpu(tid));
+                CPU's kernel stack: {}): {}", tid, crate::proc::is_tid_current_on_any_cpu(tid),
+                crate::proc::is_tid_on_stack_any_cpu(tid), wait.why());
             return finish(false);
         }
-        if !yield_until_ticks(100, || kstack_released(base)) {
-            test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused)",
-                tid, base);
+        let wait = tick_wait(100, || kstack_released(base));
+        if !wait.met() {
+            test_fail!(NAME, "tid={} kernel stack {:#x} leaked (not cached, quarantined or reused): {}",
+                tid, base, wait.why());
             return finish(false);
         }
     }
@@ -59011,10 +59088,11 @@ fn test_large_tid_threads_run() -> bool {
         return finish(false);
     }
     // Generous bound for an emulated (TCG) guest: 30 s.
-    if !yield_until_ticks(3000, || zombie(user_pid).is_some()) {
+    let wait = tick_wait(3000, || zombie(user_pid).is_some());
+    if !wait.met() {
         let tid_hi = crate::proc::test_advance_tid_allocator(0);
-        test_fail!(NAME, "user process pid {} (tids {}..{}) did not exit within 3000 ticks — \
-            a fork/clone/vfork child with a large TID never ran", user_pid, tid_lo, tid_hi);
+        test_fail!(NAME, "user process pid {} (tids {}..{}) did not exit — \
+            a fork/clone/vfork child with a large TID never ran: {}", user_pid, tid_lo, tid_hi, wait.why());
         return finish(false);
     }
     let (parent, code) = zombie(user_pid).unwrap_or((0, -1));
@@ -62583,6 +62661,32 @@ fn test_63b_idle_wait_wiring_liveness() -> bool {
     irq::test_set_cpu_timer_dead(cpu, true);
     idle_decision_test::set(Some(false), Some(1), Some(true));
 
+    // The timer flag is only a flag: real timer interrupts keep arriving, on
+    // this CPU and the others, and would wake the helper below by themselves.
+    // So first show that the arm itself drives the scheduler tick.  Every tick
+    // uses up one unit of this CPU's quantum and the last one requests a
+    // reschedule; with interrupts supplying the ticks that takes a full
+    // quantum of real time, with the arm supplying them no time at all.
+    const QUANTUM: u64 = 5; // sched::TIME_SLICE
+    let drive_quantum = || {
+        crate::hal::disable_interrupts();
+        crate::sched::test_clear_need_reschedule();
+        let t0 = irq::get_ticks();
+        for _ in 0..QUANTUM { irq::sched_wait_quantum(); }
+        (crate::sched::test_need_reschedule_raw(), irq::get_ticks().wrapping_sub(t0))
+    };
+    // Five windows of at most one tick each: a single one could end an almost
+    // used-up quantum by an interrupt, five in a row cannot.  A host stall can
+    // let real ticks into a window; such a window is not counted.
+    let (mut windows, mut requested) = (0, 0);
+    for _ in 0..50 {
+        let (flag, took) = drive_quantum();
+        if took <= 1 { windows += 1; requested += flag as u32; }
+        if windows == 5 { break; }
+    }
+    crate::hal::enable_interrupts();
+    let arm_crumb = irq::last_idle_decision(cpu);
+
     let helper_pid = crate::proc::create_kernel_process(
         "idle63b_helper", helper_entry as *const () as u64);
     let start = crate::arch::x86_64::irq::get_ticks();
@@ -62608,6 +62712,11 @@ fn test_63b_idle_wait_wiring_liveness() -> bool {
     irq::test_set_cpu_timer_dead(cpu, false);
     if !was_active { crate::sched::disable(); }
 
+    if windows != 5 || requested != 5 || arm_crumb != 2 {
+        test_fail!(NAME, "spin arm does not drive the scheduler tick: {} of {} quantum windows \
+(want 5 of 5) requested a reschedule, idle breadcrumb={} (want 2=Spin)", requested, windows, arm_crumb);
+        return false;
+    }
     if !ran {
         test_fail!(NAME, "spin arm did not advance the run queue: helper not re-Readied+run \
 ({}) with the timer 'dead'", budget.why());
@@ -65422,14 +65531,14 @@ fn test_274_udp_connect_auto_bind() -> bool {
 
     // Drain the loopback queue so udp::handle_udp delivers our probe to
     // PEER_PORT's binding.
-    crate::net::poll();
-    let probe_arrived = udp::recv(PEER_PORT)
-        .map(|d| d.data == PROBE && d.src_port == lport_b)
-        .unwrap_or(false);
-    if !probe_arrived {
+    let mut probe = None;
+    let wait = poll_net_until(|| { probe = udp::recv(PEER_PORT); probe.is_some() });
+    if !wait.met() {
+        test_fail!("274-B sendto-auto-bind", "no probe arrived at PEER_PORT: {}", wait.why());
+        ok = false;
+    } else if !probe.map_or(false, |d| d.data == PROBE && d.src_port == lport_b) {
         test_fail!("274-B sendto-auto-bind",
-            "probe didn't arrive at PEER_PORT with expected src_port={}",
-            lport_b);
+            "probe at PEER_PORT has the wrong payload or src_port (expected {})", lport_b);
         ok = false;
     } else {
         test_println!("  274-B probe landed at {} from src_port={} ✓",
@@ -65443,8 +65552,16 @@ fn test_274_udp_connect_auto_bind() -> bool {
     // the client's ephemeral port (lport_b).
     const REPLY: &[u8] = b"AstryxOS-UDP-reply payload";
     udp::send([127, 0, 0, 1], PEER_PORT, lport_b, REPLY);
-    crate::net::poll();
-    match socket::socket_recvfrom(sid_b, usize::MAX) {
+    let mut reply = Ok((alloc::vec::Vec::new(), [0; 4], 0));
+    let wait = poll_net_until(|| {
+        reply = socket::socket_recvfrom(sid_b, usize::MAX);
+        !matches!(&reply, Ok((d, _, _)) if d.is_empty())
+    });
+    match reply {
+        Ok(_) if !wait.met() => {
+            test_fail!("274-C recvfrom", "no reply arrived: {}", wait.why());
+            ok = false;
+        }
         Ok((data, src_ip, src_port)) => {
             if data != REPLY {
                 test_fail!("274-C recvfrom",
