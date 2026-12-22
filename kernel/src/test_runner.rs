@@ -1600,10 +1600,28 @@ pub fn run() -> ! {
     total += 1;
     if test_sigchld_delivery() { passed += 1; }
 
-    // ── Test 71: Ascension init — config parse + service launch ──────────────
+    // ── Session start: /bin, kernel shell exec, init, login shell ────────────
 
     total += 1;
-    if test_ascension_init() { passed += 1; }
+    if test_image_bin_directory() { passed += 1; }
+
+    total += 1;
+    if test_kernel_shell_exec_waits() { passed += 1; }
+
+    total += 1;
+    if test_kernel_shell_ping_lets_programs_run() { passed += 1; }
+
+    total += 1;
+    if test_kernel_shell_editor_lets_programs_run() { passed += 1; }
+
+    total += 1;
+    if test_session_choice() { passed += 1; }
+
+    total += 1;
+    if test_session_init_is_process_one() { passed += 1; }
+
+    total += 1;
+    if test_session_shell_restart_is_rate_limited() { passed += 1; }
 
     // ── Test 71b: crash-recovery supervisor — exit classification + bound ────
 
@@ -6124,11 +6142,11 @@ fn test_exec_fork() -> bool {
     test_println!("  Testing kernel_exec with embedded hello ELF...");
 
     // Write the embedded ELF to VFS so exec can find it.
-    let _ = crate::vfs::create_file("/bin/hello");
-    match crate::vfs::write_file("/bin/hello", &crate::proc::hello_elf::HELLO_ELF) {
-        Ok(_) => test_println!("  Wrote hello ELF to /bin/hello ✓"),
+    let _ = crate::vfs::create_file("/tmp/hello");
+    match crate::vfs::write_file("/tmp/hello", &crate::proc::hello_elf::HELLO_ELF) {
+        Ok(_) => test_println!("  Wrote hello ELF to /tmp/hello ✓"),
         Err(e) => {
-            test_fail!("exec/fork", "Failed to write /bin/hello: {:?}", e);
+            test_fail!("exec/fork", "Failed to write /tmp/hello: {:?}", e);
             return false;
         }
     }
@@ -6324,7 +6342,7 @@ fn test_exec_fork() -> bool {
 
     // 8) Test exec syscall path (kernel caller → creates new process).
     test_println!("  Testing exec syscall path...");
-    let path = "/bin/hello";
+    let path = "/tmp/hello";
     let bypass = crate::syscall::KernelDispatchGuard::new(); // kernel-resident path
     let result = crate::syscall::dispatch(
         astryx_shared::syscall::SYS_EXEC,
@@ -28617,144 +28635,286 @@ fn test_sigchld_delivery() -> bool {
     true
 }
 
-// ── Test 71: Ascension init — config parse + service launch ──────────────────
+// ── Session start (crate::init) ──────────────────────────────────────────────
 
-fn test_ascension_init() -> bool {
-    test_header!("Ascension init — config parse + service launch");
-
-    // 1. Write a test ascension.conf with one service (musl hello).
-    let conf = b"# Test Ascension config\nservice hello /disk/bin/hello\n";
-    {
-        let _ = crate::vfs::create_file("/etc/ascension_test.conf");
-        match crate::vfs::write_file("/etc/ascension_test.conf", conf) {
-            Ok(_) => test_println!("  Wrote /etc/ascension_test.conf ✓"),
-            Err(e) => {
-                test_fail!("ascension", "Cannot write config: {:?}", e);
-                return false;
-            }
-        }
+/// /bin is the image's directory when the image has one (FHS 3.0 section 3.4:
+/// /bin/sh must exist), so a program can be opened and run through it.
+fn test_image_bin_directory() -> bool {
+    const NAME: &str = "/bin names the image's directory";
+    test_header!(NAME);
+    match crate::vfs::readlink("/bin") {
+        Ok(t) if t == "/disk/bin" => {}
+        other => { test_fail!(NAME, "readlink(/bin) = {:?}, want /disk/bin", other); return false; }
     }
+    let through_bin = crate::vfs::read_file("/bin/session_test").map(|d| d.len());
+    let on_disk = crate::vfs::read_file("/disk/bin/session_test").map(|d| d.len());
+    if through_bin.is_err() || through_bin != on_disk {
+        test_fail!(NAME, "/bin/session_test: {:?}, on the image: {:?}", through_bin, on_disk);
+        return false;
+    }
+    // A directory the image lacks is an empty one, not a dangling link.
+    crate::vfs::link_image_directory("/tmp/session_test.absent", "/disk/session_test.absent");
+    match crate::vfs::lstat("/tmp/session_test.absent") {
+        Ok(st) if st.file_type == crate::vfs::FileType::Directory => {}
+        other => { test_fail!(NAME, "directory missing from the image: {:?}", other.map(|s| s.file_type)); return false; }
+    }
+    test_pass!(NAME);
+    true
+}
 
-    // 2. Verify config file content is readable.
-    let read_conf = match crate::vfs::read_file("/etc/ascension_test.conf") {
+/// The kernel shell's `exec` returns when the program ends, not before, says
+/// how it ended, and leaves the scheduler running (POSIX XCU 2.9.3: a shell
+/// waits for a foreground command).
+fn test_kernel_shell_exec_waits() -> bool {
+    const NAME: &str = "kernel shell exec waits for the program";
+    const NAP_TICKS: u64 = 15 * crate::arch::x86_64::irq::TICK_HZ;
+    test_header!(NAME);
+    let was_active = crate::sched::is_active();
+    crate::sched::disable();
+    let start = crate::arch::x86_64::irq::get_ticks();
+    let out = crate::shell::GuiShellState::new()
+        .execute_capture("exec /disk/bin/session_test nap 15");
+    let took = crate::arch::x86_64::irq::get_ticks() - start;
+    let still_active = crate::sched::is_active();
+    if was_active { crate::sched::enable(); } else { crate::sched::disable(); }
+    test_println!("  exec returned after {} ticks, scheduler active: {}", took, still_active);
+    if !out.contains("exited with code 7") || took < NAP_TICKS {
+        test_fail!(NAME, "exec did not wait for the program: {:?}", out);
+        return false;
+    }
+    if !still_active {
+        test_fail!(NAME, "exec switched the scheduler off");
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// While `ping` waits for replies that do not come, other programs run.  Kernel
+/// code is not preempted, so on one CPU the program below gets processor time
+/// only if the wait gives it away.
+fn test_kernel_shell_ping_lets_programs_run() -> bool {
+    use crate::proc::{wait_child, WaitMode, WaitScan, WaitSelector};
+    const NAME: &str = "kernel shell ping lets programs run";
+    test_header!(NAME);
+    let image = match crate::vfs::read_file("/disk/bin/session_test") {
         Ok(d) => d,
-        Err(e) => {
-            test_fail!("ascension", "Cannot read config: {:?}", e);
-            return false;
-        }
+        Err(e) => { test_fail!(NAME, "session_test: {:?}", e); return false; }
     };
-    if read_conf != conf {
-        test_fail!("ascension", "Config content mismatch");
-        return false;
-    }
-    test_println!("  Config read back correctly ✓");
-
-    // 3. Use the Ascension API directly to register a service and launch it.
-    //    Use register_with_args so we can check it by name afterward.
-    crate::init::register_with_args(
-        "test_hello",
-        "/disk/bin/hello",
-        &["test_hello"],
-        crate::init::Restart::No,
-    );
-    test_println!("  Registered service 'test_hello' ✓");
-
-    let before_count = crate::init::service_count();
-    test_println!("  Service count after register: {}", before_count);
-    if before_count == 0 {
-        test_fail!("ascension", "Service table is empty after register");
-        return false;
-    }
-
-    // 4. Launch all services (including the newly registered one).
-    crate::init::launch_all();
-
-    // 5. Find the launched PID.
-    let test_pid = crate::init::service_status()
-        .into_iter()
-        .find(|(name, _, _)| name == "test_hello")
-        .and_then(|(_, pid, _)| pid);
-
-    let test_pid = match test_pid {
-        Some(p) => {
-            test_println!("  Service 'test_hello' launched as PID {} ✓", p);
-            p
-        }
-        None => {
-            test_fail!("ascension", "Service 'test_hello' was not launched");
-            return false;
-        }
-    };
-
-    // 6. Schedule to completion.
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
-
-    let mut budget = TickBudget::new(1_000);
-    for _ in budget.by_ref() {
-        crate::sched::yield_cpu();
-        let done = {
-            let procs = crate::proc::PROCESS_TABLE.lock();
-            match procs.iter().find(|p| p.pid == test_pid) {
-                Some(p) => p.state == crate::proc::ProcessState::Zombie,
-                None => true,
+    let reap = |pid| wait_child(0, WaitSelector::Pid(pid), WaitMode::REAP);
+    let result = match crate::proc::usermode::create_user_process_with_args(
+        "session_test", &image, &["session_test", "nap", "1"], &[]) {
+        Err(e) => Err(alloc::format!("cannot start the program: {:?}", e)),
+        Ok(pid) => {
+            // Nobody has this address (user-mode network, 10.0.2.0/24).
+            let out = crate::shell::GuiShellState::new().execute_capture("ping 10.0.2.77");
+            let after_ping = reap(pid);
+            if !matches!(after_ping, WaitScan::Reaped(_)) {
+                // Do not leave it to the next test.
+                let mut budget = TickBudget::new(3_000);
+                for _ in budget.by_ref() {
+                    if matches!(reap(pid), WaitScan::Reaped(_)) { break; }
+                    crate::sched::reactor_pause();
+                }
             }
-        };
-        if done { break; }
-        crate::hal::enable_interrupts();
-        for _ in 0..10_000 { core::hint::spin_loop(); }
-    }
-
-    if !was_active { crate::sched::disable(); }
-
-    // 7. Check that service exited with code 0.
-    let exit_ok = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        match procs.iter().find(|p| p.pid == test_pid) {
-            Some(p) if p.state == crate::proc::ProcessState::Zombie => {
-                test_println!("  Service exited with code {} ✓", p.exit_code);
-                p.exit_code == 0
-            }
-            None => {
-                test_println!("  Service was reaped (exited cleanly) ✓");
-                true
-            }
-            Some(p) => {
-                test_fail!("ascension", "Service did not exit (state={:?}) ({})", p.state, budget.why());
-                false
+            match after_ping {
+                _ if !out.contains("100% packet loss") =>
+                    Err(alloc::format!("ping did not time out: {:?}", out)),
+                WaitScan::Reaped(exit) if exit.exit_code == 7 => Ok(()),
+                WaitScan::Reaped(exit) => Err(alloc::format!("the program ended {:?}", exit)),
+                _ => Err("a program of 1 s did not end during a ping of 12 s".into()),
             }
         }
     };
+    if !was_active { crate::sched::disable(); }
+    if let Err(why) = result { test_fail!(NAME, "{}", why); return false; }
+    test_pass!(NAME);
+    true
+}
 
-    if !exit_ok {
-        return false;
+/// Set once [`editor_key_entry`] has pressed its keys.
+static EDITOR_KEYS_SENT: AtomicBool = AtomicBool::new(false);
+
+/// Presses and releases Ctrl-X.  Command 0xD2 makes the i8042 controller hand
+/// the next byte to the system as if the keyboard had sent it
+/// (https://wiki.osdev.org/I8042_PS/2_Controller).
+fn editor_key_entry() {
+    crate::hal::enable_interrupts();
+    let pause = || {
+        let until = crate::arch::x86_64::irq::get_ticks() + 3;
+        while crate::arch::x86_64::irq::get_ticks() < until { crate::sched::reactor_pause(); }
+    };
+    for code in [0x1Du8, 0x2D, 0xAD, 0x9D] {
+        pause(); // the controller takes a byte in microseconds, and holds only one
+        unsafe { crate::hal::outb(0x64, 0xD2); }
+        pause();
+        unsafe { crate::hal::outb(0x60, code); }
     }
+    pause();
+    EDITOR_KEYS_SENT.store(true, Ordering::SeqCst);
+    crate::proc::exit_thread(0);
+}
 
-    // 8. Verify check_restarts() doesn't restart a Restart::No service.
-    crate::init::check_restarts();
-    let still_nil = crate::init::service_status()
-        .into_iter()
-        .find(|(name, _, _)| name == "test_hello")
-        .map(|(_, pid, _)| pid.is_none())
-        .unwrap_or(true);
-    test_println!("  No restart for Restart::No service: {} ✓", still_nil);
-    if !still_nil {
-        test_fail!("ascension", "Service with Restart::No was incorrectly restarted");
-        return false;
-    }
-
-    // 9. Verify /etc/ascension.conf exists (created by vfs::init).
-    match crate::vfs::read_file("/etc/ascension.conf") {
-        Ok(d) if !d.is_empty() => {
-            test_println!("  /etc/ascension.conf present ({} bytes) ✓", d.len());
+/// While the built-in editor waits for a key, other threads run.  The key that
+/// ends the editor comes from such a thread, so on one CPU an editor that keeps
+/// the CPU never returns, and the suite stops here.
+fn test_kernel_shell_editor_lets_programs_run() -> bool {
+    const NAME: &str = "kernel shell editor lets programs run";
+    test_header!(NAME);
+    while crate::arch::x86_64::irq::read_scancode().is_some() {}
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    crate::hal::enable_interrupts();
+    EDITOR_KEYS_SENT.store(false, Ordering::SeqCst);
+    let _ = crate::proc::create_kernel_process(
+        "editor_key", editor_key_entry as *const () as u64);
+    let _ = crate::shell::GuiShellState::new().execute_capture("edit /tmp/session_test.edit");
+    // Take the key releases too, or Ctrl would stay down.
+    let mut budget = TickBudget::new(1_000);
+    for _ in budget.by_ref() {
+        let sent = EDITOR_KEYS_SENT.load(Ordering::SeqCst);
+        while let Some(code) = crate::arch::x86_64::irq::read_scancode() {
+            let _ = crate::drivers::keyboard::process_scancode(code);
         }
-        _ => {
-            test_fail!("ascension", "/etc/ascension.conf missing or empty");
+        if sent { break; }
+        crate::sched::reactor_pause();
+    }
+    if !was_active { crate::sched::disable(); }
+    if budget.end.is_some() {
+        test_fail!(NAME, "the helper did not finish: {}", budget.why());
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The boot option and the contents of the image decide what a boot starts.
+fn test_session_choice() -> bool {
+    use crate::boot_config::{parse_session, SessionMode};
+    use crate::init::{choose, Session};
+    const NAME: &str = "session choice";
+    test_header!(NAME);
+    let options: [(&[u8], SessionMode); 6] = [
+        (b"", SessionMode::Auto),
+        (b"astryx.ff_gui=1 astryx.session=kernel", SessionMode::Kernel),
+        (b"astryx.session=shell quiet", SessionMode::Shell),
+        (b"astryx.session=kernel\0junk", SessionMode::Kernel),
+        (b"astryx.session=kernelx", SessionMode::Auto),
+        (b"astryx.session=", SessionMode::Auto),
+    ];
+    for (line, want) in options {
+        let got = parse_session(line);
+        if got != want { test_fail!(NAME, "{:?}: {:?}, want {:?}", line, got, want); return false; }
+    }
+    let cases = [
+        // boot option, has init, has shell
+        (SessionMode::Auto, true, true, Session::Init),
+        (SessionMode::Auto, true, false, Session::Init),
+        (SessionMode::Auto, false, true, Session::LoginShell),
+        (SessionMode::Auto, false, false, Session::KernelShell),
+        (SessionMode::Shell, true, true, Session::LoginShell),
+        (SessionMode::Shell, true, false, Session::KernelShell),
+        (SessionMode::Kernel, true, true, Session::KernelShell),
+    ];
+    for (mode, has_init, has_shell, want) in cases {
+        let got = choose(mode, has_init, has_shell);
+        if got != want {
+            test_fail!(NAME, "{:?} init={} sh={}: {:?}, want {:?}", mode, has_init, has_shell, got, want);
             return false;
         }
     }
+    test_pass!(NAME);
+    true
+}
 
-    test_pass!("Ascension init — config parse + service launch");
+/// Step `service` until `starts` runs have ended (at most `limit` ticks).
+/// Returns (tick of the start, PID, exit) for each run, or what went wrong.
+fn run_session_service(service: &mut crate::init::Service, starts: usize, limit: u64)
+    -> Result<Vec<(u64, u64, crate::proc::ChildExit)>, alloc::string::String>
+{
+    use crate::init::Step;
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut runs = Vec::new();
+    let mut current = (0, 0);
+    let mut result = Err(alloc::string::String::from("not run"));
+    let mut budget = TickBudget::new(limit);
+    for _ in budget.by_ref() {
+        match service.step() {
+            Step::Started(pid) => current = (crate::arch::x86_64::irq::get_ticks(), pid),
+            Step::Ended(exit) => runs.push((current.0, current.1, exit)),
+            Step::Failed => { result = Err("the program could not be started".into()); break; }
+            Step::Running | Step::Waiting => {}
+        }
+        if runs.len() == starts { result = Ok(core::mem::take(&mut runs)); break; }
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        core::hint::spin_loop();
+    }
+    if budget.end.is_some() {
+        result = Err(alloc::format!("{} of {} runs ended: {}", runs.len(), starts, budget.why()));
+    }
+    if !was_active { crate::sched::disable(); }
+    result
+}
+
+/// The image's init program runs as process 1 with the console as descriptors
+/// 0 to 2 and its own path as the only argument, and collects an orphan that
+/// was handed to it (init(8); POSIX _Exit()).  userspace/session_test.c stands
+/// in for it and does the checks.
+fn test_session_init_is_process_one() -> bool {
+    const NAME: &str = "session: init is process 1 and collects orphans";
+    const PATH: &str = "/tmp/session_test.d/init";
+    test_header!(NAME);
+    let _ = crate::vfs::mkdir("/tmp/session_test.d");
+    if let Err(e) = crate::vfs::symlink(PATH, "/disk/bin/session_test") {
+        test_fail!(NAME, "symlink: {:?}", e);
+        return false;
+    }
+    let runs = match run_session_service(&mut crate::init::Service::init(PATH), 1, 6_000) {
+        Ok(runs) => runs,
+        Err(why) => { test_fail!(NAME, "{}", why); return false; }
+    };
+    let (_, pid, exit) = runs[0];
+    if pid != 1 || (exit.exit_code, exit.term_signal) != (42, 0) {
+        test_fail!(NAME, "PID {} ended {:?}; want PID 1 and status 42 (else: number of the failed \
+            check in session_test.c)", pid, exit);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A login shell that ends is started again, and one that ends at once is
+/// started ever more slowly (inittab(5), `respawn`).
+fn test_session_shell_restart_is_rate_limited() -> bool {
+    use crate::init::FIRST_DELAY_TICKS;
+    const NAME: &str = "session: login shell restart and its rate limit";
+    const LOG: &str = "/tmp/session_test.starts";
+    test_header!(NAME);
+    let _ = crate::vfs::remove(LOG);
+    let mut shell = crate::init::Service::login_shell("/disk/bin/session_test");
+    let runs = match run_session_service(&mut shell, 3, 6_000) {
+        Ok(runs) => runs,
+        Err(why) => { test_fail!(NAME, "{}", why); return false; }
+    };
+    let gaps = [runs[1].0 - runs[0].0, runs[2].0 - runs[1].0];
+    test_println!("  ticks between starts: {:?}", gaps);
+    if let Some((_, pid, exit)) = runs.iter().find(|r| (r.2.exit_code, r.2.term_signal) != (7, 0)) {
+        test_fail!(NAME, "PID {} ended {:?}, want status 7 (1 = wrong arguments or environment)", pid, exit);
+        return false;
+    }
+    if gaps[0] < FIRST_DELAY_TICKS || gaps[1] < 2 * FIRST_DELAY_TICKS {
+        test_fail!(NAME, "restarted too fast: {:?} ticks between starts", gaps);
+        return false;
+    }
+    match crate::vfs::read_file(LOG) {
+        Ok(d) if d.len() == 3 => {}
+        other => { test_fail!(NAME, "{} = {:?}, want one byte per start", LOG, other); return false; }
+    }
+    test_pass!(NAME);
     true
 }
 

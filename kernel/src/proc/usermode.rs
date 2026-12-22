@@ -116,7 +116,7 @@ pub fn create_user_process_with_args(
     argv: &[&str],
     envp: &[&str],
 ) -> Result<proc::Pid, elf::ElfError> {
-    create_user_process_impl(name, elf_data, argv, envp, true, true)
+    create_user_process_impl(name, elf_data, argv, envp, true, true, false)
 }
 
 /// Like `create_user_process_with_args` but leaves the initial thread
@@ -130,7 +130,7 @@ pub fn create_user_process_with_args_blocked(
     argv: &[&str],
     envp: &[&str],
 ) -> Result<proc::Pid, elf::ElfError> {
-    create_user_process_impl(name, elf_data, argv, envp, false, true)
+    create_user_process_impl(name, elf_data, argv, envp, false, true, false)
 }
 
 /// Create a native AstryxOS (Aether) user-mode process from an ELF binary.
@@ -153,7 +153,19 @@ pub fn create_aether_process(
         &["HOME=/", "PATH=/bin:/disk/bin"],
         true,   // start_ready
         false,  // linux_abi = false → Aether dispatch
+        false,  // as_init
     )
+}
+
+/// Like `create_user_process_with_args`, but the process gets number 1, as
+/// init(8) requires.  Fails with `InitExists` while there is a process 1.
+pub fn create_init_process(
+    name: &str,
+    elf_data: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<proc::Pid, elf::ElfError> {
+    create_user_process_impl(name, elf_data, argv, envp, true, true, true)
 }
 
 fn create_user_process_impl(
@@ -163,6 +175,7 @@ fn create_user_process_impl(
     envp: &[&str],
     start_ready: bool,
     linux_abi: bool,
+    as_init: bool,
 ) -> Result<proc::Pid, elf::ElfError> {
     crate::serial_println!("[USER] Loading ELF binary '{}' ({} bytes)", name, elf_data.len());
 
@@ -193,7 +206,12 @@ fn create_user_process_impl(
 
     // Create the process with its thread initially Blocked so no AP can
     // schedule it before we patch in the correct RIP/RSP/CR3.
-    let pid = proc::create_kernel_process_suspended(name, user_mode_bootstrap as *const () as u64);
+    let bootstrap = user_mode_bootstrap as *const () as u64;
+    let pid = if as_init {
+        proc::create_init_process_suspended(name, bootstrap).ok_or(elf::ElfError::InitExists)?
+    } else {
+        proc::create_kernel_process_suspended(name, bootstrap)
+    };
 
     // Patch the process with our per-process page table and exe path.
     // Set linux_abi / subsystem HERE (before the thread is marked Ready) to

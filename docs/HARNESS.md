@@ -413,9 +413,9 @@ holds a JSON list of steps, or an object:
 ```json
 {
   "name": "shell-hello",
-  "start": {"vga": "vmware"},
+  "start": {"vga": "vmware", "session": "kernel"},
   "steps": [
-    {"wait": "Ascension init complete", "timeout_ms": 120000, "name": "boot"},
+    {"wait": "\\[SESSION\\] kernel shell on the console", "timeout_ms": 120000, "name": "boot"},
     {"text": "exec /disk/bin/hello", "enter": true},
     {"wait": "exit_group\\(0\\)"},
     {"screenshot": "after.png"}
@@ -464,7 +464,7 @@ kernel that halted, a guest that vanished and a livelock stop are failures.
 An error on the host fails that boot only, with the reason in `error`.  The
 scenario's `start` object chooses the guest: `features`, `trace`, `vga`,
 `tablet`, `serial_input`, `no_debug_exit`, `no_livelock_reap`, `ff_url`,
-`ff_gui`, `firefox_variant`, `cpu`.
+`ff_gui`, `firefox_variant`, `cpu`, `session`.
 
 `--out` must be new or empty.  It receives `scenario.json`, `result.json` and
 one folder per boot (`smp1-boot1/`, ...) with `serial.log`, `boot.json` (the

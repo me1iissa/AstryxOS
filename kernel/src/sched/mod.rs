@@ -3237,6 +3237,23 @@ pub fn yield_cpu() {
     schedule();
 }
 
+/// One idle step of a loop on the boot thread (kernel shell, desktop, session
+/// supervisor): hand the CPU to whoever is ready and, if nobody is, sleep until
+/// the next interrupt.  Kernel code is not preempted, so a loop there that only
+/// halts keeps its CPU from every program.
+pub fn reactor_pause() {
+    yield_cpu();
+    let timer_ok = crate::arch::x86_64::irq::idle_tick(5);
+    if is_active() && ready_depth() != 0 {
+        return;
+    }
+    if crate::arch::x86_64::irq::reactor_idle_may_halt(timer_ok) {
+        crate::hal::halt();
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
 /// Get scheduler statistics.
 pub fn stats() -> (u64, u64) {
     let threads = THREAD_TABLE.lock();

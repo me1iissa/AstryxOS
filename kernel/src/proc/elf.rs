@@ -293,6 +293,8 @@ pub enum ElfError {
     NoLoadSegments,
     /// Out of physical memory.
     OutOfMemory,
+    /// The image was to run as process number 1, and there is one already.
+    InitExists,
     /// Segment address in kernel space.
     AddressInKernelSpace,
     /// PT_INTERP path could not be found on the VFS.
@@ -325,6 +327,7 @@ impl From<ElfError> for astryx_shared::NtStatus {
             ElfError::WrongArch => STATUS_INVALID_IMAGE_MACHINE,
             ElfError::NoLoadSegments => STATUS_INVALID_IMAGE_NO_LOAD,
             ElfError::OutOfMemory => STATUS_NO_MEMORY,
+            ElfError::InitExists => STATUS_UNSUCCESSFUL,
             ElfError::AddressInKernelSpace => STATUS_INVALID_IMAGE_KERNEL_ADDR,
             ElfError::InterpNotFound => STATUS_INVALID_IMAGE_FORMAT,
             ElfError::InterpLoad => STATUS_INVALID_IMAGE_FORMAT,

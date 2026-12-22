@@ -116,8 +116,11 @@ ALLOW_LATEST="${ASTRYXOS_FIREFOX_ALLOW_LATEST:-0}"
 XEYES="${ASTRYXOS_XEYES:-0}"
 
 # When set (env or --busybox flag), also stage Alpine's busybox-static binary
-# at /bin/busybox and seed /etc/os-release.  Used by the busybox-test /
-# wget-test cargo features (kernel/src/main.rs) for the CLI-tool demo soaks.
+# at /bin/busybox, link /bin/sh and the applets to it, and write the /etc files
+# of a console session, so that an ordinary boot ends in a shell.  With
+# ASTRYXOS_BUSYBOX_INIT=1 also link /sbin/init (see the script for its needs).
+# Also used by the busybox-test / wget-test cargo features (kernel/src/main.rs)
+# for the CLI-tool demo soaks.
 # Independent of Firefox staging; opt-in to keep default builds lean.
 # See scripts/install-busybox-cli.sh.
 BUSYBOX_CLI="${ASTRYXOS_BUSYBOX:-0}"
@@ -998,8 +1001,8 @@ fi
 
 # ── Optional: stage Alpine busybox-static (CLI tools probe) ─────────────────
 # Triggered by ASTRYXOS_BUSYBOX=1 or --busybox.  Stages a 1 MiB statically-
-# linked binary at /bin/busybox plus seeds /etc/os-release.  The kernel-side
-# busybox-test / wget-test cargo features (kernel/src/main.rs) drive applet
+# linked binary at /bin/busybox, its applet links and the /etc files of a
+# session.  The kernel-side busybox-test / wget-test cargo features (kernel/src/main.rs) drive applet
 # runs against it.  See scripts/install-busybox-cli.sh.
 if [ "${BUSYBOX_CLI}" = "1" ] || [ "${BUSYBOX_CLI}" = "true" ]; then
     if [ -f "${ROOT_DIR}/scripts/install-busybox-cli.sh" ]; then
@@ -1168,8 +1171,8 @@ mkdir -p "${BUILD_DIR}"
 # ── Compile the test programs ────────────────────────────────────────────────
 # Run by the kernel test runner as /disk/bin/<name>; what each one checks is said
 # at the top of its source.  The musl ones are static, so the kernel's ELF loader
-# handles them without PT_INTERP.  hello is also the child that test_sigchld and
-# test_ascension_init start; glibc_hello is the oracle for the glibc dynamic
+# handles them without PT_INTERP.  hello is also the child that test_sigchld
+# starts; glibc_hello is the oracle for the glibc dynamic
 # linker, so only an image with a glibc has it.  scripts/guest-libc.sh says what
 # they are linked with.  To add one, add its line here, with the name written out:
 # staging, the ISA check and the host tests take the names from these lines.  A
@@ -1191,6 +1194,7 @@ build_test_prog musl vfork_wait_test
 build_test_prog musl proc_create_test
 build_test_prog musl wait_deadline_test -pthread
 build_test_prog musl console_tty_test
+build_test_prog musl session_test
 if [ "${FIREFOX_VARIANT}" = glibc ]; then
     build_test_prog glibc glibc_hello
 else
