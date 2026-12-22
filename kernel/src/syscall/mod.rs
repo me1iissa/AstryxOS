@@ -5531,6 +5531,19 @@ pub(crate) fn sys_dup(old_fd: usize) -> i64 {
     // close-on-exec flag cleared."
     fd_clone.cloexec = false;
 
+    // Choose the lowest free slot before taking the reference below, so a
+    // full table (EMFILE) leaves the object's count alone.  A reference no
+    // descriptor owns would keep the pipe or socket open for good, and its
+    // peer would never see the last close.
+    let slot = match proc.file_descriptors.iter().position(|f| f.is_none()) {
+        Some(i) => i,
+        None if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS => {
+            proc.file_descriptors.push(None);
+            proc.file_descriptors.len() - 1
+        }
+        None => return -24, // EMFILE
+    };
+
     // Bump the underlying resource's open-file-description refcount so
     // that a close(2) on either the old or new fd does not prematurely
     // destroy the shared object.  Per POSIX.1-2017 §2.14 and dup(2):
@@ -5564,21 +5577,8 @@ pub(crate) fn sys_dup(old_fd: usize) -> i64 {
         crate::ipc::eventfd::inc_ref(fd_clone.inode);
     }
 
-    // Find lowest free fd
-    for i in 0..proc.file_descriptors.len() {
-        if proc.file_descriptors[i].is_none() {
-            proc.file_descriptors[i] = Some(fd_clone);
-            return i as i64;
-        }
-    }
-
-    if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let idx = proc.file_descriptors.len();
-        proc.file_descriptors.push(Some(fd_clone));
-        return idx as i64;
-    }
-
-    -24 // EMFILE
+    proc.file_descriptors[slot] = Some(fd_clone);
+    slot as i64
 }
 
 pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
@@ -5601,6 +5601,15 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
         Some(fd) => fd.clone(),
         None => return -9,
     };
+
+    // POSIX dup2(): EBADF if `fildes2` is negative or not below {OPEN_MAX}
+    // (the soft RLIMIT_NOFILE, as for open(2)).  A negative int arrives here
+    // as a huge usize.  Checked before a reference is taken and before the
+    // table is grown to reach `new_fd`.
+    let limit = proc.rlimits_soft[7].min(crate::vfs::MAX_FDS_PER_PROCESS as u64);
+    if new_fd as u64 >= limit {
+        return -9;
+    }
 
     // Per POSIX dup2(2): the duplicate's close-on-exec flag is cleared.
     fd_clone.cloexec = false;

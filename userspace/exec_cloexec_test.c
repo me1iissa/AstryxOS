@@ -15,6 +15,9 @@
  *      the pipe open for writing).
  *   4. the same for poll(2) on the peer of a close-on-exec AF_UNIX socket.
  *   5. dup2(2) over the last write end of a pipe: the reader sees end-of-file.
+ *   6. dup2(2) to a descriptor number outside [0, OPEN_MAX) fails with EBADF.
+ *   7. dup(2) that fails with EMFILE keeps no reference to the pipe: once the
+ *      real write ends are closed, the reader sees end-of-file.
  *
  * The kernel test that runs this program checks the kernel-side state (active
  * CPU sets, locks held at the wake-ups) of the execs made here.
@@ -166,6 +169,36 @@ int main(int argc, char **argv)
           "dup2() over the last write end gives end-of-file");
     close(p[0]);
     close(p[1]);
+
+    /* 6: the modest number goes first; -1 is only tried once that is refused,
+     * because a kernel without the check grows its table up to the number. */
+    errno = 0;
+    check(dup2(1, 4096) == -1 && errno == EBADF
+              && dup2(1, sysconf(_SC_OPEN_MAX)) == -1 && errno == EBADF
+              && dup2(1, -1) == -1 && errno == EBADF
+              && dup3(1, -1, O_CLOEXEC) == -1 && errno == EBADF,
+          "dup2()/dup3() beyond the descriptor limit fail with EBADF");
+    fd = (int)sysconf(_SC_OPEN_MAX) - 1;
+    check(dup2(1, fd) == fd && close(fd) == 0,
+          "dup2() to the highest permitted descriptor works");
+
+    /* 7: the table is full of write ends when the last dup() is refused. */
+    if (pipe(p) != 0)
+        return 99;
+    errno = 0;
+    fd = p[1];
+    for (int d; (d = dup(p[1])) >= 0; )
+        fd = d > fd ? d : fd;
+    check(errno == EMFILE, "dup() on a full descriptor table fails with EMFILE");
+    for (; fd > p[1]; fd--)
+        close(fd);
+    close(p[1]);
+    {
+        struct pollfd pfd = { .fd = p[0], .events = POLLIN };
+        check(poll(&pfd, 1, 5000) == 1 && read(p[0], &c, 1) == 0,
+              "the refused dup() left no write end behind");
+    }
+    close(p[0]);
 
     return failures;
 }
