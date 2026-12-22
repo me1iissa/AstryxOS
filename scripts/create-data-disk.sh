@@ -1311,6 +1311,35 @@ if [ -f "${MPROTECT_TEST_SRC}" ]; then
     fi
 fi
 
+# ── vfork_wait_test (static musl): compile and stage ────────────────────────
+# Checks that a CLONE_VFORK parent, through clone(2) and clone3(2), stays
+# suspended until its child calls execve(2) or _exit(2).  Run by the kernel
+# test runner as /disk/bin/vfork_wait_test.  Self-contained block, like
+# mprotect_test above.
+VFORK_WAIT_SRC="${ROOT_DIR}/userspace/vfork_wait_test.c"
+VFORK_WAIT_BIN="${BUILD_DIR}/vfork_wait_test"
+if [ -f "${VFORK_WAIT_SRC}" ]; then
+    if [ ! -f "${VFORK_WAIT_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${VFORK_WAIT_SRC}" -nt "${VFORK_WAIT_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -o "${VFORK_WAIT_BIN}" "${VFORK_WAIT_SRC}"
+            echo "[DATA-DISK] Compiled vfork_wait_test (musl static ELF, $(stat -c%s "${VFORK_WAIT_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/vfork_wait_test will be absent"
+        fi
+    fi
+    if [ -f "${VFORK_WAIT_BIN}" ]; then
+        cp -f "${VFORK_WAIT_BIN}" "${STAGING_TREE}/bin/vfork_wait_test"
+        echo "[DATA-DISK] Staged vfork_wait_test to /bin/vfork_wait_test"
+    fi
+fi
+
 # ── mke2fs -d: format + populate in one unprivileged step ───────────────────
 # -t ext2           : no journal (our kernel driver is ext2, not ext4)
 # -L ASTRYXDATA     : volume label (matches old FAT32 label; kernel reads it)

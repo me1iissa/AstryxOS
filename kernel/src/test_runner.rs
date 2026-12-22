@@ -2855,6 +2855,14 @@ pub fn run() -> ! {
     total += 1;
     if test_vfork_parent_commit_keeps_dead() { passed += 1; }
 
+    // ── a vfork parent stays suspended across stray wake-ups (userspace) ──
+    total += 1;
+    if test_vfork_parent_survives_stray_wakes() { passed += 1; }
+
+    // ── ... and stops waiting when it is killed or its time limit passes ──
+    total += 1;
+    if test_vfork_parent_wait_is_bounded() { passed += 1; }
+
     // ── Test 211: get_user_rsp_rbp rejects a stale per-CPU frame (W86) ────
     // Regression guard for the kernel bugcheck observed when the IDT
     // user-mode fatal-exception path called proc::exit_group and the
@@ -50752,12 +50760,258 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     true
 }
 
+/// A CLONE_VFORK parent that something other than its child makes runnable
+/// must go back to waiting: vfork(2) and clone(2) keep it suspended until the
+/// child calls execve(2) or terminates.
+///
+/// Runs /disk/bin/vfork_wait_test (userspace/vfork_wait_test.c).  Its four
+/// "prompt" cases (clone/clone3 x _exit/execve) check the ordinary resume; in
+/// its four "held" cases the child blocks on a pipe while this function wakes
+/// the suspended parent `STRAYS` times through `waitlist::wake_tids`, the
+/// call every wait list makes for the thread ids it drained, and then writes
+/// the byte that releases the child.  The program reports a parent that came
+/// back early.  Checked here: after every stray wake-up the parent is parked
+/// again with its original deadline.  Every wait is bounded by ticks.
+fn test_vfork_parent_survives_stray_wakes() -> bool {
+    use crate::proc::{Pid, ProcessState, ThreadState, Tid, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork parent survives stray wake-ups";
+    const PATH: &str = "/disk/bin/vfork_wait_test";
+    const HOLD_RD: usize = 10; // HOLD_RD in vfork_wait_test.c
+    const HELD_CASES: usize = 4;
+    const STRAYS: usize = 3;
+    test_header!(NAME);
+
+    /// A parked vfork parent of process `pid`: (parent, child, deadline).
+    fn parked(pid: Pid) -> Option<(Tid, Tid, u64)> {
+        let threads = THREAD_TABLE.lock();
+        threads.iter()
+            .find_map(|c| {
+                let p = threads.iter().find(|p| Some(p.tid) == c.vfork_parent_tid)?;
+                (p.pid == pid && p.state == ThreadState::Blocked)
+                    .then_some((p.tid, c.tid, p.wake_tick))
+            })
+    }
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "vfork_wait_test", &elf_data, &["vfork_wait_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == user_pid) {
+        p.linux_abi = true;
+        p.subsystem = crate::win32::SubsystemType::Linux;
+    }
+    let out_pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, out_pipe);
+    crate::proc::unblock_process(user_pid);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut seen: alloc::vec::Vec<Tid> = alloc::vec::Vec::new();
+    let (mut strays, mut left_early, mut deadline_moved) = (0usize, 0usize, 0usize);
+    let mut outcome = None;
+    yield_until_ticks(60 * crate::arch::x86_64::irq::TICK_HZ, || {
+        outcome = PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+        if !matches!(outcome, Some((s, ..)) if s != ProcessState::Zombie) { return true; }
+        let Some((parent, child, deadline)) = parked(user_pid) else { return false };
+        if seen.contains(&child) || !crate::syscall::is_pipe_fd(user_pid, HOLD_RD) {
+            return false;
+        }
+        seen.push(child);
+        let hold_pipe = crate::syscall::get_pipe_id(user_pid, HOLD_RD);
+        for _ in 0..STRAYS {
+            crate::ipc::waitlist::wake_tids(&[parent]);
+            strays += 1;
+            // Give the parent time to run: it must end up parked again.
+            let mut now_parked = None;
+            yield_until_ticks(20, || {
+                now_parked = parked(user_pid).filter(|p| p.1 == child);
+                now_parked.is_some()
+            });
+            match now_parked {
+                Some((_, _, d)) if d == deadline => {}
+                Some(_) => deadline_moved += 1,
+                None => { left_early += 1; break; }
+            }
+        }
+        let _ = crate::ipc::pipe::pipe_write(hold_pipe, b"x");
+        crate::ipc::pipe::wake_readers_all(hold_pipe);
+        false
+    });
+    if !was_active { crate::sched::disable(); }
+
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 512];
+    while let Some(n) = crate::ipc::pipe::pipe_read(out_pipe, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    }
+    crate::ipc::pipe::pipe_close_reader(out_pipe);
+    for l in core::str::from_utf8(&out).unwrap_or("<non-utf8>").lines() {
+        test_println!("  {}", l);
+    }
+    test_println!("  held children={} stray wake-ups={} left the wait early={} deadline moved={}",
+        seen.len(), strays, left_early, deadline_moved);
+
+    let Some((ProcessState::Zombie, exit_code, term_signal, parent)) = outcome else {
+        test_fail!(NAME, "vfork_wait_test did not finish within 60 s ({:?})", outcome);
+        return false;
+    };
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME, "{} failed case(s), signal {}; see [VFORK_WAIT] FAIL lines",
+            exit_code, term_signal);
+        return false;
+    }
+    if seen.len() != HELD_CASES || strays != HELD_CASES * STRAYS
+        || left_early != 0 || deadline_moved != 0
+    {
+        test_fail!(NAME, "held children={} (want {}) strays={} (want {}) left early={} \
+            deadline moved={}", seen.len(), HELD_CASES, strays, HELD_CASES * STRAYS,
+            left_early, deadline_moved);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The vfork(2) parent's wait re-checks its condition after every wake-up, so
+/// it must have a way out when the child never finishes.  A kernel worker
+/// waits, through the function both clone paths use, for a child that never
+/// runs:
+///
+///   0. its time limit passes, with a stray wake-up on every tick: the wait
+///      ends at the limit (not extended) and the child's token is withdrawn;
+///   1. a sibling's group exit marks it Dead while the scheduler is disabled,
+///      so `schedule()` keeps returning to it: the wait returns at once;
+///   2. the same while it is parked: it never runs again, not even when a
+///      stray wake-up arrives or its deadline passes.
+///
+/// Every wait is bounded by ticks; the result does not depend on the number
+/// of CPUs.  A worker is used instead of a real vfork caller because a parent
+/// process must not be torn down under a child that borrows its memory.
+fn test_vfork_parent_wait_is_bounded() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use crate::proc::{ProcessState, ThreadState, VforkWait, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork parent's wait is bounded";
+    test_header!(NAME);
+
+    const LIMIT: [u64; 3] = [15, 300, 15];
+    const SCHED_OFF_TICKS: u64 = 20;
+    static CASE: AtomicU64 = AtomicU64::new(0);
+    static CHILD: AtomicU64 = AtomicU64::new(0);
+    static PARKED: AtomicU64 = AtomicU64::new(0);
+    // 0 = the wait has not returned; else 1 + ticks waited.
+    static RETURNED: AtomicU64 = AtomicU64::new(0);
+    // What the wait returned, and whether the child still held its token then.
+    static OUTCOME: spin::Mutex<Option<(VforkWait, bool)>> = spin::Mutex::new(None);
+
+    fn worker() {
+        crate::hal::enable_interrupts();
+        let (me, child) = (crate::proc::current_tid(), CHILD.load(SeqCst));
+        let case = CASE.load(SeqCst);
+        let start = crate::arch::x86_64::irq::get_ticks();
+        let deadline = start + LIMIT[case as usize];
+        if crate::proc::vfork_wait_round(me, child, deadline) == VforkWait::Parked {
+            PARKED.store(1, SeqCst);
+        }
+        if case == 1 {
+            crate::proc::test_mark_dead_by_other(me);
+            crate::sched::test_disable_for_ticks(SCHED_OFF_TICKS);
+        }
+        let outcome = crate::proc::wait_for_vfork_child(me, child, deadline);
+        let token_held = THREAD_TABLE.lock().iter()
+            .any(|t| t.tid == child && t.vfork_parent_tid.is_some());
+        *OUTCOME.lock() = Some((outcome, token_held));
+        RETURNED.store(1 + crate::arch::x86_64::irq::get_ticks() - start, SeqCst);
+        crate::proc::test_mark_dead_by_other(child);
+        crate::proc::exit_thread(0);
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut ok = true;
+    for case in 0..LIMIT.len() {
+        let pid = crate::proc::create_kernel_process_suspended("vfork_bound", worker as u64);
+        let tid = PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+        let Some(child) = crate::proc::create_thread_blocked(pid, "vfork_bound_child", 0) else {
+            test_fail!(NAME, "create_thread_blocked failed");
+            ok = false;
+            break;
+        };
+        if let Some(c) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == child) {
+            c.vfork_parent_tid = Some(tid);
+        }
+        CASE.store(case as u64, SeqCst);
+        CHILD.store(child, SeqCst);
+        PARKED.store(0, SeqCst);
+        RETURNED.store(0, SeqCst);
+        *OUTCOME.lock() = None;
+        crate::proc::unblock_process(pid);
+
+        yield_until_ticks(500, || PARKED.load(SeqCst) != 0);
+        if case == 2 {
+            crate::proc::test_mark_dead_by_other(tid);
+        }
+        let mut last_wake = 0;
+        yield_until_ticks(if case == 2 { 3 * LIMIT[2] } else { 200 }, || {
+            let now = crate::arch::x86_64::irq::get_ticks();
+            if case != 1 && now != last_wake {
+                last_wake = now;
+                crate::ipc::waitlist::wake_tids(&[tid]);
+            }
+            RETURNED.load(SeqCst) != 0
+        });
+        let state = THREAD_TABLE.lock().iter().find(|t| t.tid == tid).map(|t| t.state);
+        yield_until_ticks(2 * SCHED_OFF_TICKS, || !crate::sched::test_reenable_pending());
+        let outcome = *OUTCOME.lock();
+        let ticks = RETURNED.load(SeqCst).saturating_sub(1);
+        test_println!("  case {}: (outcome, token held)={:?} after {} ticks (limit {}), state={:?}",
+            case, outcome, ticks, LIMIT[case], state);
+        let good = match case {
+            0 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[0],
+            1 => outcome == Some((VforkWait::Killed, true)) && ticks < SCHED_OFF_TICKS,
+            _ => outcome.is_none() && matches!(state, None | Some(ThreadState::Dead)),
+        };
+        if PARKED.load(SeqCst) == 0 || !good {
+            test_fail!(NAME, "case {}: parked={} (outcome, token held)={:?} ticks={} state={:?}",
+                case, PARKED.load(SeqCst), outcome, ticks, state);
+            ok = false;
+        }
+        // Retire what the case left: both threads, then the process record.
+        crate::proc::test_mark_dead_by_other(child);
+        crate::proc::test_mark_dead_by_other(tid);
+        if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+            p.state = ProcessState::Zombie;
+        }
+        let _ = crate::proc::waitpid(0, pid as i64);
+        if !ok { break; }
+    }
+    crate::sched::test_cancel_reenable();
+    if !was_active { crate::sched::disable(); }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
 /// The vfork(2) parent's park commit (both clone paths) follows the same rule
 /// as every other block site: a parent another thread has already marked
 /// Dead (a sibling's group exit) is neither made Ready by the "child already
 /// done" arm nor Blocked with a timeout that would make it runnable again.
-/// For a live parent the commit is unchanged: Ready with no deadline, or
-/// Blocked with the 500-tick backstop.
+/// A live parent stays runnable with no deadline, or becomes Blocked until the
+/// deadline it was given.
 ///
 /// Exercised on a real, never-run thread record under one THREAD_TABLE hold,
 /// so no CPU can pick the thread mid-check.  Deterministic on any CPU count.
@@ -50778,7 +51032,7 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
     let pid = crate::proc::create_kernel_process_suspended("vfork_commit", never_runs as u64);
     let tid = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
-    let now = 1_000u64;
+    let deadline = 1_000 + VFORK_PARENT_TIMEOUT_TICKS;
     let mut live = [(ThreadState::Dead, 0u64); 2];
     let mut dead = [ThreadState::Ready; 2];
     let found = {
@@ -50790,13 +51044,13 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
                 for (i, completed) in [true, false].into_iter().enumerate() {
                     t.state = ThreadState::Running;
                     t.wake_tick = 7;
-                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    crate::proc::commit_vfork_parent_wait(t, completed, deadline);
                     live[i] = (t.state, t.wake_tick);
                 }
                 // Parent already killed by a sibling's group exit.
                 for (i, completed) in [true, false].into_iter().enumerate() {
                     t.state = ThreadState::Dead;
-                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    crate::proc::commit_vfork_parent_wait(t, completed, deadline);
                     dead[i] = t.state;
                 }
                 // Leave it Dead (and never run) for the reap below.
@@ -50820,8 +51074,8 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
         test_fail!(NAME, "no thread record for the fixture process (tid={})", tid);
         return false;
     }
-    if live[0] != (ThreadState::Ready, u64::MAX)
-        || live[1] != (ThreadState::Blocked, now + VFORK_PARENT_TIMEOUT_TICKS)
+    if live[0] != (ThreadState::Running, u64::MAX)
+        || live[1] != (ThreadState::Blocked, deadline)
     {
         test_fail!(NAME, "live parent commit changed: completed={:?} waiting={:?}",
             live[0], live[1]);
