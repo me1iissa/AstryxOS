@@ -26,7 +26,7 @@
  * With argument "killed", the child does neither: it is ended by somebody else
  * while it is blocked, in user mode or in a system call (enum end below).  That
  * too is the child terminating: the parent must resume well before the time
- * limit, the child must not run any more by then, the stack the kernel mapped
+ * limit, no thread of the child may run any more by then, the stack the kernel mapped
  * for it must be gone, and wait4(2) must return how it ended.  There is no case
  * for kill(2) of a child blocked in read(2): the kernel does not yet interrupt
  * a pipe read for a signal that arrives during it, so that child stays alive.
@@ -176,15 +176,17 @@ static int run_case(int use_clone3, int do_exec, int hold, int last) {
 
 /* ---- "killed": the child is ended by somebody else ---------------------- */
 
-#define KILL_RD   12 /* a child reading this pipe, or, at KILL_SPIN, spinning in */
-#define KILL_SPIN 13 /* user mode, is for the test runner to kill */
+/* A child for the test runner to end opens one of these when it is ready: */
+#define KILL_RD   12 /* end it once it is blocked, reading this pipe */
+#define KILL_SPIN 13 /* end it now, it loops in user mode */
 #define BLOCK_RD  14
 #define KILLED_NS 2000000000LL /* 2 s: the kernel's time limit is about 5 s */
 #define CTL_MAGIC 0x45584954524c53UL /* test-mode getpid(CTL_MAGIC, op, arg) */
 #define OP_GROUP_EXIT_AT 3
 #define AT_EXEC          1
 
-enum state { IN_READ, IN_POLL, IN_SYSCALLS, IN_USER };
+enum state { IN_READ, IN_POLL, IN_SYSCALLS, IN_USER,
+             IN_READ_SPINNER /* in read, while a thread of the child is in user mode */ };
 enum end {
     BY_SIGKILL,   /* kill(2) from a third process */
     BY_GROUP,     /* kill(2) of the parent's process group, which it ignores */
@@ -198,6 +200,7 @@ static const struct kill_case { const char *name; enum end end; enum state state
     { "group SIGTERM, blocked in poll",           BY_GROUP,   IN_POLL },
     { "ended from outside, blocked in read",      BY_KERNEL,  IN_READ },
     { "ended from outside, in user mode",         BY_KERNEL,  IN_USER },
+    { "ended from outside, a thread in user mode", BY_KERNEL, IN_READ_SPINNER },
     { "sibling's exit_group, blocked in read",    BY_SIBLING, IN_READ },
     { "sibling's exit_group, in system calls",    BY_SIBLING, IN_SYSCALLS },
     { "sibling's exit_group, in user mode",       BY_SIBLING, IN_USER },
@@ -206,7 +209,7 @@ static const struct kill_case { const char *name; enum end end; enum state state
 
 static struct shared { volatile int child; volatile long long end_ns; } *shared;
 static const struct kill_case *kc;
-static volatile unsigned long beats; /* advances while the child runs */
+static volatile unsigned long beats; /* advances while the child loops */
 static char sibling_stack[16 * 1024] __attribute__((aligned(16)));
 
 static void sleep_ms(long ms) {
@@ -220,14 +223,22 @@ static int sibling_main(void *arg) {
     return arg != NULL;
 }
 
+static int spinner_main(void *arg) {
+    for (;;) beats++;
+    return arg != NULL;
+}
+
 static int killed_child(void *p) {
     char *argv[] = { SELF, "child", NULL }, *envp[] = { NULL }, b;
     (void)p;
     signal(SIGTERM, SIG_DFL);
-    if (kc->end == BY_SIBLING
+    int (*thread)(void *) = kc->end == BY_SIBLING ? sibling_main
+                          : kc->state == IN_READ_SPINNER ? spinner_main : NULL;
+    if (thread
         && clone3_call(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
-                       | CLONE_SYSVSEM, 0, sibling_stack, sizeof sibling_stack, sibling_main, NULL) < 0)
+                       | CLONE_SYSVSEM, 0, sibling_stack, sizeof sibling_stack, thread, NULL) < 0)
         _exit(1);
+    if (thread == spinner_main) while (!beats) sleep_ms(1);
     shared->end_ns = now_ns(); /* overwritten by whoever ends us later */
     shared->child = (int)syscall(SYS_getpid);
     if (kc->end == IN_EXEC) {
@@ -235,7 +246,8 @@ static int killed_child(void *p) {
         execve(SELF, argv, envp);
         _exit(2);
     }
-    if (kc->state == IN_READ) syscall(SYS_read, kc->end == BY_KERNEL ? KILL_RD : BLOCK_RD, &b, 1);
+    if (kc->end == BY_KERNEL) dup2(BLOCK_RD, kc->state == IN_USER ? KILL_SPIN : KILL_RD);
+    if (kc->state == IN_READ || kc->state == IN_READ_SPINNER) syscall(SYS_read, BLOCK_RD, &b, 1);
     if (kc->state == IN_POLL) poll(&(struct pollfd){ BLOCK_RD, POLLIN, 0 }, 1, -1);
     if (kc->state == IN_SYSCALLS) for (;;) { beats++; syscall(SYS_getppid); }
     if (kc->state == IN_USER) for (;;) beats++;
@@ -264,12 +276,14 @@ static int vfork_stack_mapped(void) {
 
 static void run_killed(int use_clone3) {
     int fds[2], status = 0, sig = 0, want;
-    int rd = kc->end != BY_KERNEL ? BLOCK_RD : kc->state == IN_READ ? KILL_RD : KILL_SPIN;
+    int loops = kc->state >= IN_SYSCALLS;
     char why[128] = "";
     pid_t k = -1, r = 0;
 
     shared->child = 0;
-    if (pipe(fds) != 0 || dup2(fds[0], rd) < 0) snprintf(why, sizeof why, "pipe");
+    shared->end_ns = 0;
+    beats = 0;
+    if (pipe(fds) != 0 || dup2(fds[0], BLOCK_RD) < 0) snprintf(why, sizeof why, "pipe");
     close(fds[0]);
     fflush(stdout);
     if (kc->end == BY_SIGKILL || kc->end == BY_GROUP) {
@@ -278,8 +292,8 @@ static void run_killed(int use_clone3) {
     }
     long pid = use_clone3 ? clone3_vfork(killed_child, NULL)
                           : clone(killed_child, child_stack + sizeof child_stack, FLAGS, NULL);
-    long long lag = now_ns() - shared->end_ns;
     unsigned long seen = beats;
+    long long lag = now_ns() - shared->end_ns;
     int mapped = vfork_stack_mapped();
     sleep_ms(30);
     int ran_on = beats != seen;
@@ -297,6 +311,8 @@ static void run_killed(int use_clone3) {
 
     if (why[0]) {}
     else if (pid <= 0) snprintf(why, sizeof why, "clone returned %ld errno=%d", pid, errno);
+    else if (!shared->child || !shared->end_ns || (loops && !seen))
+        snprintf(why, sizeof why, "the child ended before it was in the state to test");
     else if (ran_on) snprintf(why, sizeof why, "the child still ran after the parent resumed");
     else if (alive) snprintf(why, sizeof why, "the child was still alive 1 s after the parent resumed");
     else if (r != pid || status != want)
@@ -308,7 +324,7 @@ static void run_killed(int use_clone3) {
     fflush(stdout);
     if (why[0]) failures++;
     if (k > 0) waitpid(k, NULL, 0);
-    close(rd);
+    close(BLOCK_RD);
     close(fds[1]);
 }
 

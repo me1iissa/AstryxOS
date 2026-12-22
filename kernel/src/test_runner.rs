@@ -2924,6 +2924,10 @@ pub fn run() -> ! {
     total += 1;
     if test_vfork_parent_survives_stray_wakes() { passed += 1; }
 
+    // ── ... is not woken before its killed child is done with the memory ──
+    total += 1;
+    if test_vfork_completion_waits_for_killed_child() { passed += 1; }
+
     // ── ... is woken at once when somebody else ends its child (userspace) ──
     total += 1;
     if test_vfork_parent_wakes_when_child_is_killed() { passed += 1; }
@@ -52856,6 +52860,110 @@ fn test_vfork_parent_survives_stray_wakes() -> bool {
     true
 }
 
+/// The vfork(2) parent of a killed child is not woken while the child's teardown
+/// is pending or while a thread of the child is on a CPU in the address space
+/// they share, and is woken exactly once after that.
+///
+/// A worker thread plays a killed thread that is still on a CPU; parent and
+/// child are records that never run.  All steps are made in one THREAD_TABLE
+/// hold with interrupts off, so the result does not depend on timing or on the
+/// number of CPUs.
+fn test_vfork_completion_waits_for_killed_child() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use crate::proc::{complete_vfork, note_left_user_space, owes_vfork_wake, ProcessState, Thread,
+        ThreadState, Tid, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork completion waits for a killed child";
+    test_header!(NAME);
+
+    /// What one attempt to complete the child did: (parent woken, parent's
+    /// state, token still there, record kept by the reaper).
+    type Step = (Option<Tid>, ThreadState, bool, bool);
+    static PARENT: AtomicU64 = AtomicU64::new(0);
+    static CHILD: AtomicU64 = AtomicU64::new(0);
+    static STEPS: spin::Mutex<Option<[Step; 5]>> = spin::Mutex::new(None);
+
+    fn at(threads: &mut [Thread], tid: Tid) -> &mut Thread {
+        threads.iter_mut().find(|t| t.tid == tid).expect("fixture thread")
+    }
+    fn attempt(threads: &mut [Thread], child: Tid) -> Step {
+        let c = &*at(threads, child);
+        let reapable = c.is_reapable();
+        let c = threads.iter().find(|t| t.tid == child).expect("fixture thread");
+        let kept = !reapable || owes_vfork_wake(threads, c);
+        let woken = complete_vfork(threads, child);
+        let state = at(threads, PARENT.load(SeqCst)).state;
+        (woken, state, at(threads, child).vfork_parent_tid.is_some(), kept)
+    }
+    fn worker() {
+        let (me, parent, child) = (crate::proc::current_tid(), PARENT.load(SeqCst), CHILD.load(SeqCst));
+        crate::hal::disable_interrupts();
+        let steps = {
+            let threads = &mut *THREAD_TABLE.lock();
+            // The child itself is on this CPU.
+            at(threads, me).state = ThreadState::Dead;
+            at(threads, me).vfork_parent_tid = Some(parent);
+            let itself = attempt(threads, me);
+            at(threads, me).vfork_parent_tid = None;
+            // The child is off every CPU, its teardown is pending.
+            at(threads, me).state = ThreadState::Running;
+            at(threads, child).state = ThreadState::Dead;
+            at(threads, child).vfork_parent_tid = Some(parent);
+            at(threads, child).vfork_teardown_pending = true;
+            let pending = attempt(threads, child);
+            // Torn down, but another killed thread of it is on this CPU.
+            at(threads, child).vfork_teardown_pending = false;
+            at(threads, me).state = ThreadState::Dead;
+            let sibling = attempt(threads, child);
+            // That thread has left the address space: done.  Then once more.
+            note_left_user_space(me);
+            let done = attempt(threads, child);
+            at(threads, parent).state = ThreadState::Blocked;
+            let again = attempt(threads, child);
+            note_left_user_space(0);
+            // Nobody runs the parent's record; this thread goes on to exit.
+            at(threads, parent).state = ThreadState::Dead;
+            at(threads, me).state = ThreadState::Running;
+            [itself, pending, sibling, done, again]
+        };
+        crate::hal::enable_interrupts();
+        *STEPS.lock() = Some(steps);
+        crate::proc::exit_thread(0);
+    }
+
+    *STEPS.lock() = None;
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let pid = crate::proc::create_kernel_process_suspended("vfork_done", worker as u64);
+    let tid = PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+    let parent = crate::proc::create_thread_blocked(pid, "vfork_done_parent", 0).unwrap_or(0);
+    let child = crate::proc::create_thread_blocked(pid, "vfork_done_child", 0).unwrap_or(0);
+    if tid != 0 && parent != 0 && child != 0 {
+        PARENT.store(parent, SeqCst);
+        CHILD.store(child, SeqCst);
+        crate::ipc::waitlist::wake_tids(&[tid]);
+        yield_until_ticks(500, || STEPS.lock().is_some());
+    }
+    let steps = *STEPS.lock();
+    for t in [tid, parent, child] { crate::proc::test_mark_dead_by_other(t); }
+    if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        p.state = ProcessState::Zombie;
+    }
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if !was_active { crate::sched::disable(); }
+
+    let waits = (None, ThreadState::Blocked, true, true);
+    let want = [waits, waits, waits, (Some(parent), ThreadState::Ready, false, false),
+        (None, ThreadState::Blocked, false, false)];
+    if steps != Some(want) {
+        test_fail!(NAME, "(woken, parent, token, kept) with the child on a CPU, teardown pending, \
+            a sibling on a CPU, done, once more = {:?}, want {:?}", steps, want);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 /// A CLONE_VFORK parent resumes promptly when somebody else ends its child:
 /// a child that is killed has terminated (vfork(2), clone(2)), whether or not
 /// it could still run any code of its own exit.
@@ -52864,6 +52972,10 @@ fn test_vfork_parent_survives_stray_wakes() -> bool {
 /// decides each case.  For the cases "ended from outside" this function is the
 /// killer: a vfork child whose process holds a pipe at fd KILL_RD is ended once
 /// it is blocked, one with a pipe at KILL_SPIN after it has run for a while.
+///
+/// How soon the parent runs again cannot show whether it was woken too soon, so
+/// that is checked in the kernel: each group exit of a vfork child looks for the
+/// completion token after its teardown (`exit_test_hook::vfork_child_torn_down`).
 fn test_vfork_parent_wakes_when_child_is_killed() -> bool {
     use crate::proc::{exit_test_hook as hook, ProcessState, ThreadState, Tid, PROCESS_TABLE,
         THREAD_TABLE};
@@ -52871,7 +52983,8 @@ fn test_vfork_parent_wakes_when_child_is_killed() -> bool {
     const PATH: &str = "/disk/bin/vfork_wait_test";
     const KILL_RD: usize = 12; // KILL_RD, KILL_SPIN in vfork_wait_test.c
     const KILL_SPIN: usize = 13;
-    const OUTSIDE_KILLS: usize = 4;
+    const CASES: u64 = 20; // each entry of kill_cases, through clone and clone3
+    const OUTSIDE_KILLS: usize = 6;
     test_header!(NAME);
 
     let Some(user_pid) = crate::vfs::read_file(PATH).ok()
@@ -52928,6 +53041,15 @@ fn test_vfork_parent_wakes_when_child_is_killed() -> bool {
         test_fail!(NAME, "(state, failed cases, signal)={:?} (Zombie expected within 150 s); {} \
             children ended from outside, want {}; see [VFORK_WAIT] FAIL lines",
             outcome, killed.len(), OUTSIDE_KILLS);
+        return false;
+    }
+    let torn_down = hook::VFORK_TORN_DOWN.load(core::sync::atomic::Ordering::SeqCst);
+    let early = hook::VFORK_WOKEN_EARLY.load(core::sync::atomic::Ordering::SeqCst);
+    test_println!("  teardowns of a vfork child={} parent woken before the end of one={}",
+        torn_down, early);
+    if torn_down != CASES || early != 0 {
+        test_fail!(NAME, "{} teardowns (want {}), {} with the parent already woken",
+            torn_down, CASES, early);
         return false;
     }
     test_pass!(NAME);
