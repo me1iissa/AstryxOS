@@ -222,36 +222,34 @@ pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
     // Register a Device-backed VMA so munmap/shmdt can find it.
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(vs) = proc.vm_space.as_mut() {
-                let shm_vma = crate::mm::vma::VmArea {
-                    base:    map_vaddr,
-                    length:  size,
-                    prot:    crate::mm::vma::PROT_READ | crate::mm::vma::PROT_WRITE,
-                    flags:   crate::mm::vma::MAP_SHARED,
-                    backing: crate::mm::vma::VmBacking::Device { phys_base },
-                    name:    "[shm]",
-                };
-                // Insert at the sorted position rather than a raw push.  The
-                // areas list is maintained strictly ascending by base, and
-                // VmSpace::find_free_range performs a single DESCENDING pass
-                // (areas.iter().rev()) that relies on that ordering.  shmat
-                // typically attaches low in the address space (pick_vaddr ~
-                // 0x6000_0000) while the list already holds much higher VMAs
-                // (libraries, thread stacks near the top of the mmap window);
-                // a raw push left that low-base VMA at the END of the Vec, so
-                // the descending pass visited it FIRST, computed a phantom
-                // free gap spanning the whole window, and returned a base that
-                // was actually occupied — making later kernel-chosen mmap()s
-                // fail spuriously with ENOMEM (insert_vma's order-independent
-                // overlap scan then rejected the bogus placement).
-                let pos = vs.areas.iter().position(|v| v.base > shm_vma.base)
-                    .unwrap_or(vs.areas.len());
-                vs.areas.insert(pos, shm_vma);
-                // W216 H_5j-B: notify the PFH install loop of the VMA-list
-                // mutation (this site bypasses insert_vma).
-                vs.generation.fetch_add(1, core::sync::atomic::Ordering::Release);
-            }
+        if let Some(vs) = crate::proc::address_space_mut(&mut procs, pid) {
+            let shm_vma = crate::mm::vma::VmArea {
+                base:    map_vaddr,
+                length:  size,
+                prot:    crate::mm::vma::PROT_READ | crate::mm::vma::PROT_WRITE,
+                flags:   crate::mm::vma::MAP_SHARED,
+                backing: crate::mm::vma::VmBacking::Device { phys_base },
+                name:    "[shm]",
+            };
+            // Insert at the sorted position rather than a raw push.  The
+            // areas list is maintained strictly ascending by base, and
+            // VmSpace::find_free_range performs a single DESCENDING pass
+            // (areas.iter().rev()) that relies on that ordering.  shmat
+            // typically attaches low in the address space (pick_vaddr ~
+            // 0x6000_0000) while the list already holds much higher VMAs
+            // (libraries, thread stacks near the top of the mmap window);
+            // a raw push left that low-base VMA at the END of the Vec, so
+            // the descending pass visited it FIRST, computed a phantom
+            // free gap spanning the whole window, and returned a base that
+            // was actually occupied — making later kernel-chosen mmap()s
+            // fail spuriously with ENOMEM (insert_vma's order-independent
+            // overlap scan then rejected the bogus placement).
+            let pos = vs.areas.iter().position(|v| v.base > shm_vma.base)
+                .unwrap_or(vs.areas.len());
+            vs.areas.insert(pos, shm_vma);
+            // W216 H_5j-B: notify the PFH install loop of the VMA-list
+            // mutation (this site bypasses insert_vma).
+            vs.generation.fetch_add(1, core::sync::atomic::Ordering::Release);
         }
     }
 
@@ -270,11 +268,7 @@ pub fn shmdt(shmaddr: u64) -> i64 {
     // Find the VMA with this base address
     let (phys_base, size) = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return -22,
-        };
-        let vs = match proc.vm_space.as_mut() {
+        let vs = match crate::proc::address_space_mut(&mut procs, pid) {
             Some(v) => v,
             None => return -22,
         };
@@ -411,12 +405,8 @@ fn phys_to_kvirt(phys: u64) -> *mut u8 {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn get_cr3(pid: u64) -> u64 {
-    let procs = crate::proc::PROCESS_TABLE.lock();
-    procs.iter()
-        .find(|p| p.pid == pid)
-        .and_then(|p| p.vm_space.as_ref())
-        .map(|vs| vs.cr3)
-        .unwrap_or(0)
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    crate::proc::address_space_mut(&mut procs, pid).map_or(0, |vs| vs.cr3)
 }
 
 /// Find a free virtual address region of `size` bytes for `pid`.
@@ -424,12 +414,8 @@ fn pick_vaddr(pid: u64, size: u64) -> u64 {
     let hint_base = 0x6000_0000u64;
     let hint_end  = 0x7000_0000u64;
 
-    let procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return 0,
-    };
-    let vs = match proc.vm_space.as_ref() {
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    let vs = match crate::proc::address_space_mut(&mut procs, pid) {
         Some(v) => v,
         None => return 0,
     };

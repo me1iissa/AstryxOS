@@ -1868,58 +1868,22 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
     // path return false.
     let pid = crate::proc::current_pid_lockless();
 
-    // Look up the faulting address in the process's VmSpace.
-    // For vfork children (sharing parent's CR3), also check the parent's VmSpace
-    // if the child's own VmSpace doesn't have a matching VMA.
-    let (parent_pid_for_fallback, own_cr3) = {
-        // IF=0 fault-entry acquire: drain incoming shootdowns while spinning so
-        // a peer `clone_for_fork` holding PROCESS_TABLE across its CoW shootdown
-        // cannot deadlock against us (see `proc::lock_process_table_draining`).
-        let _pt_mark = crate::proc::mark_process_table_held();
-        let procs = crate::proc::lock_process_table_draining();
-        let proc = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return false,
-        };
-        (proc.parent_pid, proc.cr3)
-    };
-
-    // Determine which PID's VmSpace to use for this fault.
-    // Try own process first; if it has no VMA for this address, try the parent.
-    // This handles vfork children that share the parent's page tables.
-    let target_pid = {
-        // IF=0 fault-entry acquire — drain incoming shootdowns while spinning
-        // (see the acquire above and `proc::lock_process_table_draining`).
-        let _pt_mark = crate::proc::mark_process_table_held();
-        let procs = crate::proc::lock_process_table_draining();
-        let has_vma = procs.iter().find(|p| p.pid == pid)
-            .and_then(|p| p.vm_space.as_ref())
-            .and_then(|vs| vs.find_vma(faulting_addr))
-            .is_some();
-        if has_vma {
-            pid
-        } else if parent_pid_for_fallback != 0 {
-            // Check if parent has the same CR3 (shared address space = vfork)
-            let parent_cr3 = procs.iter().find(|p| p.pid == parent_pid_for_fallback)
-                .map(|p| p.cr3).unwrap_or(0);
-            if parent_cr3 == own_cr3 && parent_cr3 != 0 {
-                parent_pid_for_fallback
-            } else {
-                pid // Different CR3 — not a vfork child, use own VmSpace
-            }
-        } else {
-            pid
-        }
-    };
-
-    // IF=0 fault-entry acquire — drain incoming shootdowns while spinning
-    // (see the two acquires above and `proc::lock_process_table_draining`).
+    // Find the VmSpace that describes the address space this process runs on,
+    // by the rule the mapping calls use (`proc::address_space_owner`): its own,
+    // or, for a vfork(2)/CLONE_VM child, the one of whichever process owns the
+    // page tables.  That need not be the direct parent, which may itself be
+    // such a child.  `target_pid` names the owner in the re-checks below.
+    //
+    // IF=0 fault-entry acquire: drain incoming shootdowns while spinning so
+    // a peer `clone_for_fork` holding PROCESS_TABLE across its CoW shootdown
+    // cannot deadlock against us (see `proc::lock_process_table_draining`).
     let _pt_mark = crate::proc::mark_process_table_held();
     let mut procs = crate::proc::lock_process_table_draining();
-    let proc = match procs.iter_mut().find(|p| p.pid == target_pid) {
-        Some(p) => p,
+    let proc = match crate::proc::address_space_owner(&procs, pid) {
+        Some(i) => &mut procs[i],
         None => return false,
     };
+    let target_pid = proc.pid;
     let vm_space = match proc.vm_space.as_mut() {
         Some(vs) => vs,
         None => return false,

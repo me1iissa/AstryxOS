@@ -25,9 +25,11 @@
 //! PIDs no-op the increment helpers — the only cost is one bounds-check
 //! plus one `Acquire` load of the registration `AtomicBool`.
 //!
-//! The table size matches `SIGNAL_HINT_TABLE_SIZE` (256) which is the same
-//! bound used for the signal-pending hint table.  Bump together if PIDs
-//! ever exceed that count.
+//! PIDs are never re-used, so a process created after `METRICS_TABLE_SIZE`
+//! others is not measured.  The kernel test suite creates several hundred and
+//! waits on these counters in some of its tests, so the bound must stay above
+//! that.  So must the signal-pending hint table, `SIGNAL_HINT_TABLE_SIZE`,
+//! whose contents some tests check: bump the two together.
 //!
 //! ## Hot-path discipline
 //!
@@ -59,9 +61,9 @@ use crate::proc::Pid;
 
 /// Upper bound on PIDs covered by the metrics table.
 ///
-/// Matches `SIGNAL_HINT_TABLE_SIZE` for symmetry — both tables index by
-/// PID without hashing.  Out-of-range PIDs silently no-op.
-pub const METRICS_TABLE_SIZE: usize = 256;
+/// The table is indexed by PID without hashing.  Out-of-range PIDs silently
+/// no-op.  About 140 bytes of `.bss` per entry.
+pub const METRICS_TABLE_SIZE: usize = 1024;
 
 /// One per-process activity record.  All fields are `AtomicU64` so any CPU
 /// can update them with a single `fetch_add(Relaxed)` in hot paths.
@@ -305,12 +307,12 @@ pub fn leave_syscall(pid: Pid) {
 /// it and then leaves it alone.  Also clears the current syscall, because an
 /// exiting thread never reaches [`leave_syscall`] through the dispatcher.
 ///
-/// Called at the end of the exit paths rather than when the process turns
-/// Zombie, so that a teardown that hangs is not reported as finished: it shows
-/// as `STUCK_IN_NR` when the process ended itself with a system call, and counts
-/// as `quiet=` when a signal ended it on the way back to user mode.  A process
-/// killed while sibling threads live on stays unmarked until the last of them
-/// exits.  Wait-free, takes no locks.
+/// Called where the process becomes a Zombie, under `PROCESS_TABLE`, so the
+/// report never shows a process as live that wait(2) can already return.  Its
+/// memory has been released by then: a teardown that hangs is not reported as
+/// finished, but shows as `STUCK_IN_NR` when the process ended itself with a
+/// system call, and counts as `quiet=` when a signal ended it on the way back to
+/// user mode.  Wait-free, takes no locks.
 pub fn mark_exited(pid: Pid) {
     if let Some(m) = lookup(pid) {
         m.last_sc_nr.store(-1, Ordering::Relaxed);
@@ -660,8 +662,8 @@ fn emit_periodic(tick: u64) -> usize {
 
 #[cfg(feature = "test-mode")]
 pub fn run_self_test() -> bool {
-    // Pick a PID well above the boot bringup range and below table size.
-    let pid: Pid = 200;
+    // The last PID the table covers: no process in the suite gets that far.
+    let pid: Pid = METRICS_TABLE_SIZE as Pid - 1;
     register(pid);
 
     // Category bucketing
@@ -746,9 +748,10 @@ impl Drop for HoldReports {
     }
 }
 
-/// Scratch slots for the report tests: well above the PIDs in use when they run.
+/// Scratch slots for the tests below: the end of the table, which no process in
+/// the suite reaches.
 #[cfg(feature = "test-mode")]
-const SCRATCH: core::ops::Range<Pid> = 200..250;
+const SCRATCH: core::ops::Range<Pid> = METRICS_TABLE_SIZE as Pid - 50..METRICS_TABLE_SIZE as Pid;
 
 /// Reports that are enough to print every slot once under the cap.
 #[cfg(feature = "test-mode")]
@@ -912,9 +915,9 @@ pub fn report_cap_selftest() -> Result<(), alloc::string::String> {
 #[cfg(feature = "test-mode")]
 pub fn emit_no_alloc_selftest() -> bool {
     let _hold = HoldReports::new();
-    let pid: Pid = 201;
-    let exited: Pid = 202;
-    let filler = 203..203 + MAX_REPORT_LINES as Pid;
+    let pid: Pid = SCRATCH.start;
+    let exited: Pid = pid + 1;
+    let filler = pid + 2..pid + 2 + MAX_REPORT_LINES as Pid;
     for p in pid..filler.end {
         register(p);
         bump_page_fault(p);      // activity so the pid isn't skipped

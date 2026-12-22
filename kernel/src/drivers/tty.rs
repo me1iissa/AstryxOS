@@ -621,6 +621,18 @@ pub fn pump_keyboard(tty: &mut Tty) {
 
 // ── ioctl dispatch ──────────────────────────────────────────────────────────
 
+/// Size of the object the argument of a terminal request points to, or 0 for a
+/// request whose argument is not an address (ioctl_tty(2)).  Shared by the
+/// console and both ends of a PTY pair.
+pub(crate) fn ioctl_arg_len(request: u64) -> usize {
+    match request {
+        TCGETS | TCSETS | TCSETSW | TCSETSF => core::mem::size_of::<Termios>(),
+        TIOCGWINSZ | TIOCSWINSZ => core::mem::size_of::<Winsize>(),
+        TIOCGPGRP | TIOCSPGRP | TIOCGETSID => 4,
+        _ => 0,
+    }
+}
+
 /// Handle TTY ioctl requests. Returns 0 on success, negative errno on error.
 ///
 /// SMAP discipline (Intel SDM Vol. 3A §4.6 — "Supervisor Mode Access
@@ -637,6 +649,9 @@ pub fn pump_keyboard(tty: &mut Tty) {
 /// See also POSIX `termios(3)`, `ioctl_tty(2)`, and CWE-754 (improper
 /// check of unusual conditions, applied to missing SMAP gate).
 pub fn tty_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
+    if !crate::syscall::user_buf_ok(arg_ptr as u64, ioctl_arg_len(request)) {
+        return -14; // EFAULT — ioctl(2)
+    }
     match request {
         TCGETS => {
             if arg_ptr.is_null() {

@@ -879,8 +879,10 @@ impl VmSpace {
         }
     }
 
-    /// Create a VmSpace that uses an existing CR3 (e.g., for vfork children
-    /// that share the parent's page tables but need their own VMA tracking).
+    /// Create a second VmSpace on an existing CR3.  Only for the kernel's page
+    /// tables: a VmSpace is what an exit or exec releases, so one on borrowed
+    /// user page tables would free them under their owner.  A vfork child has
+    /// none and uses its parent's (`proc::address_space_owner`).
     ///
     /// `parent_mm_sem` must be the `Arc<RwLock<()>>` already registered under
     /// `cr3` in `MM_REGISTRY` — typically `parent_vm_space.mm_sem.clone()`.

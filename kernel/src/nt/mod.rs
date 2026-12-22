@@ -145,14 +145,31 @@ fn probe(mode: PreviousMode, ptr: u64, len: usize) -> Result<(), BadPtr> {
 /// Probe a data buffer of `len` bytes that a service hands on to the Linux
 /// read/write path.  A zero-length transfer touches no memory, so any pointer
 /// is accepted for it; otherwise the buffer is probed like any other object.
-/// The Linux path does not range-check the destination of every read (pipes,
-/// sockets, eventfd), so the probe here is what keeps a `User` caller from
-/// naming a kernel buffer.
+/// The Linux path refuses an out-of-range buffer as well; the probe here comes
+/// first so the service reports its own status for one.
 fn probe_buf(mode: PreviousMode, ptr: u64, len: u64) -> Result<(), BadPtr> {
     if len == 0 {
         return Ok(());
     }
     probe(mode, ptr, usize::try_from(len).map_err(|_| BadPtr)?)
+}
+
+/// Linux read(2) of `len` bytes into `buf` on behalf of `mode`.  A `User`
+/// buffer goes through the dispatcher and its range check; a `Kernel` one is
+/// kernel-owned, which that check would refuse, so it takes the trusted entry.
+fn linux_read(mode: PreviousMode, handle: u64, buf: u64, len: u64) -> i64 {
+    match mode {
+        PreviousMode::User => crate::syscall::dispatch_linux(0, handle, buf, len, 0, 0, 0),
+        PreviousMode::Kernel => crate::subsys::linux::syscall::read_trusted(handle, buf, len),
+    }
+}
+
+/// Linux write(2) counterpart of [`linux_read`].
+fn linux_write(mode: PreviousMode, handle: u64, buf: u64, len: u64) -> i64 {
+    match mode {
+        PreviousMode::User => crate::syscall::dispatch_linux(1, handle, buf, len, 0, 0, 0),
+        PreviousMode::Kernel => crate::subsys::linux::syscall::write_trusted(handle, buf, len),
+    }
 }
 
 /// Read a `T` through a probed caller pointer.  A user-half access runs inside
@@ -575,6 +592,11 @@ pub unsafe extern "C" fn dispatch_nt_int2e(gprs: *mut u64) {
         *gprs.add(INT2E_R8), *gprs.add(INT2E_R9), 0,
     );
     *gprs.add(INT2E_RAX) = status as u64;
+    #[cfg(feature = "test-mode")]
+    crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_INT2E_END);
+    // This path returns to ring 3 without passing through syscall::dispatch():
+    // a thread killed by a group exit during the service is parked here.
+    crate::proc::park_if_killed();
 }
 
 /// Kernel-originated NT service call: arguments are trusted kernel values and
@@ -695,7 +717,7 @@ fn svc_read_file(mode: PreviousMode, handle: u64, _a2: u64, _a3: u64, _a4: u64, 
     // For Phase 2, map to: read(handle, a5, 0x1000)
     const LEN: u64 = 0x1000;
     if probe_buf(mode, a5, LEN).is_err() { return STATUS_ACCESS_VIOLATION; }
-    let r = crate::syscall::dispatch_linux(0, handle, a5, LEN, 0, 0, 0);
+    let r = linux_read(mode, handle, a5, LEN);
     if r < 0 { map_errno(r) } else { STATUS_SUCCESS }
 }
 
@@ -703,7 +725,7 @@ fn svc_read_file(mode: PreviousMode, handle: u64, _a2: u64, _a3: u64, _a4: u64, 
 /// A `Buffer` that cannot be read returns STATUS_ACCESS_VIOLATION.
 fn svc_write_file(mode: PreviousMode, handle: u64, _a2: u64, _a3: u64, buf: u64, len: u64) -> i64 {
     if probe_buf(mode, buf, len).is_err() { return STATUS_ACCESS_VIOLATION; }
-    let r = crate::syscall::dispatch_linux(1, handle, buf, len, 0, 0, 0);
+    let r = linux_write(mode, handle, buf, len);
     if r < 0 { map_errno(r) } else { STATUS_SUCCESS }
 }
 
@@ -939,7 +961,7 @@ extern "C" fn nt_fn_delete_key(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64)
 /// is optional.  A pointer that fails its probe fails the call.
 fn svc_k32_read_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, bytes_read: u64, _overlapped: u64) -> i64 {
     if probe_buf(mode, buf, count).is_err() { return 0; } // FALSE
-    let r = crate::syscall::dispatch_linux(0, handle, buf, count, 0, 0, 0);
+    let r = linux_read(mode, handle, buf, count);
     if r < 0 {
         // Indicate failure via BOOL return
         0
@@ -957,7 +979,7 @@ fn svc_k32_read_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, byte
 /// the call.
 fn svc_k32_write_file(mode: PreviousMode, handle: u64, buf: u64, count: u64, bytes_written: u64, _overlapped: u64) -> i64 {
     if probe_buf(mode, buf, count).is_err() { return 0; } // FALSE
-    let r = crate::syscall::dispatch_linux(1, handle, buf, count, 0, 0, 0);
+    let r = linux_write(mode, handle, buf, count);
     if r < 0 {
         0  // FALSE
     } else {
@@ -986,7 +1008,7 @@ extern "C" fn nt_fn_get_std_handle(n: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u6
 /// kernel32!WriteConsoleA(hConsole, lpBuffer, nChars, lpCharsWritten, lpReserved)
 fn svc_write_console_a(mode: PreviousMode, handle: u64, buf: u64, count: u64, chars_written: u64, _reserved: u64) -> i64 {
     if probe_buf(mode, buf, count).is_err() { return 0; } // FALSE
-    let r = crate::syscall::dispatch_linux(1, handle, buf, count, 0, 0, 0);
+    let r = linux_write(mode, handle, buf, count);
     if r < 0 {
         0 // FALSE
     } else {
@@ -1010,7 +1032,8 @@ fn svc_write_console_w(mode: PreviousMode, handle: u64, buf: u64, count: u64, ch
         let Ok(wc) = read_arg::<u16>(mode, buf + 2 * i as u64) else { return 0; };
         ascii_buf[i] = wc as u8;
     }
-    let r = crate::syscall::dispatch_linux(1, handle, ascii_buf.as_ptr() as u64, n as u64, 0, 0, 0);
+    // `ascii_buf` is this function's own buffer whatever the caller's mode.
+    let r = linux_write(PreviousMode::Kernel, handle, ascii_buf.as_ptr() as u64, n as u64);
     if r < 0 {
         0
     } else {
