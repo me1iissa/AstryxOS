@@ -119,7 +119,7 @@ const THRE_SPIN_LIMIT: u32 = 100_000;
 /// up to this many bytes back-to-back before re-polling.  Larger chunks
 /// reduce per-byte VM-exit overhead under KVM at the cost of a slightly
 /// longer cli window per chunk.  The 16550A datasheet §8 fixes this at 16.
-pub(crate) const FIFO_DEPTH: usize = 16;
+const FIFO_DEPTH: usize = 16;
 
 /// Global serial port instance.
 static SERIAL: Mutex<SerialPort> = Mutex::new(SerialPort { base: COM1 });
@@ -162,20 +162,27 @@ static PER_CPU_IN_SERIAL: [AtomicBool; crate::arch::x86_64::apic::MAX_CPUS] =
 /// interrupts-off window) by counting instead of by timing.  The value lives
 /// on the writer's own stack and is returned to it, so nothing another CPU,
 /// an interrupt handler or a preempting thread prints can change it.
+///
+/// Everything is recorded where it happens (the LSR poll, the THR write, the
+/// step from one byte to the next) and window ends are read from RFLAGS.IF,
+/// so the counts follow what the code does, not how it is divided into calls.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteTrace {
-    /// Bytes handed to the transmit FIFO.
+    /// Bytes written to the THR.
     #[cfg(feature = "test-mode")]
     pub bytes: usize,
-    /// FIFO fills: one LSR.THRE poll followed by a burst of bytes.
+    /// Completed waits for LSR.THRE.
     #[cfg(feature = "test-mode")]
-    pub fills: usize,
+    pub polls: usize,
     /// Interrupts-off windows in which at least one byte was sent.
     #[cfg(feature = "test-mode")]
     pub windows: usize,
     /// Most bytes sent inside one such window.
     #[cfg(feature = "test-mode")]
     pub largest_window: usize,
+    /// Polls and THR writes done with interrupts enabled; must stay 0.
+    #[cfg(feature = "test-mode")]
+    pub unmasked: usize,
     /// Bytes sent since interrupts were last seen enabled.
     #[cfg(feature = "test-mode")]
     in_window: usize,
@@ -186,27 +193,46 @@ pub(crate) struct WriteTrace {
 }
 
 impl WriteTrace {
-    /// `write_chunk` filled the FIFO with `_n` bytes.
+    /// A wait for LSR.THRE succeeded.
     #[inline(always)]
-    fn filled(&mut self, _n: usize) {
+    fn polled(&mut self) {
         #[cfg(feature = "test-mode")]
         {
+            self.polls += 1;
+            self.unmasked += hal::interrupts_enabled() as usize;
+        }
+    }
+
+    /// One byte was written to the THR.
+    #[inline(always)]
+    fn sent(&mut self) {
+        #[cfg(feature = "test-mode")]
+        {
+            self.bytes += 1;
+            self.unmasked += hal::interrupts_enabled() as usize;
             self.windows += (self.in_window == 0) as usize;
-            self.fills += 1;
-            self.bytes += _n;
-            self.in_window += _n;
+            self.in_window += 1;
             self.largest_window = self.largest_window.max(self.in_window);
         }
     }
 
-    /// The writer reached the end of a window.  Believes RFLAGS.IF rather
-    /// than the caller: if interrupts are still off, the window is still open.
+    /// A point where a window may have ended.  Believes RFLAGS.IF rather than
+    /// the caller: while interrupts are still off, the window is still open.
     #[inline(always)]
     fn window_end(&mut self) {
         #[cfg(feature = "test-mode")]
         if hal::interrupts_enabled() {
             self.in_window = 0;
         }
+    }
+
+    /// Next byte of a burst.  Looks for a window end between the bytes; doing
+    /// it here, outside the loop body, means a cli/sti pair placed anywhere in
+    /// that body is seen.
+    #[inline(always)]
+    fn next_byte(&mut self, burst: &mut core::slice::Iter<u8>) -> Option<u8> {
+        self.window_end();
+        burst.next().copied()
     }
 
     /// The write was diverted by the same-CPU re-entry guard.
@@ -252,19 +278,33 @@ impl SerialPort {
     /// always exits on the first LSR read.  The bounded spin prevents an
     /// infinite hang if the UART is wedged.
     #[inline]
-    fn write_byte(&self, byte: u8) {
-        // SAFETY: Port I/O on the COM1 (0x3F8–0x3FF) range.  Spin is bounded.
-        unsafe {
-            let mut n = 0u32;
-            while hal::inb(self.base + LSR) & LSR_THRE == 0 {
-                core::hint::spin_loop();
-                n += 1;
-                if n >= THRE_SPIN_LIMIT {
-                    break; // Drop byte rather than hang forever
-                }
+    fn write_byte(&self, byte: u8, trace: &mut WriteTrace) {
+        self.wait_thre(trace);
+        self.send(byte, trace);
+    }
+
+    /// Wait for LSR.THRE.  False if the bounded spin ran out (UART wedged).
+    #[inline(always)]
+    fn wait_thre(&self, trace: &mut WriteTrace) -> bool {
+        let mut n = 0u32;
+        // SAFETY: LSR read in the COM1 (0x3F8–0x3FF) range, side-effect-free.
+        while unsafe { hal::inb(self.base + LSR) } & LSR_THRE == 0 {
+            core::hint::spin_loop();
+            n += 1;
+            if n >= THRE_SPIN_LIMIT {
+                return false;
             }
-            hal::outb(self.base, byte);
         }
+        trace.polled();
+        true
+    }
+
+    /// Write one byte to the THR; the caller has made sure there is room.
+    #[inline(always)]
+    fn send(&self, byte: u8, trace: &mut WriteTrace) {
+        // SAFETY: port write to the THR in the COM1 (0x3F8–0x3FF) range.
+        unsafe { hal::outb(self.base, byte) };
+        trace.sent();
     }
 
     /// Push up to `FIFO_DEPTH` bytes into the TX FIFO with a single LSR poll.
@@ -282,23 +322,15 @@ impl SerialPort {
     #[inline]
     fn write_chunk(&self, bytes: &[u8], trace: &mut WriteTrace) {
         debug_assert!(bytes.len() <= FIFO_DEPTH);
-        // SAFETY: Port I/O on the COM1 (0x3F8–0x3FF) range.  Spin is
-        // bounded.  Burst writes are safe because we polled THRE just
-        // above and chunk size ≤ FIFO_DEPTH ≤ TX-FIFO capacity.
-        unsafe {
-            let mut n = 0u32;
-            while hal::inb(self.base + LSR) & LSR_THRE == 0 {
-                core::hint::spin_loop();
-                n += 1;
-                if n >= THRE_SPIN_LIMIT {
-                    return; // UART wedged — drop the chunk rather than hang
-                }
-            }
-            for &b in bytes {
-                hal::outb(self.base, b);
-            }
+        if !self.wait_thre(trace) {
+            return; // UART wedged — drop the chunk rather than hang
         }
-        trace.filled(bytes.len());
+        // THRE was just seen set and chunk size ≤ FIFO_DEPTH, so the whole
+        // burst fits in the transmit FIFO.
+        let mut burst = bytes.iter();
+        while let Some(b) = trace.next_byte(&mut burst) {
+            self.send(b, trace);
+        }
     }
 
     /// Read a byte from the serial port (blocking).
@@ -321,11 +353,12 @@ impl SerialPort {
 
 impl fmt::Write for SerialPort {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        let trace = &mut WriteTrace::default();
         for byte in s.bytes() {
             if byte == b'\n' {
-                self.write_byte(b'\r');
+                self.write_byte(b'\r', trace);
             }
-            self.write_byte(byte);
+            self.write_byte(byte, trace);
         }
         Ok(())
     }

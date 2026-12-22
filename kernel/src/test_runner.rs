@@ -49089,28 +49089,37 @@ fn test_gdi_png_screenshot() -> bool {
 // whole write (a long line would then block interrupts from start to end).
 //
 // That is a property of structure, so it is counted, not timed.  For a write
-// of known length the driver reports the bytes sent, the FIFO fills, the
-// interrupts-off windows and the most bytes sent in one window.  The counts
-// belong to the one call (`WriteTrace` lives on the caller's stack), so output
-// from other CPUs, interrupt handlers or other threads cannot disturb them.
-// The one outside effect is that this thread may run while another thread on
-// the same CPU is part-way through a line; the re-entry guard then diverts the
-// call past the chunked path, the trace says so, and the write is repeated.
+// of known length the driver reports the bytes sent, the THRE polls, the
+// interrupts-off windows, the most bytes sent in one window, and any poll or
+// byte done with interrupts on.  The counts belong to the one call
+// (`WriteTrace` lives on the caller's stack), so output from other CPUs,
+// interrupt handlers or other threads cannot disturb them.  The limits come
+// from the hardware's FIFO size, not from the driver's own chunk constant.
+//
+// The one outside effect: an earlier test may have turned the scheduler off
+// while a thread on this CPU was part-way through a line.  The re-entry guard
+// then diverts the call past the chunked path and the trace says so.  The
+// scheduler is switched on for a moment so that thread can finish its line,
+// and the write is repeated.
 //
 // Elapsed time says nothing about the structure.  On real hardware a byte is
 // 10 bit times (start, 8 data, stop), 87 us at 115200 baud.  The emulated UART
 // this suite runs on does not pace output at the baud rate: THRE is always set
 // and the time is the cost of one port write per byte, measured at about 3 us
-// per byte on an emulated CPU and 81 us under nested KVM.  So time is only a
+// per byte on an emulated CPU and 81 us under nested KVM on a quiet host.  On a
+// loaded host the same write has cost up to 451 us per byte; the interval also
+// includes waiting for the port lock and being descheduled.  So time is only a
 // guard against a catastrophe (e.g. every THRE poll running to its spin
-// limit), at more than 20 times the slowest of those figures.
+// limit), at 11 times that slowest figure.
 fn test_serial_write_fifo_irq_window() -> bool {
-    use crate::drivers::serial::{
-        serial_print_traced, write_bytes_com1_traced, WriteTrace, FIFO_DEPTH,
-    };
+    use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+    use crate::drivers::serial::{serial_print_traced, write_bytes_com1_traced, WriteTrace};
     test_header!("serial write_str — 16550A FIFO + chunked IRQ window");
 
-    const LIMIT_US_PER_BYTE: u64 = 2_000;
+    /// Transmit FIFO size of the 16550A (PC16550D data sheet).  Deliberately
+    /// not the driver's constant: changing that one must fail here.
+    const HW_TX_FIFO: usize = 16;
+    const LIMIT_US_PER_BYTE: u64 = 5_000;
 
     let tsc_per_tick = crate::arch::x86_64::irq::TSC_PER_TICK
         .load(core::sync::atomic::Ordering::Acquire);
@@ -49143,31 +49152,37 @@ fn test_serial_write_fifo_irq_window() -> bool {
     let check = |what: &str, wire: usize, max_windows: usize,
                  write: &dyn Fn() -> WriteTrace| -> bool {
         let mut tries = 0;
+        let deadline = get_ticks() + 2 * TICK_HZ;
         let (t, us) = loop {
             let t0 = rdtsc();
             let t = write();
             let us = rdtsc().wrapping_sub(t0) / (tsc_per_tick / 10_000).max(1);
             tries += 1;
-            if !t.reentered || tries == 100 { break (t, us); }
+            if !t.reentered || get_ticks() >= deadline { break (t, us); }
+            let was_active = crate::sched::is_active();
+            if !was_active { crate::sched::enable(); }
             crate::sched::yield_cpu();
+            if !was_active { crate::sched::disable(); }
         };
         let if_after = crate::hal::interrupts_enabled();
-        // Fewer windows than this cannot carry the bytes FIFO_DEPTH at a time.
-        let min_windows = wire.div_ceil(FIFO_DEPTH);
+        // Fewer windows than this cannot carry the bytes one FIFO at a time.
+        let min_windows = wire.div_ceil(HW_TX_FIFO);
         let limit_us = wire as u64 * LIMIT_US_PER_BYTE;
         test_println!(
-            "  {}: {} bytes, {} fills, {} windows (allowed {}..={}), largest {} \
-             (max {}), tries {}, {} us (limit {}), IF after={}",
-            what, t.bytes, t.fills, t.windows, min_windows, max_windows,
-            t.largest_window, FIFO_DEPTH, tries, us, limit_us, if_after);
+            "  {}: {} bytes, {} polls, {} windows (allowed {}..={}), largest {} \
+             (max {}), unmasked {}, tries {}, {} us (limit {}), IF after={}",
+            what, t.bytes, t.polls, t.windows, min_windows, max_windows,
+            t.largest_window, HW_TX_FIFO, t.unmasked, tries, us, limit_us, if_after);
         let wrong = if t.reentered {
             "every attempt was diverted by the re-entry guard"
         } else if t.bytes != wire {
             "wrong number of bytes sent"
-        } else if t.largest_window > FIFO_DEPTH || t.windows < min_windows {
+        } else if t.unmasked != 0 {
+            "bytes are sent with interrupts enabled"
+        } else if t.largest_window > HW_TX_FIFO || t.windows < min_windows {
             "interrupts stay off for more than one FIFO's worth of bytes"
-        } else if t.windows > max_windows || t.fills > max_windows {
-            "write is cut into more pieces than the FIFO needs"
+        } else if t.windows > max_windows || t.polls > max_windows {
+            "more interrupt windows or THRE polls than the FIFO needs"
         } else if !if_after {
             "RFLAGS.IF not restored"
         } else if us > limit_us {
@@ -49184,15 +49199,15 @@ fn test_serial_write_fifo_irq_window() -> bool {
         let text = unsafe { core::str::from_utf8_unchecked(&msg[..len]) };
         // Formatted path: '\n' goes out as "\r\n".  To keep that pair together
         // a chunk is closed once fewer than 2 slots are free, so every chunk
-        // holds at least FIFO_DEPTH - 1 bytes except the last one of each of
+        // holds at least HW_TX_FIFO - 1 bytes except the last one of each of
         // the two formatted pieces (the text and the newline).
         let wire = len + 2;
-        if !check("formatted", wire, wire / (FIFO_DEPTH - 1) + 2,
+        if !check("formatted", wire, wire / (HW_TX_FIFO - 1) + 2,
                   &|| serial_print_traced(format_args!("{}\n", text))) {
             return false;
         }
         // Raw path (log-ring drain): no newline expansion, every chunk full.
-        if !check("raw", len, len.div_ceil(FIFO_DEPTH),
+        if !check("raw", len, len.div_ceil(HW_TX_FIFO),
                   &|| write_bytes_com1_traced(&msg[msg.len() - len..])) {
             return false;
         }
