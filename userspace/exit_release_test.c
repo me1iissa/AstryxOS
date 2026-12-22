@@ -17,8 +17,8 @@
  * window even on one CPU.  OP_GROUP_EXIT ends the caller's process with status
  * `arg` the way a sibling thread's exit_group(2) on another CPU does, while the
  * caller is still inside its system call.  OP_GROUP_EXIT_AT does so at a point
- * inside the caller's next execve(2) or clone(2).  OP_WAIT_ASLEEP returns when
- * every thread of process `arg` is asleep.
+ * inside the caller's next execve(2), clone(2) or close(2).  OP_WAIT_ASLEEP
+ * returns when every thread of process `arg` is asleep.
  *
  * One "[EXIT_RELEASE] PASS|FAIL <case>" line per case; the exit status is the
  * number of failed cases.
@@ -31,7 +31,9 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -47,6 +49,7 @@
 #define AT_CLONE_ENTRY 2             /* new thread not yet created */
 #define AT_CLONE_READY 3             /* new thread created, not yet runnable */
 #define AT_CLONE_VM_READY 5          /* new process built, not yet entered */
+#define AT_CLOSE       6             /* close(2) half done */
 #define PAGE          4096L
 #define MAP_PAGES     2048L          /* 8 MiB per child */
 #define TOLERANCE     512L           /* kernel stacks, page tables, others */
@@ -429,6 +432,36 @@ static void case_outlived(const char *name, int by_signal, int reap_first) {
     close(result[0]); close(cmd[0]); close(cmd[1]); close(go[0]); close(go[1]);
 }
 
+/* A process that ends while one of its threads is inside close(2) gives up that
+ * descriptor once (POSIX close()): the parent's copy, the only one left, must
+ * still work. */
+static void case_killed_in_close(const char *name, int use_eventfd) {
+    char d[160];
+    int fd[2] = { -1, -1 }, st = -1;
+    unsigned long long out = 5, in = 0;
+    if (use_eventfd) fd[0] = fd[1] = eventfd(0, EFD_NONBLOCK);
+    else if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd) != 0) fd[0] = -1;
+    if (fd[0] < 0) { report(name, 0, "no descriptor"); return; }
+    pid_t p = fork();
+    if (p == 0) {
+        ctl(OP_GROUP_EXIT_AT, AT_CLOSE << 8 | 5);
+        close(fd[0]);
+        _exit(9);
+    }
+    pid_t r = waitpid(p, &st, 0);
+    long w = use_eventfd ? write(fd[0], &out, sizeof out)
+                         : send(fd[0], &out, sizeof out, MSG_NOSIGNAL);
+    int werr = errno;
+    long n = read(fd[1], &in, sizeof in);
+    int ok = r == p && WIFEXITED(st) && WEXITSTATUS(st) == 5
+             && w == sizeof out && n == sizeof in && in == out;
+    snprintf(d, sizeof d, "waitpid=%d (child %d) status=0x%x; parent's write=%ld (errno %d), "
+             "read=%ld", (int)r, (int)p, st, w, werr, n);
+    report(name, ok, d);
+    close(fd[0]);
+    if (!use_eventfd) close(fd[1]);
+}
+
 /* argv[1] "borrow-exit" or "borrow-exec", for the kernel test of the ranges the
  * kernel maps for a vfork child: the child announces itself on fd 1, waits on a
  * pipe that the kernel test finds and writes to, then exits or execs. */
@@ -493,6 +526,8 @@ int main(int argc, char **argv) {
     case_outlived("owner killed before its CLONE_VM child", 1, 0);
     case_outlived("owner killed and reaped before its CLONE_VM child", 1, 1);
     case_outlived("owner calls exit_group before its CLONE_VM child ends", 0, 0);
+    case_killed_in_close("process ends while closing an AF_UNIX socket", 0);
+    case_killed_in_close("process ends while closing an eventfd", 1);
     ctl(OP_HOLD, 1);
     status_case("two threads call exit at the same time", body_two_exits, 4, 6, 6);
     status_case("parent and child exit together", body_orphan, 4, 5, 5);

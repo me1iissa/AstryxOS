@@ -410,6 +410,16 @@ impl Thread {
         self.state == ThreadState::Dead && !self.is_idle()
     }
 
+    fn has_vfork_ranges(&self) -> bool {
+        self.vfork_isolated_stack.is_some() || self.vfork_isolated_tls.is_some()
+    }
+
+    /// Forget the `(stack, tls)` ranges mapped for this vfork child; the caller
+    /// unmaps them (`unmap_vfork_ranges`) with no lock held.
+    fn take_vfork_ranges(&mut self) -> (Option<VforkRange>, Option<VforkRange>) {
+        (self.vfork_isolated_stack.take(), self.vfork_isolated_tls.take())
+    }
+
     /// Construct a minimal, never-scheduled `Thread` for in-kernel unit tests.
     ///
     /// The row is `Blocked` and pinned to an impossible CPU so the picker and
@@ -1522,6 +1532,10 @@ pub fn test_select_emergency_kstack_tier(max_pages: usize) -> Option<(usize, u64
 }
 
 fn alloc_kernel_stack() -> Option<(u64, u64)> {
+    #[cfg(feature = "test-mode")]
+    if exit_test_hook::stack_alloc_fails() {
+        return None;
+    }
     // Bound the alias-rejection retry loop.  Each rejected candidate is
     // quarantined (removed from circulation), so a bounded number of fresh
     // candidates is drawn before giving up.  In the healthy case the first
@@ -3039,10 +3053,38 @@ pub mod exit_test_hook {
     pub const AT_CLONE_READY: u64 = 3;
     pub const AT_INT2E_END: u64 = 4;
     pub const AT_CLONE_VM_READY: u64 = 5;
+    pub const AT_CLOSE: u64 = 6;
     /// (point << 8 | exit status) of the one group exit to run, 0 = none.
     static GROUP_EXIT_AT: AtomicU64 = AtomicU64::new(0);
     /// Threads left able to run in a process that had begun to terminate.
     pub static LATE_THREADS: AtomicU64 = AtomicU64::new(0);
+
+    /// Thread whose next kernel-stack allocation fails, once (`u64::MAX` = none).
+    static STACK_FAIL_TID: AtomicU64 = AtomicU64::new(u64::MAX);
+    /// The pipe to look at when it does, and the write ends it had then.
+    static STACK_FAIL_PIPE: AtomicU64 = AtomicU64::new(0);
+    static STACK_FAIL_WRITERS: AtomicU64 = AtomicU64::new(0);
+
+    /// Run `f` with the calling thread's next kernel-stack allocation failing.
+    /// Also returns the number of write ends `pipe` had at that moment.
+    pub fn with_stack_failure<T>(pipe: u64, f: impl FnOnce() -> T) -> (T, u64) {
+        STACK_FAIL_PIPE.store(pipe, Ordering::SeqCst);
+        STACK_FAIL_WRITERS.store(0, Ordering::SeqCst);
+        STACK_FAIL_TID.store(super::current_tid(), Ordering::SeqCst);
+        let r = f();
+        STACK_FAIL_TID.store(u64::MAX, Ordering::SeqCst);
+        (r, STACK_FAIL_WRITERS.load(Ordering::SeqCst))
+    }
+    pub(super) fn stack_alloc_fails() -> bool {
+        let hit = STACK_FAIL_TID.compare_exchange(super::current_tid(), u64::MAX,
+            Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        if hit {
+            let pipe = STACK_FAIL_PIPE.load(Ordering::SeqCst);
+            STACK_FAIL_WRITERS.store(
+                crate::ipc::pipe::debug_writer_count(pipe) as u64, Ordering::SeqCst);
+        }
+        hit
+    }
 
     pub fn arm_group_exit(point: u64, status: u8) {
         GROUP_EXIT_AT.store(point << 8 | status as u64, Ordering::SeqCst);
@@ -3913,8 +3955,12 @@ fn exit_group_with(exit_code: i64, term_signal: u8) -> ! {
 
     if claim_exit(pid, exit_code, term_signal) {
         exit_group_inner(pid, tid, exit_code, /* yield_self = */ true);
-    } else if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
-        // Another thread owns the exit; this one only ends itself.
+    } else if let Some(t) = THREAD_TABLE.lock().iter_mut()
+        .find(|t| t.tid == tid && !t.has_vfork_ranges())
+    {
+        // Another thread owns the exit; this one only ends itself.  Not if it
+        // still has vfork ranges: the owner has yet to collect them, and marks
+        // it Dead in that same hold.  Dead before, it could be reaped with them.
         t.state = ThreadState::Dead;
         t.exit_code = exit_code;
         t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
@@ -4013,10 +4059,18 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // exit_group (which is still executing on its own stack) gets
     // `ctx_rsp_valid=false`, and only on the yield_self path below where
     // switch_context_asm will re-set it after saving RSP.
+    //
+    // The ranges mapped for a vfork child are recorded on its first thread,
+    // which need not be the one that ends the process.  Collect them in the
+    // same hold: a Dead thread can be reaped, record and all, at any moment.
+    let mut vfork_ranges = Vec::new();
     {
         let mut threads = THREAD_TABLE.lock();
-        for t in threads.iter_mut() {
-            if t.pid == pid && t.tid != calling_tid && t.state != ThreadState::Dead {
+        for t in threads.iter_mut().filter(|t| t.pid == pid) {
+            if t.has_vfork_ranges() {
+                vfork_ranges.push(t.take_vfork_ranges());
+            }
+            if t.tid != calling_tid && t.state != ThreadState::Dead {
                 mark_dead_by_other(t);
                 t.exit_code = exit_code;
             }
@@ -4150,9 +4204,10 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // out-of-band callers (yield_self == false) are already on the kernel CR3.
     if yield_self {
         leave_user_address_space();
-        // Same reasons and order as in exit_thread.  Out-of-band callers have no
-        // thread of the dying process, so they skip this.
-        release_vfork_ranges(calling_tid);
+    }
+    // Same reasons and order as in exit_thread.
+    for ranges in vfork_ranges {
+        unmap_vfork_ranges(ranges);
     }
     // Free user memory (no locks held).
     //
@@ -4648,28 +4703,37 @@ pub fn release_detached_fd(fd: &crate::vfs::FileDescriptor) {
     }
 }
 
-/// Take the descriptors `release_detached_fd` counts out of `pid`'s table, for
-/// a process that is ending.  Emptying the slots in one `PROCESS_TABLE` hold is
-/// what makes each reference drop exactly once: a thread of the process that is
-/// already Dead but still inside a system call on another CPU finds its
-/// descriptor closed instead of dropping the reference again.
-fn detach_counted_fds(pid: Pid) -> Vec<crate::vfs::FileDescriptor> {
+/// Empty `slot` if it holds a descriptor that `release_detached_fd` counts.
+fn take_if_counted(slot: &mut Option<crate::vfs::FileDescriptor>) -> Option<crate::vfs::FileDescriptor> {
     use crate::vfs::FileType;
-    let mut detached = Vec::new();
-    if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
-        for slot in p.file_descriptors.iter_mut() {
-            if slot.as_ref().map_or(false, |f| match f.file_type {
-                // Anonymous pipe ends only, as in `close_pipe_fd`.
-                FileType::Pipe => f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0,
-                FileType::EventFd => true,
-                FileType::Socket => f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0,
-                _ => false,
-            }) {
-                detached.extend(slot.take());
-            }
-        }
-    }
-    detached
+    let f = slot.as_ref()?;
+    let counted = match f.file_type {
+        // Anonymous pipe ends only, as in `close_pipe_fd`.
+        FileType::Pipe => f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0,
+        FileType::EventFd => true,
+        FileType::Socket => f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0,
+        _ => false,
+    };
+    if counted { slot.take() } else { None }
+}
+
+/// Take descriptor `fd_num` out of `pid`'s table, for close(2), if it is one
+/// that `release_detached_fd` counts.  Whoever empties the slot, in one
+/// `PROCESS_TABLE` hold, owns the reference and drops it: of several threads
+/// closing the descriptor, or a close(2) and the process's exit, only one does.
+pub fn detach_counted_fd(pid: Pid, fd_num: usize) -> Option<crate::vfs::FileDescriptor> {
+    let mut procs = PROCESS_TABLE.lock();
+    let p = procs.iter_mut().find(|p| p.pid == pid)?;
+    take_if_counted(p.file_descriptors.get_mut(fd_num)?)
+}
+
+/// `detach_counted_fd` for the whole table of a process that is ending.  A
+/// thread of it that is already Dead but still inside close(2) on another CPU
+/// either has emptied its slot before this or finds it empty.
+fn detach_counted_fds(pid: Pid) -> Vec<crate::vfs::FileDescriptor> {
+    PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)
+        .map(|p| p.file_descriptors.iter_mut().filter_map(take_if_counted).collect())
+        .unwrap_or_default()
 }
 
 /// Fork a process: create a child that is a copy of the parent.
@@ -5043,14 +5107,10 @@ pub fn fork_process_share_vm(
         )
     };
 
-    // Allocate a fresh kernel stack for the child.  Kernel stacks are never
-    // shared — only user-mode memory follows `CLONE_VM`.  Last step that can
-    // fail for lack of memory, and nothing to undo if it does.
-    let (stack_base, stack_top) = alloc_kernel_stack()?;
-    let kstack_span = stack_top - stack_base; // honest span (may be 4 KiB)
-
     // Bump socket fd refcounts for the duplicated table (same rationale as
-    // fork_process — POSIX.1-2017 §2.14 / man 2 fork).
+    // fork_process — POSIX.1-2017 §2.14 / man 2 fork).  Directly after the
+    // copy: until it is counted, a close(2) by another thread of the parent can
+    // free the object and its number can be given to somebody else's.
     inc_socket_refs_for_fork(&fds);
     // And bump pipe fd refcounts so the parent's posix_spawn cancel-pipe
     // (and any other inherited pipe end) survives until BOTH the parent's
@@ -5058,6 +5118,16 @@ pub fn fork_process_share_vm(
     inc_pipe_refs_for_fork(&fds);
     // And eventfd open-file-description refs (see `inc_eventfd_refs_for_fork`).
     inc_eventfd_refs_for_fork(&fds);
+
+    // Allocate a fresh kernel stack for the child.  Kernel stacks are never
+    // shared — only user-mode memory follows `CLONE_VM`.
+    let Some((stack_base, stack_top)) = alloc_kernel_stack() else {
+        for fd in fds.iter().flatten() {
+            release_detached_fd(fd);
+        }
+        return None;
+    };
+    let kstack_span = stack_top - stack_base; // honest span (may be 4 KiB)
 
     // Read parent's user-mode return site and TLS base.  RIP/RSP from the
     // parent's syscall frame; the caller will override them per clone_args.
@@ -5469,8 +5539,13 @@ pub fn alloc_vfork_child_stack(
 /// (`live_borrower`): until its execve(2) installs the new one, or its exit
 /// clears its `cr3`.
 pub fn release_vfork_ranges(tid: Tid) {
-    let (stack, tls) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid)
-        .map_or((None, None), |t| (t.vfork_isolated_stack.take(), t.vfork_isolated_tls.take()));
+    let ranges = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid)
+        .map_or((None, None), Thread::take_vfork_ranges);
+    unmap_vfork_ranges(ranges);
+}
+
+/// `(stack, tls)`, as `Thread::take_vfork_ranges` returns them.
+fn unmap_vfork_ranges((stack, tls): (Option<VforkRange>, Option<VforkRange>)) {
     if let Some(range) = stack {
         vfork_isolated_stack_cleanup(range);
     }

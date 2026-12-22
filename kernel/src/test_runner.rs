@@ -16278,8 +16278,8 @@ fn blocked_user_process(name: &str, elf: &[u8], args: &[&str]) -> Option<u64> {
     Some(pid)
 }
 
-/// clone(CLONE_VM) in a process that has begun to terminate fails and leaves
-/// nothing behind: no child on page tables the exit is about to free, and no
+/// clone(CLONE_VM) in a process that has begun to terminate, or without memory
+/// for the child's kernel stack, fails and leaves nothing behind: no child on page tables the exit is about to free, and no
 /// reference on the descriptors it had copied (here the write end of a pipe).
 fn test_clone_vm_refused_while_exiting() -> bool {
     use crate::proc::{self, ProcessState, PROCESS_TABLE};
@@ -16300,11 +16300,22 @@ fn test_clone_vm_refused_while_exiting() -> bool {
     let left = children();
     set_state(ProcessState::Active);
     let writers = crate::ipc::pipe::debug_writer_count(pipe);
+    // No memory for the child's kernel stack.  By then the copied descriptors
+    // must be counted (4: stdout and stderr of parent and child): copied but not
+    // counted, one that a sibling closes meanwhile could be recycled, and the
+    // child would later drop a stranger's reference.  The failure gives them back.
+    let (no_stack, writers_then) = proc::exit_test_hook::with_stack_failure(pipe,
+        || proc::fork_process_share_vm(parent, 0, &regs));
+    let writers_after = crate::ipc::pipe::debug_writer_count(pipe);
+    let no_stack_ok = no_stack.is_none() && children().is_empty() && writers_after == 2;
     // The same call works in a live process, so the refusal is not vacuous.
     let allowed = proc::fork_process_share_vm(parent, 0, &regs);
-    let ok = refused.is_none() && left.is_empty() && writers == 2 && allowed.is_some();
+    let ok = refused.is_none() && left.is_empty() && writers == 2 && allowed.is_some()
+        && no_stack_ok && writers_then == 4;
     test_println!("  while terminating: {:?}, children {:?}, pipe writers {} (want 2); alive: {:?}",
         refused, left, writers, allowed);
+    test_println!("  without a kernel stack: {:?}; pipe writers {} at the allocation (want 4), \
+        {} after it (want 2)", no_stack, writers_then, writers_after);
 
     for c in children() { proc::exit_group_pid(c, 0); }
     proc::exit_group_pid(parent, 0);
@@ -16320,6 +16331,7 @@ fn test_clone_vm_refused_while_exiting() -> bool {
 /// a page of its own at the same addresses, and execs or exits.  That page must
 /// survive; the range must be gone from the dead parent's records if they still
 /// exist (exec), and simply be forgotten if they do not (exit).
+/// If the parent lives, the range goes whoever ends the child.
 fn test_vfork_ranges_after_parent_death() -> bool {
     use crate::mm::vma::{VmArea, VmBacking, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS};
     use crate::proc::{self, ProcessState, PROCESS_TABLE, THREAD_TABLE};
@@ -16344,7 +16356,8 @@ fn test_vfork_ranges_after_parent_death() -> bool {
     let has_vma = |pid: u64, va: u64| PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
         .and_then(|p| p.vm_space.as_ref()).map(|vs| vs.find_vma(va).is_some());
 
-    let run = |arg: &str, reap_parent: bool, want_exit: i32| -> Option<bool> {
+    // Start a parent and its vfork child, parked in read(2) on the pipe `go`.
+    let start = |arg: &str| -> Option<(u64, u64, u64, u64, proc::VforkRange)> {
         let out = crate::ipc::pipe::create_pipe();
         let parent = blocked_user_process("borrow", &elf, &["exit_release_test", arg])?;
         proc::attach_stdout_pipe(parent, out);
@@ -16362,7 +16375,11 @@ fn test_vfork_ranges_after_parent_death() -> bool {
         poll(|| proc::exit_test_hook::asleep(child).then_some(()))?;
         let range = THREAD_TABLE.lock().iter().find(|t| t.pid == child)
             .and_then(|t| t.vfork_isolated_stack)?;
+        Some((out, parent, child, go, range))
+    };
 
+    let run = |arg: &str, reap_parent: bool, want_exit: i32| -> Option<bool> {
+        let (out, parent, child, go, range) = start(arg)?;
         // The parent dies; the child's new parent has the top page of the same
         // range mapped.
         proc::exit_group_pid(parent, 0);
@@ -16405,11 +16422,32 @@ fn test_vfork_ranges_after_parent_death() -> bool {
         Some(end == Some((want_exit, 0)) && adopter_vma == Some(true) && adopter_page == Some(frame)
             && parent_vma == if reap_parent { None } else { Some(false) })
     };
+    // The parent lives and the child is ended by somebody else, not by the
+    // thread the range is recorded on: the range must still go.
+    let end_from_outside = || -> Option<bool> {
+        let (out, parent, child, _, range) = start("borrow-exit")?;
+        let page = range.base + range.length - 0x1000;
+        let mapped = || (has_vma(parent, page),
+            crate::mm::vmm::virt_to_phys_in(range.cr3, page).is_some());
+        let before = mapped();
+        let tid = THREAD_TABLE.lock().iter().find(|t| t.pid == child).map(|t| t.tid)?;
+        proc::kill_thread(tid);
+        let after = mapped();
+        test_println!("  child killed from outside: (record, page) in its live parent {:?}, then {:?}",
+            before, after);
+        let _ = proc::waitpid(parent, child as i64);
+        proc::exit_group_pid(parent, 0);
+        let _ = proc::waitpid(0, parent as i64);
+        crate::ipc::pipe::pipe_close_reader(out);
+        Some(before == (Some(true), true) && after == (Some(false), false))
+    };
     let exec = run("borrow-exec", false, 123);
     let exit = run("borrow-exit", true, 3);
+    let killed = end_from_outside();
     if !was_active { crate::sched::disable(); }
-    if (exec, exit) != (Some(true), Some(true)) {
-        test_fail!(NAME, "exec {:?}, exit {:?} (None: could not set the case up)", exec, exit);
+    if (exec, exit, killed) != (Some(true), Some(true), Some(true)) {
+        test_fail!(NAME, "exec {:?}, exit {:?}, killed {:?} (None: could not set the case up)",
+            exec, exit, killed);
         return false;
     }
     test_pass!(NAME);

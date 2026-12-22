@@ -1257,24 +1257,21 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         3 => {
             let fd = arg1 as usize;
             let pid = crate::proc::current_pid_lockless();
-            // If it's a unix socket fd, close the underlying unix socket.
-            if crate::syscall::is_unix_socket_fd(pid, fd) {
-                let unix_id = crate::syscall::get_unix_socket_id(pid, fd);
-                crate::net::unix::close(unix_id);
+            // A pipe end, AF_UNIX socket or eventfd is one reference on an
+            // object that fork(2), dup(2) or SCM_RIGHTS may have shared.  Empty
+            // the slot first: only the thread that did drops the reference, so
+            // an exit of the process at this point does not drop it again.  The
+            // object goes away with its last reference (POSIX close()).
+            if let Some(f) = crate::proc::detach_counted_fd(pid, fd) {
+                #[cfg(feature = "test-mode")]
+                crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_CLOSE);
+                crate::proc::release_detached_fd(&f);
+                return 0;
+            }
             // If it's an AF_INET socket fd, close the underlying socket.
-            } else if crate::syscall::is_socket_fd(pid, fd) {
+            if crate::syscall::is_socket_fd(pid, fd) {
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
                 crate::net::socket::socket_close(socket_id);
-            }
-            // If it's an eventfd, drop one open-file-description reference.
-            // The counter slot is freed only when the LAST reference goes
-            // away (POSIX close(2)) — an eventfd inherited across fork(2)
-            // or duplicated via dup(2)/SCM_RIGHTS is one shared object, so
-            // a child's pre-execve close-on-exec scrub must not destroy
-            // the counter the parent still writes to.
-            if crate::syscall::is_eventfd_fd(pid, fd) {
-                let efd_id = crate::syscall::get_eventfd_id(pid, fd);
-                crate::ipc::eventfd::close(efd_id);
             }
             // Free timerfd / signalfd / inotifyfd slots.
             if crate::syscall::is_timerfd_fd(pid, fd) {
