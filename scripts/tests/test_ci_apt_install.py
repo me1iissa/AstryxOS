@@ -19,7 +19,9 @@ SCRIPT = ROOT / "scripts" / "ci-apt-install.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "build.yml"
 
 # Logs its argv, then does what the next line of $FAKE/<phase>.plan says
-# (default: succeed).  'stall-hard' also ignores SIGTERM, across the exec.
+# (default: succeed).  'stall-hard' also ignores SIGTERM, across the exec; 'slow'
+# and 'trickle' download without output, above and below the floor; 'chatter'
+# prints without downloading.
 FAKE_TOOL = r"""#!/bin/bash
 name=${0##*/}
 echo "$name $* [$DEBIAN_FRONTEND]" >> "$FAKE/calls"
@@ -33,14 +35,23 @@ case "$todo" in
   fail) exit 100 ;;
   stall) exec sleep 60 ;;
   stall-hard) trap '' TERM; exec sleep 60 ;;
+  slow) n=25 bytes=2000 ;;
+  trickle) n=300 bytes=10 ;;
+  chatter) n=25 bytes=0 ;;
+  chatter-on) n=300 bytes=0 ;;
 esac
+for ((i = 0; i < ${n:-0}; i++)); do
+  if [ "$bytes" -eq 0 ]; then echo "Setting up package $i"; fi
+  head -c "$bytes" /dev/zero >> "$FAKE/archives/partial/x.deb"
+  sleep 0.2
+done
 """
-# Like sudo's default env_reset: the caller's DEBIAN_FRONTEND does not pass.
+# Like sudo's default env_reset: the caller's variables do not pass.
 FAKE_SUDO = '#!/bin/bash\n[ "$1" = -n ] || exit 99\nshift\n' \
-            'unset DEBIAN_FRONTEND\nexec "$@"\n'
+            'unset DEBIAN_FRONTEND ${!CI_APT_@}\nexec "$@"\n'
 
-OPTS = ("-o Acquire::Retries=2 -o Acquire::http::Timeout=10 "
-        "-o Acquire::https::Timeout=10 -o DPkg::Lock::Timeout=30")
+OPTS = ("-o Acquire::Retries=3 -o Acquire::http::Timeout=30 "
+        "-o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=30")
 UPDATE = f"apt-get {OPTS} update [noninteractive]"
 INSTALL = f"apt-get {OPTS} install -y qemu-system-x86 ovmf [noninteractive]"
 REPAIR = "dpkg --configure -a [noninteractive]"
@@ -56,24 +67,33 @@ class ScriptTests(unittest.TestCase):
                                ("dpkg", FAKE_TOOL)):
                 (fake / name).write_text(body)
                 (fake / name).chmod(0o755)
+            (fake / "lists").mkdir()
+            (fake / "archives" / "partial").mkdir(parents=True)
             for phase, steps in plans.items():
                 (fake / f"{phase}.plan").write_text("\n".join(steps) + "\n")
+            # A regular file, not a pipe: reopening stdout would truncate it.
+            log = fake / "log"
+            out = log.open("w")
+            self.addCleanup(out.close)
             proc = subprocess.Popen(
-                ["bash", str(SCRIPT), *packages], text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                ["bash", str(SCRIPT), *packages],
+                stdout=out, stderr=subprocess.STDOUT,
                 start_new_session=True,
                 env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}",
-                     "FAKE": tmp, "CI_APT_UPDATE_DEADLINE": "1",
-                     "CI_APT_INSTALL_DEADLINE": "1", "CI_APT_KILL_AFTER": "1",
+                     "FAKE": tmp, "CI_APT_LISTS_DIR": f"{tmp}/lists",
+                     "CI_APT_ARCHIVES_DIR": f"{tmp}/archives",
+                     "CI_APT_STALL": "2", "CI_APT_MIN_BYTES": "1000",
+                     "CI_APT_POLL": "0.1", "CI_APT_KILL_AFTER": "1",
                      "CI_APT_RETRY_DELAY": "0", **(env or {})})
             try:
-                out, _ = proc.communicate(timeout=15)
+                proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
-                out, _ = proc.communicate()
-                self.fail(f"still running after 15 s; output so far:\n{out}")
+                proc.wait()
+                self.fail("still running after 15 s; output so far:\n"
+                          + log.read_text())
             calls = fake / "calls"
-            return (proc.returncode, out.splitlines(),
+            return (proc.returncode, log.read_text().splitlines(),
                     calls.read_text().splitlines() if calls.exists() else [])
 
     def install(self, **kw):
@@ -82,7 +102,8 @@ class ScriptTests(unittest.TestCase):
     def test_first_attempt_succeeds(self):
         rc, out, calls = self.install()
         self.assertEqual((rc, calls), (0, [UPDATE, INSTALL]))
-        self.assertIn("[ci-apt] attempt 1/3 phase=update deadline=1s", out)
+        self.assertIn("[ci-apt] attempt 1/3 phase=update stall=2s "
+                      "min_bytes=1000 budget_left=600s", out)
         self.assertRegex(out[-1], r"^\[ci-apt\] ok attempts=1 secs=\d+$")
 
     def test_failed_update_is_retried(self):
@@ -98,8 +119,36 @@ class ScriptTests(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 10)
                 self.assertEqual((rc, calls), (0, [UPDATE, UPDATE, INSTALL]))
                 self.assertRegex("\n".join(out),
-                                 r"phase=update result=timeout after=\d+s")
+                                 r"phase=update result=stall secs=\d+ bytes=0 "
+                                 r"window_secs=\d+ window_bytes=0")
                 self.assertRegex(out[-1], r"^\[ci-apt\] ok attempts=2 ")
+
+    def test_slow_download_above_the_floor_is_left_alone(self):
+        # 25 x 0.2 s, against a stall window of 2 s.
+        rc, out, calls = self.install(install=["slow"])
+        self.assertEqual((rc, calls), (0, [UPDATE, INSTALL]), out)
+        self.assertRegex("\n".join(out),
+                         r"phase=install result=ok secs=\d+ bytes=50000")
+
+    def test_trickle_below_the_floor_is_a_stall(self):
+        rc, out, calls = self.install(install=["trickle"])
+        self.assertEqual((rc, calls),
+                         (0, [UPDATE, INSTALL, REPAIR, UPDATE, INSTALL]))
+        self.assertRegex("\n".join(out), r"phase=install result=stall .*"
+                                         r"window_bytes=[1-9]\d{1,2}\b")
+
+    def test_output_without_download_is_not_a_stall(self):
+        rc, out, calls = self.install(install=["chatter"])
+        self.assertEqual((rc, calls), (0, [UPDATE, INSTALL]), out)
+        self.assertEqual([ln for ln in out if ln.startswith("Setting up")],
+                         [f"Setting up package {i}" for i in range(25)])
+
+    def test_budget_ends_a_phase_that_is_progressing(self):
+        rc, out, calls = self.install(install=["chatter-on"],
+                                      env={"CI_APT_BUDGET": "4"})
+        self.assertEqual((rc, calls), (1, [UPDATE, INSTALL]))
+        self.assertRegex(out[-1], r"^\[ci-apt\] failed attempts=1 "
+                                  r"secs=[45] phase=install reason=budget$")
 
     def test_interrupted_install_is_repaired_and_retried(self):
         rc, out, calls = self.install(install=["stall"])
@@ -108,7 +157,7 @@ class ScriptTests(unittest.TestCase):
         self.assertRegex("\n".join(out), r"attempt 2/3 phase=repair ")
 
     def test_every_attempt_fails(self):
-        for phase, how, reason in (("update", "stall", "timeout"),
+        for phase, how, reason in (("update", "stall", "stall"),
                                    ("install", "fail", "rc=100")):
             with self.subTest(phase=phase):
                 rc, out, calls = self.install(**{phase: [how] * 9})
@@ -119,9 +168,10 @@ class ScriptTests(unittest.TestCase):
 
     def test_usage_errors(self):
         self.assertEqual(self.run_script()[::2], (2, []))
-        # timeout(1) reads 0 as "no deadline".
-        rc, _, calls = self.install(env={"CI_APT_UPDATE_DEADLINE": "0"})
-        self.assertEqual((rc, calls), (2, []))
+        for env in ({"CI_APT_STALL": "0"}, {"CI_APT_LISTS_DIR": "/absent"}):
+            with self.subTest(env=env):
+                rc, _, calls = self.install(env=env)
+                self.assertEqual((rc, calls), (2, []))
 
 
 class WorkflowTests(unittest.TestCase):
@@ -134,19 +184,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([ln for ln in self.lines if re.search(
             r"\bapt-get\b|\bapt (update|install)\b", ln)], [])
 
-    def test_install_steps_have_a_limit_above_the_worst_case(self):
-        d = {k: int(v) for k, v in re.findall(
-            r"CI_APT_(\w+):-(\d+)", SCRIPT.read_text("utf-8"))}
-        kill, n = d["KILL_AFTER"], d["ATTEMPTS"]
-        worst = (n * (d["UPDATE_DEADLINE"] + d["INSTALL_DEADLINE"] + 2 * kill)
-                 + (n - 1) * (d["REPAIR_DEADLINE"] + kill + d["RETRY_DELAY"]))
+    def test_install_steps_have_a_limit_above_the_script_budget(self):
+        # The script stops itself and names the phase; the step limit must not
+        # fire first.  30 s: the last kill, and the rest of the step.
+        default = re.search(r"CI_APT_BUDGET:=(\d+)", SCRIPT.read_text("utf-8"))
         steps = [s for s in re.split(r"(?m)^      - ", "\n".join(self.lines))
                  if "scripts/ci-apt-install.sh" in s]
         self.assertTrue(steps)
         for step in steps:
             limit = re.search(r"(?m)^        timeout-minutes: (\d+)$", step)
             self.assertIsNotNone(limit, step)
-            self.assertGreater(int(limit.group(1)) * 60, worst)
+            budget = re.search(r'CI_APT_BUDGET: "(\d+)"', step) or default
+            self.assertGreaterEqual(int(limit.group(1)) * 60,
+                                    int(budget.group(1)) + 30, step)
 
 
 if __name__ == "__main__":

@@ -335,7 +335,7 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install build dependencies
-        timeout-minutes: 10
+        timeout-minutes: 11
         run: |
           bash scripts/ci-apt-install.sh e2fsprogs
 
@@ -381,7 +381,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
-        timeout-minutes: 10
+        timeout-minutes: 16
+        env:
+          CI_APT_BUDGET: "900"
         run: |
           # musl-tools provides musl-gcc for build-tcc.sh only: the test programs
           # are linked with a musl built from the pinned source
@@ -636,7 +638,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
-        timeout-minutes: 10
+        timeout-minutes: 16
+        env:
+          CI_APT_BUDGET: "900"
         run: |
           bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
@@ -814,7 +818,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
-        timeout-minutes: 10
+        timeout-minutes: 16
+        env:
+          CI_APT_BUDGET: "900"
         run: |
           bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
@@ -967,7 +973,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
-        timeout-minutes: 10
+        timeout-minutes: 14
+        env:
+          CI_APT_BUDGET: "780"
         run: |
           bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
@@ -1100,7 +1108,9 @@ jobs:
           targets: x86_64-unknown-uefi, x86_64-unknown-none
 
       - name: Install QEMU + OVMF + e2fsprogs + musl-tools
-        timeout-minutes: 10
+        timeout-minutes: 14
+        env:
+          CI_APT_BUDGET: "780"
         run: |
           bash scripts/ci-apt-install.sh qemu-system-x86 ovmf e2fsprogs musl-tools
           mke2fs -V
