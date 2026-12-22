@@ -289,6 +289,11 @@ pub(crate) fn user_buf_ok(ptr: u64, len: usize) -> bool {
     len == 0 || (ptr != 0 && validate_user_or_kdispatch_ptr(ptr, len))
 }
 
+/// Most bytes one receive transfers.  A larger length asks for this many, as
+/// read(2) documents: the range check uses the clamped length, so `SIZE_MAX`
+/// with a valid buffer is not refused merely because the sum wraps.
+pub(crate) const MAX_RW_COUNT: usize = 0x7FFF_F000;
+
 /// Snapshot a user buffer into a kernel-resident `Vec<u8>` under one
 /// SMAP bracket.
 ///
@@ -1918,9 +1923,11 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
         }
     };
 
-    // Read argv and envp arrays from user memory (null ptr → empty).
-    let mut argv_owned = crate::subsys::linux::syscall::read_user_argv(argv_ptr);
-    let envp_owned = crate::subsys::linux::syscall::read_user_argv(envp_ptr);
+    // Read argv and envp arrays from user memory (null ptr → empty; an address
+    // outside the user half → EFAULT).
+    use crate::subsys::linux::syscall::read_user_argv;
+    let (Some(mut argv_owned), Some(envp_owned)) =
+        (read_user_argv(argv_ptr), read_user_argv(envp_ptr)) else { return -14 };
 
     // Default argv to [path] if caller passed NULL — before shebang resolution,
     // because `resolve_shebang` needs argv[0] to rewrite the new argv tail.
@@ -3983,6 +3990,14 @@ pub(crate) fn sys_fbdev_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     // FBIOPAN_DISPLAY
     const FBIOPAN_DISPLAY:     u64 = 0x4606;
 
+    let arg_len = match request {
+        FBIOGET_VSCREENINFO => 160,
+        FBIOPUT_VSCREENINFO => 8, // only xres and yres are read
+        FBIOGET_FSCREENINFO => 80,
+        _ => 0,
+    };
+    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
+
     // Get current display parameters from the SVGA driver.
     let (fb_phys, width, height, pitch) =
         match crate::drivers::vmware_svga::get_framebuffer() {
@@ -3991,14 +4006,6 @@ pub(crate) fn sys_fbdev_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
         };
     let bpp:    u32 = 32;
     let line_length: u32 = pitch * (bpp / 8); // bytes per line
-
-    let arg_len = match request {
-        FBIOGET_VSCREENINFO => 160,
-        FBIOPUT_VSCREENINFO => 8, // only xres and yres are read
-        FBIOGET_FSCREENINFO => 80,
-        _ => 0,
-    };
-    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
 
     // SMAP bracket — arg_ptr is a user-VA for the syscall arg.
     let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };

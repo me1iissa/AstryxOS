@@ -430,7 +430,13 @@ pub fn dispatch(
             let port = arg5 as u16;
             if buf_len == 0 { return 0; }
             if !crate::syscall::user_buf_ok(arg2, buf_len) { return -14; } // EFAULT
-            let data = unsafe { core::slice::from_raw_parts(buf_ptr, buf_len) };
+            // Copied under one SMAP bracket (Intel SDM Vol. 3A §4.6); the send
+            // itself runs outside it.
+            let data_owned = {
+                let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
+                unsafe { core::slice::from_raw_parts(buf_ptr, buf_len) }.to_vec()
+            };
+            let data: &[u8] = &data_owned;
             if ip_packed == 0 {
                 // No destination — use connected destination (like send())
                 match crate::net::socket::socket_send(socket_id, data) {
@@ -454,7 +460,7 @@ pub fn dispatch(
             // recvfrom(socket_id, buf_ptr, buf_len, _, _) -> bytes_received or -errno
             let socket_id = arg1;
             let buf_ptr = arg2 as *mut u8;
-            let buf_len = arg3 as usize;
+            let buf_len = (arg3 as usize).min(crate::syscall::MAX_RW_COUNT);
             // Before the receive, so a refused call dequeues nothing.
             if !crate::syscall::user_buf_ok(arg2, buf_len) { return -14; } // EFAULT
             // Distinguish "would block" (-EAGAIN) from "orderly EOF" (0) the
@@ -471,6 +477,7 @@ pub fn dispatch(
                     let copy_len = data.len().min(buf_len);
                     if copy_len > 0 {
                         unsafe {
+                            let _g = crate::arch::x86_64::smap::UserGuard::new();
                             core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, copy_len);
                         }
                     }

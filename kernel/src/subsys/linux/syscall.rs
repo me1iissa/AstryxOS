@@ -565,15 +565,14 @@ fn in_own_frame(arm: impl FnOnce() -> i64) -> i64 {
 ///     [`crate::syscall::validate_user_ptr`] before Phase A.
 ///   * Each individual string pointer is range-checked before its
 ///     cstring scan begins.
-///   * A bad pointer aborts the read at that index — the caller sees a
-///     truncated argv, matching the existing pre-coalesce behaviour
-///     (which silently treated any faulting cstring as empty).
+///   * An array or string address outside the user half yields `None`, which
+///     the caller reports as EFAULT (execve(2)).
 ///
 /// References:
 ///   * Intel SDM Vol. 3A §4.6 — SMAP / CR4.SMAP / EFLAGS.AC semantics.
 ///   * POSIX `execve(2)` — argv / envp pointer-array shape and
 ///     `ARG_MAX` byte budget.
-pub(crate) fn read_user_argv(ptr: u64) -> alloc::vec::Vec<alloc::string::String> {
+pub(crate) fn read_user_argv(ptr: u64) -> Option<alloc::vec::Vec<alloc::string::String>> {
     /// Max number of argv/envp entries we will copy.  Matches the
     /// pre-coalesce loop bound; chosen well above any realistic argv
     /// or envp (Mozilla content processes peak at ~14 args / ~40 env).
@@ -587,9 +586,11 @@ pub(crate) fn read_user_argv(ptr: u64) -> alloc::vec::Vec<alloc::string::String>
     /// page.
     const STRING_SCAN_MAX: usize = USER_CSTR_MAX;
 
-    let mut result = alloc::vec::Vec::new();
     if ptr == 0 {
-        return result;
+        return Some(alloc::vec::Vec::new());
+    }
+    if !crate::syscall::user_buf_ok(ptr, 8) {
+        return None;
     }
 
     // Phase A — validate the pointer-array range.  We pessimistically
@@ -617,7 +618,7 @@ pub(crate) fn read_user_argv(ptr: u64) -> alloc::vec::Vec<alloc::string::String>
         probe /= 2;
     }
     if probe < 16 {
-        return result;
+        return Some(alloc::vec::Vec::new());
     }
     read_user_argv_bounded(ptr, probe / 8 - 1, ARG_MAX_BYTES, STRING_SCAN_MAX)
 }
@@ -637,7 +638,7 @@ fn read_user_argv_bounded(
     max_entries: usize,
     arg_max_bytes: usize,
     string_scan_max: usize,
-) -> alloc::vec::Vec<alloc::string::String> {
+) -> Option<alloc::vec::Vec<alloc::string::String>> {
     let mut result = alloc::vec::Vec::new();
 
     // Phase A — pointer-array snapshot under ONE SMAP bracket.  We
@@ -674,24 +675,14 @@ fn read_user_argv_bounded(
     }
     ptrs.truncate(count);
     if count == 0 {
-        return result;
+        return Some(result);
     }
 
-    // Per-string range checks — pure arithmetic, no bracket.  A bad
-    // pointer truncates the argv at that index, matching the
-    // pre-coalesce behaviour where the per-string copy would
-    // silently return an empty slice on a NULL/invalid pointer.
-    let mut valid_count = 0usize;
-    while valid_count < count {
-        let p = ptrs[valid_count];
-        if p == 0 || !crate::syscall::validate_user_ptr(p, 1) {
-            break;
-        }
-        valid_count += 1;
+    // Per-string range checks — pure arithmetic, no bracket.
+    if ptrs.iter().any(|&p| !crate::syscall::validate_user_ptr(p, 1)) {
+        return None;
     }
-    if valid_count == 0 {
-        return result;
-    }
+    let mut valid_count = count;
 
     // Phase B — measure every cstring length under ONE SMAP bracket so
     // Phase C can size the staging allocation exactly (avoiding the
@@ -736,7 +727,7 @@ fn read_user_argv_bounded(
         total_len = total_len.saturating_sub(lens[valid_count]);
     }
     if valid_count == 0 {
-        return result;
+        return Some(result);
     }
 
     // Phase C — allocate exact-sized staging buffer (one allocation,
@@ -788,7 +779,7 @@ fn read_user_argv_bounded(
         let bytes = &staging[offsets[i]..offsets[i] + lens[i]];
         result.push(alloc::string::String::from_utf8_lossy(bytes).into_owned());
     }
-    result
+    Some(result)
 }
 
 /// Marshal a Linux `struct sockaddr_in` into a user buffer for
@@ -2163,7 +2154,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let pid = crate::proc::current_pid_lockless();
             let fd = arg1 as usize;
             let buf_ptr = arg2 as *mut u8;
-            let len = arg3 as usize;
+            let len = (arg3 as usize).min(crate::syscall::MAX_RW_COUNT);
             // flags (arg4): MSG_DONTWAIT = 0x40 (per <sys/socket.h>).
             // MSG_PEEK / MSG_WAITALL not yet wired (out of scope here);
             // userspace DNS resolvers (musl getaddrinfo, busybox nslookup)
@@ -2351,6 +2342,17 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // byte is queued.
             if iovecs_owned.iter().any(|v| !crate::syscall::user_buf_ok(v[0], v[1] as usize)) {
                 return -14; // EFAULT
+            }
+            // So does a bad control buffer (msg_control, msg_controllen): the
+            // data must not go out without the descriptors meant to travel
+            // with it.  NULL means there is none.
+            let (ctrl, ctrl_len) = unsafe {
+                let _g = crate::arch::x86_64::smap::UserGuard::new();
+                (core::ptr::read_unaligned(msghdr_ptr.add(4)),
+                 core::ptr::read_unaligned(msghdr_ptr.add(5)) as usize)
+            };
+            if ctrl != 0 && !crate::syscall::user_buf_ok(ctrl, ctrl_len) {
+                return -14; // EFAULT — sendmsg(2)
             }
             // SCM_RIGHTS first-byte bind: capture the peer's recv-stream
             // position BEFORE any data iovec of this frame is pushed, so a
@@ -4437,11 +4439,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 131: sigaltstack(ss, old_ss) — stub
         131 => 0,
         // 158: arch_prctl(code, addr) — user-mode entry gate on addr for
-        // ARCH_GET_FS/ARCH_GET_GS only.  For ARCH_SET_FS/ARCH_SET_GS, the
-        // `addr` arg is the MSR value to write (not a pointer), so no
-        // range check applies.  CWE-823.  Stricter low-canonical bound
-        // rejects the non-canonical hole — a non-canonical write would
-        // #GP rather than #PF and panic the kernel.
+        // ARCH_GET_FS/ARCH_GET_GS only.  For ARCH_SET_FS/ARCH_SET_GS, `addr`
+        // is the MSR value to write (not a pointer); the handler checks it.
+        // CWE-823.  Stricter low-canonical bound rejects the non-canonical
+        // hole — a non-canonical write would #GP rather than #PF and panic
+        // the kernel.
         158 => {
             const ARCH_GET_FS: u64 = 0x1003;
             const ARCH_GET_GS: u64 = 0x1004;
@@ -5339,6 +5341,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // Delegate to poll (syscall 7), ignoring sigmask.
             // NULL tmo_p (arg3==0) = block indefinitely (-1).
             // Non-NULL tmo_p = parse struct timespec and convert to ms.
+            if arg3 != 0 && !crate::syscall::user_buf_ok(arg3, 16) {
+                return -14; // EFAULT — ppoll(2)
+            }
             let timeout_ms: i64 = if arg3 == 0 {
                 -1 // NULL timeout = block indefinitely (POSIX)
             } else {
@@ -6135,6 +6140,9 @@ fn sys_select_linux(
             return -14; // EFAULT
         }
     }
+    if timeout != 0 && !crate::syscall::user_buf_ok(timeout, 16) {
+        return -14; // EFAULT — not an endless wait
+    }
     let mut ready = 0i64;
 
     // When called from kernel-test dispatch (dispatch_linux_kernel / KernelDispatchGuard),
@@ -6299,8 +6307,6 @@ fn sys_select_linux(
         crate::x11::poll();
         let timeout_ms: i64 = if timeout == 0 {
             -1 // NULL → infinite
-        } else if !kernel_dispatch && !crate::syscall::validate_user_ptr(timeout, 16) {
-            -1 // bad user pointer — treat as infinite to be conservative
         } else {
             // struct timeval { tv_sec: i64, tv_usec: i64 } on x86_64.
             let (tv_sec, tv_usec) = unsafe {
@@ -8008,6 +8014,12 @@ pub fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
     const ARCH_GET_FS: u64 = 0x1003;
     const ARCH_GET_GS: u64 = 0x1004;
 
+    // A segment base outside the process address space is EPERM (arch_prctl(2)).
+    // WRMSR of a non-canonical one raises #GP (Intel SDM Vol. 2, WRMSR).
+    if matches!(code, ARCH_SET_FS | ARCH_SET_GS) && addr >= crate::syscall::USER_VA_LIMIT {
+        return -1; // EPERM
+    }
+
     match code {
         ARCH_SET_FS => {
             // FS_BASE-trace probe — record the explicit user-mode WRMSR
@@ -9463,8 +9475,8 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
     const SA_RESTORER: u64 = 0x04000000;
     /// Minimum valid user-space pointer: reject anything below one page.
     const USER_PTR_MIN: u64 = 0x1000;
-    /// Maximum valid user-space pointer (below the kernel half).
-    const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
+    // The whole 32-byte struct must fit below the user limit, not only its start.
+    let in_range = |ptr: u64| ptr >= USER_PTR_MIN && crate::syscall::validate_user_ptr(ptr, 32);
 
     let sig = crate::signal::signal_arg(sig).unwrap_or(0);
     if sig == 0 || sig >= MAX_SIGNAL || sig == SIGKILL || sig == SIGSTOP {
@@ -9478,10 +9490,10 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
     // rt_sigaction has NO under-bypass rejection canary — its Test-240 matrix
     // entry uses dispatch_linux (bypass inactive) — so this is safe.
     let kbypass = crate::syscall::user_ptr_check_bypassed();
-    if oldact != 0 && !kbypass && (oldact < USER_PTR_MIN || oldact >= USER_PTR_MAX) {
+    if oldact != 0 && !kbypass && !in_range(oldact) {
         return -14; // EFAULT
     }
-    if act != 0 && !kbypass && (act < USER_PTR_MIN || act >= USER_PTR_MAX) {
+    if act != 0 && !kbypass && !in_range(act) {
         return -14; // EFAULT
     }
 
@@ -9608,11 +9620,12 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
 /// per-thread serialized.
 fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -> i64 {
     const USER_PTR_MIN: u64 = 0x1000;
-    const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
-    if oldset != 0 && (oldset < USER_PTR_MIN || oldset >= USER_PTR_MAX) {
+    // The whole 8-byte sigset_t must fit below the user limit.
+    let in_range = |ptr: u64| ptr >= USER_PTR_MIN && crate::syscall::validate_user_ptr(ptr, 8);
+    if oldset != 0 && !in_range(oldset) {
         return -14; // EFAULT
     }
-    if set != 0 && (set < USER_PTR_MIN || set >= USER_PTR_MAX) {
+    if set != 0 && !in_range(set) {
         return -14; // EFAULT
     }
 
