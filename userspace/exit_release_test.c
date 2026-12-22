@@ -494,7 +494,32 @@ static void body_orphan(void) {
     syscall(SYS_exit_group, 5);
 }
 
+/* argv[1] "hold-read", "hold-spin" or "hold-fork", for the kernel test that ends
+ * a process while another CPU is on its page tables.  The first thread waits in
+ * read(2) for good.  A second one, or a forked child, announces itself on fd 1,
+ * then waits in read(2) too or runs in user mode without system calls. */
+static void *hold_cpu(void *spin) {
+    char c;
+    syscall(SYS_write, 1, "x", 1);
+    while (spin) __asm__ volatile("pause");
+    for (;;) syscall(SYS_read, go[0], &c, 1);
+    return NULL;
+}
+
+static void hold(const char *how) {
+    pthread_t t;
+    char c;
+    if (make_pipe(go)) _exit(124);
+    if (strcmp(how, "fork") == 0) {
+        if (fork() == 0) hold_cpu(go);
+    } else if (pthread_create(&t, NULL, hold_cpu, strcmp(how, "spin") ? NULL : go) != 0) {
+        _exit(121);
+    }
+    for (;;) syscall(SYS_read, go[0], &c, 1);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strncmp(argv[1], "hold-", 5) == 0) hold(argv[1] + 5);
     if (argc > 1 && strncmp(argv[1], "borrow-", 7) == 0)
         borrow_and_block(strcmp(argv[1], "borrow-exec") == 0);
     if (argc > 1) _exit(123);        /* the image BY_EXIT_IN_EXEC must not reach */

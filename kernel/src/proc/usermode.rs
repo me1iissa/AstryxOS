@@ -400,18 +400,10 @@ pub fn user_mode_bootstrap() {
         proc::current_tid(), entry_rip, entry_rsp, user_cr3, entry_rdx, entry_r8
     );
 
-    // Switch to the per-process page table.
-    let current_cr3 = crate::mm::vmm::get_cr3();
-    if user_cr3 != 0 && user_cr3 != current_cr3 {
-        // Bracket the CR3 write with active-CPU mask updates so the
-        // TLB shootdown protocol can target this CPU correctly.
-        // Order: set NEW bit → write CR3 → clear OLD bit.  This avoids
-        // the "neither bit set" window in which a concurrent shootdown
-        // for the new CR3 could miss this CPU.  See mm/tlb.rs.
-        crate::mm::tlb::note_cr3_load(user_cr3);
-        unsafe { crate::mm::vmm::switch_cr3(user_cr3); }
-        crate::mm::tlb::note_cr3_unload(current_cr3);
-    }
+    // Switch to the per-process page table.  From the process record, not from
+    // the copy above: the process may have been killed, and its page tables
+    // freed, since this thread was picked.  Does not return in that case.
+    proc::enter_process_address_space(pid);
 
     // Set kernel stack for Ring 3 → Ring 0 transitions.
     unsafe {
