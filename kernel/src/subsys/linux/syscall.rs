@@ -10843,6 +10843,7 @@ fn sys_eventfd_linux(initval: u64, flags: u32) -> i64 {
     let proc = match procs.iter_mut().find(|p| p.pid == pid) {
         Some(p) => p,
         None => {
+            drop(procs); // the close rings the poll bell
             crate::ipc::eventfd::close(efd_id);
             return -3;
         }
@@ -10875,6 +10876,7 @@ fn sys_eventfd_linux(initval: u64, flags: u32) -> i64 {
         proc.file_descriptors.push(None);
         i
     } else {
+        drop(procs); // the close rings the poll bell
         crate::ipc::eventfd::close(efd_id);
         return -24; // EMFILE
     };

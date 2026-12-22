@@ -1327,6 +1327,33 @@ for bin in "${TEST_BINS[@]}"; do
     fi
 done
 
+# ── exec_cloexec_test (static musl): compile and stage ──────────────────────
+# execve(2) with close-on-exec pipe, AF_UNIX and eventfd descriptors.  Run by
+# the kernel test runner as /disk/bin/exec_cloexec_test.
+EXEC_CLOEXEC_TEST_SRC="${ROOT_DIR}/userspace/exec_cloexec_test.c"
+EXEC_CLOEXEC_TEST_BIN="${BUILD_DIR}/exec_cloexec_test"
+if [ -f "${EXEC_CLOEXEC_TEST_SRC}" ]; then
+    if [ ! -f "${EXEC_CLOEXEC_TEST_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${EXEC_CLOEXEC_TEST_SRC}" -nt "${EXEC_CLOEXEC_TEST_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -o "${EXEC_CLOEXEC_TEST_BIN}" "${EXEC_CLOEXEC_TEST_SRC}"
+            echo "[DATA-DISK] Compiled exec_cloexec_test (musl static ELF, $(stat -c%s "${EXEC_CLOEXEC_TEST_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/exec_cloexec_test will be absent"
+        fi
+    fi
+    if [ -f "${EXEC_CLOEXEC_TEST_BIN}" ]; then
+        cp -f "${EXEC_CLOEXEC_TEST_BIN}" "${STAGING_TREE}/bin/exec_cloexec_test"
+        echo "[DATA-DISK] Staged exec_cloexec_test to /bin/exec_cloexec_test"
+    fi
+fi
+
 # ── mprotect_test (static musl): compile and stage ──────────────────────────
 # Checks that mprotect(2) never lets a store reach a frame another mapping or
 # process still owns (page cache, fork copy-on-write), that shared mappings
