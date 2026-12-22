@@ -976,6 +976,11 @@ pub fn run() -> ! {
     total += 1;
     if test_signal_set_numbering() { passed += 1; }
 
+    // ── Test 18f: ignored signals are discarded, not queued ─────────────
+
+    total += 1;
+    if test_signal_ignored_discarded() { passed += 1; }
+
     // ── Test 18b: [SIGNAL/VMA] snapshot policy ──────────────────────────
 
     total += 1;
@@ -11266,6 +11271,144 @@ fn test_signal_set_numbering() -> bool {
     want!("signalfd bytes read", got, Ok(128));
     want!("ssi_signo", info[0], SIGUSR1);
     crate::ipc::signalfd::close(id);
+    swap_state(saved);
+    crate::proc::signal_pending_hint_set(pid, saved_hint);
+
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+// ── Test 18f: ignored signals are discarded, not queued ─────────────────────
+//
+// POSIX.1-2017 XSH 2.4.1 / 2.4.3 and sigaction(): a signal whose action is to
+// ignore it is discarded when it is generated unblocked, stays pending while it
+// is blocked, and is discarded when it is unblocked or its action becomes
+// "ignore".  Checks the posting decision, each kernel path that posts, and the
+// per-process pending hint.
+
+fn test_signal_ignored_discarded() -> bool {
+    use crate::signal::{SigAction, SigDefault, SignalState, SIGALRM, SIGCHLD, SIGCONT, SIGKILL,
+                        SIGTERM, SIGTTIN, SIGTTOU, SIGURG, SIGUSR1, SIGWINCH};
+    const NAME: &str = "ignored signals are discarded";
+    test_header!(NAME);
+    let mut ok = true;
+    macro_rules! want {
+        ($what:expr, $got:expr, $want:expr) => {{
+            let (got, want) = ($got, $want);
+            if got != want {
+                test_fail!(NAME, "{}: got {:x?}, want {:x?}", $what, got, want);
+                ok = false;
+            }
+        }};
+    }
+    let handler = SigAction::Handler { addr: 0x1000, restorer: 0 };
+
+    want!("default_action(SIGURG)", SignalState::default_action(SIGURG), SigDefault::Ignore);
+    want!("default_action(SIGTTIN)", SignalState::default_action(SIGTTIN), SigDefault::Stop);
+    want!("default_action(SIGTTOU)", SignalState::default_action(SIGTTOU), SigDefault::Stop);
+
+    // The posting decision: (signal, action, queued when unblocked).  A blocked
+    // signal is queued whatever its action.
+    for (sig, action, queued) in [
+        (SIGUSR1, SigAction::Ignore, false), (SIGUSR1, SigAction::Default, true),
+        (SIGTERM, SigAction::Default, true), (SIGCHLD, SigAction::Default, false),
+        (SIGURG, SigAction::Default, false), (SIGWINCH, SigAction::Default, false),
+        (SIGCONT, SigAction::Default, false), (SIGCHLD, handler, true), (SIGURG, handler, true),
+        (SIGTTIN, SigAction::Default, true), (SIGKILL, SigAction::Ignore, true),
+    ] {
+        let mut ss = SignalState::new();
+        ss.actions[sig as usize] = action;
+        ss.send(sig);
+        want!(alloc::format!("signal {} {:?} unblocked: would interrupt", sig, action),
+            ss.has_pending(), queued);
+        let mut ss = SignalState::new();
+        ss.actions[sig as usize] = action;
+        ss.blocked = !0;
+        ss.send(sig);
+        want!(alloc::format!("signal {} {:?} blocked: pending", sig, action),
+            ss.pending, crate::signal::sigbit(sig));
+    }
+
+    // Posting paths, on a process that never runs: kill(2) by pid and by group,
+    // and timer expiry.  Child exit and PR_SET_PDEATHSIG post through kill.
+    let target = crate::proc::create_kernel_process_suspended("sigign_target", 0);
+    let set_up = |action: SigAction, blocked: u64| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == target) {
+            let mut ss = SignalState::new();
+            for sig in [SIGUSR1, SIGALRM] { ss.actions[sig as usize] = action; }
+            ss.blocked = blocked;
+            p.signal_state = Some(ss);
+            p.pgid = target as u32;
+            p.alarm_deadline_ticks = 1;
+            p.alarm_interval_ticks = 0;
+        }
+        crate::proc::signal_pending_hint_set(target, 0);
+    };
+    let pending = || {
+        let set = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == target)
+            .and_then(|p| p.signal_state.as_ref()).map_or(!0, |ss| ss.pending);
+        (set, crate::proc::signal_pending_hint_get(target))
+    };
+    let by_pid = || crate::signal::kill(target, SIGUSR1);
+    let by_group = || crate::signal::kill((target as i64).wrapping_neg() as u64, SIGUSR1);
+    let by_alarm = || { crate::subsys::linux::syscall::check_and_deliver_alarm_pub(target); 0 };
+    let paths: [(&str, &dyn Fn() -> i64, u64); 3] =
+        [("kill", &by_pid, 0x200), ("group kill", &by_group, 0x200), ("alarm", &by_alarm, 0x2000)];
+    for (path, post, bit) in paths {
+        for (action, blocked, set) in [(SigAction::Ignore, 0, 0), (SigAction::Ignore, !0, bit),
+                                       (SigAction::Default, 0, bit), (handler, 0, bit)] {
+            set_up(action, blocked);
+            want!(alloc::format!("{} result", path), post(), 0);
+            want!(alloc::format!("{} {:?} blocked={:#x}: (pending, hint)", path, action, blocked),
+                pending(), (set, set));
+        }
+    }
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == target) {
+        p.state = crate::proc::ProcessState::Zombie;
+    }
+    for t in crate::proc::THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == target) {
+        t.state = crate::proc::ThreadState::Dead;
+    }
+
+    // sigaction and sigprocmask on the running process, whose signal state is
+    // put back afterwards.  Each step starts with SIGUSR1 or SIGCHLD blocked
+    // and pending and must leave neither the bit nor the hint.
+    let pid = crate::proc::current_pid();
+    let swap_state = |new: Option<SignalState>| {
+        crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)
+            .and_then(|p| core::mem::replace(&mut p.signal_state, new))
+    };
+    let saved = swap_state(None);
+    let saved_hint = saved.as_ref().map_or(0, |s| s.pending);
+    let linux_sigaction = |sig: u8, disposition: u64| {
+        let act = [disposition, 0, 0, 0];
+        crate::syscall::dispatch_linux_kernel(13, sig as u64, act.as_ptr() as u64, 0, 8, 0, 0)
+    };
+    let native_ign = || crate::syscall::sys_sigaction(SIGUSR1, 1);
+    let linux_ign = || linux_sigaction(SIGUSR1, 1);
+    let linux_dfl = || linux_sigaction(SIGCHLD, 0);
+    let native_unblock = || { crate::syscall::sys_sigprocmask(2, 0); 0 };
+    let steps: [(&str, u8, &dyn Fn() -> i64); 4] = [
+        ("native sigaction SIG_IGN", SIGUSR1, &native_ign),
+        ("rt_sigaction SIG_IGN", SIGUSR1, &linux_ign),
+        ("rt_sigaction SIG_DFL", SIGCHLD, &linux_dfl),
+        ("unblock of an ignored signal", SIGCHLD, &native_unblock),
+    ];
+    for (step, sig, act) in steps {
+        let mut ss = SignalState::new();
+        ss.set_blocked(!0);
+        swap_state(Some(ss));
+        let bit = crate::signal::sigbit(sig);
+        want!(alloc::format!("{}: kill", step), crate::signal::kill(pid, sig), 0);
+        want!(alloc::format!("{}: hint before", step),
+            crate::proc::signal_pending_hint_get(pid), bit);
+        want!(alloc::format!("{}: result", step), act(), 0);
+        want!(alloc::format!("{}: hint after", step),
+            crate::proc::signal_pending_hint_get(pid), 0);
+        want!(alloc::format!("{}: pending after", step),
+            swap_state(None).map(|ss| ss.pending), Some(0));
+    }
     swap_state(saved);
     crate::proc::signal_pending_hint_set(pid, saved_hint);
 
@@ -26318,7 +26461,8 @@ fn test_sigchld_delivery() -> bool {
     test_header!("SIGCHLD delivery + memory cleanup on child exit");
 
     // 1. Create a mock parent process (never runs — thread stays Blocked).
-    //    We just need a PID with a signal_state to receive SIGCHLD.
+    //    We just need a PID with a signal_state to receive SIGCHLD.  It blocks
+    //    SIGCHLD, because unblocked and with no handler it would be discarded.
     let parent_pid = crate::proc::create_kernel_process_suspended(
         "sigchld_parent",
         0u64,
@@ -26326,7 +26470,9 @@ fn test_sigchld_delivery() -> bool {
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == parent_pid) {
-            p.signal_state = Some(crate::signal::SignalState::new());
+            let mut ss = crate::signal::SignalState::new();
+            ss.set_blocked(crate::signal::sigbit(crate::signal::SIGCHLD));
+            p.signal_state = Some(ss);
         }
     }
     // Keep the parent thread Blocked so the scheduler never attempts to run it.
@@ -50154,8 +50300,27 @@ fn test_clone3_clear_sighand() -> bool {
         ss.actions[crate::signal::SIGINT  as usize] =
             crate::signal::SigAction::Handler { addr: 0xC0DE_0001, restorer: 0 };
         ss.action_flags[crate::signal::SIGINT as usize] = 0xCAFEBABE;
+        // A pending SIGCHLD with a handler: the reset to SIG_DFL makes it an
+        // ignored signal, which must be discarded (sigaction()).
+        ss.actions[crate::signal::SIGCHLD as usize] =
+            crate::signal::SigAction::Handler { addr: 0xC0DE_0002, restorer: 0 };
+        ss.send_for_pid(crate::signal::SIGCHLD, child_pid);
     }
+    let pending_and_hint = || {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        let ss = procs.iter().find(|p| p.pid == child_pid).and_then(|p| p.signal_state.as_ref());
+        (ss.map_or(!0, |ss| ss.pending), crate::proc::signal_pending_hint_get(child_pid))
+    };
+    let before = pending_and_hint();
     crate::proc::clear_sighand(child_pid);
+    let after = pending_and_hint();
+    if before != (0x1_0000, 0x1_0000) || after != (0, 0) {
+        test_fail!("clone3_clear_sighand",
+            "pending SIGCHLD (set, hint): before={:x?} (want 10000), after={:x?} (want 0)",
+            before, after);
+        return false;
+    }
+    test_println!("  pending SIGCHLD discarded by the reset to Default ✓");
 
     let (c_usr1b, c_usr2b, c_intb, c_int_flags) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
