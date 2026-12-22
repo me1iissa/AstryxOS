@@ -2920,6 +2920,14 @@ pub fn run() -> ! {
     total += 1;
     if test_vfork_parent_commit_keeps_dead() { passed += 1; }
 
+    // ── a vfork parent stays suspended across stray wake-ups (userspace) ──
+    total += 1;
+    if test_vfork_parent_survives_stray_wakes() { passed += 1; }
+
+    // ── ... and stops waiting when it is killed or its time limit passes ──
+    total += 1;
+    if test_vfork_parent_wait_is_bounded() { passed += 1; }
+
     // ── Test 211: get_user_rsp_rbp rejects a stale per-CPU frame (W86) ────
     // Regression guard for the kernel bugcheck observed when the IDT
     // user-mode fatal-exception path called proc::exit_group and the
@@ -10615,109 +10623,110 @@ fn test_vfs_path_cache_rename_unlink() -> bool {
     true
 }
 
-/// The resolve-storm microbench (the necko-deadline shape): N repeat ENOENT
-/// probes of one path.  Post-warm probes must be served entirely from the
-/// negative cache — zero FS dispatches — and the measured TSC cost must
-/// collapse relative to the flushed-cold walk.
-fn test_vfs_path_cache_storm() -> bool {
-    test_header!("VFS-PATHCACHE-STORM: repeat ENOENT probes collapse to cache hits");
+/// One leg of `test_vfs_path_cache_storm`: time `n` cold and `n` warm failing
+/// lookups of `probe` one by one, and check that the warm ones were served by
+/// the negative cache and that their median cost is below `max_pct` percent of
+/// the cold median.
+///
+/// The medians are compared, not the sums: one long interruption (a timer
+/// interrupt, the host descheduling the vCPU) can add more cycles to a single
+/// probe than all the others cost together, so it can decide a sum, but it
+/// moves a median by at most one rank.  Half of a loop's probes have to be
+/// disturbed to move its median out of the undisturbed range.  The minimum is
+/// not used because there one odd sample is enough again, e.g. a short reading
+/// from a TSC that differs between CPUs.
+///
+/// Every check is made and reported, so a regression shows both the counters
+/// and the timing.
+fn path_cache_storm_leg(leg: &str, probe: &str, n: usize, max_pct: u64) -> bool {
+    use crate::arch::x86_64::irq::rdtsc;
     use crate::vfs::{self, path_cache, VfsError};
 
-    #[inline]
-    fn rdtsc() -> u64 {
-        let lo: u32;
-        let hi: u32;
-        unsafe {
-            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi,
-                             options(nomem, nostack, preserves_flags));
+    // Per-probe TSC deltas, sorted, or None if a probe did not return ENOENT.
+    let run = |kind: &str, flush_each: bool| -> Option<alloc::vec::Vec<u64>> {
+        let mut tsc = alloc::vec::Vec::with_capacity(n);
+        for _ in 0..n {
+            if flush_each { path_cache::_test_flush(); }
+            let t0 = rdtsc();
+            let res = vfs::stat(probe);
+            tsc.push(rdtsc().wrapping_sub(t0));
+            if !matches!(res, Err(VfsError::NotFound)) {
+                test_fail!("VFS-PATHCACHE-STORM", "{} {} probe: want ENOENT, got {:?}",
+                    leg, kind, res.map(|s| s.inode));
+                return None;
+            }
         }
-        ((hi as u64) << 32) | lo as u64
+        tsc.sort_unstable();
+        Some(tsc)
+    };
+
+    // Cold: flush before every probe so each walk pays the full per-component
+    // dispatch cost.
+    let Some(cold) = run("cold", true) else { return false };
+
+    // Warm: one priming probe, then n probes that must all be negative hits.
+    path_cache::_test_flush();
+    let _ = vfs::stat(probe);
+    let (_, neg_before, _, ins_before, _, _) = path_cache::stats();
+    let Some(warm) = run("warm", false) else { return false };
+    let (_, neg_after, _, ins_after, _, _) = path_cache::stats();
+
+    let pct = |w: u64, c: u64| w.saturating_mul(100) / c.max(1);
+    let avg = |v: &[u64]| v.iter().fold(0u64, |a, &x| a.saturating_add(x)) / n as u64;
+    let (cold_avg, warm_avg) = (avg(&cold), avg(&warm));
+    let (cold_med, warm_med) = (cold[n / 2], warm[n / 2]);
+    // The averages (the sums over n) are information only.
+    test_println!("  {}: cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
+        leg, cold_avg, warm_avg, n, pct(warm_avg, cold_avg));
+    test_println!("  {}: cold median {}, warm median {} (ratio {}%, limit {}%), slowest warm probe {}",
+        leg, cold_med, warm_med, pct(warm_med, cold_med), max_pct, warm[n - 1]);
+
+    // Primary evidence, independent of time: every warm probe ended in a
+    // negative hit and none missed on the final component and re-inserted it.
+    let mut ok = true;
+    if neg_after - neg_before < n || ins_after != ins_before {
+        test_fail!("VFS-PATHCACHE-STORM",
+            "{} warm probes not pure cache hits (neg {} -> {}, ins {} -> {}, {} probes)",
+            leg, neg_before, neg_after, ins_before, ins_after, n);
+        ok = false;
     }
+    if warm_med.saturating_mul(100) >= cold_med.saturating_mul(max_pct) {
+        test_fail!("VFS-PATHCACHE-STORM",
+            "{} warm probes not cheap enough: median warm {} vs cold {} TSC (want <{}%)",
+            leg, warm_med, cold_med, max_pct);
+        ok = false;
+    }
+    ok
+}
+
+/// The resolve-storm microbench (the necko-deadline shape): N repeat ENOENT
+/// probes of one path.  Post-warm probes must be served entirely from the
+/// negative cache — zero FS dispatches — and the median probe must cost less
+/// than the median flushed-cold walk (see `path_cache_storm_leg`).
+fn test_vfs_path_cache_storm() -> bool {
+    test_header!("VFS-PATHCACHE-STORM: repeat ENOENT probes collapse to cache hits");
+    use crate::vfs;
 
     // A directory with enough entries that a cold final-component miss does
     // non-trivial scan work (the shape of a profile dir holding cert9.db).
+    // The names are as long as the probed one, so each entry costs a compare.
     let _ = vfs::mkdir("/tmp/pc_storm");
-    for i in 0..100u32 {
-        let name = alloc::format!("/tmp/pc_storm/filler_{:03}", i);
+    for i in 0..400u32 {
+        let name = alloc::format!("/tmp/pc_storm/filler_{:05}", i);
         if vfs::create_file(&name).is_err() {
             test_fail!("VFS-PATHCACHE-STORM", "setup create #{} failed", i);
             return false;
         }
     }
 
-    const N: usize = 200;
-    let probe = "/tmp/pc_storm/cert9.db-wal";
-
-    // Cold loop: flush before every probe so each walk pays the full
-    // per-component dispatch cost.
-    let mut cold_tsc: u64 = 0;
-    for _ in 0..N {
-        path_cache::_test_flush();
-        let t0 = rdtsc();
-        match vfs::stat(probe) {
-            Err(VfsError::NotFound) => {}
-            other => {
-                test_fail!("VFS-PATHCACHE-STORM", "cold probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                return false;
-            }
-        }
-        cold_tsc += rdtsc().wrapping_sub(t0);
-    }
-
-    // Warm loop: one priming probe, then N probes that must all be served
-    // from the negative cache.
-    path_cache::_test_flush();
-    let _ = vfs::stat(probe); // prime
-    let (_, neg_before, miss_before, ins_before, _, _) = path_cache::stats();
-    let mut warm_tsc: u64 = 0;
-    for _ in 0..N {
-        let t0 = rdtsc();
-        match vfs::stat(probe) {
-            Err(VfsError::NotFound) => {}
-            other => {
-                test_fail!("VFS-PATHCACHE-STORM", "warm probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                return false;
-            }
-        }
-        warm_tsc += rdtsc().wrapping_sub(t0);
-    }
-    let (_, neg_after, miss_after, ins_after, _, _) = path_cache::stats();
-
-    // Counter proof of zero FS dispatch: every warm probe must end in a
-    // negative hit, and the warm loop must neither miss on the final
-    // component nor insert anything new.  (Each probe walks 2 cached
-    // intermediate components + the negative final component.)
-    let neg_hits = neg_after - neg_before;
-    if neg_hits < N {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "warm probes not served from negative cache: neg_hits {} < {}", neg_hits, N);
-        return false;
-    }
-    if ins_after != ins_before {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "warm probes re-inserted entries ({} -> {}) — final component missed",
-            ins_before, ins_after);
-        return false;
-    }
-    let _ = miss_before;
-    let _ = miss_after;
-
-    // TSC sanity on ramfs: the warm walk skips every per-component FS
-    // dispatch, but a ramfs cold walk is itself all-in-memory, so the
-    // ramfs delta only shows the dispatch overhead (~2x observed), not the
-    // disk-I/O collapse this cache exists for.  Assert strict improvement
-    // here; the orders-of-magnitude assertion runs on ext2 below.
-    let cold_avg = cold_tsc / N as u64;
-    let warm_avg = warm_tsc / N as u64;
-    test_println!("  ramfs: cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
-        cold_avg, warm_avg, N,
-        if cold_tsc > 0 { warm_tsc.saturating_mul(100) / cold_tsc } else { 0 });
-    if warm_avg >= cold_avg {
-        test_fail!("VFS-PATHCACHE-STORM",
-            "ramfs post-warm cost did not improve: warm {} vs cold {} TSC/probe",
-            warm_avg, cold_avg);
-        return false;
-    }
+    // ── ramfs leg: all in memory ─────────────────────────────────────────
+    // The gain is the skipped dispatches and directory scan, not disk I/O.
+    // "Warm below cold" is not enough here: the cold loop also loses the
+    // cached parent directories, so warm stays below cold even if the negative
+    // entry is never used.  With 400 entries the scan dominates and the two
+    // cases are far apart: warm/cold was 14-27% with the negative cache
+    // working and 78-89% with it bypassed (emulated and KVM), hence 50%.
+    let mut ok = path_cache_storm_leg("ramfs", "/tmp/pc_storm/cert9.db-wal", 200, 50);
 
     // ── ext2 leg: the disk-backed collapse (the necko-deadline shape) ────
     // A cold final-component miss on ext2 scans the directory's data
@@ -10739,67 +10748,16 @@ fn test_vfs_path_cache_storm() -> bool {
             test_fail!("VFS-PATHCACHE-STORM", "ext2 setup create failed");
             return false;
         }
-
-        const M: usize = 100;
-        let dprobe = "/disk/pc_storm/cert9.db-wal";
-
-        let mut dcold_tsc: u64 = 0;
-        for _ in 0..M {
-            path_cache::_test_flush();
-            let t0 = rdtsc();
-            match vfs::stat(dprobe) {
-                Err(VfsError::NotFound) => {}
-                other => {
-                    test_fail!("VFS-PATHCACHE-STORM",
-                        "ext2 cold probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                    return false;
-                }
-            }
-            dcold_tsc += rdtsc().wrapping_sub(t0);
-        }
-
-        path_cache::_test_flush();
-        let _ = vfs::stat(dprobe); // prime
-        let (_, dneg_before, _, dins_before, _, _) = path_cache::stats();
-        let mut dwarm_tsc: u64 = 0;
-        for _ in 0..M {
-            let t0 = rdtsc();
-            match vfs::stat(dprobe) {
-                Err(VfsError::NotFound) => {}
-                other => {
-                    test_fail!("VFS-PATHCACHE-STORM",
-                        "ext2 warm probe: want ENOENT, got {:?}", other.map(|s| s.inode));
-                    return false;
-                }
-            }
-            dwarm_tsc += rdtsc().wrapping_sub(t0);
-        }
-        let (_, dneg_after, _, dins_after, _, _) = path_cache::stats();
-        if dneg_after - dneg_before < M || dins_after != dins_before {
-            test_fail!("VFS-PATHCACHE-STORM",
-                "ext2 warm probes not pure cache hits (neg {} -> {}, ins {} -> {})",
-                dneg_before, dneg_after, dins_before, dins_after);
-            return false;
-        }
-
-        let dcold_avg = dcold_tsc / M as u64;
-        let dwarm_avg = dwarm_tsc / M as u64;
-        test_println!("  ext2:  cold avg {} TSC/probe, warm avg {} TSC/probe ({} probes, ratio {}%)",
-            dcold_avg, dwarm_avg, M,
-            if dcold_tsc > 0 { dwarm_tsc.saturating_mul(100) / dcold_tsc } else { 0 });
-        // Conservative collapse bound: warm must be < 10% of cold.
-        if dwarm_avg.saturating_mul(10) > dcold_avg {
-            test_fail!("VFS-PATHCACHE-STORM",
-                "ext2 post-warm cost did not collapse: warm {} vs cold {} TSC/probe (want <10%)",
-                dwarm_avg, dcold_avg);
-            return false;
-        }
+        // Median warm/cold was 0-6% with the negative cache working and 91% or
+        // more with it bypassed (emulated and KVM).  30% leaves room on both
+        // sides, so a moderate slowdown of the whole warm loop still passes.
+        ok &= path_cache_storm_leg("ext2", "/disk/pc_storm/cert9.db-wal", 100, 30);
     } else {
         test_println!("  ext2 leg skipped: /disk not mounted in this configuration");
     }
 
-    test_pass!("VFS-PATHCACHE-STORM");
-    true
+    if ok { test_pass!("VFS-PATHCACHE-STORM"); }
+    ok
 }
 
 /// SMP-hazard regression for the bracketed invalidation (deterministic
@@ -18389,15 +18347,19 @@ fn test_mprotect_cow_userspace() -> bool {
 // interrupt or exception gate leaves RFLAGS.DF as the interrupted code had it
 // (Intel SDM Vol. 3A, "Flag Usage By Exception- or Interrupt-Handler
 // Procedure"), and with DF=1 every REP MOVS/STOS in the kernel runs backwards.
-// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E, a
-// fault handed to a signal handler, a first-touch fault, a copy-on-write
-// fault, timer ticks with a competing process) and checks its own data and
-// that it gets DF=1 back.  Here, no handler may have begun with DF set: not
-// during a case, and not since boot (the kernel's own backwards memmove runs
-// with DF=1 and can be interrupted too).  A vector that was never entered with
-// DF=1 would satisfy that too, so a case that depends on a fault or a timer
-// tick must also show that its vector interrupted ring 3 with DF=1.  (The two
-// INT cases need no such proof: the instruction after STD is the entry.)
+// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E,
+// faults and system calls that raise a signal, a first-touch fault, a
+// copy-on-write fault, timer ticks with a competing process) and checks its
+// own data and that it gets DF=1 back; the signal case also requires DF=0 at
+// the first instruction of every handler (psABI section 3.2.1), and the nt case
+// returns from a handler with RFLAGS.NT set, which must not reach the kernel's
+// IRETQ (a kernel that lets it through bugchecks there).  Here, no
+// handler may have begun with DF set: not during a case, and not since boot
+// (the kernel's own backwards memmove runs with DF=1 and can be interrupted
+// too).  A vector that was never entered with DF=1 would satisfy that too, so a
+// case that depends on a fault or a timer tick must also show that its vector
+// interrupted ring 3 with DF=1.  (The two INT cases need no such proof: the
+// instruction after STD is the entry.)
 
 fn test_entry_direction_flag_userspace() -> bool {
     use crate::arch::x86_64::apic::TIMER_VECTOR;
@@ -18434,7 +18396,8 @@ fn test_entry_direction_flag_userspace() -> bool {
     const PAGE_FAULT: u8 = 14;
     for (case, must_interrupt) in [
         ("int80", None), ("int2e", None), ("signal", Some(PAGE_FAULT)),
-        ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)), ("spin", Some(TIMER_VECTOR)),
+        ("nt", Some(PAGE_FAULT)), ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)),
+        ("spin", Some(TIMER_VECTOR)),
     ] {
         let before: alloc::vec::Vec<u64> = ENTRIES_WITH_DF.iter().map(|c| c.load(Relaxed)).collect();
         let interrupted = |v: u8| USER_DF_INTERRUPTED[v as usize].load(Relaxed);
@@ -18468,7 +18431,7 @@ fn test_entry_direction_flag_userspace() -> bool {
             crate::hal::enable_interrupts();
             for _ in 0..5000 { core::hint::spin_loop(); }
         }
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 1024];
         while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
             if n == 0 { break; }
             for l in core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>").lines() {
@@ -52967,12 +52930,307 @@ fn test_killed_thread_not_resurrected_by_sleep() -> bool {
     true
 }
 
+/// A CLONE_VFORK parent that something other than its child makes runnable
+/// must go back to waiting: vfork(2) and clone(2) keep it suspended until the
+/// child calls execve(2) or terminates.
+///
+/// Runs /disk/bin/vfork_wait_test (userspace/vfork_wait_test.c).  Its four
+/// "prompt" cases (clone/clone3 x _exit/execve) check the ordinary resume; in
+/// its four "held" cases the child blocks on a pipe while this function wakes
+/// the suspended parent `STRAYS` times through `waitlist::wake_tids`, the
+/// call every wait list makes for the thread ids it drained, and then writes
+/// the byte that releases the child.  The program reports a parent that came
+/// back early.  Checked here: after every stray wake-up the parent is parked
+/// again with its original deadline.  Every wait is bounded by ticks.
+fn test_vfork_parent_survives_stray_wakes() -> bool {
+    use crate::proc::{Pid, ProcessState, ThreadState, Tid, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork parent survives stray wake-ups";
+    const PATH: &str = "/disk/bin/vfork_wait_test";
+    const HOLD_RD: usize = 10; // HOLD_RD in vfork_wait_test.c
+    const HELD_CASES: usize = 4;
+    const STRAYS: usize = 3;
+    // Ticks for a woken parent to run and park again.  It normally takes one
+    // or two; the rest absorbs a stalled host.  STRAYS of these still fit
+    // inside VFORK_PARENT_TIMEOUT_TICKS.
+    const REPARK_TICKS: u64 = 100;
+    test_header!(NAME);
+
+    /// A parked vfork parent of process `pid`: (parent, child, deadline).
+    fn parked(pid: Pid) -> Option<(Tid, Tid, u64)> {
+        let threads = THREAD_TABLE.lock();
+        threads.iter()
+            .find_map(|c| {
+                let p = threads.iter().find(|p| Some(p.tid) == c.vfork_parent_tid)?;
+                (p.pid == pid && p.state == ThreadState::Blocked)
+                    .then_some((p.tid, c.tid, p.wake_tick))
+            })
+    }
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "vfork_wait_test", &elf_data, &["vfork_wait_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == user_pid) {
+        p.linux_abi = true;
+        p.subsystem = crate::win32::SubsystemType::Linux;
+    }
+    let out_pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, out_pipe);
+    crate::proc::unblock_process(user_pid);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut seen: alloc::vec::Vec<Tid> = alloc::vec::Vec::new();
+    let (mut strays, mut not_reparked, mut deadline_moved) = (0usize, 0usize, 0usize);
+    let mut outcome = None;
+    yield_until_ticks(60 * crate::arch::x86_64::irq::TICK_HZ, || {
+        outcome = PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid));
+        if !matches!(outcome, Some((s, ..)) if s != ProcessState::Zombie) { return true; }
+        let Some((parent, child, deadline)) = parked(user_pid) else { return false };
+        if seen.contains(&child) || !crate::syscall::is_pipe_fd(user_pid, HOLD_RD) {
+            return false;
+        }
+        seen.push(child);
+        let hold_pipe = crate::syscall::get_pipe_id(user_pid, HOLD_RD);
+        for _ in 0..STRAYS {
+            crate::ipc::waitlist::wake_tids(&[parent]);
+            strays += 1;
+            // Give the parent time to run: it must end up parked again.
+            let mut now_parked = None;
+            yield_until_ticks(REPARK_TICKS, || {
+                now_parked = parked(user_pid).filter(|p| p.1 == child);
+                now_parked.is_some()
+            });
+            match now_parked {
+                Some((_, _, d)) if d == deadline => {}
+                Some(_) => deadline_moved += 1,
+                None => {
+                    // The program itself decides whether the parent returned
+                    // to user mode; here report what the kernel records say.
+                    let threads = THREAD_TABLE.lock();
+                    let p = threads.iter().find(|t| t.tid == parent)
+                        .map(|t| (t.state, t.wake_tick));
+                    let c = threads.iter().find(|t| t.tid == child)
+                        .map(|t| (t.state, t.vfork_parent_tid));
+                    drop(threads);
+                    test_println!("  parent tid={} not parked again {} ticks after a stray \
+                        wake-up: (state, wake_tick)={:?}; child tid={} (state, token)={:?}",
+                        parent, REPARK_TICKS, p, child, c);
+                    not_reparked += 1;
+                    break;
+                }
+            }
+        }
+        let _ = crate::ipc::pipe::pipe_write(hold_pipe, b"x");
+        crate::ipc::pipe::wake_readers_all(hold_pipe);
+        false
+    });
+    if !was_active { crate::sched::disable(); }
+
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 512];
+    while let Some(n) = crate::ipc::pipe::pipe_read(out_pipe, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    }
+    crate::ipc::pipe::pipe_close_reader(out_pipe);
+    for l in core::str::from_utf8(&out).unwrap_or("<non-utf8>").lines() {
+        test_println!("  {}", l);
+    }
+    test_println!("  held children={} stray wake-ups={} not parked again={} deadline moved={}",
+        seen.len(), strays, not_reparked, deadline_moved);
+
+    let Some((ProcessState::Zombie, exit_code, term_signal, parent)) = outcome else {
+        test_fail!(NAME, "vfork_wait_test did not finish within 60 s ({:?})", outcome);
+        return false;
+    };
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 || exit_code != 0 {
+        test_fail!(NAME, "{} failed case(s), signal {}; see [VFORK_WAIT] FAIL lines",
+            exit_code, term_signal);
+        return false;
+    }
+    if seen.len() != HELD_CASES || strays != HELD_CASES * STRAYS
+        || not_reparked != 0 || deadline_moved != 0
+    {
+        test_fail!(NAME, "held children={} (want {}) strays={} (want {}) not parked again={} \
+            deadline moved={}", seen.len(), HELD_CASES, strays, HELD_CASES * STRAYS,
+            not_reparked, deadline_moved);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The vfork(2) parent's wait re-checks its condition after every wake-up, so
+/// it must have a way out when the child never finishes.  A kernel worker
+/// waits, through the function both clone paths use, for a child that never
+/// runs:
+///
+///   0. its time limit passes, with a stray wake-up on every tick: the wait
+///      ends at the limit (not extended) and the child's token is withdrawn;
+///   1. a sibling's group exit marks it Dead while the scheduler is disabled,
+///      so `schedule()` keeps returning to it: the wait returns at once.
+///      This is the case that checks the loop's exit for a Dead parent;
+///   2. it is marked Dead while parked: it never runs again, not even when a
+///      stray wake-up arrives or its deadline passes.  This checks the rule
+///      the wait relies on (no waker revives a Dead thread), not the loop;
+///   3. its time limit passes while the scheduler is disabled and it is alive:
+///      the wait idles between checks, ends at the limit and returns with
+///      interrupts enabled;
+///   4. another thread marks the child Dead, and the child is reaped with its
+///      token still set: the wait reports the time limit, not a completion.
+///
+/// Every wait is bounded by ticks; the result does not depend on the number
+/// of CPUs.  A worker is used instead of a real vfork caller because a parent
+/// process must not be torn down under a child that borrows its memory.
+fn test_vfork_parent_wait_is_bounded() -> bool {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use crate::arch::x86_64::{apic::cpu_index, irq};
+    use crate::proc::{ProcessState, ThreadState, VforkWait, PROCESS_TABLE, THREAD_TABLE};
+    const NAME: &str = "vfork parent's wait is bounded";
+    test_header!(NAME);
+
+    const LIMIT: [u64; 5] = [15, 300, 15, 15, 15];
+    const SCHED_OFF_TICKS: u64 = 100;
+    static CASE: AtomicU64 = AtomicU64::new(0);
+    static CHILD: AtomicU64 = AtomicU64::new(0);
+    static PARKED: AtomicU64 = AtomicU64::new(0);
+    // 0 = the wait has not returned; else 1 + ticks waited.
+    static RETURNED: AtomicU64 = AtomicU64::new(0);
+    // What the wait returned, and whether the child still held its token then.
+    static OUTCOME: spin::Mutex<Option<(VforkWait, bool)>> = spin::Mutex::new(None);
+    // Whether the wait idled on this CPU, and returned with interrupts on.
+    static IDLED: AtomicBool = AtomicBool::new(false);
+    static IRQS_ON: AtomicBool = AtomicBool::new(false);
+
+    fn worker() {
+        crate::hal::enable_interrupts();
+        let (me, child) = (crate::proc::current_tid(), CHILD.load(SeqCst));
+        let case = CASE.load(SeqCst);
+        let start = crate::arch::x86_64::irq::get_ticks();
+        let deadline = start + LIMIT[case as usize];
+        if crate::proc::vfork_wait_round(me, child, deadline) == VforkWait::Parked {
+            PARKED.store(1, SeqCst);
+        }
+        if case == 1 {
+            crate::proc::test_mark_dead_by_other(me);
+        }
+        if case == 1 || case == 3 {
+            crate::sched::test_disable_for_ticks(SCHED_OFF_TICKS);
+            // With the scheduler off this thread keeps its CPU, so only its
+            // own wait can record an idle decision from here on.
+            irq::test_clear_last_idle_decision(cpu_index() as usize);
+        }
+        let outcome = crate::proc::wait_for_vfork_child(me, child, deadline);
+        IRQS_ON.store(crate::hal::interrupts_enabled(), SeqCst);
+        IDLED.store(irq::last_idle_decision(cpu_index() as usize) != 0, SeqCst);
+        let token_held = THREAD_TABLE.lock().iter()
+            .any(|t| t.tid == child && t.vfork_parent_tid.is_some());
+        *OUTCOME.lock() = Some((outcome, token_held));
+        RETURNED.store(1 + crate::arch::x86_64::irq::get_ticks() - start, SeqCst);
+        crate::proc::test_mark_dead_by_other(child);
+        crate::proc::exit_thread(0);
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut ok = true;
+    for case in 0..LIMIT.len() {
+        let pid = crate::proc::create_kernel_process_suspended("vfork_bound", worker as u64);
+        let tid = PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
+        let Some(child) = crate::proc::create_thread_blocked(pid, "vfork_bound_child", 0) else {
+            test_fail!(NAME, "create_thread_blocked failed");
+            ok = false;
+            break;
+        };
+        if let Some(c) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == child) {
+            c.vfork_parent_tid = Some(tid);
+        }
+        CASE.store(case as u64, SeqCst);
+        CHILD.store(child, SeqCst);
+        PARKED.store(0, SeqCst);
+        RETURNED.store(0, SeqCst);
+        *OUTCOME.lock() = None;
+        // Not `unblock_process(pid)`: that readies the first Blocked thread of
+        // the process in table order, and a reap may have moved the child's
+        // record in front of the worker's.
+        crate::ipc::waitlist::wake_tids(&[tid]);
+
+        yield_until_ticks(500, || PARKED.load(SeqCst) != 0);
+        if case == 2 {
+            crate::proc::test_mark_dead_by_other(tid);
+        }
+        if case == 4 {
+            crate::proc::test_mark_dead_by_other(child);
+        }
+        let mut last_wake = 0;
+        yield_until_ticks(if case == 2 { 3 * LIMIT[2] } else { 3 * SCHED_OFF_TICKS }, || {
+            let now = irq::get_ticks();
+            if (case == 0 || case == 2) && now != last_wake {
+                last_wake = now;
+                crate::ipc::waitlist::wake_tids(&[tid]);
+            }
+            RETURNED.load(SeqCst) != 0
+        });
+        let state = THREAD_TABLE.lock().iter().find(|t| t.tid == tid).map(|t| t.state);
+        let child_reaped = !THREAD_TABLE.lock().iter().any(|t| t.tid == child);
+        yield_until_ticks(2 * SCHED_OFF_TICKS, || !crate::sched::test_reenable_pending());
+        let outcome = *OUTCOME.lock();
+        let (idled, irqs_on) = (IDLED.load(SeqCst), IRQS_ON.load(SeqCst));
+        let ticks = RETURNED.load(SeqCst).saturating_sub(1);
+        test_println!("  case {}: (outcome, token held)={:?} after {} ticks (limit {}), state={:?} \
+            idled={} irqs_on={} child reaped={}",
+            case, outcome, ticks, LIMIT[case], state, idled, irqs_on, child_reaped);
+        let good = match case {
+            0 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[0],
+            1 => outcome == Some((VforkWait::Killed, true)) && ticks < SCHED_OFF_TICKS,
+            3 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[3]
+                && ticks < SCHED_OFF_TICKS && idled && irqs_on,
+            4 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[4]
+                && child_reaped,
+            _ => outcome.is_none() && matches!(state, None | Some(ThreadState::Dead)),
+        };
+        if PARKED.load(SeqCst) == 0 || !good {
+            test_fail!(NAME, "case {}: parked={} (outcome, token held)={:?} ticks={} state={:?}",
+                case, PARKED.load(SeqCst), outcome, ticks, state);
+            ok = false;
+        }
+        // Retire what the case left: both threads, then the process record.
+        crate::proc::test_mark_dead_by_other(child);
+        crate::proc::test_mark_dead_by_other(tid);
+        if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+            p.state = ProcessState::Zombie;
+        }
+        let _ = crate::proc::waitpid(0, pid as i64);
+        if !ok { break; }
+    }
+    crate::sched::test_cancel_reenable();
+    if !was_active { crate::sched::disable(); }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
 /// The vfork(2) parent's park commit (both clone paths) follows the same rule
 /// as every other block site: a parent another thread has already marked
 /// Dead (a sibling's group exit) is neither made Ready by the "child already
 /// done" arm nor Blocked with a timeout that would make it runnable again.
-/// For a live parent the commit is unchanged: Ready with no deadline, or
-/// Blocked with the 500-tick backstop.
+/// A live parent stays runnable with no deadline, or becomes Blocked until the
+/// deadline it was given.
 ///
 /// Exercised on a real, never-run thread record under one THREAD_TABLE hold,
 /// so no CPU can pick the thread mid-check.  Deterministic on any CPU count.
@@ -52993,7 +53251,7 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
     let pid = crate::proc::create_kernel_process_suspended("vfork_commit", never_runs as u64);
     let tid = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
-    let now = 1_000u64;
+    let deadline = 1_000 + VFORK_PARENT_TIMEOUT_TICKS;
     let mut live = [(ThreadState::Dead, 0u64); 2];
     let mut dead = [ThreadState::Ready; 2];
     let found = {
@@ -53005,13 +53263,13 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
                 for (i, completed) in [true, false].into_iter().enumerate() {
                     t.state = ThreadState::Running;
                     t.wake_tick = 7;
-                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    crate::proc::commit_vfork_parent_wait(t, completed, deadline);
                     live[i] = (t.state, t.wake_tick);
                 }
                 // Parent already killed by a sibling's group exit.
                 for (i, completed) in [true, false].into_iter().enumerate() {
                     t.state = ThreadState::Dead;
-                    crate::proc::commit_vfork_parent_wait(t, completed, now);
+                    crate::proc::commit_vfork_parent_wait(t, completed, deadline);
                     dead[i] = t.state;
                 }
                 // Leave it Dead (and never run) for the reap below.
@@ -53035,8 +53293,8 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
         test_fail!(NAME, "no thread record for the fixture process (tid={})", tid);
         return false;
     }
-    if live[0] != (ThreadState::Ready, u64::MAX)
-        || live[1] != (ThreadState::Blocked, now + VFORK_PARENT_TIMEOUT_TICKS)
+    if live[0] != (ThreadState::Running, u64::MAX)
+        || live[1] != (ThreadState::Blocked, deadline)
     {
         test_fail!(NAME, "live parent commit changed: completed={:?} waiting={:?}",
             live[0], live[1]);
@@ -59406,111 +59664,80 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
 // the parent registers the token, reads the initial `None`, and no-ops; the
 // parent then parks with no waker (masked only by the 5 s timeout).
 //
-// The fix registers the token BEFORE unblocking the child, and — after
-// committing Blocked — rechecks the token under the SAME THREAD_TABLE hold: if
-// the child already consumed it (token == None), the parent must NOT park.  This
-// test drives that recheck: a completed child (token cleared) in the window must
-// leave the parent runnable, never parked.
+// The fix registers the token BEFORE unblocking the child, and checks it in the
+// same THREAD_TABLE hold that commits Blocked.  This test calls that check,
+// `vfork_wait_round`, the one both clone paths use, on two thread records that
+// never run: a child that has already completed must leave the parent runnable,
+// one that has not must leave it parked with the given deadline.
 //
-// Per POSIX vfork(2): the parent is suspended only until the child performs a
+// Per vfork(2): the parent is suspended only until the child performs a
 // successful execve() or _exit(); an already-completed child must not block it.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
 fn test_502b_vfork_prepare_to_wait_race() -> bool {
-    use crate::proc::{THREAD_TABLE, ThreadState};
+    use crate::proc::{vfork_wait_round, ThreadState, VforkWait, THREAD_TABLE};
+    const NAME: &str = "vfork prepare-to-wait lost-wakeup close (PR #502)";
+    test_header!(NAME);
 
-    test_header!("vfork prepare-to-wait lost-wakeup close (PR #502)");
+    fn never_runs() { crate::proc::exit_thread(0); }
+    let host_pid = crate::proc::create_kernel_process_suspended("vf_race_host", never_runs as u64);
+    let parent_tid = THREAD_TABLE.lock().iter()
+        .find(|t| t.pid == host_pid).map(|t| t.tid).unwrap_or(0);
+    let child_tid = crate::proc::create_thread_blocked(host_pid, "vf_race_child", 0).unwrap_or(0);
 
-    // Synthetic parent + child threads in one process — the vfork handshake is
-    // THREAD_TABLE-only, so we only need two thread rows.
-    let host_pid = match crate::proc::usermode::create_user_process(
-        "vf_race_host", &crate::proc::hello_elf::HELLO_ELF
-    ) {
-        Ok(p) => p,
-        Err(e) => { test_fail!("vfork_p2w_race",
-            "create_user_process: {:?}", e); return false; }
-    };
-    let parent_tid = {
-        let threads = THREAD_TABLE.lock();
-        threads.iter().find(|t| t.pid == host_pid).map(|t| t.tid).unwrap_or(0)
-    };
-    if parent_tid == 0 {
-        test_fail!("vfork_p2w_race", "no main thread for pid {}", host_pid);
-        return false;
-    }
-    let child_tid = match crate::proc::create_thread_blocked(host_pid, "vf_race_child", 0) {
-        Some(t) => t,
-        None => { test_fail!("vfork_p2w_race", "create_thread_blocked failed"); return false; }
-    };
-    test_println!("  host PID {}: parent tid {}, child tid {} ✓",
-        host_pid, parent_tid, child_tid);
-
-    // ── Model the race: the child has ALREADY completed (it ran its wake,
-    //    consuming the token), so its `vfork_parent_tid` is `None`.  This is
-    //    the post-fix observable the parent's recheck keys on.  In the buggy
-    //    interleaving the parent would still park here.
-    {
-        let mut threads = THREAD_TABLE.lock();
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == child_tid) {
-            // Child completed → token cleared (mirrors wake_vfork_parent's
-            // `t.vfork_parent_tid = None`).
-            t.vfork_parent_tid = None;
-        }
-    }
-
-    // ── Drive the parent's prepare-to-wait commit + recheck (the fix) ──────
-    // Commit Blocked, then recheck the child's completion token under the same
-    // THREAD_TABLE hold; if the child already completed (token None), revert to
-    // Ready and do NOT park.
-    let parked = {
-        let mut threads = THREAD_TABLE.lock();
-        let child_completed = threads.iter()
-            .find(|t| t.tid == child_tid)
-            .map(|t| t.vfork_parent_tid.is_none())
-            .unwrap_or(true);
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-            if child_completed {
-                t.state = ThreadState::Ready;
-                t.wake_tick = u64::MAX;
-            } else {
-                t.state = ThreadState::Blocked;
-                t.wake_tick = crate::arch::x86_64::irq::get_ticks().saturating_add(500);
+    let now = crate::arch::x86_64::irq::get_ticks();
+    let (ahead, passed) = (now + 1_000_000, now);
+    // (child record exists, token held, deadline) → (outcome, state, wake_tick).
+    let cases = [
+        (true, true, ahead, VforkWait::Parked, ThreadState::Blocked, ahead),
+        (true, false, ahead, VforkWait::Completed, ThreadState::Running, u64::MAX),
+        // Completion is honoured even when it is noticed late.
+        (true, false, passed, VforkWait::Completed, ThreadState::Running, u64::MAX),
+        (true, true, passed, VforkWait::TimedOut, ThreadState::Running, u64::MAX),
+        (false, false, ahead, VforkWait::Completed, ThreadState::Running, u64::MAX),
+        (false, false, passed, VforkWait::TimedOut, ThreadState::Running, u64::MAX),
+    ];
+    let mut ok = parent_tid != 0 && child_tid != 0;
+    if !ok { test_fail!(NAME, "fixture: parent tid {}, child tid {}", parent_tid, child_tid); }
+    for (exists, token, deadline, want, want_state, want_tick) in cases {
+        if !ok { break; }
+        {
+            let mut threads = THREAD_TABLE.lock();
+            // The parent is the calling thread, so Running: no CPU picks it.
+            if let Some(p) = threads.iter_mut().find(|t| t.tid == parent_tid) {
+                p.state = ThreadState::Running;
+                p.wake_tick = 7;
+            }
+            if let Some(c) = threads.iter_mut().find(|t| t.tid == child_tid) {
+                c.vfork_parent_tid = token.then_some(parent_tid);
             }
         }
-        !child_completed
-    };
-
-    // ── Post-condition: the parent must NOT have parked. ──────────────────
-    let mut ok = true;
-    if parked {
-        test_fail!("vfork_p2w_race",
-            "parent parked despite child already completed — would rely on \
-             the 5 s timeout (lost wake)");
-        ok = false;
-    } else {
-        let parent_state = {
-            let threads = THREAD_TABLE.lock();
-            threads.iter().find(|t| t.tid == parent_tid).map(|t| t.state)
-        };
-        if matches!(parent_state, Some(ThreadState::Blocked)) {
-            test_fail!("vfork_p2w_race",
-                "parent tid {} left Blocked after recheck (state={:?})",
-                parent_tid, parent_state);
+        // A thread id that no record has stands for a reaped child.
+        let child = if exists { child_tid } else { u64::MAX };
+        let got = vfork_wait_round(parent_tid, child, deadline);
+        let threads = THREAD_TABLE.lock();
+        let parent = threads.iter().find(|t| t.tid == parent_tid).map(|t| (t.state, t.wake_tick));
+        let token_after = threads.iter().find(|t| t.tid == child_tid)
+            .map_or(false, |t| t.vfork_parent_tid.is_some());
+        drop(threads);
+        // Only a parent that stays parked leaves the token with the child.
+        if got != want || parent != Some((want_state, want_tick))
+            || token_after != (want == VforkWait::Parked)
+        {
+            test_fail!(NAME, "child record={} token={} deadline passed={}: got {:?} parent={:?} \
+                token after={}, want {:?} ({:?}, {})", exists, token, deadline == passed,
+                got, parent, token_after, want, want_state, want_tick);
             ok = false;
-        } else {
-            test_println!("  parent tid {} not parked; child completion observed ✓",
-                parent_tid);
         }
     }
 
-    // ── Cleanup synthetic rows. ───────────────────────────────────────────
-    { let mut threads = THREAD_TABLE.lock(); threads.retain(|t| t.tid != child_tid); }
-    { let mut procs = crate::proc::PROCESS_TABLE.lock(); procs.retain(|p| p.pid != host_pid); }
-    { let mut threads = THREAD_TABLE.lock(); threads.retain(|t| t.pid != host_pid); }
-    crate::proc::proc_metrics::unregister(host_pid);
-
-    if ok {
-        test_pass!("vfork prepare-to-wait lost-wakeup close (PR #502)");
+    // Both records never ran; drop them together with the process.
+    crate::proc::test_mark_dead_by_other(child_tid);
+    crate::proc::test_mark_dead_by_other(parent_tid);
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == host_pid) {
+        p.state = crate::proc::ProcessState::Zombie;
     }
+    let _ = crate::proc::waitpid(0, host_pid as i64);
+    if ok { test_pass!(NAME); }
     ok
 }
 
@@ -65815,12 +66042,16 @@ virtio-serial on {:#x}", GATES.len(), VIRTIO_SERIAL_VECTOR);
 // while compiled code requires DF=0 at every call (System V AMD64 psABI
 // §3.2.1).  So the first instruction of every installed stub must be CLD
 // (opcode FC): before the CALL, and on no conditional path.  SYSCALL bypasses
-// the IDT; IA32_FMASK must clear DF (bit 10) on every online CPU.  SYSENTER is
+// the IDT; IA32_FMASK must clear DF on every online CPU, and with it the other
+// flags ring 3 controls that the kernel must not run with: TF, IF, NT (IRETQ
+// raises #GP while it is set, Intel SDM Vol. 2A) and AC.  SYSENTER is
 // not used: with IA32_SYSENTER_CS = 0 it raises #GP (Intel SDM Vol. 2B).
 fn test_idt_stubs_clear_direction_flag() -> bool {
     use crate::arch::x86_64::{apic, cpu_ctrl, idt};
     const NAME: &str = "[ARCH/IDT] every kernel entry clears the direction flag";
     const CLD: u8 = 0xFC;
+    // TF, IF, DF, NT, AC (Intel SDM Vol. 1, section 3.4.3).
+    const SYSCALL_MUST_CLEAR: u64 = 1 << 8 | 1 << 9 | 1 << 10 | 1 << 14 | 1 << 18;
     test_header!(NAME);
 
     let (mut gates, mut bad) = (0, 0);
@@ -65837,9 +66068,10 @@ fn test_idt_stubs_clear_direction_flag() -> bool {
     }
     for cpu in (0..apic::MAX_CPUS).filter(|&c| apic::is_cpu_online(c)) {
         let fmask = cpu_ctrl::snapshot(cpu).map_or(0, |s| s.fmask);
-        if fmask & (1 << 10) == 0 {
+        let missing = SYSCALL_MUST_CLEAR & !fmask;
+        if missing != 0 {
             bad += 1;
-            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear DF", cpu, fmask);
+            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear {:#x}", cpu, fmask, missing);
         }
     }
     // SAFETY: IA32_SYSENTER_CS (174H) is architectural on every x86-64 CPU.
@@ -65849,10 +66081,10 @@ fn test_idt_stubs_clear_direction_flag() -> bool {
         test_println!("  SYSENTER is enabled (IA32_SYSENTER_CS={:#x})", sysenter_cs);
     }
     if bad != 0 {
-        test_fail!(NAME, "{} kernel entry path(s) can run with DF set ({} gates checked)", bad, gates);
+        test_fail!(NAME, "{} kernel entry path(s) can run with a user-set flag ({} gates checked)", bad, gates);
         return false;
     }
-    test_println!("  {} gates start with CLD; IA32_FMASK clears DF on every online CPU", gates);
+    test_println!("  {} gates start with CLD; IA32_FMASK clears TF, IF, DF, NT and AC on every online CPU", gates);
     test_pass!(NAME);
     true
 }
