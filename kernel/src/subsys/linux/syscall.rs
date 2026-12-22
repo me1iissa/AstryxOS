@@ -3709,8 +3709,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // so the mapping must be visible before the child
                         // can run — otherwise the child reads the initial
                         // `None`, no-ops, and the parent parks with no waker
-                        // (lost wakeup, masked today only by the 500-tick
-                        // timeout below).  Per POSIX vfork(2): the parent
+                        // (lost wakeup, masked only by the wait's time
+                        // limit).  Per POSIX vfork(2): the parent
                         // resumes only after the child execs or exits.
                         if is_vfork {
                             let mut threads = crate::proc::THREAD_TABLE.lock();
@@ -3722,44 +3722,17 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // Unblock the child so the scheduler can run it.
                         crate::proc::unblock_process(child_pid);
 
-                        // CLONE_VFORK: block parent until child signals completion
-                        // (exec/exit) or a timeout expires. Firefox's content process
-                        // needs the parent to block so the child can set up IPC first.
-                        // Use a 500-tick timeout (~5 seconds) as a safety net.
+                        // CLONE_VFORK: suspend the parent until the child execs
+                        // or exits (vfork(2)).  The child may already have done
+                        // so since it was unblocked above; the first round
+                        // checks for that under the lock that parks.
                         if is_vfork {
-                            // Commit Blocked, then recheck the completion
-                            // token under the SAME THREAD_TABLE hold.  The
-                            // child's `wake_vfork_parent()` clears
-                            // `vfork_parent_tid` to `None` when it consumes
-                            // the token; if the child already ran (it execed
-                            // or exited in the unblock→here window), the
-                            // token is already `None` and its Blocked→Ready
-                            // flip raced ahead of our `Blocked` commit, so we
-                            // must NOT park — revert to Ready and fall
-                            // through.  Lock discipline: THREAD_TABLE only,
-                            // never nested with PROCESS_TABLE; same lock the
-                            // wake side takes, so the recheck is serialized
-                            // against the child's clear+flip.
-                            let mut threads = crate::proc::THREAD_TABLE.lock();
-                            let child_completed = threads.iter()
-                                .find(|t| t.tid == child_tid)
-                                .map(|t| t.vfork_parent_tid.is_none())
-                                .unwrap_or(true); // child gone (exited+reaped) ⇒ completed
-                            if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-                                // child_completed: race detected, the wake
-                                // already happened (or the child is gone), so
-                                // do not park.  Otherwise park Blocked with a
-                                // 500-tick (~5 s) timeout backstop in case the
-                                // child never signals.  A parent already
-                                // marked Dead by a sibling's group exit stays
-                                // Dead either way.
-                                crate::proc::commit_vfork_parent_wait(
-                                    t, child_completed, crate::arch::x86_64::irq::get_ticks());
-                            }
-                            drop(threads);
-                            if child_completed {
-                                // Child already completed; skip the park
-                                // entirely and return as if resumed.
+                            let deadline = crate::arch::x86_64::irq::get_ticks()
+                                .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
+                            if crate::proc::vfork_wait_round(parent_tid, child_tid, deadline)
+                                == crate::proc::VforkWait::Completed
+                            {
+                                // Skip the park and return as if resumed.
                                 return child_pid as i64;
                             }
                             // VFORK/CANARY pre-block snapshot — see helper.
@@ -3823,8 +3796,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             // glibc's `_rtld_global_ro+0x378` does).  TODO:
                             // re-gate to glibc-only when we re-enable the
                             // glibc personality track.
-                            crate::sched::schedule();
-                            // Resumed: child called exec/exit, or timeout expired.
+                            crate::proc::wait_for_vfork_child(parent_tid, child_tid, deadline);
                             // VFORK/CANARY post-wake snapshot.
                             #[cfg(feature = "vfork-canary-diag")]
                             {
@@ -4728,23 +4700,14 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // NOW unblock the child
                         crate::proc::unblock_process(child_pid);
 
-                        // Block parent for vfork
+                        // Suspend the parent until the child execs or exits —
+                        // see the clone(56) site above.
                         if is_vfork {
-                            // Commit Blocked, then recheck the completion
-                            // token under the SAME THREAD_TABLE hold — see the
-                            // clone(56) site above for the full race analysis
-                            // and lock-ordering reasoning.
-                            let mut threads = crate::proc::THREAD_TABLE.lock();
-                            let child_completed = threads.iter()
-                                .find(|t| t.tid == child_tid)
-                                .map(|t| t.vfork_parent_tid.is_none())
-                                .unwrap_or(true); // child gone (exited+reaped) ⇒ completed
-                            if let Some(t) = threads.iter_mut().find(|t| t.tid == parent_tid) {
-                                crate::proc::commit_vfork_parent_wait(
-                                    t, child_completed, crate::arch::x86_64::irq::get_ticks());
-                            }
-                            drop(threads);
-                            if child_completed {
+                            let deadline = crate::arch::x86_64::irq::get_ticks()
+                                .saturating_add(crate::proc::VFORK_PARENT_TIMEOUT_TICKS);
+                            if crate::proc::vfork_wait_round(parent_tid, child_tid, deadline)
+                                == crate::proc::VforkWait::Completed
+                            {
                                 return child_pid as i64;
                             }
                             // VFORK/CANARY pre-block snapshot — see helper.
@@ -4787,7 +4750,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                 pid, parent_tid);
                             // ELF-WRITE-TRACE on 0x37e18 dropped — see
                             // clone(56) path above for the qa-verdict TODO.
-                            crate::sched::schedule();
+                            crate::proc::wait_for_vfork_child(parent_tid, child_tid, deadline);
                             // VFORK/CANARY post-wake snapshot.
                             #[cfg(feature = "vfork-canary-diag")]
                             {

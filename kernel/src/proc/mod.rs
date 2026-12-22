@@ -3316,28 +3316,124 @@ pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64
     true
 }
 
-/// `wake_tick` backstop of a vfork(2) parent waiting for its child: 500 ticks
-/// (~5 s at `TICK_HZ = 100`), in case the child never execs or exits.
+/// Time limit of a vfork(2) parent's wait for its child: 500 ticks (~5 s at
+/// `TICK_HZ = 100`), measured once from the start of the wait.
+///
+/// vfork(2) sets no limit, and resuming a parent whose child still runs in
+/// its address space is unsafe, so this is a last resort.  It is kept because
+/// the wait does not look at signals and has a single waker, the child
+/// thread's own execve or exit: a child thread that another thread marks
+/// `Dead` never signals completion, and without the limit its parent could be
+/// neither resumed nor killed.  Reaching it is always logged, also when that
+/// child's record has been reaped by then.
 pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
 
+/// What one look at a vfork(2) parent's wait condition decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VforkWait {
+    /// The child is still running: the parent is `Blocked`, call `schedule()`.
+    Parked,
+    /// The child has execed or exited, or its record is already reaped.
+    Completed,
+    /// The deadline passed without a completion report from the child: it is
+    /// still running, or it was killed and its record is gone.
+    TimedOut,
+    /// Another thread marked the parent `Dead`; it must not wait or run on.
+    Killed,
+}
+
 /// Commit the park decision of a vfork(2) parent `t` (the calling thread),
-/// under the THREAD_TABLE hold in which it rechecked the child's completion
-/// token.  `child_completed`: the child already execed or exited, so the
-/// parent does not park and stays runnable; otherwise it waits `Blocked`
-/// with the [`VFORK_PARENT_TIMEOUT_TICKS`] backstop from `now`.  Either way a
-/// parent that a sibling's group exit has already marked `Dead` stays Dead
-/// (same rule as [`enter_wait_unless_dead`]): it is switched away for good
-/// by its `schedule()`, or parked at the system-call return.  THREAD_TABLE
-/// held.
-pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, now: u64) {
+/// under the THREAD_TABLE hold in which it checked the child's completion
+/// token.  `child_completed`: the parent does not park and stays runnable;
+/// otherwise it waits `Blocked` until `deadline`.  Either way a parent that a
+/// sibling's group exit has already marked `Dead` stays Dead (same rule as
+/// [`enter_wait_unless_dead`]).  THREAD_TABLE held.
+pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline: u64) {
     if child_completed {
         if t.state != ThreadState::Dead {
-            t.state = ThreadState::Ready;
+            // A parent that was switched back in is Running and stays so.
+            if t.state == ThreadState::Blocked {
+                t.state = ThreadState::Ready;
+            }
             t.wake_tick = u64::MAX;
         }
     } else {
-        enter_wait_unless_dead(
-            t, ThreadState::Blocked, now.saturating_add(VFORK_PARENT_TIMEOUT_TICKS));
+        enter_wait_unless_dead(t, ThreadState::Blocked, deadline);
+    }
+}
+
+/// Check whether the vfork child `child_tid` of the calling thread
+/// `parent_tid` is done, and park the parent (`Blocked` until `deadline`, an
+/// absolute tick) if it is not.  The completion token is the child's
+/// `vfork_parent_tid`, which `wake_vfork_parent` clears before it wakes the
+/// parent, under THREAD_TABLE: check and park are one critical section here,
+/// so a completion between them cannot be missed.  Takes THREAD_TABLE only.
+///
+/// A missing child record means the child is off every CPU, so resuming is
+/// safe, but not that it reported completion: a killed child is reaped with
+/// its token still set.  Before the deadline that counts as `Completed`; from
+/// the deadline on it is `TimedOut`, so that a wait that took the whole limit
+/// is never silent.  (A child that completed and was reaped just before the
+/// deadline can be logged this way too; the parent resumes in either case.)
+pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
+    let now = crate::arch::x86_64::irq::get_ticks();
+    let mut threads = THREAD_TABLE.lock();
+    let late = now >= deadline;
+    // (state, token still held) of the child, if its record still exists.
+    let child = threads.iter().find(|t| t.tid == child_tid)
+        .map(|t| (t.state, t.vfork_parent_tid.is_some()));
+    let completed = child.map_or(!late, |(_, token_held)| !token_held);
+    let expired = !completed && late;
+    match threads.iter_mut().find(|t| t.tid == parent_tid) {
+        Some(p) if p.state != ThreadState::Dead => {
+            if !completed && !expired {
+                // As in `sleep_ticks`: a peer CPU that sees a wake before our
+                // `schedule()` has saved this context must not use a stale RSP.
+                p.ctx_rsp_valid.store(false, Ordering::Release);
+            }
+            commit_vfork_parent_wait(p, completed || expired, deadline);
+        }
+        _ => return VforkWait::Killed,
+    }
+    if completed {
+        VforkWait::Completed
+    } else if expired {
+        // The parent stops waiting, so take the token back: a later execve or
+        // exit of the child must not wake it out of some unrelated wait.
+        if let Some(c) = threads.iter_mut().find(|t| t.tid == child_tid) {
+            c.vfork_parent_tid = None;
+        }
+        drop(threads);
+        crate::serial_println!(
+            "[VFORK] parent tid={} resumed by its time limit: child tid={} (state={:?}) \
+             has not reported an execve or exit",
+            parent_tid, child_tid, child.map(|(state, _)| state));
+        VforkWait::TimedOut
+    } else {
+        VforkWait::Parked
+    }
+}
+
+/// Suspend a vfork(2) parent that [`vfork_wait_round`] has parked until its
+/// child execs or exits.  `schedule()` returning proves only that the thread
+/// was made runnable: a waker that took its thread id off a wait list earlier
+/// may deliver that wake-up late, into this wait.  So the condition is checked
+/// again after every return, with the same absolute `deadline`.  Never returns
+/// `Parked`.  Call with no lock held.
+pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
+    loop {
+        crate::sched::schedule();
+        match vfork_wait_round(parent_tid, child_tid, deadline) {
+            VforkWait::Parked => {}
+            done => return done,
+        }
+        if !crate::sched::is_active() {
+            // `schedule()` returns at once while the scheduler is globally
+            // disabled; halt between checks instead of spinning on the table.
+            crate::arch::x86_64::irq::reset_watchdog_counter();
+            crate::arch::x86_64::irq::sched_wait_quantum();
+            crate::hal::enable_interrupts();
+        }
     }
 }
 
