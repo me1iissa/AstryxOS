@@ -16737,10 +16737,14 @@ fn test_syscall_state_per_thread() -> bool {
         return false;
     }
     let _ = crate::proc::waitpid(parent, user_pid as i64);
-    if term_signal != 0 || exit_code != 0 {
+    if term_signal != 0 {
         test_fail!(NAME,
-            "{} failed case(s) (exit_code={}, term_signal={}); see [SYSCALL_STATE] FAIL lines",
-            exit_code, exit_code, term_signal);
+            "syscall_state_test was killed by signal {} (exit_code={}); the last \
+             [SYSCALL_STATE] line names the case it was in", term_signal, exit_code);
+        return false;
+    }
+    if exit_code != 0 {
+        test_fail!(NAME, "{} failed case(s); see [SYSCALL_STATE] FAIL lines", exit_code);
         return false;
     }
     test_pass!(NAME);
@@ -52838,11 +52842,11 @@ fn test_222_syscall_arg_validation_matrix() -> bool {
         // is covered by Test 220 / the lost-wakeup regression tests.)
 
         // ── Category (A) path strings — UserCStr::copy_in validates ─────────
-        // Fixed in the GAP-CRIT-2 batch (see PR body): the helper now calls
-        // `validate_user_ptr(ptr, 1)` and returns an empty slice on failure;
-        // every pathname-reading syscall therefore sees an empty path and
-        // returns the downstream error (typically -ENOENT) instead of the
-        // kernel scanning its own memory for a NUL byte.
+        // The pathname is copied in through the fault-recoverable user copy,
+        // which checks the user range first: a pathname pointer outside user
+        // space, or one that is not mapped, makes the call fail with -EFAULT
+        // (open(2), stat(2): EFAULT) instead of the kernel reading its own
+        // memory in search of a NUL byte.
         Entry { nr: 2,   name: "open-pathname",   ptr_label: "pathname",
                 build_args: |p| [p, 0, 0, 0, 0, 0],
                 discipline: Validated },

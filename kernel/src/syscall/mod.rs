@@ -1168,7 +1168,13 @@ pub unsafe fn set_kernel_rsp(rsp: u64) {
 /// that has not entered one since it started, and for a call that entered
 /// through the `INT 0x80` gate, which saves no such record and clears it
 /// ([`dispatch_int80`]).  A reader later in the same call therefore sees its
-/// own thread's entry or nothing, never a previous call's.
+/// own thread's entry or nothing, never a previous call's.  Exception: the
+/// `INT 0x2E` gate (`nt::dispatch_nt_int2e`) does not write the record or
+/// clear it on entry, so during such a call it may still describe the
+/// thread's previous `SYSCALL`.  Only diagnostics read it there (the trace
+/// features in the Linux dispatcher, which NT services call); a functional
+/// reader added there must clear the record on entry first, as
+/// `dispatch_int80` does.
 #[derive(Clone, Copy)]
 pub struct SyscallEntryState {
     user_rsp: u64,
@@ -6745,11 +6751,13 @@ pub fn dispatch_linux_kernel(num: u64, arg1: u64, arg2: u64, arg3: u64,
 }
 
 /// Open a file from a kernel string literal.  Equivalent to `open(path, flags, 0)`
-/// but callable without a user-space address-space context.
+/// but callable without a user-space address-space context.  Test builds
+/// only: the pathname is kernel-resident, which the copy-in accepts only under
+/// a [`KernelDispatchGuard`], and that guard exists only in test builds.
+#[cfg(feature = "test-mode")]
 pub fn sys_open_test(path: &str, flags: u32) -> i64 {
     // Append a NUL so the pathname copy-in can find the end.  The string is
     // kernel-resident, so lift the user-range rule for the call.
-    #[cfg(feature = "test-mode")]
     let _g = KernelDispatchGuard::new();
     use alloc::vec;
     let mut buf = vec![0u8; path.len() + 1];
