@@ -853,13 +853,52 @@ fn syn_offers_sack(segment: &[u8], data_offset: u8) -> bool {
     false
 }
 
+/// What to do with a received RST — see [`check_rst`].
+enum RstAction { Close, Challenge, Drop }
+
+/// Decide whether a RST belongs to this connection as it stands now.
+///
+/// A reset answering a segment we sent earlier carries that segment's
+/// acknowledgment number, so by the time it arrives newer data may have moved
+/// RCV.NXT past it; obeying it would discard a live connection together with
+/// received data the application has not read yet.  The same check stops a
+/// third party from closing a connection by guessing only its 4-tuple.
+///
+///   * SYN-SENT: nothing received yet, so the reset must acknowledge our SYN
+///     (SND.UNA < SEG.ACK =< SND.NXT) — RFC 9293 §3.10.7.3.
+///   * Every other state: SEG.SEQ == RCV.NXT closes; elsewhere in the receive
+///     window draws a challenge ACK, which a peer that really has no such
+///     connection answers with a reset we do accept (`handle_tcp` does the
+///     same when we are that peer); outside the window is dropped silently —
+///     RFC 9293 §3.10.7.4, RFC 5961 §3.2.
+///   * Once the peer's FIN is consumed, a reset at the FIN's own number also
+///     closes.  A sender that does not count its FIN sends exactly that, and
+///     it is not stale: the peer sent it after everything we have received.
+fn check_rst(conn: &TcpConnection, hdr: &TcpHeader) -> RstAction {
+    if conn.state == TcpState::SynSent {
+        let acks_our_syn = hdr.flags & ACK != 0
+            && seq_gt(hdr.ack_num, conn.send_unack)
+            && seq_le(hdr.ack_num, conn.send_next);
+        return if acks_our_syn { RstAction::Close } else { RstAction::Drop };
+    }
+    // Offset into the receive window; 65535 is the window we always advertise.
+    match hdr.seq_num.wrapping_sub(conn.recv_next) {
+        0          => RstAction::Close,
+        1..=65534  => RstAction::Challenge,
+        u32::MAX if matches!(conn.state, TcpState::CloseWait | TcpState::LastAck)
+                   => RstAction::Close,
+        _          => RstAction::Drop,
+    }
+}
+
 /// Handle an incoming TCP segment dispatched from the IPv4 layer.
 pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
     let hdr = match TcpHeader::parse(data) { Some(h) => h, None => return };
     let hlen = hdr.header_len().min(data.len());
     let payload = &data[hlen..];
 
-    // RST: immediately close matching connection.
+    // RST: close the matching connection if `check_rst` finds the reset
+    // genuine.
     //
     // We MUST match against the connection's lifecycle state too — once a
     // TCB is already in `Closed`, a second RST arriving for the same
@@ -875,17 +914,28 @@ pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
     // to TimeWait via a graceful close: a late RST for that 4-tuple
     // should be silently dropped per RFC 9293 §3.10.7.4 (TIME-WAIT state
     // ignores anything that does not advance recv_next).
+    // LISTEN ignores resets altogether (§3.10.7.2).
     if hdr.flags & RST != 0 {
         let mut conns = TCP_CONNECTIONS.lock();
         if let Some(c) = conns.iter_mut().find(|c|
             c.local_port == hdr.dst_port &&
             c.remote_ip  == src_ip &&
             c.remote_port == hdr.src_port
-            && !matches!(c.state, TcpState::Closed | TcpState::TimeWait)
+            && !matches!(c.state, TcpState::Listen | TcpState::Closed | TcpState::TimeWait)
         ) {
-            crate::serial_println!("[TCP] RST: closing port {}", c.local_port);
-            mark_closed(c);
-            c.retransmit_queue.clear();
+            match check_rst(c, &hdr) {
+                RstAction::Close => {
+                    crate::serial_println!("[TCP] RST: closing port {}", c.local_port);
+                    mark_closed(c);
+                    c.retransmit_queue.clear();
+                }
+                RstAction::Challenge => {
+                    let (rip, ack) = (c.remote_ip, build_ack_reply(c, hdr.seq_num));
+                    drop(conns); // never transmit under the lock — see `OutSeg`
+                    super::ipv4::send_ipv4(rip, super::ipv4::PROTO_TCP, &ack);
+                }
+                RstAction::Drop => {}
+            }
         }
         return;
     }
@@ -928,6 +978,21 @@ pub fn handle_tcp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
         }
         for o in out {
             super::ipv4::send_ipv4(o.remote_ip, super::ipv4::PROTO_TCP, &o.seg);
+        }
+        return;
+    }
+
+    // An acknowledgment for a connection we do not have: tell the sender, or
+    // it keeps its end open for ever (RFC 9293 §3.10.7.1; §3.10.7.2 says the
+    // same when a listener holds the port).  The reset takes its sequence
+    // number from SEG.ACK, so it is exactly the one the sender expects.  RFC
+    // 1122 §4.2.3.10: never answer a broadcast.  An entry still in its Closed
+    // grace period was matched above and stays silent.
+    if hdr.flags & ACK != 0 {
+        drop(conns);
+        if dst_ip != [255, 255, 255, 255] {
+            send_flags(dst_ip, hdr.dst_port, src_ip, hdr.src_port,
+                       hdr.ack_num, 0, RST);
         }
         return;
     }
@@ -1439,8 +1504,11 @@ pub struct ConnSnap {
     pub recv_len:    usize,
     /// Bytes queued in the send buffer (not yet on the wire).
     pub send_len:    usize,
-    /// SND.NXT, from the same instant as `send_len`.
+    /// SND.NXT — the acknowledgment number the peer owes us once it has
+    /// received everything sent so far (RFC 9293 §3.3.1).
     pub send_next:   u32,
+    /// RCV.NXT — the next sequence number expected from the peer.
+    pub recv_next:   u32,
 }
 
 /// Return a snapshot of every connection in the TCP table.  Caller-owned
@@ -1456,6 +1524,7 @@ pub fn snapshot_connections() -> alloc::vec::Vec<ConnSnap> {
         recv_len:    c.recv_buffer.len(),
         send_len:    c.send_buffer.len(),
         send_next:   c.send_next,
+        recv_next:   c.recv_next,
     }).collect()
 }
 
@@ -1731,9 +1800,8 @@ fn drain_recv(conn: &mut TcpConnection, max_len: usize) -> Vec<u8> {
 /// windows are sane defaults.  Only the receive buffer is pre-populated
 /// from `recv_data`.
 ///
-/// Returns `Err` on duplicate 4-tuple.  Gated on `kdb` because that is
-/// the only build profile that pulls in the test runner that needs it.
-#[cfg(feature = "kdb")]
+/// Returns `Err` on duplicate 4-tuple.  Only the test runner needs it.
+#[cfg(any(feature = "kdb", feature = "test-mode"))]
 pub fn test_inject_established(local_port: u16, remote_ip: Ipv4Address,
                                 remote_port: u16, recv_data: &[u8])
     -> Result<(), &'static str>
