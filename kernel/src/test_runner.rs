@@ -3849,6 +3849,20 @@ pub fn run() -> ! {
         if test_276_tcp_send_buffer_drain() { passed += 1; }
     }
 
+    // ── TCP send order: new data never overtakes the queued tail ─────────
+    // send(2) used to put its own bytes straight on the wire whenever the
+    // window allowed, even with earlier bytes still in send_buffer, giving
+    // the later bytes the lower sequence numbers.  The first test sets up that
+    // state directly; the second drives write/writev/sendmsg on a socket fd.
+    // Refs: RFC 9293 §3.4 / §3.10.2, IEEE Std 1003.1-2017 §write, §writev.
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_tcp_send_follows_queued_tail() { passed += 1; }
+        total += 1;
+        if test_tcp_send_order_syscalls() { passed += 1; }
+    }
+
     // ── Test 523: TCP graceful close — close() must not orphan send_buffer ─
     // Regression gate for the WebXO `Connection: close` multi-segment
     // truncation: a server that send()s a >1-MSS body then immediately
@@ -42414,6 +42428,291 @@ fn test_276_tcp_send_buffer_drain() -> bool {
     let _ = tcp::abort(SERVER_PORT);
     test_pass!("TCP send_buffer drain — multi-MSS payload fully delivered (loopback)");
     true
+}
+
+/// Byte `i` of the stream the send-order tests transmit.  The period (65,521,
+/// prime) is longer than either stream's segments, so a block that moved shows
+/// up as a mismatch at the offset where it landed.
+#[cfg(feature = "test-mode")]
+fn send_order_byte(i: usize) -> u8 {
+    let x = (i % 65_521) as u32;
+    (x.wrapping_mul(0x9E37_79B1) >> 24) as u8
+}
+
+/// Compare a received stream with the `len` bytes that were sent.
+#[cfg(feature = "test-mode")]
+fn send_order_check(name: &str, got: &[u8], len: usize) -> bool {
+    if let Some(at) = got.iter().enumerate().position(|(i, &b)| b != send_order_byte(i)) {
+        test_fail!(name, "stream reordered: first wrong byte at offset {} ({} of {} B received)",
+            at, got.len(), len);
+        return false;
+    }
+    if got.len() != len {
+        test_fail!(name, "received {} B, expected {}", got.len(), len);
+        return false;
+    }
+    true
+}
+
+/// Tear down the loopback connection of a send-order test: listener, client
+/// end (which resets the server's end), and the reset's delivery.
+#[cfg(feature = "test-mode")]
+fn send_order_cleanup(client_port: u16, server_port: u16) {
+    use crate::net::tcp;
+    tcp::close_listener(server_port);
+    let _ = tcp::abort(client_port);
+    poll_tcp_pair(client_port, server_port, |_, s|
+        s.map_or(true, |s| s.state == tcp::TcpState::Closed));
+}
+
+/// New data goes behind bytes already queued, and so does the FIN.
+///
+/// Sequence: a send larger than the congestion window leaves a tail in
+/// `send_buffer`; an ACK opens the window; more data is sent before the timer
+/// has drained the tail; the connection is closed.  Every byte occupies one
+/// sequence number in the order it was handed to TCP (RFC 9293 §3.4), so the
+/// peer must read the bytes in that order and only then end-of-stream.
+///
+/// Also checked at the moment of the second send: it transmits what the opened
+/// window allows (no added latency); every accepted byte is counted once,
+/// either below SND.NXT or in `send_buffer`; and if it took the buffer below
+/// SO_SNDBUF it rang the write-space bell, since the timer will not see that
+/// crossing.
+///
+/// Another thread may call `net::poll()` at any point and move segments out of
+/// the queue.  Every check therefore holds however many segments it moves, as
+/// long as a tail is left when the later data is sent.
+#[cfg(feature = "test-mode")]
+fn test_tcp_send_follows_queued_tail() -> bool {
+    test_header!("TCP send behind a queued tail — bytes and FIN leave in order (loopback)");
+
+    use core::sync::atomic::Ordering;
+    use crate::ipc::waitlist::{BELL_RINGS_BY_SOURCE, PollBellSource};
+    use crate::net::tcp;
+
+    const NAME: &str = "tcp_send_behind_queue";
+    const SERVER_PORT: u16 = 17382;
+    const LB_IP: [u8; 4] = [127, 0, 0, 1];
+    const M: usize = tcp::MSS as usize;
+    const FIRST: usize = 12 * M + 100;
+    // Send-buffer mark: the first send leaves more than this queued, and the
+    // two segments that the opened window admits take the buffer below it.
+    const MARK: usize = 10 * M;
+    // A few bytes, more than the open window, one byte.
+    const LATER: [usize; 3] = [10, 2 * M + 7, 1];
+    const TOTAL: usize = FIRST + LATER[0] + LATER[1] + LATER[2];
+
+    let stream: alloc::vec::Vec<u8> = (0..TOTAL).map(send_order_byte).collect();
+
+    if let Err(e) = tcp::listen(SERVER_PORT) {
+        test_fail!(NAME, "listen failed: {}", e);
+        return false;
+    }
+    let client = match tcp::connect(LB_IP, SERVER_PORT) {
+        Ok(p) => p,
+        Err(e) => {
+            test_fail!(NAME, "connect failed: {}", e);
+            tcp::close_listener(SERVER_PORT);
+            return false;
+        }
+    };
+    poll_tcp_established(client, SERVER_PORT);
+    let inet_tx = &BELL_RINGS_BY_SOURCE[PollBellSource::InetTx as usize];
+
+    let ok = (|| {
+        let base = tcp::get_send_next(client);
+        // Bytes (sent, queued), read under one lock: a segment that moves
+        // from one to the other between two reads would be missed.
+        let progress = || tcp::snapshot_connections().iter()
+            .find(|c| c.local_port == client)
+            .map_or((0, 0), |c| (c.send_next.wrapping_sub(base) as usize, c.send_len));
+
+        // One MSS fits the initial congestion window; the rest is queued.
+        // Whoever then takes the buffer below the mark has to ring the bell.
+        tcp::set_option(client, None, None, None, Some(MARK as u32));
+        let rings = inet_tx.load(Ordering::Relaxed);
+        if let Err(e) = tcp::send_data_to(client, LB_IP, SERVER_PORT, &stream[..FIRST]) {
+            test_fail!(NAME, "first send failed: {}", e);
+            return false;
+        }
+        let (_, tail) = progress();
+        if tail <= 2 * M {
+            test_fail!(NAME, "precondition: only {} B queued after the first send", tail);
+            return false;
+        }
+
+        // Acknowledge everything sent: slow start opens the window to 2 MSS.
+        tcp::inject_ack(client, tcp::get_send_next(client), 65535);
+
+        let mut off = FIRST;
+        let mut after_send = (0, 0);
+        for (i, n) in LATER.iter().enumerate() {
+            if let Err(e) = tcp::send_data_to(client, LB_IP, SERVER_PORT, &stream[off..off + n]) {
+                test_fail!(NAME, "send of {} B failed: {}", n, e);
+                return false;
+            }
+            off += n;
+            if i == 0 { after_send = progress(); }
+        }
+        let (sent, queued) = progress();
+        let counted = sent + queued;
+        // The bell is rung after the lock is dropped, so another thread that
+        // made the crossing may not have rung it yet.  Do not poll here: the
+        // timer could ring for a later crossing and hide a missing bell.
+        let rang = tick_wait(10, || inet_tx.load(Ordering::Relaxed) != rings).met();
+        if let Err(e) = tcp::close_connection(client, LB_IP, SERVER_PORT) {
+            test_fail!(NAME, "close failed: {}", e);
+            return false;
+        }
+
+        // The peer sees every byte in order, then end-of-stream.
+        poll_tcp_pair(client, SERVER_PORT, |_, s| s.map_or(true, |s|
+            s.recv_len >= TOTAL && s.state != tcp::TcpState::Established));
+        let state = tcp::get_state_for(SERVER_PORT, LB_IP, client);
+        let got = tcp::read_from(SERVER_PORT, LB_IP, client, usize::MAX);
+        if !send_order_check(NAME, &got, TOTAL) { return false; }
+        if state != Some(tcp::TcpState::CloseWait) {
+            test_fail!(NAME, "peer state {:?} after the last byte, expected CloseWait", state);
+            return false;
+        }
+        test_println!("  {} B and the FIN arrived in order ✓", TOTAL);
+
+        if after_send.0 < 3 * M {
+            test_fail!(NAME, "send left the open window unused: {} B sent, {} B queued",
+                after_send.0, after_send.1);
+            return false;
+        }
+        if counted != TOTAL {
+            test_fail!(NAME, "{} B sent or queued, {} B accepted", counted, TOTAL);
+            return false;
+        }
+        if !rang {
+            test_fail!(NAME, "send buffer fell below SO_SNDBUF without a write-space bell");
+            return false;
+        }
+        test_println!("  open window used at once, bytes counted once, write-space bell rung ✓");
+        true
+    })();
+
+    send_order_cleanup(client, SERVER_PORT);
+    if ok { test_pass!("TCP send behind a queued tail — bytes and FIN leave in order (loopback)"); }
+    ok
+}
+
+/// The same property through the system calls: many small write(2) calls and
+/// multi-buffer writev(2) / sendmsg(2) calls on one socket, with the peer's
+/// window held at two segments so that a tail is queued most of the time and
+/// ACKs open the window between calls.  The reader compares every byte.
+#[cfg(feature = "test-mode")]
+fn test_tcp_send_order_syscalls() -> bool {
+    test_header!("TCP write/writev/sendmsg through a small window — stream order (loopback)");
+
+    use crate::net::tcp;
+    use crate::syscall::dispatch_linux_kernel as sys;
+
+    const NAME: &str = "tcp_send_order_syscalls";
+    const SERVER_PORT: u16 = 17383;
+    const LB_IP: [u8; 4] = [127, 0, 0, 1];
+    const WINDOW: u16 = 2 * tcp::MSS as u16;
+    const ROUNDS: usize = 16;
+    // Sizes of one round: small writes, then one gathered call.
+    const WRITES: [usize; 6] = [1, 700, 13, 512, 64, 301];
+    const IOVS: [usize; 3] = [37, 1800, 505];
+
+    let round: usize = WRITES.iter().sum::<usize>() + IOVS.iter().sum::<usize>();
+    let total = round * ROUNDS;
+    let stream: alloc::vec::Vec<u8> = (0..total).map(send_order_byte).collect();
+
+    if let Err(e) = tcp::listen(SERVER_PORT) {
+        test_fail!(NAME, "listen failed: {}", e);
+        return false;
+    }
+    let fd = sys(41, 2, 1, 0, 0, 0, 0); // socket(AF_INET, SOCK_STREAM, 0)
+    if fd < 0 {
+        test_fail!(NAME, "socket: {}", fd);
+        tcp::close_listener(SERVER_PORT);
+        return false;
+    }
+    let fd = fd as u64;
+    let mut addr = [0u8; 16];
+    addr[0] = 2; // AF_INET
+    addr[2..4].copy_from_slice(&SERVER_PORT.to_be_bytes());
+    addr[4..8].copy_from_slice(&LB_IP);
+    let r = sys(42, fd, addr.as_ptr() as u64, 16, 0, 0, 0); // connect
+    let client = tcp::snapshot_connections().iter()
+        .find(|c| c.remote_port == SERVER_PORT).map_or(0, |c| c.local_port);
+    if r != 0 || client == 0 {
+        test_fail!(NAME, "connect: {} (client port {})", r, client);
+        sys(3, fd, 0, 0, 0, 0, 0);
+        tcp::close_listener(SERVER_PORT);
+        return false;
+    }
+    poll_tcp_established(client, SERVER_PORT);
+
+    let ok = (|| {
+        let base = tcp::get_send_next(client);
+        let mut got: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut off = 0usize;
+        let mut behind_tail = 0usize;
+
+        for r in 0..ROUNDS {
+            // Deliver what is in flight and the ACKs for it, then restate the
+            // small window: an ACK below SND.UNA updates only the window here.
+            crate::net::poll();
+            got.extend(tcp::read_from(SERVER_PORT, LB_IP, client, usize::MAX));
+            tcp::inject_ack(client, base.wrapping_sub(1), WINDOW);
+            let queued = tcp::snapshot_connections().iter()
+                .find(|c| c.local_port == client).map_or(0, |c| c.send_len);
+            if queued > 0 { behind_tail += 1; }
+
+            for n in WRITES {
+                let w = sys(1, fd, stream[off..].as_ptr() as u64, n as u64, 0, 0, 0);
+                if w != n as i64 {
+                    test_fail!(NAME, "write({}) returned {}", n, w);
+                    return false;
+                }
+                off += n;
+            }
+            let mut iov = [[0u64; 2]; IOVS.len()];
+            let mut gathered = 0usize;
+            for (v, n) in iov.iter_mut().zip(IOVS) {
+                *v = [stream[off + gathered..].as_ptr() as u64, n as u64];
+                gathered += n;
+            }
+            // msghdr: name, namelen, iov, iovlen, control, controllen, flags.
+            let msg: [u64; 7] = [0, 0, iov.as_ptr() as u64, iov.len() as u64, 0, 0, 0];
+            let w = if r % 2 == 0 {
+                sys(20, fd, iov.as_ptr() as u64, iov.len() as u64, 0, 0, 0) // writev
+            } else {
+                sys(46, fd, msg.as_ptr() as u64, 0, 0, 0, 0) // sendmsg
+            };
+            if w != gathered as i64 {
+                test_fail!(NAME, "gathered send of {} B returned {}", gathered, w);
+                return false;
+            }
+            off += gathered;
+        }
+
+        let wait = poll_net_until(|| {
+            got.extend(tcp::read_from(SERVER_PORT, LB_IP, client, usize::MAX));
+            got.len() >= total
+        });
+        if !wait.met() { test_println!("  stream incomplete: {}", wait.why()); }
+        if !send_order_check(NAME, &got, total) { return false; }
+        if behind_tail < ROUNDS / 2 {
+            test_fail!(NAME, "a tail was queued in only {} of {} rounds: the window did not constrain",
+                behind_tail, ROUNDS);
+            return false;
+        }
+        test_println!("  {} B in {} calls arrived in order, tail queued in {}/{} rounds ✓",
+            total, ROUNDS * (WRITES.len() + 1), behind_tail, ROUNDS);
+        true
+    })();
+
+    sys(3, fd, 0, 0, 0, 0, 0); // close
+    send_order_cleanup(client, SERVER_PORT);
+    if ok { test_pass!("TCP write/writev/sendmsg through a small window — stream order (loopback)"); }
+    ok
 }
 
 /// Test 523: graceful close (RFC 9293 §3.5) — `close()` with a non-empty
