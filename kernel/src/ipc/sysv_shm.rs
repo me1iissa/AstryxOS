@@ -63,6 +63,7 @@ pub struct ShmSegment {
     pub id:         u32,   // shmid (== slot index for simplicity)
     pub key:        i32,
     pub size:       u64,   // in bytes (page-aligned)
+    pub segsz:      u64,   // in bytes, as the creating shmget asked for
     pub phys_base:  u64,   // physical base of backing pages
     pub refcount:   u32,   // number of active shmat mappings
     pub in_use:     bool,
@@ -70,7 +71,7 @@ pub struct ShmSegment {
 
 impl ShmSegment {
     const fn empty() -> Self {
-        Self { id: 0, key: 0, size: 0, phys_base: 0, refcount: 0, in_use: false }
+        Self { id: 0, key: 0, size: 0, segsz: 0, phys_base: 0, refcount: 0, in_use: false }
     }
 }
 
@@ -140,6 +141,7 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
         id,
         key,
         size: size_aligned,
+        segsz: size,
         phys_base,
         refcount: 0,
         in_use: true,
@@ -320,6 +322,22 @@ pub fn shmdt(shmaddr: u64) -> i64 {
     0
 }
 
+/// The `struct shmid_ds` of a segment, as shmctl(2) `IPC_STAT` returns it.
+///
+/// x86-64 layout, from the member types and the alignment rules of the System V
+/// AMD64 psABI §3.1.2: `shm_perm` (48 bytes, `__key` first), `shm_segsz` at 48
+/// (the size given to shmget(2), not rounded up to pages), the three times at 56,
+/// 64 and 72, `shm_cpid` and `shm_lpid` at 80 and 84, `shm_nattch` at 88, two
+/// reserved words.  What a segment does not record (owner, mode, times, process
+/// IDs) is zero.
+fn shmid_ds_bytes(seg: &ShmSegment) -> [u8; 112] {
+    let mut ds = [0u8; 112];
+    ds[0..4].copy_from_slice(&seg.key.to_le_bytes());
+    ds[48..56].copy_from_slice(&seg.segsz.to_le_bytes());
+    ds[88..96].copy_from_slice(&(seg.refcount as u64).to_le_bytes());
+    ds
+}
+
 /// `shmctl(shmid, cmd, buf)` — control shared memory.
 pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
     match cmd {
@@ -342,18 +360,18 @@ pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
             }
         }
         IPC_STAT => {
-            // Write minimal shmid_ds to buf (all zeros — sizes only)
-            if buf != 0 {
-                let segs = SEGMENTS.lock();
-                if let Some(seg) = segs.iter().find(|s| s.in_use && s.id == shmid) {
-                    // shmid_ds.shm_segsz at offset 48 on x86_64 Linux
-                    unsafe {
-                        core::ptr::write_bytes(buf as *mut u8, 0, 112); // sizeof(shmid_ds)
-                        *(buf as *mut u64) = seg.size;                   // shm_segsz approx
-                    }
-                }
+            // Built under the lock, copied out after it: a fault on `buf` may
+            // block, and must not do so with the table locked.
+            let ds = SEGMENTS.lock().iter()
+                .find(|s| s.in_use && s.id == shmid)
+                .map(shmid_ds_bytes);
+            match ds {
+                Some(ds) => match crate::mm::uaccess::copy_out_user(buf, &ds) {
+                    Ok(()) => 0,
+                    Err(e) => e.errno(),
+                },
+                None => -22, // EINVAL: "shmid is not a valid identifier"
             }
-            0
         }
         _ => 0, // Ignore unknown cmds
     }

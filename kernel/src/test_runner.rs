@@ -3945,6 +3945,12 @@ pub fn run() -> ! {
     total += 1;
     if test_522_tcp_rx_poll_bell() { passed += 1; }
 
+    // ── Test 530: TCP RST obeyed only at the expected sequence number ───
+    // A stale or guessed RST must not close the connection and strand the
+    // data already received on it (RFC 9293 §3.10.7.4, RFC 5961 §3.2).
+    total += 1;
+    if test_530_tcp_rst_sequence_check() { passed += 1; }
+
     // ── Test 524: TCP stream recv is length-bounded (no truncation loss) ─
     // Regression gate for the recv truncation seam: a short read must
     // return at most the requested octet count AND leave the surplus
@@ -11251,17 +11257,30 @@ fn native_calls_refuse_bad_pointers(name: &str) -> bool {
     let mut buf = [0xA5u8; 400];
     let kernel = buf.as_mut_ptr() as u64;
     let pipes = crate::ipc::pipe::pipe_count();
-    // The kernel address first: a kernel that fails there has no range check, and
-    // its unprotected access to the unmapped address would stop the machine.
-    for (kind, ptr) in [("kernel", kernel), ("unmapped", UNMAPPED)] {
-        for (what, nr, len) in [("uname", 25u64, 0u64), ("pipe", 24, 0), ("getrandom", 35, 16)] {
-            let r = crate::syscall::dispatch_aether(nr, ptr, len, 0, 0, 0, 0);
+    // stat and fstat are called below the dispatcher, which would refuse the
+    // kernel-resident path before it looks at the buffer.
+    const PATH: &str = "/tmp";
+    let fd = crate::syscall::sys_open_test(PATH, 0);
+    let native = |nr: u64, a: u64, b: u64| crate::syscall::dispatch_aether(nr, a, b, 0, 0, 0, 0);
+    let calls: [(&str, &dyn Fn(u64) -> i64); 6] = [
+        ("uname", &|p| native(25, p, 0)),
+        ("pipe", &|p| native(24, p, 0)),
+        ("getrandom", &|p| native(35, p, 16)),
+        ("getcwd", &|p| native(15, p, 300)),
+        ("stat", &|p| crate::syscall::sys_stat(PATH.as_ptr(), PATH.len(), p as *mut u8)),
+        ("fstat", &|p| crate::syscall::sys_fstat(fd as usize, p as *mut u8)),
+    ];
+    for (what, call) in calls {
+        // The kernel address first: a call that fails there has no range check, and
+        // its unprotected access to the unmapped address would stop the machine.
+        for (kind, ptr) in [("kernel", kernel), ("null", 0), ("unmapped", UNMAPPED)] {
+            let r = call(ptr);
             if r != -14 {
                 test_fail!(name, "native {}({} address) returned {}, want -14", what, kind, r);
                 ok = false;
+                break;
             }
         }
-        if !ok { return false; }
     }
     // SAFETY: a live local; volatile because the calls above wrote it, if at
     // all, through an integer address.
@@ -11273,6 +11292,34 @@ fn native_calls_refuse_bad_pointers(name: &str) -> bool {
         test_fail!(name, "a refused pipe call left a pipe behind");
         ok = false;
     }
+
+    // The same calls with a good buffer: the structures are whole and nothing
+    // is written past them.
+    {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `buf` is kernel-resident
+        for (what, call) in &calls[4..] {
+            buf.fill(0xA5);
+            let r = call(buf.as_mut_ptr() as u64);
+            // 1 = directory, in the native structure.
+            if r != 0 || buf[8..12] != [1, 0, 0, 0] || buf[24..64] != [0; 40] || buf[64] != 0xA5 {
+                test_fail!(name, "native {} of {} returned {}, {:x?}", what, PATH, r, &buf[..65]);
+                ok = false;
+            }
+        }
+        // getcwd: an exact fit, a buffer one byte short, and a zero size.
+        buf.fill(0xA5);
+        let len = native(15, buf.as_mut_ptr() as u64, 300);
+        let fits = len > 0 && buf[len as usize..][..2] == [0, 0xA5];
+        let short = native(15, buf.as_mut_ptr() as u64, len as u64);
+        let exact = native(15, buf.as_mut_ptr() as u64, len as u64 + 1);
+        let zero = native(15, buf.as_mut_ptr() as u64, 0);
+        if !fits || short != -34 || exact != len || zero != -22 {
+            test_fail!(name, "native getcwd returned {}, one byte short {}, exact {}, size 0 {}",
+                len, short, exact, zero);
+            ok = false;
+        }
+    }
+    let _ = crate::syscall::sys_close_test(fd as usize);
     ok
 }
 
@@ -11280,12 +11327,19 @@ fn test_bad_user_pointers() -> bool {
     const NAME: &str = "bad user pointers";
     test_header!(NAME);
 
-    if !native_calls_refuse_bad_pointers(NAME) { return false; }
+    // Both parts always run, so that a failure of the first does not hide the second.
+    let native = native_calls_refuse_bad_pointers(NAME);
+    let linux = linux_calls_refuse_bad_pointers(NAME);
+    if native && linux { test_pass!(NAME); }
+    native && linux
+}
 
+/// The Linux half of the test: run the table of userspace/uaccess_test.c.
+fn linux_calls_refuse_bad_pointers(name: &str) -> bool {
     let elf_data = match crate::vfs::read_file("/disk/bin/uaccess_test") {
         Ok(d) => d,
         Err(e) => {
-            test_fail!(NAME, "Cannot read /disk/bin/uaccess_test: {:?} — rebuild data.img", e);
+            test_fail!(name, "Cannot read /disk/bin/uaccess_test: {:?} — rebuild data.img", e);
             return false;
         }
     };
@@ -11293,7 +11347,7 @@ fn test_bad_user_pointers() -> bool {
         "uaccess_test", &elf_data, &["uaccess_test"], &[],
     ) {
         Ok(pid) => pid,
-        Err(e) => { test_fail!(NAME, "create_user_process_with_args_blocked: {:?}", e); return false; }
+        Err(e) => { test_fail!(name, "create_user_process_with_args_blocked: {:?}", e); return false; }
     };
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
@@ -11349,7 +11403,7 @@ fn test_bad_user_pointers() -> bool {
     let (exit_code, term_signal, parent) = match outcome {
         Some((_, code, sig, parent)) if finished => (code, sig, parent),
         other => {
-            test_fail!(NAME, "uaccess_test did not finish within 180 s (state={:?})", other.map(|o| o.0));
+            test_fail!(name, "uaccess_test did not finish within 180 s (state={:?})", other.map(|o| o.0));
             return false;
         }
     };
@@ -11357,10 +11411,9 @@ fn test_bad_user_pointers() -> bool {
     let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
     let clean = text.lines().any(|l| l.starts_with("[UACCESS] done rows=") && l.ends_with(" failures=0"));
     if term_signal != 0 || exit_code != 0 || !clean {
-        test_fail!(NAME, "exit_code={} term_signal={} — see the [UACCESS] FAIL lines", exit_code, term_signal);
+        test_fail!(name, "exit_code={} term_signal={} — see the [UACCESS] FAIL lines", exit_code, term_signal);
         return false;
     }
-    test_pass!(NAME);
     true
 }
 
@@ -18574,15 +18627,19 @@ fn test_mprotect_cow_userspace() -> bool {
 // interrupt or exception gate leaves RFLAGS.DF as the interrupted code had it
 // (Intel SDM Vol. 3A, "Flag Usage By Exception- or Interrupt-Handler
 // Procedure"), and with DF=1 every REP MOVS/STOS in the kernel runs backwards.
-// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E, a
-// fault handed to a signal handler, a first-touch fault, a copy-on-write
-// fault, timer ticks with a competing process) and checks its own data and
-// that it gets DF=1 back.  Here, no handler may have begun with DF set: not
-// during a case, and not since boot (the kernel's own backwards memmove runs
-// with DF=1 and can be interrupted too).  A vector that was never entered with
-// DF=1 would satisfy that too, so a case that depends on a fault or a timer
-// tick must also show that its vector interrupted ring 3 with DF=1.  (The two
-// INT cases need no such proof: the instruction after STD is the entry.)
+// Each case enters the kernel from ring 3 with DF=1 (int 0x80, int 0x2E,
+// faults and system calls that raise a signal, a first-touch fault, a
+// copy-on-write fault, timer ticks with a competing process) and checks its
+// own data and that it gets DF=1 back; the signal case also requires DF=0 at
+// the first instruction of every handler (psABI section 3.2.1), and the nt case
+// returns from a handler with RFLAGS.NT set, which must not reach the kernel's
+// IRETQ (a kernel that lets it through bugchecks there).  Here, no
+// handler may have begun with DF set: not during a case, and not since boot
+// (the kernel's own backwards memmove runs with DF=1 and can be interrupted
+// too).  A vector that was never entered with DF=1 would satisfy that too, so a
+// case that depends on a fault or a timer tick must also show that its vector
+// interrupted ring 3 with DF=1.  (The two INT cases need no such proof: the
+// instruction after STD is the entry.)
 
 fn test_entry_direction_flag_userspace() -> bool {
     use crate::arch::x86_64::apic::TIMER_VECTOR;
@@ -18619,7 +18676,8 @@ fn test_entry_direction_flag_userspace() -> bool {
     const PAGE_FAULT: u8 = 14;
     for (case, must_interrupt) in [
         ("int80", None), ("int2e", None), ("signal", Some(PAGE_FAULT)),
-        ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)), ("spin", Some(TIMER_VECTOR)),
+        ("nt", Some(PAGE_FAULT)), ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)),
+        ("spin", Some(TIMER_VECTOR)),
     ] {
         let before: alloc::vec::Vec<u64> = ENTRIES_WITH_DF.iter().map(|c| c.load(Relaxed)).collect();
         let interrupted = |v: u8| USER_DF_INTERRUPTED[v as usize].load(Relaxed);
@@ -18653,7 +18711,7 @@ fn test_entry_direction_flag_userspace() -> bool {
             crate::hal::enable_interrupts();
             for _ in 0..5000 { core::hint::spin_loop(); }
         }
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 1024];
         while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
             if n == 0 { break; }
             for l in core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>").lines() {
@@ -29255,16 +29313,17 @@ fn test_sysv_shm() -> bool {
 
     // shmget with same key should return same id (key != IPC_PRIVATE)
     let key: i32 = 0x4142_4344;
-    let id2 = crate::ipc::sysv_shm::shmget(key, 8192, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
+    const SIZE: u64 = 5000; // not whole pages: IPC_STAT must report it unrounded
+    let id2 = crate::ipc::sysv_shm::shmget(key, SIZE, crate::ipc::sysv_shm::IPC_CREAT | 0o666);
     if id2 < 0 {
         test_fail!("sysv_shm", "shmget(keyed) returned {}", id2);
         ok = false;
     } else {
-        test_println!("  shmget(key={:#x}, 8192) → id={} ✓", key, id2);
+        test_println!("  shmget(key={:#x}, {}) → id={} ✓", key, SIZE, id2);
     }
 
     // shmget same key without IPC_CREAT should return same id
-    let id3 = crate::ipc::sysv_shm::shmget(key, 8192, 0);
+    let id3 = crate::ipc::sysv_shm::shmget(key, SIZE, 0);
     if id3 != id2 {
         test_fail!("sysv_shm", "shmget(key, no-creat) returned {} != {}", id3, id2);
         ok = false;
@@ -29272,13 +29331,21 @@ fn test_sysv_shm() -> bool {
         test_println!("  shmget(key, no-creat) → same id {} ✓", id3);
     }
 
-    // shmctl IPC_STAT returns 0
-    let stat_res = crate::ipc::sysv_shm::shmctl(shmid as u32, crate::ipc::sysv_shm::IPC_STAT, 0);
-    if stat_res != 0 {
-        test_fail!("sysv_shm", "shmctl IPC_STAT returned {}", stat_res);
+    // shmctl IPC_STAT: the key at offset 0, the size at 48, no attach at 88.
+    let mut ds = [0xA5u8; 120];
+    let stat_res = {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `ds` is kernel-resident
+        crate::ipc::sysv_shm::shmctl(id2 as u32, crate::ipc::sysv_shm::IPC_STAT, ds.as_mut_ptr() as u64)
+    };
+    let mut want = [0u8; 120];
+    want[0..4].copy_from_slice(&key.to_le_bytes());
+    want[48..56].copy_from_slice(&SIZE.to_le_bytes());
+    want[112..].fill(0xA5);
+    if stat_res != 0 || ds != want {
+        test_fail!("sysv_shm", "shmctl IPC_STAT returned {}: {:x?}", stat_res, ds);
         ok = false;
     } else {
-        test_println!("  shmctl(IPC_STAT) → 0 ✓");
+        test_println!("  shmctl(IPC_STAT) → 0, structure correct ✓");
     }
 
     // shmctl IPC_RMID on both segments
@@ -29289,6 +29356,13 @@ fn test_sysv_shm() -> bool {
         ok = false;
     } else {
         test_println!("  shmctl(IPC_RMID) × 2 → 0 ✓");
+    }
+
+    // The segment is gone, so its identifier is not valid: EINVAL, shmctl(2).
+    let gone = crate::ipc::sysv_shm::shmctl(id2 as u32, crate::ipc::sysv_shm::IPC_STAT, 0);
+    if gone != -22 {
+        test_fail!("sysv_shm", "shmctl IPC_STAT of a removed segment returned {}, want -22", gone);
+        ok = false;
     }
 
     if ok { test_pass!("SysV SHM — shmget / shmat / shmdt / shmctl"); }
@@ -38104,9 +38178,11 @@ fn test_syscall_number_alignment_shm_family() -> bool {
     }
 
     // syscall 31 (shmctl IPC_STAT on segment) — UAPI 31 = shmctl
-    // IPC_STAT = 2; pass a zeroed buf pointer — implementation accepts null for IPC_STAT
+    // IPC_STAT = 2.
     let ipc_stat: u64 = 2;
-    let shmctl_ret = crate::subsys::linux::syscall::dispatch(31, shmid as u64, ipc_stat, 0, 0, 0, 0);
+    let mut ds = [0u8; 112]; // struct shmid_ds
+    let shmctl_ret = crate::syscall::dispatch_linux_kernel(
+        31, shmid as u64, ipc_stat, ds.as_mut_ptr() as u64, 0, 0, 0);
     if shmctl_ret != 0 {
         test_fail!("syscall_align_shm",
             "syscall 31 (shmctl IPC_STAT) expected 0, got {} — was it routing to shmdt?",
@@ -41915,14 +41991,26 @@ fn test_shebang_resolve() -> bool {
 
 #[cfg(feature = "kdb")]
 fn test_tcp_inbound_3whs() -> bool {
+    const LOCAL_PORT: u16 = 47017;
+    tcp_test_teardown(LOCAL_PORT);
+    let ok = tcp_inbound_3whs_on(LOCAL_PORT);
+    tcp_test_teardown(LOCAL_PORT);
+    ok
+}
+
+#[cfg(feature = "kdb")]
+#[allow(non_snake_case)]
+fn tcp_inbound_3whs_on(LOCAL_PORT: u16) -> bool {
     test_header!("TCP inbound 3WHS — synthetic end-to-end handshake");
 
     use crate::net::tcp;
 
-    const LOCAL_PORT: u16 = 47017;
-    let client_ip: [u8;4] = [10, 0, 2, 2];
+    // On the wire, whatever host owned this address would reset the SYN-ACK
+    // of a handshake it never started; see `tcp_test_absorb`.
+    let client_ip: [u8;4] = [127, 0, 0, 10];
     let client_port: u16  = 54321;
     let our_ip = crate::net::our_ip();
+    tcp_test_absorb(client_ip, client_port, LOCAL_PORT);
 
     // Step 1 — listener exists.
     if let Err(e) = tcp::listen(LOCAL_PORT) {
@@ -41948,6 +42036,7 @@ fn test_tcp_inbound_3whs() -> bool {
     // Locate the new child TCB — tests usually query by local_port but
     // with a listener sharing that port we need to find the one whose
     // remote_port matches our synthetic client.
+    let snd_nxt;
     {
         let snap = tcp::snapshot_connections();
         let child = snap.iter().find(|c|
@@ -41956,8 +42045,10 @@ fn test_tcp_inbound_3whs() -> bool {
             && c.remote_port == client_port
         );
         match child {
-            Some(c) if c.state == tcp::TcpState::SynReceived =>
-                test_println!("  SYN → SynReceived ✓"),
+            Some(c) if c.state == tcp::TcpState::SynReceived => {
+                snd_nxt = c.send_next;
+                test_println!("  SYN → SynReceived ✓");
+            }
             Some(c) => {
                 test_fail!("tcp_inbound_3whs", "child state {:?} after SYN", c.state);
                 return false;
@@ -41969,11 +42060,10 @@ fn test_tcp_inbound_3whs() -> bool {
         }
     }
 
-    // Step 3 — peer sends 3rd-segment ACK (ack=client_isn+1 is irrelevant
-    // — our state machine only gates on ACK flag).  Expectation: child
-    // moves to Established.
+    // Step 3 — peer acknowledges our SYN (SEG.ACK = SND.NXT, RFC 9293 §3.5).
+    // Expectation: child moves to Established.
     let ack = make_tcp_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
-                            0, tcp::ACK);
+                            snd_nxt, tcp::ACK);
     tcp::handle_tcp(client_ip, our_ip, &ack);
 
     // Now the listener's general get_state returns the first entry for
@@ -42002,7 +42092,7 @@ fn test_tcp_inbound_3whs() -> bool {
     // Step 4 — peer sends PSH|ACK with data; we should buffer it.
     const PAYLOAD: &[u8] = b"{\"op\":\"ping\"}\n";
     let data_seg = make_tcp_seg_with_payload(client_port, LOCAL_PORT,
-        client_isn.wrapping_add(1), 0, tcp::PSH | tcp::ACK, PAYLOAD);
+        client_isn.wrapping_add(1), snd_nxt, tcp::PSH | tcp::ACK, PAYLOAD);
     tcp::handle_tcp(client_ip, our_ip, &data_seg);
 
     let got = tcp::read(LOCAL_PORT, usize::MAX);
@@ -43629,33 +43719,30 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     use crate::net::tcp;
     use crate::ipc::waitlist::{BELL_RINGS_BY_SOURCE, PollBellSource};
 
-    const LOCAL_PORT: u16 = 47018; // distinct from the 3WHS test's 47017
-    let client_ip: [u8; 4] = [10, 0, 2, 9];
+    const LOCAL_PORT: u16 = 47030; // used by no other test
+    let client_ip: [u8; 4] = [127, 0, 0, 9];
     let client_port: u16   = 54399;
     let our_ip = crate::net::our_ip();
     let inet_rx = PollBellSource::InetRx as usize;
 
-    // Build a data-bearing segment inline so the test compiles in every
-    // lane (the shared payload helper is kdb-gated).  Layout matches
-    // `make_tcp_seg`: 20-byte header (data-offset 5) then the payload.
-    fn data_seg(src: u16, dst: u16, seq: u32, ack: u32, flags: u8,
-                payload: &[u8]) -> alloc::vec::Vec<u8> {
-        let mut s = alloc::vec::Vec::with_capacity(20 + payload.len());
-        s.extend_from_slice(&src.to_be_bytes());
-        s.extend_from_slice(&dst.to_be_bytes());
-        s.extend_from_slice(&seq.to_be_bytes());
-        s.extend_from_slice(&ack.to_be_bytes());
-        s.push(5 << 4);          // data offset = 5 words (20 bytes), no options
-        s.push(flags);
-        s.extend_from_slice(&65535u16.to_be_bytes()); // window
-        s.push(0); s.push(0);    // checksum (unchecked on this synthetic path)
-        s.push(0); s.push(0);    // urgent pointer
-        s.extend_from_slice(payload);
-        s
-    }
+    let child = || tcp::snapshot_connections().into_iter().find(|c|
+        c.local_port == LOCAL_PORT && c.remote_ip == client_ip
+        && c.remote_port == client_port);
 
+    tcp_test_teardown(LOCAL_PORT);
     if let Err(e) = tcp::listen(LOCAL_PORT) {
         test_fail!("test_522_tcp_rx_poll_bell", "listen({}) failed: {}", LOCAL_PORT, e);
+        return false;
+    }
+    tcp_test_absorb(client_ip, client_port, LOCAL_PORT);
+
+    // A sibling on the same listener that differs only in its address, and
+    // sits earlier in the table: a lookup that ignores the peer's address
+    // would hand it the client's segments.
+    const SIBLING_IP: [u8; 4] = [127, 0, 0, 10];
+    if tcp_test_handshake(SIBLING_IP, client_port, LOCAL_PORT, 0x1000).is_none() {
+        test_fail!("test_522_tcp_rx_poll_bell", "sibling connection not Established");
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
 
@@ -43670,7 +43757,7 @@ fn test_522_tcp_rx_poll_bell() -> bool {
         test_fail!("test_522_tcp_rx_poll_bell",
             "SYN (half-open child) rang InetRx (delta {}) — not an accept edge",
             after_syn - before_syn);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  SYN → SynReceived: no spurious ring ✓");
@@ -43678,25 +43765,25 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     // ── Edge 2: ACK completes the handshake (SynReceived → Established).
     // accept(2) will not block → InetRx must ring. ──
     let before_ack = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
+    // A real peer acknowledges our SYN: SEG.ACK = SND.NXT (RFC 9293 §3.5).
+    let snd_nxt = child().map_or(0, |c| c.send_next);
     let ack = make_tcp_seg(client_port, LOCAL_PORT,
-                           client_isn.wrapping_add(1), 0, tcp::ACK);
+                           client_isn.wrapping_add(1), snd_nxt, tcp::ACK);
     tcp::handle_tcp(client_ip, our_ip, &ack);
     let after_ack = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
     // Confirm the child actually reached Established (guards against the
     // ring firing for an unrelated reason).
-    let established = tcp::snapshot_connections().iter().any(|c|
-        c.local_port == LOCAL_PORT && c.remote_ip == client_ip
-        && c.remote_port == client_port && c.state == tcp::TcpState::Established);
+    let established = child().map_or(false, |c| c.state == tcp::TcpState::Established);
     if !established {
         test_fail!("test_522_tcp_rx_poll_bell", "child not Established after ACK");
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     if after_ack <= before_ack {
         test_fail!("test_522_tcp_rx_poll_bell",
             "handshake-complete edge did not ring InetRx (delta {})",
             after_ack - before_ack);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  ACK → Established: accept edge rang InetRx (Δ{}) ✓",
@@ -43705,33 +43792,241 @@ fn test_522_tcp_rx_poll_bell() -> bool {
     // ── Edge 3: in-order data arrival on the Established connection. ──
     let before_data = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
     const PAYLOAD: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
-    let seg = data_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
-                       0, tcp::PSH | tcp::ACK, PAYLOAD);
+    let mut seg = make_tcp_seg(client_port, LOCAL_PORT, client_isn.wrapping_add(1),
+                               snd_nxt, tcp::PSH | tcp::ACK);
+    seg.extend_from_slice(PAYLOAD);
     tcp::handle_tcp(client_ip, our_ip, &seg);
     let after_data = BELL_RINGS_BY_SOURCE[inet_rx].load(Ordering::Relaxed);
+    let stray = tcp::read_from(LOCAL_PORT, SIBLING_IP, client_port, usize::MAX);
+    if !stray.is_empty() {
+        test_fail!("test_522_tcp_rx_poll_bell",
+            "{} bytes delivered to the sibling connection", stray.len());
+        tcp_test_teardown(LOCAL_PORT);
+        return false;
+    }
     let got = tcp::read_from(LOCAL_PORT, client_ip, client_port, usize::MAX);
     if got != PAYLOAD {
         test_fail!("test_522_tcp_rx_poll_bell",
             "data not buffered: read {} bytes, expected {}", got.len(), PAYLOAD.len());
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     if after_data <= before_data {
         test_fail!("test_522_tcp_rx_poll_bell",
             "data-arrival edge did not ring InetRx (delta {})",
             after_data - before_data);
-        let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+        tcp_test_teardown(LOCAL_PORT);
         return false;
     }
     test_println!("  in-order data arrival: POLLIN edge rang InetRx (Δ{}) ✓",
         after_data - before_data);
 
-    // Hermetic teardown — drop the synthetic child and the listener so
-    // sibling tests on neighbouring ports are unaffected.
-    let _ = tcp::close_connection(LOCAL_PORT, client_ip, client_port);
+    tcp_test_teardown(LOCAL_PORT);
 
     test_pass!("TCP RX rings InetRx poll-bell on accept + data readiness edges");
     true
+}
+
+// ── Synthetic TCP peers ─────────────────────────────────────────────────────
+//
+// These tests hand segments straight to `tcp::handle_tcp`, but the replies are
+// real packets to a peer that does not exist.  Whoever receives one correctly
+// resets the connection (RFC 9293 §3.10.7.1), possibly while the test is still
+// running.  So the peer gets a loopback address, which keeps replies off the
+// wire, and a connection block of its own, which swallows them.
+
+/// Swallow everything sent to the synthetic peer `peer_ip:peer_port` from
+/// `port`.  `peer_ip` must be a loopback address.
+fn tcp_test_absorb(peer_ip: [u8; 4], peer_port: u16, port: u16) {
+    let _ = crate::net::tcp::test_inject_established(peer_port, peer_ip, port, &[]);
+}
+
+/// Deliver one segment from the synthetic peer to `port`.
+fn tcp_test_feed(peer_ip: [u8; 4], peer_port: u16, port: u16,
+                 seq: u32, ack: u32, flags: u8, data: &[u8]) {
+    let mut seg = make_tcp_seg(peer_port, port, seq, ack, flags);
+    seg.extend_from_slice(data);
+    crate::net::tcp::handle_tcp(peer_ip, crate::net::our_ip(), &seg);
+}
+
+fn tcp_test_conn(port: u16, peer_ip: [u8; 4], peer_port: u16)
+    -> Option<crate::net::tcp::ConnSnap>
+{
+    crate::net::tcp::snapshot_connections().into_iter().find(|c|
+        c.local_port == port && c.remote_ip == peer_ip && c.remote_port == peer_port)
+}
+
+/// Complete a handshake from a synthetic peer with the listener on `port`.
+/// Returns the accepted connection, or `None` if it is not Established.
+fn tcp_test_handshake(peer_ip: [u8; 4], peer_port: u16, port: u16, isn: u32)
+    -> Option<crate::net::tcp::ConnSnap>
+{
+    use crate::net::tcp;
+    tcp_test_absorb(peer_ip, peer_port, port);
+    tcp_test_feed(peer_ip, peer_port, port, isn, 0, tcp::SYN, &[]);
+    let snd_nxt = tcp_test_conn(port, peer_ip, peer_port)?.send_next;
+    tcp_test_feed(peer_ip, peer_port, port, isn.wrapping_add(1), snd_nxt, tcp::ACK, &[]);
+    tcp_test_conn(port, peer_ip, peer_port).filter(|c| c.state == tcp::TcpState::Established)
+}
+
+/// Close `c` with a reset it must accept, without sending anything.
+fn tcp_test_reset(c: &crate::net::tcp::ConnSnap) {
+    use crate::net::tcp;
+    tcp_test_feed(c.remote_ip, c.remote_port, c.local_port,
+                  c.recv_next, c.send_next, tcp::RST | tcp::ACK, &[]);
+}
+
+/// Drop the listener on `port` and close both ends of every synthetic
+/// connection to it, so a test leaves no TCP state behind.
+fn tcp_test_teardown(port: u16) {
+    use crate::net::{tcp, loopback};
+    tcp::close_listener(port);
+    for c in tcp::snapshot_connections().iter()
+        .filter(|c| c.local_port == port || c.remote_port == port)
+    {
+        tcp_test_reset(c);
+    }
+    loopback::poll(); // discard replies still queued for the synthetic peers
+}
+
+/// Test 530: a RST is obeyed only when its sequence number proves it belongs
+/// to the connection (RFC 9293 §3.10.7.4, RFC 5961 §3.2; SYN-SENT: RFC 9293
+/// §3.10.7.3), and a refused one from a peer that really is gone still ends
+/// the connection.
+///
+/// Data the peer sent before a stale reset must stay readable: honouring the
+/// reset would close the connection and strand the bytes.
+fn test_530_tcp_rst_sequence_check() -> bool {
+    const LOCAL_PORT: u16 = 47031;
+    const REFUSED_PORT: u16 = 47032; // nothing listens here
+    test_header!("TCP RST obeyed only at the expected sequence number");
+    tcp_test_teardown(LOCAL_PORT);
+    let result = tcp_rst_received_states(LOCAL_PORT)
+        .and_then(|_| tcp_rst_syn_sent(REFUSED_PORT));
+    tcp_test_teardown(LOCAL_PORT);
+    tcp_test_teardown(REFUSED_PORT);
+    match result {
+        Ok(()) => {
+            test_pass!("TCP RST obeyed only at the expected sequence number");
+            true
+        }
+        Err(e) => {
+            test_fail!("test_530_tcp_rst_sequence_check", "{}", e);
+            false
+        }
+    }
+}
+
+fn tcp_rst_received_states(port: u16) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    use crate::net::{tcp, loopback};
+    use crate::net::tcp::TcpState::{self, *};
+
+    const PEER: [u8; 4] = [127, 0, 0, 9];
+    const ISN: u32 = 0xFFFF_FFF0; // the window straddles the 2^32 wrap
+    const PAYLOAD: &[u8] = b"sent before the reset";
+
+    tcp::listen(port)?;
+    let state = |peer_port| tcp_test_conn(port, PEER, peer_port).map(|c| c.state);
+    // Feed a reset; check the state afterwards and the segments sent in reply.
+    let check = |what: &str, peer_port: u16, seq: u32, want: TcpState, want_replies: u64| {
+        let sent_before = loopback::stats().1;
+        tcp_test_feed(PEER, peer_port, port, seq, 0, tcp::RST, &[]);
+        let replies = loopback::stats().1 - sent_before;
+        let got = state(peer_port);
+        if got != Some(want) || replies != want_replies {
+            return Err(format!("RST {}: state {:?} with {} replies, expected {:?} with {}",
+                what, got, replies, want, want_replies));
+        }
+        test_println!("  RST {} → {:?}, {} replies ✓", what, want, replies);
+        Ok(())
+    };
+
+    // A listener has no peer, so no reset can be for it (RFC 9293 §3.10.7.2),
+    // not even one whose zero source matches the listener's unset peer.
+    tcp_test_feed([0; 4], 0, port, 0, 0, tcp::RST, &[]);
+    if !tcp::is_listening(port) {
+        return Err("a RST closed the listener".into());
+    }
+
+    // ESTABLISHED, with data queued.
+    let c = tcp_test_handshake(PEER, 54400, port, ISN).ok_or("setup: not Established")?;
+    tcp_test_feed(PEER, 54400, port, c.recv_next, c.send_next, tcp::PSH | tcp::ACK, PAYLOAD);
+    let nxt = c.recv_next.wrapping_add(PAYLOAD.len() as u32);
+    check("at an already received byte", 54400, c.recv_next,             Established, 0)?;
+    check("just below the window",       54400, nxt.wrapping_sub(1),     Established, 0)?;
+    check("beyond the window",           54400, nxt.wrapping_add(65535), Established, 0)?;
+    check("in window, not exact",        54400, nxt.wrapping_add(1),     Established, 1)?;
+    let got = tcp::read_from(port, PEER, 54400, usize::MAX);
+    if got != PAYLOAD {
+        return Err(format!("refused resets lost data: read {} of {} bytes",
+            got.len(), PAYLOAD.len()));
+    }
+    check("exactly RCV.NXT", 54400, nxt, Closed, 0)?;
+
+    // After the peer's FIN, a reset may carry the FIN's own number.
+    for (peer_port, we_close) in [(54401, false), (54402, true)] {
+        let c = tcp_test_handshake(PEER, peer_port, port, ISN).ok_or("setup: not Established")?;
+        tcp_test_feed(PEER, peer_port, port, c.recv_next, c.send_next, tcp::FIN | tcp::ACK, &[]);
+        if we_close { tcp::close_connection(port, PEER, peer_port)?; }
+        let want = if we_close { LastAck } else { CloseWait };
+        check("below the peer's FIN", peer_port, c.recv_next.wrapping_sub(1), want, 0)?;
+        check("at the peer's FIN",    peer_port, c.recv_next, Closed, 0)?;
+    }
+
+    // The peer resets inexactly and has forgotten the connection: it must
+    // answer the challenge ACK with an exact reset (RFC 9293 §3.10.7.1).
+    let c = tcp_test_handshake(PEER, 54403, port, ISN).ok_or("setup: not Established")?;
+    loopback::poll(); // let the peer swallow the SYN-ACK first
+    tcp_test_reset(&tcp_test_conn(54403, PEER, port).ok_or("setup: no peer")?);
+    let start = crate::arch::x86_64::irq::get_ticks();
+    while crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) < 60 {
+        core::hint::spin_loop(); // outlast the grace period of a Closed entry
+    }
+    tcp::tcp_timer_tick();
+    if tcp_test_conn(54403, PEER, port).is_some() || state(54403) != Some(Established) {
+        return Err("setup: peer not forgotten, or connection lost with it".into());
+    }
+    tcp_test_feed(PEER, 54403, port, c.recv_next.wrapping_add(1), 0, tcp::RST, &[]);
+    loopback::poll(); // challenge ACK → peer
+    loopback::poll(); // peer's reset → us
+    if state(54403) != Some(Closed) {
+        return Err(format!("challenge ACK to a vanished peer: state {:?}, expected Closed",
+            state(54403)));
+    }
+    test_println!("  challenge ACK to a vanished peer → reset, Closed ✓");
+    Ok(())
+}
+
+/// SYN-SENT has no RCV.NXT yet: a reset counts only if it acknowledges our
+/// SYN, which is what a refusing peer sends (RFC 9293 §3.10.7.1).
+fn tcp_rst_syn_sent(port: u16) -> Result<(), alloc::string::String> {
+    use crate::net::tcp;
+    use crate::net::tcp::TcpState::{Closed, SynSent};
+
+    let peer = [127, 0, 0, 9];
+    // The SYN is now queued on loopback and nothing listens on `port`, so once
+    // delivered the kernel itself refuses it.  Take every sample before
+    // printing anything: another thread may be polling the network.
+    let lp = tcp::connect(peer, port)?;
+    let snd_nxt = tcp::get_send_next(lp);
+    let cases = [
+        ("without ACK",         0,                       tcp::RST,            SynSent),
+        ("acknowledging ISS",   snd_nxt.wrapping_sub(1), tcp::RST | tcp::ACK, SynSent),
+        ("acknowledging a SYN", snd_nxt,                 tcp::RST | tcp::ACK, Closed),
+    ];
+    let got = cases.map(|(_, ack, flags, _)| {
+        tcp_test_feed(peer, port, lp, 0, ack, flags, &[]);
+        tcp::get_state(lp)
+    });
+    for ((what, _, _, want), got) in cases.into_iter().zip(got) {
+        if got != Some(want) {
+            return Err(alloc::format!("SYN-SENT, RST {}: state {:?}, expected {:?}",
+                what, got, want));
+        }
+        test_println!("  SYN-SENT, RST {} → {:?} ✓", what, want);
+    }
+    Ok(())
 }
 
 /// Test 524: TCP stream recv is length-bounded — a short read returns at
@@ -58649,7 +58944,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         ("mprotect own text R+X", MPROTECT, [CODE, 0x1000, RX, 0, 0, 0], 0),
         ("madvise last user page", MADVISE, [LIMIT - 0x1000, 0x1000, MADV_DONTNEED, 0, 0, 0], 0),
         ("mremap same size", MREMAP, [CODE, 0x1000, 0x1000, 0, 0, 0], SAME),
-        ("mincore own text", MINCORE, [CODE, 0x1000, 0, 0, 0, 0], 0),
+        ("mincore own text, null vector (range accepted, then EFAULT)", MINCORE, [CODE, 0x1000, 0, 0, 0, 0], EFAULT),
         ("mlock own text", MLOCK, [CODE, 0x1000, 0, 0, 0, 0], 0),
         ("msync own text (no writeback: ENOSYS)", MSYNC, [CODE, 0x1000, MS_SYNC, 0, 0, 0], ENOSYS),
     ];
@@ -66045,12 +66340,16 @@ virtio-serial on {:#x}", GATES.len(), VIRTIO_SERIAL_VECTOR);
 // while compiled code requires DF=0 at every call (System V AMD64 psABI
 // §3.2.1).  So the first instruction of every installed stub must be CLD
 // (opcode FC): before the CALL, and on no conditional path.  SYSCALL bypasses
-// the IDT; IA32_FMASK must clear DF (bit 10) on every online CPU.  SYSENTER is
+// the IDT; IA32_FMASK must clear DF on every online CPU, and with it the other
+// flags ring 3 controls that the kernel must not run with: TF, IF, NT (IRETQ
+// raises #GP while it is set, Intel SDM Vol. 2A) and AC.  SYSENTER is
 // not used: with IA32_SYSENTER_CS = 0 it raises #GP (Intel SDM Vol. 2B).
 fn test_idt_stubs_clear_direction_flag() -> bool {
     use crate::arch::x86_64::{apic, cpu_ctrl, idt};
     const NAME: &str = "[ARCH/IDT] every kernel entry clears the direction flag";
     const CLD: u8 = 0xFC;
+    // TF, IF, DF, NT, AC (Intel SDM Vol. 1, section 3.4.3).
+    const SYSCALL_MUST_CLEAR: u64 = 1 << 8 | 1 << 9 | 1 << 10 | 1 << 14 | 1 << 18;
     test_header!(NAME);
 
     let (mut gates, mut bad) = (0, 0);
@@ -66067,9 +66366,10 @@ fn test_idt_stubs_clear_direction_flag() -> bool {
     }
     for cpu in (0..apic::MAX_CPUS).filter(|&c| apic::is_cpu_online(c)) {
         let fmask = cpu_ctrl::snapshot(cpu).map_or(0, |s| s.fmask);
-        if fmask & (1 << 10) == 0 {
+        let missing = SYSCALL_MUST_CLEAR & !fmask;
+        if missing != 0 {
             bad += 1;
-            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear DF", cpu, fmask);
+            test_println!("  cpu {}: IA32_FMASK={:#x} does not clear {:#x}", cpu, fmask, missing);
         }
     }
     // SAFETY: IA32_SYSENTER_CS (174H) is architectural on every x86-64 CPU.
@@ -66079,10 +66379,10 @@ fn test_idt_stubs_clear_direction_flag() -> bool {
         test_println!("  SYSENTER is enabled (IA32_SYSENTER_CS={:#x})", sysenter_cs);
     }
     if bad != 0 {
-        test_fail!(NAME, "{} kernel entry path(s) can run with DF set ({} gates checked)", bad, gates);
+        test_fail!(NAME, "{} kernel entry path(s) can run with a user-set flag ({} gates checked)", bad, gates);
         return false;
     }
-    test_println!("  {} gates start with CLD; IA32_FMASK clears DF on every online CPU", gates);
+    test_println!("  {} gates start with CLD; IA32_FMASK clears TF, IF, DF, NT and AC on every online CPU", gates);
     test_pass!(NAME);
     true
 }
@@ -69943,7 +70243,10 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
     // Call sys_fstat (Aether path, crate::syscall::sys_fstat).
     // This is the handler PR #476 amend converts from MOUNTS.lock() to fs_at().
     let mut stat_buf = [0u8; 64];
-    let fstat_ret = crate::syscall::sys_fstat(rfd as usize, stat_buf.as_mut_ptr());
+    let fstat_ret = {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `stat_buf` is kernel-resident
+        crate::syscall::sys_fstat(rfd as usize, stat_buf.as_mut_ptr())
+    };
     if fstat_ret != 0 {
         test_fail!("VFS MOUNTS-lock deadlock regression",
             "sys_fstat(fd={}) returned {} (expected 0)", rfd, fstat_ret);
