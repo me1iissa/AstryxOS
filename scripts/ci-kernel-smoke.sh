@@ -7,6 +7,9 @@
 #                              [--expected-skip PATH] [--label TEXT] \
 #                              [--expect-commit HASH] [--expect-feature NAME]...
 #
+# ASTRYX_SMP (environment, required) is the guest's vCPU count.  It is also
+# passed to the watcher as --expect-cpus: a suite that ran on any other number
+# of CPUs fails (rc=1), so a two-vCPU run that lost its second CPU is no pass.
 # --expect-commit / --expect-feature are passed to the watcher: a log from any
 # other kernel is incomplete (rc=6), never a pass or a test failure.
 # --expected-skip (default ci/expected-skip.json) is passed to the watcher: a
@@ -43,6 +46,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$ATTEMPTS" in ''|*[!0-9]*|0) echo "--attempts must be a positive integer" >&2; exit 64 ;; esac
+case "${ASTRYX_SMP:-}" in ''|*[!0-9]*|0) echo "ASTRYX_SMP must be set to the vCPU count" >&2; exit 64 ;; esac
 
 mkdir -p "$OUT"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
@@ -51,7 +55,7 @@ OUTPUT="${GITHUB_OUTPUT:-/dev/null}"
 finish() { echo "first_try_pass=$1" >> "$OUTPUT"; exit "$2"; }
 
 {
-  echo "### $LABEL — attempts (SMP=${ASTRYX_SMP:-default})"
+  echo "### $LABEL — attempts (SMP=$ASTRYX_SMP)"
   echo ""
   echo "| attempt | exit | verdict | passed/total | reason |"
   echo "|---|---|---|---|---|"
@@ -65,6 +69,7 @@ for a in $(seq 1 "$ATTEMPTS"); do
   rm -f "$vj" build/test-serial.log
   python3 scripts/watch-test.py --no-build --hard-timeout 900 \
     --allow-fail "$ALLOW" --expected-skip "$SKIPS" --verdict-json "$vj" \
+    --expect-cpus "$ASTRYX_SMP" \
     ${IDENT[@]+"${IDENT[@]}"}
   rc=$?
   [ -f build/test-serial.log ] && cp build/test-serial.log "$OUT/attempt$a.serial.log"

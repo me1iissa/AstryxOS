@@ -31,10 +31,8 @@
 # from snapshot.ubuntu.com at the versions and SHA-256 digests recorded in
 # scripts/upstream.lock (set gtk-noble), and unpacked with `dpkg-deb -x`.  noble is chosen because:
 #
-#   * noble's glibc is 2.39, which is <= the glibc the image ships (the image
-#     carries the host's glibc via install-glibc.sh; this build host is 2.43).
-#     A GTK3 stack linked against glibc 2.39 runs unchanged on glibc >= 2.39, so
-#     there is no version wall.
+#   * noble's glibc is 2.39, the one the image ships (install-glibc.sh), so there
+#     is no version wall.
 #   * noble is the reference glibc environment against which this exact Firefox
 #     ESR 115 build is known to render, so the paired stack is a known-good one.
 #   * noble's gdk-pixbuf does NOT drag in libglycin (a newer out-of-process

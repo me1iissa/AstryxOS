@@ -2720,7 +2720,8 @@ def _regen_data_img(root_dir: Path,
            # and prints a "REFUSED:" line when it declines to regenerate a
            # shared / in-use image (its atomic temp+rename write-safety guard).
            # `refused` lets the start path treat that distinctly from a build
-           # failure — boot the (untouched) stale image instead.  Never passes
+           # failure — boot the (untouched) stale image instead.  Its status 5
+           # (refused content) IS a build failure.  Never passes
            # --force-inuse: the auto path always fails safe.
            "refused": False,
            "refused_reason": None}
@@ -6239,11 +6240,13 @@ def _health_scan_serial(serial_log: str) -> dict:
     [GATE] marker + its ordinal, and the max STUCK_IN_NR tick count.
 
     Reads only the trailing window (4 MiB) for the tick/sc/stuck signals so it
-    stays cheap on multi-GiB logs — the most recent PROC-METRICS sweep for every
-    live proc (printed every ~500 ticks) always sits in that window.  The
-    deepest-[GATE] signal is taken from a dedicated whole-file gate pass
-    (`_health_scan_gates`) since an early gate can scroll out of the tail on a
-    long boot, and gates never regress."""
+    stays cheap on multi-GiB logs.  A process has a PROC-METRICS line in every
+    ~500-tick report only while its counters move or it is inside a system call,
+    so an unchanged one can be missing from the window of either sample: compare
+    samples with `_health_sc_delta`, never by `sc_sum`.  The deepest-[GATE]
+    signal is taken from a dedicated whole-file gate pass (`_health_scan_gates`)
+    since an early gate can scroll out of the tail on a long boot, and gates
+    never regress."""
     path = Path(serial_log)
     tail = _health_tail_bytes(path, 4 * 1024 * 1024)
 
@@ -6251,8 +6254,8 @@ def _health_scan_serial(serial_log: str) -> dict:
     for m in _HEALTH_TICK_RE.finditer(tail):
         latest_tick = int(m.group(1))
 
-    # Per-proc latest sc.  PROC-METRICS sweeps every proc every ~500 ticks, so
-    # the last occurrence of each pid in the window is its current sc.
+    # Per-proc latest sc: the kernel prints a proc again whenever its counters
+    # moved, so the last occurrence of each pid in the window is current.
     proc_sc: dict[int, int] = {}
     for m in _HEALTH_PROC_SC_RE.finditer(tail):
         proc_sc[int(m.group(1))] = int(m.group(2))
@@ -6281,6 +6284,21 @@ def _health_scan_serial(serial_log: str) -> dict:
         "max_stuck_ticks": max_stuck_ticks,
         "stuck_nr":        stuck_nr,
     }
+
+
+def _health_sc_delta(s0: dict, s1: dict) -> tuple[int, bool]:
+    """Syscalls counted between two samples, and whether a pid appeared.
+
+    Summed over the pids present in both samples.  A pid in only one of them
+    has scrolled out of the scanned window (its last line is old because it is
+    unchanged) or has just printed its first line in it; its whole lifetime
+    count is not work done between the samples.  A pid that appeared did print
+    something new, so the caller must not call the boot frozen."""
+    p0, p1 = s0["proc_sc"], s1["proc_sc"]
+    if not p0 and not p1:       # no per-process counts supplied
+        return s1["sc_sum"] - s0["sc_sum"], False
+    return (sum(sc - p0[pid] for pid, sc in p1.items() if pid in p0),
+            any(pid not in p0 for pid in p1))
 
 
 def _health_dominant_tail_tag(serial_log: str, n_lines: int) -> tuple[Optional[str], float, int]:
@@ -6385,7 +6403,7 @@ def _health_classify(s0: dict, s1: dict, ps: dict, dt: float,
         or (s1["deepest_gate"] != s0["deepest_gate"]
             and s1["deepest_gate"] is not None)
     )
-    sc_delta = s1["sc_sum"] - s0["sc_sum"]
+    sc_delta, pid_appeared = _health_sc_delta(s0, s1)
     sc_rate = (sc_delta / dt) if dt > 0 else 0.0
     tick_advanced = (
         s0["latest_tick"] is not None and s1["latest_tick"] is not None
@@ -6429,7 +6447,7 @@ def _health_classify(s0: dict, s1: dict, ps: dict, dt: float,
 
     # 6. Frozen sc + frozen gate at meaningful CPU -> STALLED.  The FUTEX churn
     #    case (content-handshake wedge) reads here when sc isn't climbing fast.
-    frozen = abs(sc_delta) <= _HEALTH_FROZEN_SC_DELTA
+    frozen = abs(sc_delta) <= _HEALTH_FROZEN_SC_DELTA and not pid_appeared
     if frozen and cpu >= 20.0:
         why = "sc frozen + [GATE] frozen at meaningful CPU"
         if futex_churn:
@@ -6527,7 +6545,7 @@ def _health_one(sid: str, sample_gap_s: float, do_sample2: bool = True) -> dict:
     )
 
     # Rates.
-    sc_delta = s1["sc_sum"] - s0["sc_sum"]
+    sc_delta, _ = _health_sc_delta(s0, s1)
     sc_rate = (sc_delta / dt) if dt > 0 else 0.0
     growth_kbps = ((size1 - size0) / 1024.0 / dt) if dt > 0 else 0.0
 

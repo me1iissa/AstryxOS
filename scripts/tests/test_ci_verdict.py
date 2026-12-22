@@ -742,6 +742,41 @@ class SkipAndOutcomeTests(unittest.TestCase):
         entries = cv.load_expected_skips()
         self.assertTrue(all(e.get("reason") for e in entries))
 
+    def test_max_cpus_entry_applies_only_up_to_that_cpu_count(self):
+        expected = [{"name": "needs an AP", "max_cpus": 1}]
+
+        def judge(online, skips=(), **kw):
+            return cv.decide(_online(online) + suite_v2(skips=list(skips)),
+                             None, cv.CLASS_END_KILL, ALLOW, FLOOR,
+                             expected_skips=expected, **kw)
+        # One CPU: the skip is expected, and its absence is worth a warning.
+        self.assertEqual(judge(1, ["needs an AP"])["exit_code"], 0)
+        self.assertTrue(judge(1)["warnings"])
+        # Two CPUs: the test must run, and running it is not worth a warning.
+        v = judge(2, ["needs an AP"])
+        self.assertEqual((v["exit_code"], v["unexpected_skips"]),
+                         (1, ["needs an AP"]))
+        self.assertEqual(judge(2)["warnings"], [])
+        # The expected count decides, not the one the guest reached.
+        v = judge(1, ["needs an AP"], expect_cpus=2)
+        self.assertEqual(v["unexpected_skips"], ["needs an AP"])
+
+    def test_max_cpus_must_be_a_positive_integer(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.json"
+            for bad in (0, "1", True):
+                f.write_text(json.dumps({"entries": [{"name": "a",
+                                                      "max_cpus": bad}]}))
+                with self.assertRaises(ValueError):
+                    cv.load_expected_skips(f)
+
+    def test_committed_cpu_count_skips_are_not_excused_on_two_cpus(self):
+        # Every entry whose reason is the CPU count, and only those.
+        for e in cv.load_expected_skips():
+            with self.subTest(entry=e["name"]):
+                self.assertEqual(e.get("max_cpus"), 1 if
+                                 e["reason"].startswith("CPU count:") else None)
+
     def test_offline_cli_applies_the_expected_skip_file(self):
         with tempfile.TemporaryDirectory() as d:
             ex = Path(d) / "skips.json"
@@ -770,6 +805,56 @@ def _load_watch_test():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+# ── Online CPU count: --expect-cpus ─────────────────────────────────────────
+
+def _online(n):
+    return f"[SMP] AP bootstrap complete: {n} CPU(s) online (BSP=0)\n"
+
+
+class ExpectCpusTests(unittest.TestCase):
+    """A run that lost a CPU is not a run of the configuration under test."""
+
+    def _d(self, text, cpus=2, klass=cv.CLASS_END_KILL):
+        return cv.decide(text, None, klass, ALLOW, FLOOR, expect_cpus=cpus)
+
+    def test_matching_count_passes(self):
+        for n in (1, 2):
+            v = self._d(_online(n) + suite(), cpus=n)
+            self.assertEqual((v["exit_code"], v["online_cpus"]), (0, n),
+                             v["reason"])
+
+    def test_lost_ap_fails_and_is_not_retried(self):
+        v = self._d(_online(1) + suite())
+        self.assertEqual(v["exit_code"], cv.EXIT_FAIL)
+        self.assertIn("1 CPU(s) online, expected 2", v["reason"])
+
+    def test_unknown_count_is_incomplete(self):
+        v = self._d(suite())
+        self.assertEqual(v["exit_code"], cv.EXIT_INCOMPLETE)
+        self.assertIn("AP bootstrap complete", v["reason"])
+
+    def test_hang_and_crash_keep_their_class_and_name_the_lost_ap(self):
+        v = self._d(_online(1) + partial(30), klass=cv.CLASS_IDLE)
+        self.assertEqual(v["exit_code"], cv.EXIT_HUNG)
+        self.assertIn("expected 2", v["reason"])
+        v = self._d(_online(1) + partial(30) + BUGCHECK)
+        self.assertEqual(v["exit_code"], cv.EXIT_INCOMPLETE)
+        self.assertIn("expected 2", v["reason"])
+
+    def test_not_checked_by_default(self):
+        self.assertEqual(self._d(suite(), cpus=None)["exit_code"], 0)
+
+    def test_offline_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "s.log"
+            log.write_text(_online(1) + suite())
+            for n, want in (("1", 0), ("2", 1)):
+                with fixture_floor(), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(cv.main([str(log), "--allow-fail", ALLOW,
+                                              "--expect-cpus", n]), want)
 
 
 # ── [BUILD] identity: --expect-commit / --expect-feature ────────────────────
@@ -973,6 +1058,13 @@ class WatchTestCliTests(unittest.TestCase):
         code, v = self._run(suite(), rc=1, extra=want)
         self.assertEqual((code, v["verdict"]), (6, "INCOMPLETE"))
 
+    def test_cli_expected_cpus(self):
+        want = ("--expect-cpus", "2")
+        code, _ = self._run(_online(2) + suite(), rc=1, extra=want)
+        self.assertEqual(code, 0)
+        code, _ = self._run(_online(1) + suite(), rc=1, extra=want)
+        self.assertEqual(code, 1)
+
     def test_cli_empty_expected_commit_fails_before_boot(self):
         wt = _load_watch_test()
         with mock.patch.object(wt, "launch_qemu") as launch, \
@@ -1137,7 +1229,7 @@ sys.exit(rc)
 
 class CiKernelSmokeScriptTests(unittest.TestCase):
 
-    def _run(self, rcs, attempts=3, extra=()):
+    def _run(self, rcs, attempts=3, extra=(), smp="2"):
         import shutil
         import subprocess
         with tempfile.TemporaryDirectory() as d:
@@ -1147,12 +1239,14 @@ class CiKernelSmokeScriptTests(unittest.TestCase):
             (Path(d) / "rcs").write_text(" ".join(map(str, rcs)))
             summ, outp = Path(d) / "summary.md", Path(d) / "gh_output"
             env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summ),
-                       GITHUB_OUTPUT=str(outp))
+                       GITHUB_OUTPUT=str(outp), ASTRYX_SMP=smp)
             p = subprocess.run(
                 ["bash", "scripts/ci-kernel-smoke.sh", "--attempts",
                  str(attempts), "--allow-fail", "x", "--out-dir", "out",
                  "--label", "smoke", *extra],
                 cwd=d, env=env, capture_output=True, text=True)
+            if not (Path(d) / "argv.0").exists():
+                return p.returncode   # refused before the first boot
             self.argv0 = (Path(d) / "argv.0").read_text().split("\n")
             recs = [json.loads(ln) for ln in
                     (Path(d) / "out" / "attempts.jsonl").read_text().split("\n")
@@ -1199,6 +1293,16 @@ class CiKernelSmokeScriptTests(unittest.TestCase):
         i = self.argv0.index("--expect-commit")
         self.assertEqual(self.argv0[i:i + 4], ["--expect-commit", COMMIT,
                                                "--expect-feature", "test-mode"])
+
+    def test_vcpu_count_reaches_the_watcher(self):
+        for n in ("1", "2"):
+            self._run([0], smp=n)
+            i = self.argv0.index("--expect-cpus")
+            self.assertEqual(self.argv0[i + 1], n)
+
+    def test_unset_or_bad_vcpu_count_is_refused(self):
+        for bad in ("", "0", "two"):
+            self.assertEqual(self._run([0], smp=bad), 64)
 
     def test_exhausted(self):
         rc, out, recs, logs, summ, gho = self._run([2, 2, 6])
