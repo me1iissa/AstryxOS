@@ -1234,55 +1234,15 @@ pub fn dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64,
         ret as u64,
     );
 
-    // ── Dead-thread drain (exit_group SMP coherence) ──────────────────────
-    //
-    // A concurrent exit_group(2) from another thread in this process may
-    // have marked the current thread Dead while it was mid-syscall on a
-    // separate CPU.  Per POSIX exit_group(2), all threads in the process
-    // must terminate; returning to userspace with freed page tables would
-    // be a use-after-free (Intel SDM Vol. 3A §4.10 — CR3 loaded after PML4
-    // is freed causes unpredictable TLB behaviour).
-    //
-    // Check here, after all syscall-exit hooks have run and before the asm
-    // stub executes SYSRETQ.  If Dead, call exit_thread() which switches to
-    // the kernel CR3, marks this thread Zombie, and calls schedule() — so
-    // control never returns to userspace.  The check is a single lock +
-    // state comparison; on the common path (not Dead) it adds one
-    // THREAD_TABLE lock round-trip, which is negligible vs. the syscall cost.
-    //
-    // EXCLUDED: sys_exit (60) and sys_exit_group (231).  Those syscalls call
-    // free_process_memory() and exit_thread() directly as part of their own
-    // execution path (POSIX exit(2) / exit_group(2)).  Reaching this drain
-    // after either of them returns would invoke exit_thread() a second time,
-    // double-decrementing thread-resource refcounts on the kstack and signal
-    // stack before vm_space.take() can short-circuit — producing the
-    // REFCOUNT/DEC-UNDERFLOW seen on the Firefox demo path.  The drain is
-    // for SMP sibling cleanup only; the exit syscalls handle their own thread
-    // on the caller's path.
-    if num != 60 && num != 231 {
-        let tid = crate::proc::current_tid();
-        let is_dead = {
-            let threads = crate::proc::THREAD_TABLE.lock();
-            threads.iter()
-                .find(|t| t.tid == tid)
-                .map(|t| t.state == crate::proc::ThreadState::Dead)
-                .unwrap_or(false)
-        };
-        if is_dead {
-            // Switch to kernel CR3 before any teardown.
-            let kc3 = crate::mm::vmm::get_kernel_cr3();
-            if kc3 != 0 {
-                let cur = crate::mm::vmm::get_cr3();
-                if cur != kc3 {
-                    crate::mm::tlb::note_cr3_load(kc3);
-                    unsafe { crate::mm::vmm::switch_cr3(kc3); }
-                    crate::mm::tlb::note_cr3_unload(cur);
-                }
-            }
-            crate::proc::exit_thread(0);
-        }
-    }
+    #[cfg(feature = "test-mode")]
+    crate::proc::exit_test_hook::at_syscall_end(num, arg1, arg2, arg3);
 
+    // A thread killed by a sibling's exit_group(2) while it was in this call is
+    // parked (`proc::park_if_killed`) where the caller is about to return to
+    // ring 3: in `syscall::dispatch`, as for the native ABI, or in
+    // `nt::dispatch_nt_int2e` for an NT service built on this call.  It must not
+    // run an exit of its own here: the group exit owns the process's status and
+    // its SIGCHLD.
     ret
 }
 
@@ -1343,24 +1303,21 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         3 => {
             let fd = arg1 as usize;
             let pid = crate::proc::current_pid_lockless();
-            // If it's a unix socket fd, close the underlying unix socket.
-            if crate::syscall::is_unix_socket_fd(pid, fd) {
-                let unix_id = crate::syscall::get_unix_socket_id(pid, fd);
-                crate::net::unix::close(unix_id);
+            // A pipe end, AF_UNIX socket or eventfd is one reference on an
+            // object that fork(2), dup(2) or SCM_RIGHTS may have shared.  Empty
+            // the slot first: only the thread that did drops the reference, so
+            // an exit of the process at this point does not drop it again.  The
+            // object goes away with its last reference (POSIX close()).
+            if let Some(f) = crate::proc::detach_counted_fd(pid, fd) {
+                #[cfg(feature = "test-mode")]
+                crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_CLOSE);
+                crate::proc::release_detached_fd(&f);
+                return 0;
+            }
             // If it's an AF_INET socket fd, close the underlying socket.
-            } else if crate::syscall::is_socket_fd(pid, fd) {
+            if crate::syscall::is_socket_fd(pid, fd) {
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
                 crate::net::socket::socket_close(socket_id);
-            }
-            // If it's an eventfd, drop one open-file-description reference.
-            // The counter slot is freed only when the LAST reference goes
-            // away (POSIX close(2)) — an eventfd inherited across fork(2)
-            // or duplicated via dup(2)/SCM_RIGHTS is one shared object, so
-            // a child's pre-execve close-on-exec scrub must not destroy
-            // the counter the parent still writes to.
-            if crate::syscall::is_eventfd_fd(pid, fd) {
-                let efd_id = crate::syscall::get_eventfd_id(pid, fd);
-                crate::ipc::eventfd::close(efd_id);
             }
             // Free timerfd / signalfd / inotifyfd slots.
             if crate::syscall::is_timerfd_fd(pid, fd) {
@@ -3674,19 +3631,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // for cleanup on execve / vfork-child exit.
                         if new_stack != 0 {
                             match crate::proc::alloc_vfork_child_stack(pid, new_stack) {
-                                Some(child_rsp) => {
+                                Some((child_rsp, range)) => {
                                     let mut threads = crate::proc::THREAD_TABLE.lock();
                                     if let Some(t) = threads.iter_mut().find(|t| t.tid == child_tid) {
                                         t.user_entry_rsp = child_rsp;
                                         // Record the isolated-stack VMA so
-                                        // we can unmap it later.  Base is
-                                        // computed from the RSP we just
-                                        // returned; see alloc_vfork_child_stack
-                                        // for the size constant.
-                                        const VFORK_STACK_SIZE: u64 = 64 * 1024;
-                                        // child_rsp = base + length - 8
-                                        let base = (child_rsp + 8) - VFORK_STACK_SIZE;
-                                        t.vfork_isolated_stack = Some((base, VFORK_STACK_SIZE));
+                                        // we can unmap it later.
+                                        t.vfork_isolated_stack = Some(range);
                                     }
                                 }
                                 None => {
@@ -6221,9 +6172,8 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
     // type.  Each page simply re-faults on the next access (fresh zeros for
     // anon, authoritative cache content for file-backed).
     let cr3 = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let p = procs.iter().find(|p| p.pid == pid);
-        p.and_then(|p| p.vm_space.as_ref()).map(|vs| vs.cr3)
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        crate::proc::address_space_mut(&mut procs, pid).map(|vs| vs.cr3)
     };
     let cr3 = match cr3 { Some(c) => c, None => return 0 };
 
@@ -8137,12 +8087,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     let pid   = crate::proc::current_pid_lockless();
 
     let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -3,
-    };
-
-    let space = match proc.vm_space.as_mut() {
+    let space = match crate::proc::address_space_mut(&mut procs, pid) {
         Some(s) => s,
         None => return -22,
     };
@@ -8151,7 +8096,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     // task#4 identity-map guard.  Refuse to retag the kernel's own 1:1
     // identity map (PML4[0]).  Only a caller running on `kernel_cr3` — the
     // in-kernel test runner, whose lazily-created VmSpace adopts `kernel_cr3`
-    // (see sys_mmap's from_existing_cr3 path) — can name identity pages.  A
+    // (see `proc::address_space_or_kernel`) — can name identity pages.  A
     // normal user address space never maps `phys == va`, so this rejects
     // nothing a real program does.  Without the guard an mprotect(PROT_READ)
     // on an identity-mapped page would clear PAGE_WRITABLE on a kernel-owned

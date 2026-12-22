@@ -1126,6 +1126,7 @@ build_test_prog musl timerfd_poll_test
 build_test_prog musl syscall_state_test -pthread
 build_test_prog musl mprotect_test
 build_test_prog musl exec_cloexec_test
+build_test_prog musl exit_release_test -pthread
 if [ "${FIREFOX_VARIANT}" = glibc ]; then
     build_test_prog glibc glibc_hello
 else
