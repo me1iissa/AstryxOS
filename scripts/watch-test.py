@@ -23,9 +23,10 @@ timeout, crash or incomplete run is never downgraded.
 Exit codes:
     0  — PASS        complete suite, no failures (or only allow-listed ones)
     1  — FAIL        complete suite with a failure that gates: an unexpected
-                     [FAIL], a failure-count mismatch (kernel count vs named
-                     an audit violation, fewer tests than the floor, or
-                     fewer CPUs online than --expect-cpus
+                     [FAIL], a failure-count mismatch (the kernel's count
+                     against the failures the log names), an audit violation,
+                     fewer tests than the floor, or a different number of
+                     CPUs online than --expect-cpus
     2  — HUNG        idle timeout with no new serial output
     3  — TIMEOUT     hard timeout (total runtime exceeded)
     4  — CRASH       QEMU exited with a status the kernel never produces
