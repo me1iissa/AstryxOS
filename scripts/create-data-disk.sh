@@ -1178,6 +1178,7 @@ build_test_prog musl hello
 build_test_prog musl wait_test
 build_test_prog musl wait_stop_test
 build_test_prog musl sigabi_test
+build_test_prog musl fd_wait_test
 build_test_prog musl uaccess_test
 build_test_prog musl timerfd_poll_test
 build_test_prog musl syscall_state_test -pthread

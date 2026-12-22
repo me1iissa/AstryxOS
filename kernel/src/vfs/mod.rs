@@ -727,6 +727,56 @@ impl FileDescriptor {
             is_console: false, cloexec: false, open_path: format!("/dev/pts/{}", pty_n),
         }
     }
+
+    /// What fstat(2) reports for a descriptor whose object has no inode in a
+    /// mounted file system; `None` for every other descriptor.
+    ///
+    /// Each kind has a device number of its own (files all report 1), so that
+    /// (`dev`, `inode`) names one object, as POSIX requires of `st_dev` and
+    /// `st_ino`.  The two ends of a pipe are one object; the two ends of a
+    /// pseudo-terminal are two devices, and a slave's inode follows from its
+    /// number alone.
+    pub fn object_stat(&self) -> Option<ObjectStat> {
+        const fn makedev(major: u64, minor: u64) -> u64 { major << 8 | minor }
+        // An AF_INET descriptor has file type CharDevice; the flag tells.
+        let file_type = if self.mount_idx == usize::MAX && self.flags & crate::syscall::SOCKET_FLAG != 0 {
+            FileType::Socket
+        } else {
+            self.file_type
+        };
+        let (dev, inode, rdev, permissions) = match file_type {
+            FileType::CharDevice if self.open_path == "[epoll]" => (8, self.inode + 1, 0, 0o600),
+            _ if self.mount_idx != usize::MAX => return None,
+            FileType::Pipe => (9, self.inode + 1, 0, 0o600),
+            FileType::Socket if self.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
+                (10, self.inode + 1, 0, 0o777),
+            FileType::Socket => (11, self.inode + 1, 0, 0o777),
+            FileType::EventFd => (12, self.inode + 1, 0, 0o600),
+            FileType::TimerFd => (13, self.inode + 1, 0, 0o600),
+            FileType::SignalFd => (14, self.inode + 1, 0, 0o600),
+            FileType::InotifyFd => (15, self.inode + 1, 0, 0o600),
+            // Device numbers: see `drivers::pty`.
+            FileType::PtyMaster => (16, 0x100 + self.inode, makedev(5, 2), 0o666),
+            FileType::PtySlave => (16, 1 + self.inode, makedev(136, self.inode), 0o666),
+            _ => return None,
+        };
+        Some(ObjectStat {
+            stat: FileStat {
+                inode, file_type, size: 0, permissions,
+                created: 0, modified: 0, accessed: 0,
+            },
+            dev, rdev,
+        })
+    }
+}
+
+/// See [`FileDescriptor::object_stat`].
+pub struct ObjectStat {
+    pub stat: FileStat,
+    /// `st_dev`.
+    pub dev: u64,
+    /// `st_rdev`: the device a character special file stands for, else 0.
+    pub rdev: u64,
 }
 
 /// Initialize the VFS with a root ramfs.

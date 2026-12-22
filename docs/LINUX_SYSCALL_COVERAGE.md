@@ -125,7 +125,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 2 | `open` | Full; /dev/ptmx, /dev/pts/N, /dev/null, /dev/zero, /dev/urandom, VFS |
 | 3 | `close` | Full; cleans unix socket, TCP socket, eventfd, timerfd, signalfd, inotify, epoll |
 | 4 | `stat` | Full; path lookup, fills Linux 144-byte stat struct |
-| 5 | `fstat` | Full; from fd, console special-case |
+| 5 | `fstat` | Full; files, console, pipes, sockets, ptys, eventfd/timerfd/signalfd/inotify/epoll |
 | 6 | `lstat` | Partial: same as `stat` — no symlink non-follow distinction |
 | 7 | `poll` | Implemented; blocks with X11 pump and tick-based timeout |
 | 8 | `lseek` | Full; SEEK_SET/CUR/END |
@@ -143,7 +143,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 20 | `writev` | Full scatter-gather |
 | 21 | `access` | Full; VFS stat-based |
 | 22 | `pipe` | Full |
-| 23 | `select` | Implemented; fd_set bitmask, X11 pump, yielding |
+| 23 | `select` | Full; caller's sets written only on return; serves X11 and the network while it waits |
 | 24 | `sched_yield` | Full |
 | 25 | `mremap` | Full; shrink, non-destructive in-place grow (MAP_FIXED_NOREPLACE), MREMAP_MAYMOVE relocate |
 | 28 | `madvise` | Partial; MADV_DONTNEED/FREE frees pages; others no-op |
@@ -152,6 +152,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 31 | `shmdt` | Full (but note UAPI has shmdt=67; 31 is this alias in dispatch) |
 | 32 | `dup` | Full |
 | 33 | `dup2` | Full |
+| 34 | `pause` | Full; sleeps until a signal runs a handler or ends the process |
 | 35 | `nanosleep` | Never shorter than asked; ends at a 10 ms tick, below 1 ms it yields until the time is up. Not ended by signals, `rem` not written |
 | 39 | `getpid` | Full |
 | 40 | `sendfile` | Full; 64 KiB chunked copy |
@@ -178,7 +179,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 62 | `kill` | Full; signal delivery |
 | 63 | `uname` | Full; returns AstryxOS utsname |
 | 65 | `shmctl` (note: UAPI 65 is `semop`) | Dispatches to sysv_shm::shmctl — **number mismatch: UAPI 65=semop, 31=shmdt, 67=shmdt** |
-| 72 | `fcntl` | Full; F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK |
+| 72 | `fcntl` | Full; F_DUPFD and F_DUPFD_CLOEXEC from a minimum, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK |
 | 76 | `truncate` | Full; path-based |
 | 77 | `ftruncate` | Full; fd-based |
 | 79 | `getcwd` | Full |
@@ -209,6 +210,8 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 124 | `getsid` | Full |
 | 125 | `capget` | Full; reads cap_effective/permitted from PCB |
 | 126 | `capset` | Full; updates cap_effective/permitted |
+| 128 | `rt_sigtimedwait` | Full; takes a pending signal of the set or waits up to the timeout; `siginfo_t` names no sender |
+| 130 | `rt_sigsuspend` | Full; waits with the given mask, runs the handler under it, restores the old one; the blocked set is per process, so other threads share the mask while the handler runs |
 | 131 | `sigaltstack` | Silent stub — returns 0 without setting up alt stack |
 | 137 | `statfs` | Stub; always returns EXT2_SUPER_MAGIC/fixed values |
 | 138 | `fstatfs` | Stub; same as statfs |
@@ -239,6 +242,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 266 | `symlinkat` | Partial; ignores dirfd (treated as absolute) |
 | 267 | `readlinkat` | Full; /proc/self/exe, fd-relative |
 | 269 | `faccessat` | Full; AT_FDCWD + fd-relative |
+| 270 | `pselect6` | Full; as `select`, with a timespec and a signal mask for the wait |
 | 271 | `ppoll` | Full; delegates to poll with timespec conversion |
 | 273 | `set_robust_list` | Full; stores in thread struct |
 | 274 | `get_robust_list` | Full; reads from thread struct |
@@ -274,7 +278,6 @@ These arms exist but return incomplete or hardcoded results that may cause subtl
 |-----|------|-----------------|------|
 | 6 | `lstat` | Same as stat — does not suppress symlink follow | Symlink loops possible |
 | 27 | `mincore` | Writes all-1 (all resident) unconditionally | Programs may over-commit assuming no page-in needed |
-| 34 | `pause` | yield + EINTR immediately | Does not actually suspend until signal |
 | 48 | `shutdown` | Returns 0 (silent stub) | Socket half-close not implemented; data may still flow |
 | 51 | `getsockname` | Hardcoded zeroed sockaddr_in | Returns wrong address; breaks multi-bind scenarios |
 | 52 | `getpeername` | Same as getsockname | Returns wrong peer address |
@@ -282,8 +285,6 @@ These arms exist but return incomplete or hardcoded results that may cause subtl
 | 75 | `fdatasync` | Returns 0 | No real flush |
 | 91 | `fchmod` | Returns 0, mode not stored | Mode changes silently lost |
 | 99 | `sysinfo` | Fixed 256 MiB total / 128 MiB free | Not real system stats |
-| 128 | `rt_sigtimedwait` | Always returns EINTR | Cannot actually wait for signal delivery |
-| 130 | `rt_sigsuspend` | yield + EINTR | Does not actually atomically unmask+wait |
 | 137 | `statfs` | Fixed EXT2_SUPER_MAGIC, fake block counts | df/stat will show wrong FS type/usage |
 | 138 | `fstatfs` | Same as statfs | Same risk |
 | 157 | `prctl` | PR_SET_PDEATHSIG/PR_GET_PDEATHSIG now stored + delivered on parent exit; PR_CAPBSET_DROP/PR_CAPBSET_READ implemented (cap-model is no-op); PR_SET_NAME still ignored | Process name not stored |

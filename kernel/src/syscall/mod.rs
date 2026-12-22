@@ -5399,7 +5399,7 @@ fn put_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) -> i64 {
         crate::vfs::FileType::EventFd => 5,    // report as FIFO
         crate::vfs::FileType::TimerFd | crate::vfs::FileType::SignalFd |
         crate::vfs::FileType::InotifyFd => 5,  // report as FIFO
-        crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave => 2, // DT_CHR
+        crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave => 3, // character device
         crate::vfs::FileType::Socket  => 12,   // DT_SOCK substitute
     };
     out[8..12].copy_from_slice(&ft.to_le_bytes());
@@ -5452,6 +5452,10 @@ pub(crate) fn sys_fstat(fd_num: usize, stat_buf: *mut u8) -> i64 {
         };
         drop(procs); // the page-fault handler needs it
         return put_stat_buf(&st, stat_buf);
+    }
+    if let Some(object) = fd.object_stat() {
+        drop(procs);
+        return put_stat_buf(&object.stat, stat_buf);
     }
 
     let mount_idx = fd.mount_idx;
@@ -5589,6 +5593,14 @@ pub(crate) fn sys_lseek(fd_num: usize, offset: i64, whence: u32) -> i64 {
 }
 
 pub(crate) fn sys_dup(old_fd: usize) -> i64 {
+    dup_from(old_fd, 0, false)
+}
+
+/// Duplicate `old_fd` to the lowest free number that is at least `min`, with
+/// close-on-exec set to `cloexec`: dup(2), and fcntl(2) F_DUPFD and
+/// F_DUPFD_CLOEXEC.  POSIX.1-2017 fcntl(): EINVAL if `min` is not below the
+/// limit on open descriptors, EMFILE if no number from `min` up is free.
+pub(crate) fn dup_from(old_fd: usize, min: usize, cloexec: bool) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let mut procs = crate::proc::PROCESS_TABLE.lock();
     let proc = match crate::proc::process_for_open(&mut procs, pid) {
@@ -5601,22 +5613,28 @@ pub(crate) fn sys_dup(old_fd: usize) -> i64 {
         None => return -9,
     };
 
+    let limit = proc.rlimits_soft[7].min(crate::vfs::MAX_FDS_PER_PROCESS as u64) as usize;
+    if min > 0 && min >= limit {
+        return -22; // EINVAL
+    }
+
     // Per POSIX dup(2): "The duplicate descriptor shall have its
-    // close-on-exec flag cleared."
-    fd_clone.cloexec = false;
+    // close-on-exec flag cleared."  Only F_DUPFD_CLOEXEC sets it.
+    fd_clone.cloexec = cloexec;
 
     // Choose the lowest free slot before taking the reference below, so a
     // full table (EMFILE) leaves the object's count alone.  A reference no
     // descriptor owns would keep the pipe or socket open for good, and its
     // peer would never see the last close.
-    let slot = match proc.file_descriptors.iter().position(|f| f.is_none()) {
+    let slot = match (min..limit)
+        .find(|&i| proc.file_descriptors.get(i).map_or(true, |f| f.is_none()))
+    {
         Some(i) => i,
-        None if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS => {
-            proc.file_descriptors.push(None);
-            proc.file_descriptors.len() - 1
-        }
         None => return -24, // EMFILE
     };
+    while proc.file_descriptors.len() <= slot {
+        proc.file_descriptors.push(None);
+    }
 
     // Bump the underlying resource's open-file-description refcount so
     // that a close(2) on either the old or new fd does not prematurely
@@ -5859,7 +5877,7 @@ pub(crate) fn alloc_socket_fd(
     cloexec: bool,
     nonblock: bool,
 ) -> i64 {
-    let mut flag_bits: u32 = 0x4000_0000 | (sock_type & 0x03); // SOCKET_FD | type
+    let mut flag_bits: u32 = SOCKET_FLAG | (sock_type & 0x03);
     if nonblock {
         flag_bits |= 0x0800; // O_NONBLOCK
     }
@@ -6159,6 +6177,7 @@ fn fd_is_console_or_absent(pid: u64, fd: usize) -> bool {
 
 // ── AF_UNIX socket helpers ────────────────────────────────────────────────────
 
+pub(crate) const SOCKET_FLAG: u32 = 0x4000_0000; // bit 30: fd is a socket of any family
 pub(crate) const UNIX_SOCKET_FLAG: u32 = 0x0080_0000; // bit 23: fd is an AF_UNIX socket
 
 /// Check if a file descriptor is an AF_UNIX socket.
