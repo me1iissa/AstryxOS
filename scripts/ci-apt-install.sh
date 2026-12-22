@@ -13,7 +13,9 @@
 #
 # Stalled: for CI_APT_STALL seconds neither CI_APT_MIN_BYTES more bytes under
 # apt's list and archive directories (with their partial/ subdirectories) nor a
-# new line of output.  Output counts because unpacking downloads nothing.
+# new line of output.  Output counts because unpacking downloads nothing.  A
+# package step that is silent for longer is killed on every attempt, however
+# healthy it is: if a package needs that, raise CI_APT_STALL.
 #
 # A stalled or failed phase is tried again.  apt keeps what it has fetched and
 # resumes a partial file, so the attempts add up for a download.
@@ -73,8 +75,11 @@ for v in CI_APT_LISTS_DIR CI_APT_ARCHIVES_DIR; do
   fi
 done
 
+# Use-Pty=0: otherwise apt gives dpkg a terminal and a session of its own, where
+# stop_group does not reach it; it would run on and keep the dpkg lock.
 APT=(apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30
-     -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=30)
+     -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=30
+     -o Dpkg::Use-Pty=0)
 LOG=$(mktemp)
 GROUP=''
 

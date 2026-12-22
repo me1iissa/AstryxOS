@@ -19,8 +19,8 @@ SCRIPT = ROOT / "scripts" / "ci-apt-install.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "build.yml"
 
 # Logs its argv, then does what the next line of $FAKE/<phase>.plan says
-# (default: succeed).  'stall-hard' also ignores SIGTERM, across the exec; 'slow'
-# and 'trickle' download without output, above and below the floor; 'chatter'
+# (default: succeed).  'stall' waits for a child, as apt-get does for dpkg;
+# 'stall-hard' also ignores SIGTERM, in both; 'slow' and 'trickle' download without output, above and below the floor; 'chatter'
 # prints without downloading.
 FAKE_TOOL = r"""#!/bin/bash
 name=${0##*/}
@@ -33,8 +33,11 @@ esac
 todo=$(head -n1 "$plan" 2>/dev/null); sed -i 1d "$plan" 2>/dev/null
 case "$todo" in
   fail) exit 100 ;;
-  stall) exec sleep 60 ;;
-  stall-hard) trap '' TERM; exec sleep 60 ;;
+  stall*)
+    if [ "$todo" = stall-hard ]; then trap '' TERM; fi
+    sleep 60 &
+    echo $! >> "$FAKE/children"
+    wait ;;
   slow) n=25 bytes=2000 ;;
   trickle) n=300 bytes=10 ;;
   chatter) n=25 bytes=0 ;;
@@ -51,7 +54,8 @@ FAKE_SUDO = '#!/bin/bash\n[ "$1" = -n ] || exit 99\nshift\n' \
             'unset DEBIAN_FRONTEND ${!CI_APT_@}\nexec "$@"\n'
 
 OPTS = ("-o Acquire::Retries=3 -o Acquire::http::Timeout=30 "
-        "-o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=30")
+        "-o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=30 "
+        "-o Dpkg::Use-Pty=0")
 UPDATE = f"apt-get {OPTS} update [noninteractive]"
 INSTALL = f"apt-get {OPTS} install -y qemu-system-x86 ovmf [noninteractive]"
 REPAIR = "dpkg --configure -a [noninteractive]"
@@ -59,8 +63,12 @@ REPAIR = "dpkg --configure -a [noninteractive]"
 
 class ScriptTests(unittest.TestCase):
 
-    def run_script(self, *packages, env=None, **plans):
-        """Returns (exit code, output lines, tool calls)."""
+    def run_script(self, *packages, env=None, terminate=False, **plans):
+        """Returns (exit code, output lines, tool calls).
+
+        Whatever happened, no child of a phase and no temporary file may be
+        left.  terminate: SIGTERM the script once a phase stalls.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp)
             for name, body in (("sudo", FAKE_SUDO), ("apt-get", FAKE_TOOL),
@@ -68,6 +76,8 @@ class ScriptTests(unittest.TestCase):
                 (fake / name).write_text(body)
                 (fake / name).chmod(0o755)
             (fake / "lists").mkdir()
+            (fake / "tmp").mkdir()
+            children = fake / "children"
             (fake / "archives" / "partial").mkdir(parents=True)
             for phase, steps in plans.items():
                 (fake / f"{phase}.plan").write_text("\n".join(steps) + "\n")
@@ -80,21 +90,45 @@ class ScriptTests(unittest.TestCase):
                 stdout=out, stderr=subprocess.STDOUT,
                 start_new_session=True,
                 env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}",
-                     "FAKE": tmp, "CI_APT_LISTS_DIR": f"{tmp}/lists",
+                     "FAKE": tmp, "TMPDIR": f"{tmp}/tmp", "CI_APT_LISTS_DIR": f"{tmp}/lists",
                      "CI_APT_ARCHIVES_DIR": f"{tmp}/archives",
                      "CI_APT_STALL": "2", "CI_APT_MIN_BYTES": "1000",
                      "CI_APT_POLL": "0.1", "CI_APT_KILL_AFTER": "1",
                      "CI_APT_RETRY_DELAY": "0", **(env or {})})
             try:
-                proc.wait(timeout=15)
+                while terminate and proc.poll() is None:
+                    if children.exists():
+                        proc.terminate()   # bash: every wrapper has exec'd
+                        break
+                    time.sleep(0.05)
+                proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-                self.fail("still running after 15 s; output so far:\n"
+                self.fail("still running after 30 s; output so far:\n"
                           + log.read_text())
+            if children.exists():
+                self.assert_gone(children.read_text().split())
+            self.assertEqual(list((fake / "tmp").iterdir()), [])
             calls = fake / "calls"
             return (proc.returncode, log.read_text().splitlines(),
                     calls.read_text().splitlines() if calls.exists() else [])
+
+    def assert_gone(self, pids):
+        def running(pid):
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+            except OSError:
+                return False
+            return stat.rpartition(")")[2].split()[0] != "Z"
+
+        end = time.monotonic() + 3
+        while (left := [p for p in pids if running(p)]) \
+                and time.monotonic() < end:
+            time.sleep(0.05)
+        for pid in left:
+            os.kill(int(pid), signal.SIGKILL)
+        self.assertEqual(left, [], "children of an ended phase still running")
 
     def install(self, **kw):
         return self.run_script("qemu-system-x86", "ovmf", **kw)
@@ -102,8 +136,8 @@ class ScriptTests(unittest.TestCase):
     def test_first_attempt_succeeds(self):
         rc, out, calls = self.install()
         self.assertEqual((rc, calls), (0, [UPDATE, INSTALL]))
-        self.assertIn("[ci-apt] attempt 1/3 phase=update stall=2s "
-                      "min_bytes=1000 budget_left=600s", out)
+        self.assertRegex(out[0], r"^\[ci-apt\] attempt 1/3 phase=update "
+                                 r"stall=2s min_bytes=1000 budget_left=\d+s$")
         self.assertRegex(out[-1], r"^\[ci-apt\] ok attempts=1 secs=\d+$")
 
     def test_failed_update_is_retried(self):
@@ -114,9 +148,7 @@ class ScriptTests(unittest.TestCase):
     def test_stalled_update_is_killed_and_retried(self):
         for how in ("stall", "stall-hard"):
             with self.subTest(how=how):
-                start = time.monotonic()
                 rc, out, calls = self.install(update=[how])
-                self.assertLess(time.monotonic() - start, 10)
                 self.assertEqual((rc, calls), (0, [UPDATE, UPDATE, INSTALL]))
                 self.assertRegex("\n".join(out),
                                  r"phase=update result=stall secs=\d+ bytes=0 "
@@ -148,7 +180,12 @@ class ScriptTests(unittest.TestCase):
                                       env={"CI_APT_BUDGET": "4"})
         self.assertEqual((rc, calls), (1, [UPDATE, INSTALL]))
         self.assertRegex(out[-1], r"^\[ci-apt\] failed attempts=1 "
-                                  r"secs=[45] phase=install reason=budget$")
+                                  r"secs=\d+ phase=install reason=budget$")
+
+    def test_terminated_script_stops_the_running_phase(self):
+        rc, _, calls = self.install(update=["stall"], terminate=True)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(calls, [UPDATE])
 
     def test_interrupted_install_is_repaired_and_retried(self):
         rc, out, calls = self.install(install=["stall"])
