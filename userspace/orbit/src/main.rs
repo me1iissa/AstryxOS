@@ -2,8 +2,8 @@
 //!
 //! This is the source code for the Orbit shell process. It cannot currently
 //! be built with `cargo build` because it requires a custom freestanding target.
-//! The executable is instead hand-assembled as an ELF binary embedded in the
-//! kernel at `kernel/src/proc/orbit_elf.rs`.
+//! It is not part of any image yet: an ordinary boot starts the disk image's own
+//! init or shell (`kernel/src/init/mod.rs`).
 //!
 //! # Behavior (Phase 13 — minimal)
 //! 1. Prints a banner to stdout
@@ -21,7 +21,7 @@
 #![no_std]
 #![no_main]
 
-// This source is for documentation only. The actual binary is hand-crafted.
+// This source is for documentation only.
 // When a userspace toolchain is available, uncomment the code below.
 
 /*

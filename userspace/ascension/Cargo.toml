@@ -7,8 +7,8 @@ authors = ["AstryxOS"]
 
 # NOTE: This crate requires a custom x86_64 freestanding target to build.
 # It is NOT part of the workspace Cargo.toml members.
-# Currently Ascension is embedded as a hand-crafted ELF binary in the kernel
-# (see kernel/src/proc/ascension_elf.rs).
+# Not part of any image yet: an ordinary boot starts the disk image's own init
+# or shell (see kernel/src/init/mod.rs).
 
 [dependencies]
 astryx-libsys = { path = "../libsys" }

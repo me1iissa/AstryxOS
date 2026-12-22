@@ -1,277 +1,245 @@
-/// Ascension — AstryxOS Init System
-///
-/// Ascension is the PID-1 equivalent for AstryxOS. It runs entirely in the
-/// kernel during the current phase (no separate user-mode init binary yet).
-/// When a full user-mode init binary is available it will be exec'd as PID 1
-/// and this module will act only as the kernel-side bootstrap shim.
-///
-/// Responsibilities:
-///   1. Parse `/etc/ascension.conf` at boot and register services.
-///   2. Launch registered services as user-mode ELF processes.
-///   3. Monitor services (poll on scheduler yield or SIGCHLD wakeup) and
-///      restart auto-restart services when they exit.
-///   4. Launch the console shell (Orbit) as the last step.
+//! Session start: what an ordinary boot runs once the kernel is up.
+//!
+//! [`run`] is the last step of a boot without a test, demo or browser feature.
+//! It looks at what the disk image supplies and starts, in this order:
+//!
+//! 1. `/sbin/init`, as process number 1, with the console as its standard
+//!    descriptors (init(8)).  It starts everything else, adopts orphans and
+//!    collects them.  Should it end, the kernel shell takes the console.  An
+//!    init that runs but cannot do its work is not noticed, so an image must
+//!    supply one only if this kernel has the calls it needs; for busybox init
+//!    see scripts/install-busybox-cli.sh.
+//! 2. `/bin/sh`, as a login shell on the console.  The kernel starts it again
+//!    whenever it ends, as the `respawn` action of inittab(5) does; one that
+//!    ends at once is started ever more slowly (see [`Service`]).
+//! 3. The kernel shell (`crate::shell`), when the image has neither.
+//!
+//! The boot option `astryx.session=` overrides the choice (`boot_config`):
+//! `kernel` goes straight to the kernel shell, which is the debugging tool, and
+//! `shell` skips init.  With the harness: `qemu-harness.py start --session kernel`.
+//!
+//! The boot thread supervises the session and serves the network and the X
+//! server meanwhile.  It does not touch the keyboard: while a session owns the
+//! console, the kernel shell is not running.
 
 extern crate alloc;
-use alloc::vec::Vec;
 use alloc::string::String;
-use spin::Mutex;
 
-// ── Service definition ────────────────────────────────────────────────────────
+use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+use crate::proc::{self, ChildExit, Pid, WaitMode, WaitScan, WaitSelector};
 
-/// Restart policy for a service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Restart {
-    /// Don't restart on exit.
-    No,
-    /// Restart automatically on any exit.
-    Always,
-    /// Restart only if exit code ≠ 0.
-    OnFailure,
+/// Environment of init(8).
+const INIT_ENV: &[&str] = &["HOME=/", "PATH=/sbin:/usr/sbin:/bin:/usr/bin", "TERM=linux"];
+
+/// Environment of a login shell on the console: the variables login(1) sets.
+pub const LOGIN_ENV: &[&str] = &[
+    "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh",
+    "PATH=/bin:/usr/bin:/sbin:/usr/sbin", "TERM=linux",
+];
+
+/// Which session a boot starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Session { Init, LoginShell, KernelShell }
+
+/// The session for boot option `mode` on an image that has (or lacks) an init
+/// program and a shell.
+pub fn choose(mode: crate::boot_config::SessionMode, has_init: bool, has_shell: bool) -> Session {
+    use crate::boot_config::SessionMode;
+    match mode {
+        SessionMode::Auto if has_init => Session::Init,
+        SessionMode::Auto | SessionMode::Shell if has_shell => Session::LoginShell,
+        _ => Session::KernelShell,
+    }
 }
 
-/// A service registered with Ascension.
-#[derive(Clone)]
+/// A run at least this long counts as a session somebody used: the next one
+/// starts without delay.
+const LASTED_TICKS: u64 = 5 * TICK_HZ;
+/// Delay after the first run that was shorter.  It doubles with each further
+/// short run, up to `MAX_DELAY_TICKS`.
+pub const FIRST_DELAY_TICKS: u64 = TICK_HZ;
+const MAX_DELAY_TICKS: u64 = 32 * TICK_HZ;
+
+/// A program the kernel starts, and starts again when it ends.
 pub struct Service {
-    pub name: String,
-    pub binary: String,
-    pub args: Vec<String>,
-    pub env: Vec<String>,
-    pub restart: Restart,
-    /// Current running PID, None if not running.
-    pub pid: Option<crate::proc::Pid>,
-    /// Number of times restarted.
-    pub restart_count: u32,
+    path: &'static str,
+    argv0: &'static str,
+    env: &'static [&'static str],
+    /// Runs as process number 1.
+    is_init: bool,
+    pid: Option<Pid>,
+    started: u64,
+    delay: u64,
+    not_before: u64,
+}
+
+/// What one [`Service::step`] found or did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Started(Pid),
+    Running,
+    /// The program ended and has been collected.
+    Ended(ChildExit),
+    /// Not running; the delay before the next start is not over.
+    Waiting,
+    /// The program could not be started; tried again after a delay.
+    Failed,
 }
 
 impl Service {
-    fn new(name: &str, binary: &str) -> Self {
-        Self {
-            name: String::from(name),
-            binary: String::from(binary),
-            args: alloc::vec![String::from(name)],
-            env: alloc::vec![
-                String::from("HOME=/"),
-                String::from("PATH=/bin:/disk/bin"),
-            ],
-            restart: Restart::No,
-            pid: None,
-            restart_count: 0,
+    /// The init program at `path`.
+    pub fn init(path: &'static str) -> Self {
+        Self::new(path, path, INIT_ENV, true)
+    }
+
+    /// The shell at `path`, as a login shell: argv[0] starts with '-' (sh(1)).
+    pub fn login_shell(path: &'static str) -> Self {
+        Self::new(path, "-sh", LOGIN_ENV, false)
+    }
+
+    fn new(path: &'static str, argv0: &'static str, env: &'static [&'static str], is_init: bool) -> Self {
+        Self { path, argv0, env, is_init, pid: None, started: 0, delay: 0, not_before: 0 }
+    }
+
+    /// Collect the program if it has ended, or start it if it is due.
+    pub fn step(&mut self) -> Step {
+        let now = get_ticks();
+        if let Some(pid) = self.pid {
+            // Processes the kernel starts are children of process 0.
+            let exit = match proc::wait_child(0, WaitSelector::Pid(pid), WaitMode::REAP) {
+                WaitScan::Reaped(exit) => exit,
+                // `REAP` does not ask for state changes (`Changed`).
+                WaitScan::NotYet | WaitScan::NoChild | WaitScan::Changed(_) => return Step::Running,
+            };
+            self.pid = None;
+            let ran = now.saturating_sub(self.started);
+            self.back_off(now);
+            let (how, value) = if exit.term_signal != 0 {
+                ("by signal", exit.term_signal as i32)
+            } else {
+                ("with status", exit.exit_code)
+            };
+            crate::serial_println!(
+                "[SESSION] {} (PID {}) ended {} {} after {} ticks; earliest next start in {} ticks",
+                self.path, pid, how, value, ran, self.delay);
+            return Step::Ended(exit);
         }
+        if now < self.not_before {
+            return Step::Waiting;
+        }
+        self.started = now;
+        match self.launch() {
+            Ok(pid) => {
+                self.pid = Some(pid);
+                crate::serial_println!("[SESSION] started {} as PID {}", self.path, pid);
+                Step::Started(pid)
+            }
+            Err(why) => {
+                self.back_off(now);
+                crate::serial_println!("[SESSION] cannot start {}: {}", self.path, why);
+                Step::Failed
+            }
+        }
+    }
+
+    fn back_off(&mut self, now: u64) {
+        self.delay = if now.saturating_sub(self.started) >= LASTED_TICKS {
+            0
+        } else {
+            (self.delay * 2).clamp(FIRST_DELAY_TICKS, MAX_DELAY_TICKS)
+        };
+        self.not_before = now + self.delay;
+    }
+
+    fn launch(&self) -> Result<Pid, String> {
+        let image = crate::vfs::read_file(self.path).map_err(|e| alloc::format!("{:?}", e))?;
+        let argv = &[self.argv0];
+        if self.is_init {
+            proc::usermode::create_init_process(self.path, &image, argv, self.env)
+        } else {
+            // The console becomes the shell's controlling terminal, so that keys
+            // reach it.  init gets none: each program it starts asks for it.
+            crate::drivers::tty::run_shell_command(|| {
+                proc::usermode::create_user_process_with_args(self.path, &image, argv, self.env)
+            })
+        }
+        .map_err(|e| alloc::format!("{:?}", e))
     }
 }
 
-// ── Global service table ──────────────────────────────────────────────────────
+/// Files of the image's /etc that a session needs.  The kernel's own /etc is in
+/// RAM and hides the image's.
+const IMAGE_CONFIG: &[&str] = &["inittab", "init.d", "passwd", "group", "profile"];
 
-static SERVICE_TABLE: Mutex<Vec<Service>> = Mutex::new(Vec::new());
-
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Register a built-in service. Call before `launch_all()`.
-pub fn register(name: &str, binary: &str, restart: Restart) {
-    let mut svc = Service::new(name, binary);
-    svc.restart = restart;
-    SERVICE_TABLE.lock().push(svc);
-}
-
-/// Register a service with explicit args.
-pub fn register_with_args(name: &str, binary: &str, args: &[&str], restart: Restart) {
-    let mut svc = Service::new(name, binary);
-    svc.args = args.iter().map(|s| String::from(*s)).collect();
-    svc.restart = restart;
-    SERVICE_TABLE.lock().push(svc);
-}
-
-/// Parse `/etc/ascension.conf` and register services found there.
-/// Config format (one service per line):
-///   # comment
-///   service <name> <binary> [args...]
-///   service-restart <name> <binary> [args...]   (restart=Always)
-///   service-onfail  <name> <binary> [args...]   (restart=OnFailure)
-pub fn parse_config() {
-    let data = match crate::vfs::read_file("/etc/ascension.conf") {
-        Ok(d) => d,
-        Err(_) => return,
-    };
-
-    let text = match core::str::from_utf8(&data) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+/// Let /etc name the image's version of each of [`IMAGE_CONFIG`] it supplies.
+fn use_image_config() {
+    for name in IMAGE_CONFIG {
+        let on_image = alloc::format!("/disk/etc/{}", name);
+        if crate::vfs::stat(&on_image).is_err() {
             continue;
         }
-
-        let mut parts = line.splitn(3, char::is_whitespace);
-        let directive = match parts.next() { Some(d) => d, None => continue };
-        let name = match parts.next() { Some(n) => n.trim(), None => continue };
-        let rest  = match parts.next() { Some(r) => r.trim(), None => continue };
-
-        let restart = match directive {
-            "service-restart" => Restart::Always,
-            "service-onfail"  => Restart::OnFailure,
-            "service"         => Restart::No,
-            _                 => continue,
-        };
-
-        // Split rest into binary + args.
-        let mut parts2 = rest.splitn(2, char::is_whitespace);
-        let binary = match parts2.next() { Some(b) => b.trim(), None => continue };
-        let extra_args: Vec<&str> = match parts2.next() {
-            Some(a) => a.split_whitespace().collect(),
-            None    => Vec::new(),
-        };
-
-        let mut all_args = alloc::vec![name, binary];
-        all_args.extend_from_slice(&extra_args);
-
-        let mut svc = Service::new(name, binary);
-        svc.args = all_args.iter().map(|s| String::from(*s)).collect();
-        svc.restart = restart;
-        SERVICE_TABLE.lock().push(svc);
-
-        crate::serial_println!("[INIT] Registered service '{}' → '{}'", name, binary);
-    }
-}
-
-/// Launch all registered services that are not yet running.
-pub fn launch_all() {
-    let count = SERVICE_TABLE.lock().len();
-    for i in 0..count {
-        launch_one(i);
-    }
-}
-
-/// Check all services; restart any that have exited and have restart=Always/OnFailure.
-pub fn check_restarts() {
-    let count = SERVICE_TABLE.lock().len();
-    for i in 0..count {
-        // Check if this service's process has exited.
-        let (pid, restart, exit_code) = {
-            let table = SERVICE_TABLE.lock();
-            let svc = &table[i];
-            let pid = match svc.pid { Some(p) => p, None => continue };
-            let exit_code = {
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                procs.iter()
-                    .find(|p| p.pid == pid)
-                    .map(|p| if p.state == crate::proc::ProcessState::Zombie {
-                        Some(p.exit_code)
-                    } else {
-                        None
-                    })
-                    .flatten()
-            };
-            match exit_code {
-                Some(code) => (pid, svc.restart, code),
-                None => continue, // still running
-            }
-        };
-
-        let should_restart = match restart {
-            Restart::Always    => true,
-            Restart::OnFailure => exit_code != 0,
-            Restart::No        => false,
-        };
-
-        if should_restart {
-            {
-                let mut table = SERVICE_TABLE.lock();
-                let svc = &mut table[i];
-                crate::serial_println!(
-                    "[INIT] Service '{}' (PID {}) exited with {} — restarting (count={})",
-                    svc.name, pid, exit_code, svc.restart_count + 1
-                );
-                svc.pid = None;
-                svc.restart_count += 1;
-            }
-            launch_one(i);
-        } else if restart == Restart::No {
-            let mut table = SERVICE_TABLE.lock();
-            let svc = &mut table[i];
-            if svc.pid == Some(pid) {
-                crate::serial_println!(
-                    "[INIT] Service '{}' (PID {}) exited with {} (no restart)",
-                    svc.name, pid, exit_code
-                );
-                svc.pid = None;
-            }
+        let path = alloc::format!("/etc/{}", name);
+        let _ = crate::vfs::remove(&path); // the kernel's default, if it has one
+        if let Err(e) = crate::vfs::symlink(&path, &on_image) {
+            crate::serial_println!("[SESSION] cannot link {} to the image: {:?}", path, e);
         }
     }
 }
 
-/// Returns a snapshot of the current service table (name, pid, restart_count).
-pub fn service_status() -> Vec<(String, Option<crate::proc::Pid>, u32)> {
-    SERVICE_TABLE.lock()
-        .iter()
-        .map(|s| (s.name.clone(), s.pid, s.restart_count))
-        .collect()
+fn is_file(path: &str) -> bool {
+    matches!(crate::vfs::stat(path), Ok(st) if st.file_type == crate::vfs::FileType::RegularFile)
 }
 
-/// Returns number of registered services.
-pub fn service_count() -> usize {
-    SERVICE_TABLE.lock().len()
+/// Start the session and stay with it.  The scheduler must be running.
+pub fn run() -> ! {
+    let mode = crate::boot_config::session_mode();
+    let has_shell = is_file("/bin/sh");
+    let session = choose(mode, is_file("/sbin/init"), has_shell);
+    crate::serial_println!("[SESSION] boot option {:?}: starting {:?}", mode, session);
+    if session != Session::KernelShell {
+        use_image_config();
+    }
+    if session == Session::LoginShell
+        || (session == Session::Init && !supervise(Service::init("/sbin/init")) && has_shell)
+    {
+        supervise(Service::login_shell("/bin/sh"));
+    }
+    crate::serial_println!("[SESSION] kernel shell on the console");
+    crate::shell::launch()
 }
 
-// ── Boot entry point ──────────────────────────────────────────────────────────
-
-/// Full Ascension boot sequence:
-///   1. Parse `/etc/ascension.conf`
-///   2. Launch all registered services
-///   3. Return (caller may then run interactive shell or idle loop)
-pub fn boot() {
-    crate::serial_println!("[INIT] Ascension init starting...");
-    parse_config();
-    launch_all();
-    let count = service_count();
-    crate::serial_println!("[INIT] Ascension init complete — {} service(s) launched", count);
-}
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-fn launch_one(idx: usize) {
-    // Extract what we need without holding the lock during ELF load.
-    // Extract what we need as owned strings before releasing the lock,
-    // since VFS read and ELF load must happen without holding SERVICE_TABLE.
-    let (name, binary, args, env) = {
-        let table = SERVICE_TABLE.lock();
-        let svc = &table[idx];
-        if svc.pid.is_some() {
-            return; // already running
+/// Run `service` from the boot thread.  Returns `false` if its first start
+/// fails and `true` when init ends; a login shell is started again for ever.
+fn supervise(mut service: Service) -> bool {
+    let mut ran = false;
+    // The user-mode network of a virtual machine answers only some seconds
+    // after power-on: look for the gateway now, so that programs need not.
+    let gateway = crate::net::gateway_ip();
+    let probe_end = get_ticks() + 6 * TICK_HZ;
+    let mut next_probe = 0;
+    loop {
+        match service.step() {
+            Step::Started(_) => ran = true,
+            Step::Failed if !ran => return false,
+            Step::Ended(_) if service.is_init => return true,
+            _ => {}
         }
-        let args: Vec<String> = svc.args.clone();
-        let env: Vec<String>  = svc.env.clone();
-        (svc.name.clone(), svc.binary.clone(), args, env)
-    };
-
-    let elf_data = match crate::vfs::read_file(&binary) {
-        Ok(data) => {
-            crate::serial_println!("[INIT] Service '{}': read {} bytes from '{}'",
-                name, data.len(), binary);
-            data
+        // With no init, orphans still name process 1 as their parent, and the
+        // kernel collects them in its place (POSIX _Exit()).
+        if !service.is_init {
+            while proc::waitpid(proc::INIT_PID, -1).is_some() {}
         }
-        Err(e) => {
-            crate::serial_println!("[INIT] Service '{}': binary '{}' not found: {:?}",
-                name, binary, e);
-            return;
+        let now = get_ticks();
+        if now >= next_probe && now < probe_end {
+            next_probe = now + TICK_HZ / 2;
+            if crate::net::arp::lookup(gateway).is_some() {
+                next_probe = probe_end;
+            } else {
+                crate::net::arp::send_request(gateway);
+            }
         }
-    };
-
-    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let env_ref: Vec<&str>  = env.iter().map(|s| s.as_str()).collect();
-
-    match crate::proc::usermode::create_user_process_with_args(
-        &name, &elf_data, &args_ref, &env_ref,
-    ) {
-        Ok(pid) => {
-            crate::serial_println!("[INIT] Service '{}' launched as PID {}", name, pid);
-            SERVICE_TABLE.lock()[idx].pid = Some(pid);
-        }
-        Err(e) => {
-            crate::serial_println!("[INIT] Service '{}': launch failed: {:?}", name, e);
-        }
+        crate::net::poll();
+        crate::x11::poll();
+        crate::sched::reactor_pause();
     }
 }

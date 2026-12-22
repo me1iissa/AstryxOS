@@ -239,7 +239,8 @@ pub fn launch() -> ! {
             // no-reply wake and can stop under a wedged hypervisor (Intel SDM
             // Vol.3A Sec.11.5.4); TSC-floor `get_ticks()` keeps advancing
             // regardless, so spinning still hits the `max_ticks` deadline above.
-            core::hint::spin_loop();
+            // `reactor_pause` spins in that case, and lets programs run.
+            crate::sched::reactor_pause();
         }
     }
 
@@ -286,7 +287,7 @@ pub fn launch() -> ! {
                 crate::drivers::vmware_svga::display_notify();
             }
 
-            crate::hal::halt();
+            crate::sched::reactor_pause();
         }
     }
 }
@@ -1514,12 +1515,11 @@ fn cmd_ping(parts: &[&str]) {
                 break;
             }
 
-            // Spin, not halt: on packet loss the LAPIC periodic timer is this
-            // loop's only wake and can stop under a wedged hypervisor (Intel
-            // SDM Vol.3A Sec.11.5.4); TSC-floor `get_ticks()` keeps advancing
-            // regardless, so spinning still hits `timeout_ticks` and prints
-            // "Request timed out" instead of wedging forever.
-            core::hint::spin_loop();
+            // On packet loss the LAPIC periodic timer is this loop's only wake
+            // and can stop under a wedged hypervisor (Intel SDM Vol.3A
+            // Sec.11.5.4).  `reactor_pause` then spins instead of halting, and
+            // TSC-floor `get_ticks()` still reaches `timeout_ticks`.
+            crate::sched::reactor_pause();
         }
 
         if !got_reply {
@@ -1639,12 +1639,11 @@ fn cmd_ping6(parts: &[&str]) {
                 break;
             }
 
-            // Spin, not halt: on packet loss the LAPIC periodic timer is this
-            // loop's only wake and can stop under a wedged hypervisor (Intel
-            // SDM Vol.3A Sec.11.5.4); TSC-floor `get_ticks()` keeps advancing
-            // regardless, so spinning still hits `timeout_ticks` and prints
-            // "Request timed out" instead of wedging forever.
-            core::hint::spin_loop();
+            // On packet loss the LAPIC periodic timer is this loop's only wake
+            // and can stop under a wedged hypervisor (Intel SDM Vol.3A
+            // Sec.11.5.4).  `reactor_pause` then spins instead of halting, and
+            // TSC-floor `get_ticks()` still reaches `timeout_ticks`.
+            crate::sched::reactor_pause();
         }
 
         if !got_reply {
@@ -2052,9 +2051,9 @@ fn cmd_exec(parts: &[&str]) {
         name_buf.as_str()
     };
 
-    // Enable scheduler so the user-mode process can be scheduled.
-    let was_active = crate::sched::is_active();
-    if !was_active {
+    // The program needs the scheduler, and so may what it leaves running: it
+    // stays on afterwards.
+    if !crate::sched::is_active() {
         crate::sched::enable();
     }
 
@@ -2066,9 +2065,10 @@ fn cmd_exec(parts: &[&str]) {
         v.extend_from_slice(&parts[2..]);
         v
     };
-    let envp: &[&str] = &["HOME=/", "PATH=/bin:/disk/bin", "TCCDIR=/disk/lib/tcc", "TMPDIR=/tmp"];
+    let mut envp = crate::init::LOGIN_ENV.to_vec();
+    envp.extend_from_slice(&["TCCDIR=/disk/lib/tcc", "TMPDIR=/tmp"]);
 
-    let result = if name == "hello" || name == "/bin/hello" {
+    let result = if parts[1] == "hello" {
         orbit_println!("Loading embedded ELF: hello ({} bytes)", crate::proc::hello_elf::HELLO_ELF.len());
         crate::proc::usermode::create_user_process("hello", &crate::proc::hello_elf::HELLO_ELF)
             .map_err(|e| alloc::format!("ELF load failed: {:?}", e))
@@ -2082,7 +2082,7 @@ fn cmd_exec(parts: &[&str]) {
                     Err(alloc::format!("'{}' is not an ELF binary", name))
                 } else {
                     orbit_println!("  Spawning process (argv={})...", argv.len());
-                    crate::proc::usermode::create_user_process_with_args(name, &data, &argv, envp)
+                    crate::proc::usermode::create_user_process_with_args(name, &data, &argv, &envp)
                         .map_err(|e| alloc::format!("ELF load failed: {:?}", e))
                         .map(|pid| {
                             // Disk-loaded ELFs use the Linux syscall ABI.
@@ -2104,37 +2104,30 @@ fn cmd_exec(parts: &[&str]) {
             orbit_println!("Process created: PID {}", pid);
             orbit_println!("Scheduling user-mode process...");
 
-            // Poll waitpid until the child becomes a zombie, yielding each
-            // iteration so the scheduler can run the user process.
-            // Use the kernel pid 0 as "any child" since the shell runs as pid 0.
-            // Timeout: 30 seconds (at ~10k spins per iter, ~50ms/iter → ~600 iters/30s)
-            let mut timeout_iters = 3000usize;
+            // Wait for the program to end, however long it runs (POSIX XCU
+            // 2.9.3), and serve the network and the X server meanwhile.  Its
+            // parent is process 0, as for all processes the kernel starts.
+            use crate::proc::{wait_child, WaitMode, WaitScan, WaitSelector};
+            crate::hal::enable_interrupts();
             loop {
-                crate::sched::yield_cpu();
-                crate::hal::enable_interrupts();
-                for _ in 0..10000 { core::hint::spin_loop(); }
-                if let Some((_reaped, code)) = crate::proc::waitpid(0, pid as i64) {
-                    if code == 0 {
+                if let WaitScan::Reaped(exit) = wait_child(0, WaitSelector::Pid(pid), WaitMode::REAP) {
+                    if exit.term_signal != 0 {
+                        orbit_println!("{}Process ended by signal {}{}", color::RED, exit.term_signal, color::RESET);
+                    } else if exit.exit_code == 0 {
                         orbit_println!("Process exited (code 0)");
                     } else {
-                        orbit_println!("{}Process exited with code {}{}", color::RED, code, color::RESET);
+                        orbit_println!("{}Process exited with code {}{}", color::RED, exit.exit_code, color::RESET);
                     }
                     break;
                 }
-                timeout_iters = timeout_iters.saturating_sub(1);
-                if timeout_iters == 0 {
-                    orbit_println!("{}exec: timeout — process PID {} did not exit{}", color::YELLOW, pid, color::RESET);
-                    break;
-                }
+                crate::net::poll();
+                crate::x11::poll();
+                crate::sched::reactor_pause();
             }
         }
         Err(msg) => {
             orbit_println!("{}exec: {}{}", color::RED, msg, color::RESET);
         }
-    }
-
-    if !was_active {
-        crate::sched::disable();
     }
 }
 
@@ -2383,7 +2376,7 @@ fn try_resolve_lib(path: &str) -> bool {
 
 // ==================== Built-in Screen Editor ====================
 
-/// Read the next key event from keyboard (PS/2) or serial, blocking via halt.
+/// Read the next key event from keyboard (PS/2) or serial; programs run meanwhile.
 fn read_editor_key() -> KeyEvent {
     loop {
         while let Some(sc) = crate::drivers::tty::kernel_shell_scancode() {
@@ -2396,7 +2389,7 @@ fn read_editor_key() -> KeyEvent {
                 return ev;
             }
         }
-        crate::hal::halt();
+        crate::sched::reactor_pause();
     }
 }
 

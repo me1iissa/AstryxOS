@@ -6,15 +6,12 @@
 #
 # Produces:
 #   build/disk/bin/busybox              - static musl binary (~1 MB stripped)
-#   build/disk/bin/<applet>             - tiny shebang wrapper scripts
+#   build/disk/bin/<applet>             - links to /bin/busybox
 #   build/disk/usr/include/*            - curated host userspace headers
 #
 # Notes:
-#   - FAT32 has no symlinks. Rather than 300 copies of the 1 MB binary we
-#     ship a curated subset of wrapper scripts: `#!/bin/busybox <applet>`.
-#     This only works if the kernel's exec path honours #! shebang lines;
-#     if it does not today, that is the next step. The single real binary
-#     at /bin/busybox works unconditionally.
+#   - A curated subset of the applets is linked to the one binary, with the
+#     same absolute guest target as scripts/install-busybox-cli.sh uses.
 #   - --list-full is written to build/disk/bin/busybox.applets for reference.
 #
 # Usage:
@@ -273,12 +270,8 @@ log "busybox size: ${UNSTRIPPED_SIZE} unstripped -> ${STRIPPED_SIZE} stripped"
 APPLET_COUNT="$(wc -l < "${OUT_BIN}.applets")"
 log "Applets enabled: ${APPLET_COUNT}"
 
-# ── Wrapper scripts for the pragmatic applet subset ─────────────────────────
-# FAT32 has no symlinks; shipping 300 copies would blow the disk budget.
-# We create #!/bin/busybox <applet> wrappers only for the most-used applets.
-# If the kernel does not yet honour #! the real /bin/busybox still works by
-# invoking `busybox <applet>` directly.
-WRAPPERS=(
+# ── Links for the most-used applets ─────────────────────────────────────────
+APPLET_LINKS=(
     sh ash bash ls cat echo grep find mkdir rmdir rm cp mv pwd env
     uname ps mount umount chmod chown ln sed awk head tail wc sort
     uniq tr cut test true false sleep date df du ln ln printf
@@ -292,11 +285,11 @@ WRAPPERS=(
 
 # Dedup while preserving order.
 declare -A SEEN
-WRAPPER_COUNT=0
-for applet in "${WRAPPERS[@]}"; do
+LINK_COUNT=0
+for applet in "${APPLET_LINKS[@]}"; do
     [ -n "${SEEN[$applet]:-}" ] && continue
     SEEN[$applet]=1
-    # Only emit a wrapper if busybox actually provides the applet. The
+    # Only make a link if busybox actually provides the applet. The
     # list entries are relative paths (e.g. "bin/sh", "usr/bin/awk"), so
     # we check each plausible install location.
     if ! grep -Fxq "bin/${applet}"      "${OUT_BIN}.applets" \
@@ -305,12 +298,12 @@ for applet in "${WRAPPERS[@]}"; do
        && ! grep -Fxq "usr/sbin/${applet}" "${OUT_BIN}.applets"; then
         continue
     fi
-    wrapper="${DISK_BIN}/${applet}"
-    printf '#!/bin/busybox %s\n' "${applet}" > "${wrapper}"
-    chmod 755 "${wrapper}"
-    WRAPPER_COUNT=$((WRAPPER_COUNT + 1))
+    # Replaces an older file or link of that name; never writes through a link,
+    # whose target on the build host is the host's own busybox.
+    ln -sfn /bin/busybox "${DISK_BIN}/${applet}"
+    LINK_COUNT=$((LINK_COUNT + 1))
 done
-log "Wrote ${WRAPPER_COUNT} applet wrapper scripts in ${DISK_BIN}/"
+log "Linked ${LINK_COUNT} applets in ${DISK_BIN}/ to /bin/busybox"
 
 # ── Stage headers (cheap and idempotent) ────────────────────────────────────
 stage_headers
@@ -319,6 +312,6 @@ stage_headers
 log "Done."
 log "  binary        : ${OUT_BIN}"
 log "  applet list   : ${OUT_BIN}.applets (${APPLET_COUNT} applets)"
-log "  wrappers      : ${WRAPPER_COUNT} files in ${DISK_BIN}/"
+log "  applet links  : ${LINK_COUNT} in ${DISK_BIN}/"
 log "  headers       : $(du -sh "${DISK_USR_INCLUDE}" | cut -f1) in ${DISK_USR_INCLUDE}/"
 log "  total on-disk : $(du -sh "${DISK_BIN}" "${DISK_USR_INCLUDE}" 2>/dev/null | awk '{s+=$1} END {print s" (approx)"}' || true)"

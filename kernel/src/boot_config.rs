@@ -11,6 +11,11 @@
 //! did not pass `--ff-url` — the firefox-test launch path falls back to the
 //! compiled default, so existing behaviour is byte-for-byte unchanged.
 //!
+//! The same blob selects the session of an ordinary boot: `astryx.session=kernel`
+//! ends in the kernel shell (the debugging tool) whatever the disk image holds,
+//! `astryx.session=shell` starts a login shell without init(8).  See
+//! `crate::init`.
+//!
 //! ## Transport: QEMU fw_cfg
 //!
 //! We read the blob directly via the legacy `fw_cfg` I/O ports 0x510
@@ -38,6 +43,9 @@
 //! - QEMU `docs/specs/fw_cfg.txt` — selector/data port protocol.
 //! - RFC 3986 §3.1 — URI scheme syntax.
 
+// Which parsers and readers are called depends on the build's features.
+#![allow(dead_code)]
+
 extern crate alloc;
 
 use alloc::string::String;
@@ -52,24 +60,17 @@ use alloc::string::String;
 //     u16 BE   select
 //     u16      reserved
 //     char[56] name (NUL-padded)
-#[cfg(feature = "firefox-test-core")]
 const FW_CFG_PORT_SEL:  u16 = 0x510;
-#[cfg(feature = "firefox-test-core")]
 const FW_CFG_PORT_DATA: u16 = 0x511;
-#[cfg(feature = "firefox-test-core")]
 const FW_CFG_SIG_SEL:   u16 = 0x0000;
-#[cfg(feature = "firefox-test-core")]
 const FW_CFG_FILE_DIR:  u16 = 0x0019;
-#[cfg(feature = "firefox-test-core")]
 const FW_CFG_SIG_MAGIC: [u8; 4] = *b"QEMU";
 
 /// Maximum cmdline blob we accept from fw_cfg.  4 KiB is far more than enough
 /// for the handful of `astryx.foo=bar` tokens this mechanism carries.
-#[cfg(feature = "firefox-test-core")]
 const MAX_CMDLINE_LEN: usize = 4096;
 
 /// Maximum fw_cfg directory entries we scan (bounds a malformed device).
-#[cfg(feature = "firefox-test-core")]
 const MAX_FW_CFG_ENTRIES: u32 = 256;
 
 /// Upper bound on an accepted URL.  RFC 3986 sets no hard limit, but a real
@@ -151,6 +152,51 @@ pub fn ff_gui_mode() -> bool {
     match fw_cfg_read_file(b"opt/astryx/cmdline", &mut buf) {
         Some(n) => parse_ff_gui(&buf[..n]),
         None => false,
+    }
+}
+
+/// Key for the session token.
+const SESSION_KEY: &[u8] = b"astryx.session=";
+
+/// What `astryx.session=` asks an ordinary boot to start.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SessionMode {
+    /// Whatever the disk image supplies (the default).
+    Auto,
+    /// A login shell, without init(8).
+    Shell,
+    /// The kernel shell.
+    Kernel,
+}
+
+/// The session the boot command line asks for.
+pub fn session_mode() -> SessionMode {
+    let mut sig = [0u8; 4];
+    unsafe {
+        fw_cfg_select(FW_CFG_SIG_SEL);
+        for b in sig.iter_mut() {
+            *b = crate::hal::inb(FW_CFG_PORT_DATA);
+        }
+    }
+    if sig != FW_CFG_SIG_MAGIC {
+        return SessionMode::Auto;
+    }
+    let mut buf = [0u8; MAX_CMDLINE_LEN];
+    match fw_cfg_read_file(b"opt/astryx/cmdline", &mut buf) {
+        Some(n) => parse_session(&buf[..n]),
+        None => SessionMode::Auto,
+    }
+}
+
+/// Parse the `astryx.session=` token; anything unknown is `Auto`.
+pub fn parse_session(buf: &[u8]) -> SessionMode {
+    let Some(start) = find_token(buf, SESSION_KEY) else { return SessionMode::Auto };
+    let value = &buf[start + SESSION_KEY.len()..];
+    let end = value.iter().position(|b| *b <= b' ').unwrap_or(value.len());
+    match &value[..end] {
+        b"shell" => SessionMode::Shell,
+        b"kernel" => SessionMode::Kernel,
+        _ => SessionMode::Auto,
     }
 }
 
@@ -337,15 +383,13 @@ fn url_is_valid(val: &[u8]) -> bool {
 
 // ───── fw_cfg helpers (stack-only) ─────────────────────────────────────────
 //
-// Only reached via `ff_url_override` (FF launch path); the test-mode build
-// runs the pure parser self-tests and never touches the I/O ports.
-#[cfg(feature = "firefox-test-core")]
+// Not reached in a test-mode build, which runs the pure parser self-tests and
+// never touches the I/O ports.
 #[inline]
 unsafe fn fw_cfg_select(selector: u16) {
     crate::hal::outw(FW_CFG_PORT_SEL, selector);
 }
 
-#[cfg(feature = "firefox-test-core")]
 #[inline]
 unsafe fn fw_cfg_read_u32_be() -> u32 {
     let mut buf = [0u8; 4];
@@ -355,7 +399,6 @@ unsafe fn fw_cfg_read_u32_be() -> u32 {
     u32::from_be_bytes(buf)
 }
 
-#[cfg(feature = "firefox-test-core")]
 #[inline]
 unsafe fn fw_cfg_read_u16_be() -> u16 {
     let mut buf = [0u8; 2];
@@ -368,7 +411,6 @@ unsafe fn fw_cfg_read_u16_be() -> u16 {
 /// Locate the named blob in the fw_cfg file directory and read it into `out`.
 /// Returns `Some(n)` (bytes written, clamped to `out.len()`), or `None` if the
 /// blob is not present.
-#[cfg(feature = "firefox-test-core")]
 fn fw_cfg_read_file(name: &[u8], out: &mut [u8]) -> Option<usize> {
     unsafe {
         fw_cfg_select(FW_CFG_FILE_DIR);

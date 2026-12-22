@@ -241,6 +241,14 @@ QGA bridge (requires --features qga on start):
     python3 scripts/qemu-harness.py qga-file-read <sid> --path <P> [--max-bytes N]
 
 CI / multi-trial aggregation:
+    python3 scripts/qemu-harness.py boot-check [--expect shell|init|kernel]
+                                          [--smp N] [--no-kvm] [--no-build]
+        Boot the ordinary kernel (no test feature) and wait for its session:
+        the prompt of a login shell the kernel starts (default), the image's
+        init with its start-up script and the prompt of its shell, or the
+        kernel shell.  `shell` needs a data disk built with
+        `create-data-disk.sh --busybox`; `init` needs one built with
+        ASTRYXOS_BUSYBOX_INIT=1 as well.
     python3 scripts/qemu-harness.py ci-run [--features F] [--timeout-ms MS]
                                            [--allow-fail REGEX] [--no-kvm]
     python3 scripts/qemu-harness.py soak --trials N [--features F]
@@ -4140,6 +4148,75 @@ def cmd_allowlist(args):
 #     "exit_causes":     {"clean": k, "panic": j, ...}
 #   }
 
+# What each kind of session must show in the serial log, in this order.
+# 42 is the exit status of the image's /etc/init.d/rcS when it got to its end.
+# The last one is the prompt of busybox sh, which the kernel copies to the serial
+# line: the shell runs and has written to the console.
+_BOOT_CHECK_MARKERS = {
+    "init":   [r"\[SESSION\] started /sbin/init as PID 1$",
+               r"\[PROC\] PID \d+ exit_group\(42\)",
+               r"/ # "],
+    "shell":  [r"\[SESSION\] started /bin/sh as PID \d+$",
+               r"/ # "],
+    "kernel": [r"\[SESSION\] kernel shell on the console$"],
+}
+_BOOT_CHECK_FATAL = re.compile(
+    r"KERNEL PANIC|BUGCHECK|DOUBLE FAULT|runqueue wedged|\[SESSION\] cannot start")
+
+
+def cmd_boot_check(args):
+    """boot-check: does an ordinary boot reach its session?
+
+    Boots a kernel without any test feature, waits for the markers of
+    --expect, stops the guest and prints one JSON object.  Exit status 0 when
+    all markers appeared, in order, and nothing fatal did.
+    """
+    cmd = [sys.executable, os.path.abspath(__file__), "start",
+           "--smp", str(args.smp), "--no-regen-data-img"]
+    if args.no_kvm:
+        cmd.append("--no-kvm")
+    if args.no_build:
+        # Named although empty, so that a staged test kernel is refused.
+        cmd += ["--no-build", "--features", ""]
+    if args.expect == "kernel":
+        cmd += ["--session", "kernel"]
+    started = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+    try:
+        sess = json.loads(started.stdout.strip().splitlines()[-1])
+        sid, log = sess["sid"], Path(sess["serial_log"])
+    except (IndexError, KeyError, ValueError):
+        _out({"ok": False, "error": "start failed", "output": started.stdout[-2000:]})
+        return 1
+
+    wanted = [re.compile(m) for m in _BOOT_CHECK_MARKERS[args.expect]]
+    t0 = time.monotonic()
+    seen, fatal, session_lines = [], None, []
+    while time.monotonic() - t0 < args.timeout_ms / 1000 and len(seen) < len(wanted):
+        time.sleep(0.5)
+        try:
+            lines = log.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        seen, session_lines = [], [ln for ln in lines if "[SESSION]" in ln]
+        for ln in lines:
+            if len(seen) < len(wanted) and wanted[len(seen)].search(ln):
+                seen.append(ln)
+        fatal = next((ln for ln in lines if _BOOT_CHECK_FATAL.search(ln)), None)
+        if fatal:
+            break
+        if not _session_pid_check(_load_session(sid))[0]:
+            fatal = "the guest is gone"
+            break
+    subprocess.run([sys.executable, os.path.abspath(__file__), "stop", sid],
+                   stdout=subprocess.DEVNULL)
+    ok = fatal is None and len(seen) == len(wanted)
+    _out({"ok": ok, "expect": args.expect, "smp": args.smp, "sid": sid,
+          "seconds": round(time.monotonic() - t0, 1), "seen": seen,
+          "missing": [m.pattern for m in wanted[len(seen):]], "fatal": fatal,
+          "session_lines": session_lines[-20:], "serial_log": str(log)})
+    return 0 if ok else 1
+
+
 def cmd_soak(args):
     """
     Run ci-run N times and aggregate results.
@@ -5237,6 +5314,9 @@ def cmd_start(args):
     ff_gui = bool(getattr(args, "ff_gui", False))
     ubreak = getattr(args, "ubreak", None)
     cmdline_tokens = []
+    session = getattr(args, "session", None)
+    if session:
+        cmdline_tokens.append(f"astryx.session={session}")
     if ff_url:
         cmdline_tokens.append(f"astryx.ff_url={ff_url}")
     if ff_gui:
@@ -16312,6 +16392,13 @@ def main():
                                "with `screendump <sid> <out.png>`.  No rebuild "
                                "needed (same firefox-test-core build serves "
                                "both modes).")
+    p_start.add_argument("--session", choices=("shell", "kernel"), default=None,
+                          help="Override what an ordinary boot (no test, demo "
+                               "or browser feature) starts: 'kernel' the kernel "
+                               "shell, for debugging; 'shell' a login shell "
+                               "without init.  Default: what the data disk "
+                               "supplies.  Sent as astryx.session= in the "
+                               "opt/astryx/cmdline fw_cfg blob; no rebuild.")
     p_start.add_argument("--ubreak", dest="ubreak", default=None, metavar="HEXOFF",
                           help="[debug, kdb feature] Auto-arm a CoW-private "
                                "userspace breakpoint at libxul_load_base + HEXOFF "
@@ -17524,6 +17611,26 @@ def main():
                       help="Expected-skip list; an unlisted [SKIP] fails the "
                            "run (default: ci/expected-skip.json)")
 
+    p_bc = sub.add_parser(
+        "boot-check",
+        help="Boot the ordinary kernel (no test feature) and wait for its "
+             "session.  Exits 0 when it was reached.")
+    p_bc.add_argument("--expect", choices=("shell", "init", "kernel"),
+                      default="shell",
+                      help="shell (default): the prompt of a login shell "
+                           "started by the kernel; init: the image's "
+                           "/sbin/init, its start-up script and the prompt of "
+                           "its shell (needs an image built with "
+                           "ASTRYXOS_BUSYBOX_INIT=1); kernel: the kernel shell.  "
+                           "Only 'kernel' is asked for with a boot option; "
+                           "the others must follow from the image")
+    p_bc.add_argument("--smp", type=int, default=1)
+    p_bc.add_argument("--no-kvm", dest="no_kvm", action="store_true")
+    p_bc.add_argument("--no-build", dest="no_build", action="store_true",
+                      help="Boot the staged kernel (refused if it has features)")
+    p_bc.add_argument("--timeout-ms", type=int, default=300000, dest="timeout_ms",
+                      help="Limit for the boot, without the build")
+
     # allowlist — manage ci/allow-fail.json (structured CI expected-fail list)
     p_al = sub.add_parser(
         "allowlist",
@@ -17674,6 +17781,7 @@ def main():
 
     dispatch = {
         "ci-run":    cmd_ci_run,
+        "boot-check": cmd_boot_check,
         "allowlist": cmd_allowlist,
         "soak":      cmd_soak,
         "check":     cmd_check,

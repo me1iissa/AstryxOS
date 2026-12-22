@@ -802,7 +802,6 @@ pub fn init() {
     let _ = mkdir("/dev");
     let _ = mkdir("/tmp");
     let _ = mkdir("/home");
-    let _ = mkdir("/bin");
     let _ = mkdir("/etc");
 
     // Symlinks so glibc/musl dynamic linker can find libraries on the data disk.
@@ -813,15 +812,9 @@ pub fn init() {
     let _ = symlink("/lib64", "/disk/lib64");
     let _ = symlink("/usr",   "/disk/usr");
     let _ = symlink("/opt",   "/disk/opt");
-    // /bin → /disk/bin so /bin/busybox and the applet wrappers
-    // staged by create-data-disk.sh are reachable at their FHS path
-    // (per https://refspecs.linuxfoundation.org/FHS_3.0/).  Upstream
-    // binaries hard-code `/bin/foo` for many tools; without this the
-    // PATH search in busybox sh would only find files staged at
-    // `/disk/bin/foo`.  /etc/ is NOT symlinked because the kernel
-    // populates it in-RAM with locally-customised tmpfs entries
-    // (hostname, motd, nsswitch.conf, hosts, resolv.conf, etc.) below.
-    let _ = symlink("/bin",   "/disk/bin");
+    // /bin and /sbin follow once the disk is mounted (`init_disks`).  /etc is
+    // NOT symlinked because the kernel populates it in RAM below; a session
+    // takes the few files it needs from the image (`crate::init`).
 
     // /etc/ssl and /etc/pki/tls/certs — symlinked into the data disk so
     // upstream TLS clients (openssl, ssl_client, busybox wget --https,
@@ -1034,21 +1027,6 @@ pub fn init() {
         // Empty file; glibc will fall back to UTC
     }
 
-    // /etc/ascension.conf — Ascension init service configuration.
-    // Empty by default; add "service <name> <binary> [args...]" lines to
-    // register services that Ascension will launch at boot.
-    if let Ok(()) = create_file("/etc/ascension.conf") {
-        let _ = write_file("/etc/ascension.conf",
-            b"# Ascension Init Configuration\n\
-              # Format: service <name> <binary> [args...]\n\
-              # Format: service-restart <name> <binary> [args...]  (restart on exit)\n\
-              # Format: service-onfail  <name> <binary> [args...]  (restart on failure)\n\
-              #\n\
-              # Example:\n\
-              #   service-restart syslogd /disk/bin/syslogd\n\
-              #   service-restart getty   /disk/bin/getty tty0\n");
-    }
-
     // ── /proc — mount ProcFs as a real VFS filesystem ─────────────────────
     // ProcFs generates all content dynamically on every read(), so userspace
     // always sees live kernel state.  The static ramfs entries that used to
@@ -1131,6 +1109,22 @@ pub fn init_disks() {
         if !init_ahci_disks() {
             init_ata_disks();
         }
+    }
+
+    // Upstream programs name /bin/sh and other tools by these paths (FHS 3.0
+    // sections 3.4 and 3.16, https://refspecs.linuxfoundation.org/FHS_3.0/).
+    link_image_directory("/bin", "/disk/bin");
+    link_image_directory("/sbin", "/disk/sbin");
+}
+
+/// Make `path` name the image's directory `target` if the disk supplies it, and
+/// an empty directory otherwise.  `path` must not exist yet: symlink(2) does not
+/// replace a name.
+pub(crate) fn link_image_directory(path: &str, target: &str) {
+    let supplied = matches!(stat(target), Ok(st) if st.file_type == FileType::Directory);
+    let made = if supplied { symlink(path, target) } else { mkdir(path) };
+    if let Err(e) = made {
+        crate::serial_println!("[VFS] cannot set up {}: {:?}", path, e);
     }
 }
 

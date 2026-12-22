@@ -27,6 +27,7 @@ START_KEYS = {
     "features": str, "trace": bool, "vga": str, "tablet": bool,
     "serial_input": bool, "no_debug_exit": bool, "no_livelock_reap": bool,
     "ff_url": str, "ff_gui": bool, "firefox_variant": str, "cpu": str,
+    "session": str,
 }
 START_TIMEOUT_S, STOP_TIMEOUT_S, BUILD_TIMEOUT_S = 300, 60, 3600
 # exit_cause of a guest that ended as it should.

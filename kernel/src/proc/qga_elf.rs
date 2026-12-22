@@ -1,7 +1,6 @@
 //! Embedded "QGA" guest-agent daemon ELF64 binary for Ring 3 — Phase QGA-2.
 //!
-//! Unlike the hand-crafted `ascension_elf` / `orbit_elf` placeholders, this
-//! binary is the result of compiling `userspace/qga/` with the Rust
+//! Unlike the hand-crafted `hello_elf`, this binary is the result of compiling `userspace/qga/` with the Rust
 //! `x86_64-unknown-none` freestanding target (see `kernel/build.rs`).  The
 //! daemon links against `userspace/libsys/` for raw `syscall` wrappers and
 //! runs as a native AstryxOS userspace process — no Linux personality, no

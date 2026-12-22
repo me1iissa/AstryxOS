@@ -11,7 +11,6 @@
 
 extern crate alloc;
 
-pub mod ascension_elf;
 pub mod elf;
 pub mod hello_elf;
 pub mod hello_pe;
@@ -21,7 +20,6 @@ pub mod hello_win32_pe;
 // routing; production / firefox builds don't carry it.
 #[cfg(feature = "test-mode")]
 pub mod native_hello_elf;
-pub mod orbit_elf;
 pub mod pe;
 // Ring-3 probe for the sigaction(2) register-restore contract; test-only.
 #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
@@ -2286,15 +2284,39 @@ pub fn recover_current_tid() -> Tid {
 /// Create a kernel process with the main thread initially Blocked.
 /// The caller must mark the thread Ready after patching user-mode entry info.
 pub fn create_kernel_process_suspended(name: &str, entry_point: u64) -> Pid {
-    create_kernel_process_inner(name, entry_point, ThreadState::Blocked)
+    create_kernel_process_inner(next_pid(), name, entry_point, ThreadState::Blocked)
+}
+
+/// Process number of init(8), which adopts orphans.
+pub const INIT_PID: Pid = 1;
+
+/// Keep process number 1 for the init program: no other process gets it from
+/// here on.  Must run before the first process is created.
+pub fn reserve_init_pid() {
+    NEXT_PID.fetch_max(INIT_PID + 1, Ordering::Relaxed);
+}
+
+/// `create_kernel_process_suspended` as process number 1.  `None` while that
+/// number, or a thread of its last owner, is still in the tables.
+pub fn create_init_process_suspended(name: &str, entry_point: u64) -> Option<Pid> {
+    reserve_init_pid();
+    if PROCESS_TABLE.lock().iter().any(|p| p.pid == INIT_PID)
+        || THREAD_TABLE.lock().iter().any(|t| t.pid == INIT_PID)
+    {
+        return None;
+    }
+    Some(create_kernel_process_inner(INIT_PID, name, entry_point, ThreadState::Blocked))
+}
+
+fn next_pid() -> Pid {
+    NEXT_PID.fetch_add(1, Ordering::Relaxed)
 }
 
 pub fn create_kernel_process(name: &str, entry_point: u64) -> Pid {
-    create_kernel_process_inner(name, entry_point, ThreadState::Ready)
+    create_kernel_process_inner(next_pid(), name, entry_point, ThreadState::Ready)
 }
 
-fn create_kernel_process_inner(name: &str, entry_point: u64, initial_state: ThreadState) -> Pid {
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+fn create_kernel_process_inner(pid: Pid, name: &str, entry_point: u64, initial_state: ThreadState) -> Pid {
     let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
 
     // Allocate kernel stack (tries dead-stack cache first, then PMM).

@@ -2,8 +2,8 @@
 //!
 //! This is the source code for the Ascension init process. It cannot currently
 //! be built with `cargo build` because it requires a custom freestanding target.
-//! The executable is instead hand-assembled as an ELF binary embedded in the
-//! kernel at `kernel/src/proc/ascension_elf.rs`.
+//! It is not part of any image yet: an ordinary boot starts the disk image's own
+//! init or shell (`kernel/src/init/mod.rs`).
 //!
 //! # Behavior
 //! 1. Prints a greeting to stdout
@@ -15,8 +15,7 @@
 //! - Fork and exec Orbit (the user shell)
 //! - Spawn system services (daemons) — including the QGA daemon at
 //!   `/sbin/qga` (Phase QGA-2; today the kernel launches `proc::qga_elf`
-//!   directly in `main.rs` because Ascension is a hand-crafted ELF and
-//!   lacks fork/execve logic).  When Ascension gains a real C/Rust
+//!   directly in `main.rs`).  When Ascension gains a real C/Rust
 //!   runtime this becomes a `sys::fork()` + `sys::execve("/sbin/qga")`
 //!   call from the main loop.
 //! - Handle SIGCHLD and reap orphaned processes
@@ -25,7 +24,7 @@
 #![no_std]
 #![no_main]
 
-// This source is for documentation only. The actual binary is hand-crafted.
+// This source is for documentation only.
 // When a userspace toolchain is available, uncomment the code below.
 
 /*

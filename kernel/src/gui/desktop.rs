@@ -433,10 +433,8 @@ pub fn run_desktop_loop() -> ! {
 
         tick = tick.wrapping_add(1);
 
-        // 6. Yield until the next interrupt.
-        unsafe {
-            core::arch::asm!("hlt");
-        }
+        // 6. Let programs run; sleep until the next interrupt if none is ready.
+        crate::sched::reactor_pause();
     }
 }
 

@@ -85,10 +85,8 @@ mod pivot_e_tui_demo;
 mod pivot_e_git_demo;
 #[cfg(feature = "firefox-test-core")]
 mod ff_out_png;
-// Boot-time fw_cfg config (firefox-test target URL).  Compiled under the FF
-// profile (where ff_url_override() is called from the launch path) AND under
-// test-mode (where the test runner exercises the pure parser self-tests).
-#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+// Boot-time fw_cfg config: the session of an ordinary boot, and the target URL
+// and mode of a Firefox boot.  The test runner exercises the pure parsers.
 mod boot_config;
 
 use astryx_shared::{BootInfo, BOOT_INFO_MAGIC};
@@ -356,7 +354,6 @@ pub unsafe extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     serial_println!("{}", banner);
     serial_println!("");
     serial_println!("[Aether] Kernel initialization complete.");
-    serial_println!("[Aether] Dropping to kernel shell...");
     serial_println!("");
 
     kprintln!("========================================");
@@ -367,7 +364,6 @@ pub unsafe extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     kprintln!("========================================");
     kprintln!("");
     kprintln!("[Aether] Kernel initialization complete.");
-    kprintln!("[Aether] Dropping to kernel shell...");
     kprintln!("");
 
     // W215 SMP=2 #DF fix: pivot the BSP off the identity-mapped UEFI bootstrap
@@ -501,7 +497,7 @@ unsafe extern "C" fn kernel_main_run() -> ! {
         );
     }
     // In test mode, run the automated test suite instead of the shell.
-    // In normal mode, launch the interactive Orbit shell.
+    // In normal mode, start the session (see init::run).
     #[cfg(feature = "test-mode")]
     {
         serial_println!("[Aether] TEST MODE — launching automated test suite");
@@ -2194,38 +2190,19 @@ user_pref("security.sandbox.content.level", 0);
             loop { unsafe { core::arch::asm!("hlt"); } }
         }
 
-        // ── Normal boot: launch userspace + interactive shell ──────────────
+        // ── Ordinary boot: start a session (init, login shell or kernel shell)
         #[cfg(not(any(feature = "gui-test", feature = "firefox-test-core", feature = "xeyes-test", feature = "busybox-test", feature = "wget-test", feature = "httpd-test", feature = "sshd-test", feature = "tls-test", feature = "oracle-test", feature = "oracle-daemon-test")))]
         {
-        // Phase 13: Launch Ascension (init) and Orbit (shell) as Ring 3 processes
-        serial_println!("[Aether] Phase 13: Launching userspace processes...");
-
-        // Launch Ascension — the init process (PID 1 equivalent)
-        serial_println!("[Aether] Launching Ascension (init)...");
-        match proc::usermode::create_user_process("ascension", &proc::ascension_elf::ASCENSION_ELF) {
-            Ok(pid) => serial_println!("[Aether] Ascension launched as PID {}", pid),
-            Err(e) => serial_println!("[Aether] Failed to launch Ascension: {:?}", e),
+        // The scheduler runs before the first process exists, and process
+        // number 1 is kept for the image's init program.
+        hal::enable_interrupts();
+        proc::reserve_init_pid();
+        if !sched::is_active() {
+            sched::enable();
         }
 
-        // Launch Orbit — the user-mode shell
-        serial_println!("[Aether] Launching Orbit (shell)...");
-        match proc::usermode::create_user_process("orbit", &proc::orbit_elf::ORBIT_ELF) {
-            Ok(pid) => serial_println!("[Aether] Orbit launched as PID {}", pid),
-            Err(e) => serial_println!("[Aether] Failed to launch Orbit: {:?}", e),
-        }
-
-        // Launch QGA — the native QEMU Guest Agent daemon (Phase QGA-2).
-        // Ascension will eventually own this spawn (via sys::fork + exec
-        // of /sbin/qga); for now Aether launches it directly during boot
-        // so the host can talk to /dev/vport0p0 immediately after init.
-        //
-        // Enabling the scheduler is required for the daemon to actually
-        // run — `shell::launch()` below blocks the BSP in a kernel-mode
-        // input loop that only enables the scheduler when the user
-        // types `exec`.  Without an explicit `sched::enable()` here the
-        // QGA daemon process exists but never gets a quantum, so host
-        // requests to `/dev/vport0p0` time out (the PR #158 wedge that
-        // QGA-3 surfaced even on a working IRQ-driven RX path).
+        // Launch QGA — the native QEMU Guest Agent daemon (Phase QGA-2) —
+        // directly, so the host can talk to /dev/vport0p0 immediately.
         #[cfg(feature = "qga")]
         {
             serial_println!("[Aether] Launching QGA daemon (Phase QGA-2)...");
@@ -2233,12 +2210,7 @@ user_pref("security.sandbox.content.level", 0);
                 Ok(pid) => serial_println!("[Aether] QGA daemon launched as PID {}", pid),
                 Err(e) => serial_println!("[Aether] Failed to launch QGA daemon: {:?}", e),
             }
-            if !sched::is_active() {
-                sched::enable();
-            }
         }
-
-        serial_println!("[Aether] Phase 13: Userspace processes launched.");
 
         // Phase 10g: X11 server (Xastryx) — in-kernel display server.
         // Must be initialised after net::init() (AF_UNIX sockets) and GUI.
@@ -2246,15 +2218,9 @@ user_pref("security.sandbox.content.level", 0);
         x11::init();
         serial_println!("[Aether] Phase 10g: X11 OK — listening on /tmp/.X11-unix/X0");
 
-        // Phase 11: Ascension init — launch registered services from
-        // /etc/ascension.conf, then hand off to the interactive shell.
-        serial_println!("[Aether] Phase 11: Ascension init...");
-        init::boot();
-        serial_println!("[Aether] Phase 11: Ascension init complete.");
-
-        // Drop to the kernel shell for interactive debugging/management.
-        // Ascension will eventually replace this with a full user-mode init.
-        shell::launch()
+        // Phase 11: the image's init program or shell, or the kernel shell.
+        serial_println!("[Aether] Phase 11: Session start...");
+        init::run()
         } // end #[cfg(not(any(feature = "gui-test", feature = "firefox-test-core", feature = "xeyes-test", feature = "busybox-test", feature = "wget-test", feature = "httpd-test", feature = "sshd-test")))]
     }
 }

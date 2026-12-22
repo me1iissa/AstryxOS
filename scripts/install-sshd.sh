@@ -321,9 +321,8 @@ printf '%s' "${SHELLS_CONTENT}" > "${DISK_ETC}/shells"
 echo "[SSHD] Wrote /etc/shells"
 
 # /etc/passwd — overwrite to ensure root's shell is /bin/sh (provided by
-# the staged busybox: /bin/sh is conventionally a symlink to /bin/busybox,
-# but FAT32 has no symlinks; instead we add a /bin/sh wrapper script under
-# busybox staging — see scripts/install-busybox-cli.sh).
+# the staged busybox: /bin/sh is a symlink to /bin/busybox, made by
+# scripts/install-busybox-cli.sh).
 PASSWD_CONTENT='root:x:0:0:root:/root:/bin/sh
 demo:x:1000:1000:demo:/home/demo:/bin/sh
 '

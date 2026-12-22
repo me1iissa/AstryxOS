@@ -933,11 +933,13 @@ pub fn kernel_shell_scancode() -> Option<u8> {
     if session_has_keyboard() { None } else { irq::read_scancode() }
 }
 
-/// Set while the kernel's own shell runs a command.
+/// Set while the kernel's own shell runs a command, or the boot thread starts
+/// the login shell.
 static SHELL_RUNS_COMMAND: AtomicBool = AtomicBool::new(false);
 
-/// Run a command of the kernel's shell.  A Linux program it starts meanwhile
-/// gets the console as its controlling terminal ([`program_created`]).
+/// Run a command of the kernel's shell, or start the login shell (`crate::init`).
+/// A Linux program started meanwhile gets the console as its controlling
+/// terminal ([`program_created`]).
 pub fn run_shell_command<R>(command: impl FnOnce() -> R) -> R {
     SHELL_RUNS_COMMAND.store(true, Ordering::Relaxed);
     let r = command();
