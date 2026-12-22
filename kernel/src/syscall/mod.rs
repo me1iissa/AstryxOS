@@ -2557,24 +2557,25 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
 
 /// Wake the vfork parent if the current thread is a vfork child.
 /// Called from both sys_exec() and exit_thread().
+///
+/// The token is taken and the parent made runnable in one THREAD_TABLE hold.
+/// The parent's time limit withdraws the token under the same lock, so a
+/// parent that has stopped waiting is never woken here out of a later wait.
 pub fn wake_vfork_parent() {
     let tid = crate::proc::current_tid();
     let parent_tid = {
-        let threads = crate::proc::THREAD_TABLE.lock();
-        threads.iter().find(|t| t.tid == tid)
-            .and_then(|t| t.vfork_parent_tid)
-    };
-    if let Some(ptid) = parent_tid {
-        crate::serial_println!("[VFORK] child tid={} waking parent tid={}", tid, ptid);
         let mut threads = crate::proc::THREAD_TABLE.lock();
-        if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
-            t.vfork_parent_tid = None;
-        }
-        if let Some(p) = threads.iter_mut().find(|t| t.tid == ptid) {
+        let parent_tid = threads.iter_mut().find(|t| t.tid == tid)
+            .and_then(|t| t.vfork_parent_tid.take());
+        if let Some(p) = threads.iter_mut().find(|t| Some(t.tid) == parent_tid) {
             if p.state == crate::proc::ThreadState::Blocked {
                 p.state = crate::proc::ThreadState::Ready;
             }
         }
+        parent_tid
+    };
+    if let Some(ptid) = parent_tid {
+        crate::serial_println!("[VFORK] child tid={} woke parent tid={}", tid, ptid);
     }
 }
 

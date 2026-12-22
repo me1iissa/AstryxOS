@@ -23,6 +23,15 @@ static WATCHDOG_COUNTER: [AtomicU32; MAX_CPUS] =
 static LAST_IDLE_DECISION: [AtomicU8; MAX_CPUS] =
     [const { AtomicU8::new(0) }; MAX_CPUS];
 
+/// Test-only: forget `cpu`'s last idle-wait decision, so that a test can see
+/// whether the code it runs next idles.
+#[cfg(feature = "test-mode")]
+pub fn test_clear_last_idle_decision(cpu: usize) {
+    if let Some(d) = LAST_IDLE_DECISION.get(cpu) {
+        d.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Read the most recent idle-wait decision breadcrumb for `cpu`
 /// (0 = none, 1 = Halt, 2 = Spin).  Diagnostic-only; out-of-range → 0.
 pub fn last_idle_decision(cpu: usize) -> u8 {

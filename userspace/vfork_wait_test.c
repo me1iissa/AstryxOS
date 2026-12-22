@@ -10,8 +10,14 @@
  * clone3(2), that ends in _exit(2) or execve(2):
  *
  *   prompt  the child finishes at once.  The parent must resume because of
- *           that (well before any time limit) with the child's pid, and
- *           wait4(2) must return the child's exit status.
+ *           that, with the child's pid, and wait4(2) must return the child's
+ *           exit status.  The resume must also be fast: the best of up to
+ *           PROMPT_TRIES tries must stay under PROMPT_EXIT_NS, or
+ *           PROMPT_EXEC_NS for execve, which includes loading the program.
+ *           Taking the best try keeps a stalled host from failing the case.
+ *           The bounds leave room for the serial console, whose lines during
+ *           the resume cost 40 to 80 ms on some hosts; a smaller delay is
+ *           not detected, only printed as lag_us.
  *   held    the child first blocks reading the pipe at fd HOLD_RD.  The test
  *           runner makes the suspended parent runnable several times, then
  *           writes the byte that releases the child.  The parent must not
@@ -38,6 +44,12 @@
 #define FLAGS   (CLONE_VM | CLONE_VFORK | SIGCHLD)
 #define EXIT_CODE 42
 #define EXEC_CODE 7
+#define PROMPT_TRIES   5
+#define PROMPT_EXIT_NS 250000000LL  /* 250 ms */
+#define PROMPT_EXEC_NS 500000000LL  /* 500 ms */
+/* No single resume may take this long: it means the parent was woken by the
+ * kernel's own time limit (about 5 s) and not by the child. */
+#define TIME_LIMIT_NS  3000000000LL
 
 struct child_arg {
     int hold, do_exec;
@@ -96,9 +108,12 @@ static long clone3_vfork(struct child_arg *a) {
     return ret;
 }
 
-static void run_case(int use_clone3, int do_exec, int hold) {
+/* Run one case and return 1 if the resume was fast enough.  When it was only
+ * too slow and `last` is 0, print nothing so that the caller can try again. */
+static int run_case(int use_clone3, int do_exec, int hold, int last) {
     struct child_arg a = { .hold = hold, .do_exec = do_exec };
     int fds[2], status = 0, want = do_exec ? EXEC_CODE : EXIT_CODE;
+    int slow = 0;
     char why[96] = "";
 
     if (hold) {
@@ -123,19 +138,25 @@ static void run_case(int use_clone3, int do_exec, int hold) {
         else if (r != pid || !WIFEXITED(status) || WEXITSTATUS(status) != want)
             snprintf(why, sizeof why, "waitpid=%d (pid %ld) status=%#x want exit %d",
                      (int)r, pid, (unsigned)status, want);
-        else if (back_ns - a.done_ns > 3000000000LL)
+        else if (back_ns - a.done_ns > TIME_LIMIT_NS)
             snprintf(why, sizeof why, "parent resumed long after the child was done");
+        else if (!hold && back_ns - a.done_ns > (do_exec ? PROMPT_EXEC_NS : PROMPT_EXIT_NS)) {
+            slow = 1;
+            snprintf(why, sizeof why, "parent resumed late in each of %d tries", PROMPT_TRIES);
+        }
     }
     if (hold) {
         close(HOLD_RD);
         close(HOLD_WR);
     }
+    if (slow && !last) return 0;
     printf("[VFORK_WAIT] %s %s %s %s lag_us=%lld%s%s\n", why[0] ? "FAIL" : "PASS",
            use_clone3 ? "clone3" : "clone", do_exec ? "execve" : "_exit",
            hold ? "held" : "prompt", early ? -1LL : (back_ns - a.done_ns) / 1000,
            why[0] ? " : " : "", why);
     fflush(stdout);
     if (why[0]) failures++;
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -146,6 +167,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < sizeof pad; i += 1024) pad[i] = 0;
     for (int hold = 0; hold < 2; hold++)
         for (int c3 = 0; c3 < 2; c3++)
-            for (int ex = 0; ex < 2; ex++) run_case(c3, ex, hold);
+            for (int ex = 0; ex < 2; ex++)
+                for (int try = 1; !run_case(c3, ex, hold, try == PROMPT_TRIES); try++) {}
     return failures;
 }

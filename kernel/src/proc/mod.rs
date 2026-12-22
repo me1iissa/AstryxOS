@@ -2858,7 +2858,8 @@ pub fn enter_wait_unless_dead(t: &mut Thread, state: ThreadState, wake_tick: u64
 /// the wait does not look at signals and has a single waker, the child
 /// thread's own execve or exit: a child thread that another thread marks
 /// `Dead` never signals completion, and without the limit its parent could be
-/// neither resumed nor killed.  Reaching it is logged, never silent.
+/// neither resumed nor killed.  Reaching it is always logged, also when that
+/// child's record has been reaped by then.
 pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
 
 /// What one look at a vfork(2) parent's wait condition decided.
@@ -2866,9 +2867,10 @@ pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
 pub enum VforkWait {
     /// The child is still running: the parent is `Blocked`, call `schedule()`.
     Parked,
-    /// The child has execed or exited (or its record is already reaped).
+    /// The child has execed or exited, or its record is already reaped.
     Completed,
-    /// The deadline passed with the child still running.
+    /// The deadline passed without a completion report from the child: it is
+    /// still running, or it was killed and its record is gone.
     TimedOut,
     /// Another thread marked the parent `Dead`; it must not wait or run on.
     Killed,
@@ -2900,12 +2902,22 @@ pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline:
 /// `vfork_parent_tid`, which `wake_vfork_parent` clears before it wakes the
 /// parent, under THREAD_TABLE: check and park are one critical section here,
 /// so a completion between them cannot be missed.  Takes THREAD_TABLE only.
+///
+/// A missing child record means the child is off every CPU, so resuming is
+/// safe, but not that it reported completion: a killed child is reaped with
+/// its token still set.  Before the deadline that counts as `Completed`; from
+/// the deadline on it is `TimedOut`, so that a wait that took the whole limit
+/// is never silent.  (A child that completed and was reaped just before the
+/// deadline can be logged this way too; the parent resumes in either case.)
 pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> VforkWait {
     let now = crate::arch::x86_64::irq::get_ticks();
     let mut threads = THREAD_TABLE.lock();
-    let completed = threads.iter().find(|t| t.tid == child_tid)
-        .map_or(true, |t| t.vfork_parent_tid.is_none());
-    let expired = !completed && now >= deadline;
+    let late = now >= deadline;
+    // (state, token still held) of the child, if its record still exists.
+    let child = threads.iter().find(|t| t.tid == child_tid)
+        .map(|t| (t.state, t.vfork_parent_tid.is_some()));
+    let completed = child.map_or(!late, |(_, token_held)| !token_held);
+    let expired = !completed && late;
     match threads.iter_mut().find(|t| t.tid == parent_tid) {
         Some(p) if p.state != ThreadState::Dead => {
             if !completed && !expired {
@@ -2925,6 +2937,11 @@ pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: u64) -> Vfork
         if let Some(c) = threads.iter_mut().find(|t| t.tid == child_tid) {
             c.vfork_parent_tid = None;
         }
+        drop(threads);
+        crate::serial_println!(
+            "[VFORK] parent tid={} resumed by its time limit: child tid={} (state={:?}) \
+             has not reported an execve or exit",
+            parent_tid, child_tid, child.map(|(state, _)| state));
         VforkWait::TimedOut
     } else {
         VforkWait::Parked
@@ -2942,15 +2959,6 @@ pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, deadline: u64) -> V
         crate::sched::schedule();
         match vfork_wait_round(parent_tid, child_tid, deadline) {
             VforkWait::Parked => {}
-            VforkWait::TimedOut => {
-                let child_state = THREAD_TABLE.lock().iter()
-                    .find(|t| t.tid == child_tid).map(|t| t.state);
-                crate::serial_println!(
-                    "[VFORK] parent tid={} resumed by its time limit: child tid={} (state={:?}) \
-                     has not reported an execve or exit",
-                    parent_tid, child_tid, child_state);
-                return VforkWait::TimedOut;
-            }
             done => return done,
         }
         if !crate::sched::is_active() {
