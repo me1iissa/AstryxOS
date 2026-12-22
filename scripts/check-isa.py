@@ -5,7 +5,8 @@ check-isa.py - does an ELF file need more than the x86-64 baseline CPU?
 The guest runs on the baseline level of the x86-64 psABI (CMOV, CX8, FPU, FXSR,
 MMX, SCE, SSE, SSE2).  A program built for x86-64-v2 or later dies there with an
 invalid-opcode fault, which looks like a kernel bug.  One non-interactive
-invocation, JSON on stdout, one message per refused file on stderr.
+invocation, JSON on stdout; on stderr one message per refused file, or one line
+that says how the files were judged.
 
   check-isa.py [--runtime] FILE...
 
@@ -49,9 +50,10 @@ from pathlib import Path
 LEVELS = ("x86-64-baseline", "x86-64-v2", "x86-64-v3", "x86-64-v4")
 ISA_1_NEEDED = 0xC0008002           # GNU_PROPERTY_X86_ISA_1_NEEDED
 GNU_PROPERTY = 5                    # NT_GNU_PROPERTY_TYPE_0
-# Encoded in the reserved-NOP space, or a prefix that older CPUs ignore.
+# Encoded in the reserved-NOP space, or a prefix that older CPUs ignore.  The
+# linker writes `addr32 call f` where it relaxes `call *f@GOTPCREL(%rip)`.
 NOPS = {"endbr64", "endbr32", "rdsspq", "rdsspd"}
-PREFIX = re.compile(r"^(?:(?:data16|notrack|bnd|rex(?:\.\w+)?)\s+)+")
+PREFIX = re.compile(r"^(?:(?:data16|notrack|bnd|rex(?:\.\w+)?|addr32)\s+)+")
 AMBIGUOUS = {"tzcnt"}
 # What a baseline build of ld.so, libgcc_s and libstdc++ contains behind CPUID
 # tests: saving vector registers in the lazy-binding trampolines and comparing
@@ -106,7 +108,7 @@ def declared(data):
                     if prop == ISA_1_NEEDED:
                         bits = (bits or 0) | struct.unpack_from("<I", data, at + 8)[0]
                     at += 8 + (n + 7) // 8 * 8
-    except struct.error:
+    except (struct.error, OverflowError):       # the latter: an offset beyond 2^63
         raise Bad("truncated ELF file") from None
     if bits is None:
         return None
@@ -193,6 +195,18 @@ def check(path, runtime):
         if groups["tolerated"] else "the scan found baseline instructions only")}
 
 
+def summary(got):
+    """One line that says how the accepted files were judged."""
+    scanned = [g for g in got if g["method"] == "scan"]
+    parts = [f"{len(scanned)} scanned"]
+    tolerated = sum("tolerated" in g for g in scanned)
+    if tolerated:
+        parts[0] += f" ({tolerated} with instructions that such files select at run time)"
+    if len(scanned) < len(got):
+        parts.append(f"{len(got) - len(scanned)} accepted on their own declaration, not scanned")
+    return "; ".join(parts)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -202,7 +216,11 @@ def main():
     a = ap.parse_args()
     got = [check(f, a.runtime) for f in a.files]
     bad = [g for g in got if g["verdict"] != "ok"]
-    print(json.dumps({"ok": not bad, "baseline": "x86-64", "files": got}, indent=1))
+    out = {"ok": not bad, "baseline": "x86-64", "files": got}
+    if not bad:
+        out["summary"] = summary(got)
+        print(f"[check-isa] {len(got)} files ok: {out['summary']}", file=sys.stderr)
+    print(json.dumps(out, indent=1))
     for g in bad:
         print(f"[check-isa] {g['verdict'].upper()}: {g['path']}: {g['detail']}", file=sys.stderr)
     return 3 if bad else 0

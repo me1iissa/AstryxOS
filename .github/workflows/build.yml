@@ -612,7 +612,10 @@ jobs:
   # The same steps and gate as `kernel-smoke`, on ubuntu-latest and with caches of
   # its own.  Shows that the test image does not depend on the machine that builds
   # it (see "Runner image" at the top): it passes where the pinned job passes, or
-  # the image has taken something from the runner.  Runs only when this workflow is
+  # the image has taken something from the runner.  A pass only shows that if the
+  # runner's own packages are above the baseline: the step "Record what this
+  # runner's own packages need" says whether they are, in the job summary, and
+  # raises a warning if they are not.  Runs only when this workflow is
   # dispatched with newest_image checked.  Keep the steps equal to kernel-smoke's.
   kernel-smoke-newest-image:
     name: kernel smoke on the newest runner image (manual, non-blocking)
@@ -629,6 +632,9 @@ jobs:
           . /etc/os-release
           echo "id=newest-$VERSION_ID" >> "$GITHUB_OUTPUT"
           gcc --version | head -1; ldd --version | head -1
+          if [ "$VERSION_ID" = 24.04 ]; then
+            echo "::warning::ubuntu-latest is the pinned image (24.04): this run says nothing about a newer one"
+          fi
 
       - name: Install Rust nightly (matching rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@nightly
@@ -660,6 +666,23 @@ jobs:
             done
           fi
           ls -l /usr/share/OVMF/
+
+      - name: Record what this runner's own packages need
+        run: |
+          musl-gcc -O2 -static -o "$RUNNER_TEMP/host-musl-hello" userspace/hello.c
+          # Status 3 is an expected answer here; the verdicts are read below.
+          python3 scripts/check-isa.py "$RUNNER_TEMP/host-musl-hello" \
+            > "$RUNNER_TEMP/host-musl.json" 2> "$RUNNER_TEMP/host.txt" || true
+          python3 scripts/check-isa.py --runtime /lib64/ld-linux-x86-64.so.2 \
+            > "$RUNNER_TEMP/host-glibc.json" 2>> "$RUNNER_TEMP/host.txt" || true
+          if grep -q '"verdict": "refused"' "$RUNNER_TEMP"/host-*.json; then
+            says="This runner's own C libraries need more than x86-64 baseline, so a pass shows that the test image does not take them"
+          else
+            says="This runner's own C libraries were not found to need more than x86-64 baseline, so a pass does not show that the test image is independent of them"
+            echo "::warning::$says"
+          fi
+          { echo "### $(. /etc/os-release; echo "$PRETTY_NAME")"; echo "$says."; echo '```'
+            cat "$RUNNER_TEMP/host.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Cache cargo + target
         uses: actions/cache@v5

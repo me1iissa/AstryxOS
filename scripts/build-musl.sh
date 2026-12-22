@@ -36,7 +36,8 @@ MUSL_URL="https://musl.libc.org/releases/${MUSL_TARBALL}"
 MUSL_SRC="${BUILD_DIR}/musl-src/musl-${MUSL_VERSION}"
 MUSL_INSTALL="${BUILD_DIR}/musl-install"
 
-FORCE=0 CFLAGS="-O2 -fno-stack-protector" SOURCE="" PREFIX=""
+# -march/-mtune: the guest has a baseline CPU, whatever this compiler defaults to.
+FORCE=0 CFLAGS="-O2 -fno-stack-protector -march=x86-64 -mtune=generic" SOURCE="" PREFIX=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --force)  FORCE=1; shift ;;

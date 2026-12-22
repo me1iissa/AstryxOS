@@ -40,11 +40,18 @@ CACHE="${ASTRYXOS_GUEST_LIBC_CACHE:-${HOME}/.cache/astryxos-guest-libc}"
 BASELINE="-march=x86-64 -mtune=generic"
 MUSL_CFLAGS="-O2 -fno-stack-protector ${BASELINE}"
 
+HINT="The C library files on an image are always the pinned ones; there is no way around this step."
 log() { echo "[guest-libc] $*" >&2; }
 refuse() {
     log "REFUSED: $*"
-    log "  To link the test programs with this machine's own C library instead, set ASTRYXOS_GUEST_ALLOW_HOST_LIBC=1"
+    log "  ${HINT}"
     exit 3
+}
+
+# manifest DIR — every path in DIR: files by content, links by target
+manifest() {
+    (cd "$1" && find . ! -type d ! -path ./.manifest -printf '%y %p %l\n' | LC_ALL=C sort \
+        && find . -type f ! -path ./.manifest -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
 }
 
 # cached_tree NAME KEY COMMAND... — print the directory of the tree made from
@@ -57,7 +64,7 @@ cached_tree() {
     exec 9>"${dir}.lock"        # worktrees share the cache
     flock 9 || refuse "${name}: cannot lock ${dir}.lock"
     if [ -d "${dir}" ]; then
-        if (cd "${dir}" && sha256sum --quiet --strict -c .manifest) >&2; then
+        if manifest "${dir}" | cmp -s - "${dir}/.manifest"; then
             log "${name}: using ${dir} (verified)"
             echo "${dir}"
             return
@@ -70,8 +77,7 @@ cached_tree() {
         rm -rf "${tmp}"
         refuse "${name}: the pinned C library cannot be built (see above)"
     fi
-    if ! (cd "${tmp}" && find . -type f ! -name .manifest -print0 | sort -z \
-              | xargs -0 sha256sum > .manifest) || ! rm -rf "${dir}" || ! mv "${tmp}" "${dir}"; then
+    if ! manifest "${tmp}" > "${tmp}/.manifest" || ! rm -rf "${dir}" || ! mv "${tmp}" "${dir}"; then
         rm -rf "${tmp}"
         refuse "${name}: cannot store ${dir}"
     fi
@@ -151,8 +157,12 @@ case "$1" in
         [ $# -ge 4 ] || usage
         shift
         case "${ASTRYXOS_GUEST_ALLOW_HOST_LIBC:-0}" in
-            1|true) cc_host "$@" ;;
-            *) "cc_$1" "${@:2}" ;;
+            1|true)
+                HINT="ASTRYXOS_GUEST_ALLOW_HOST_LIBC is set, so this machine's own compiler is needed."
+                cc_host "$@" ;;
+            *)
+                HINT="To link the test programs with this machine's own C library instead, set ASTRYXOS_GUEST_ALLOW_HOST_LIBC=1"
+                "cc_$1" "${@:2}" ;;
         esac ;;
     *) usage ;;
 esac

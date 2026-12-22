@@ -70,13 +70,20 @@ WORK="$(mktemp -d)"
 cleanup() { rm -rf "${WORK}" 2>/dev/null || true; }
 trap cleanup EXIT
 
-# Isolated fake-root: only create-data-disk.sh present, so ROOT_DIR resolves
-# here and every `[ -f "${ROOT_DIR}/scripts/install-*.sh" ]` guard is false —
-# no glibc/Firefox staging runs and the build is ~0.3s.
+# Isolated fake-root: create-data-disk.sh, and stand-ins for the steps it does not
+# do without (the C library, the test programs and their ISA check, which
+# scripts/tests/test_guest_libc.py covers).  ROOT_DIR resolves here and every other
+# `[ -f "${ROOT_DIR}/scripts/install-*.sh" ]` guard is false — no Firefox staging
+# runs and the build is ~0.3s.
 mkroot() {
     local r="$1"
     mkdir -p "${r}/scripts" "${r}/build/disk"
     cp "${CDD}" "${r}/scripts/create-data-disk.sh"
+    printf 'exit 0\n' > "${r}/scripts/install-glibc.sh"
+    printf 'printf x > "$3"\n' > "${r}/scripts/guest-libc.sh"
+    printf 'print("{}")\n' > "${r}/scripts/check-isa.py"
+    mkdir -p "${r}/userspace"
+    touch "${r}"/userspace/{hello,wait_test,timerfd_poll_test,syscall_state_test,mprotect_test,glibc_hello}.c
     printf 'VERSION=1\n' > "${r}/build/disk/marker.txt"
 }
 run_cdd() {  # run_cdd <root> <output-or-empty> <extra-args...>

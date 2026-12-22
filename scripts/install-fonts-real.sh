@@ -125,6 +125,7 @@ copy_lib() {
 
     local host_size
     host_size="$(stat -c%s "${real_src}")"
+    echo "${real_name}" >> "${BUILD_DIR}/host-libs.txt"    # create-data-disk.sh reports these
 
     for dir in "${DISK_GNU}" "${DISK_LIB64}"; do
         local dest_real="${dir}/${real_name}"

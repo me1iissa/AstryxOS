@@ -284,24 +284,30 @@ guest_libc_failed() {
 # machine's C library.
 build_test_prog() {
     local libc="$1" name="$2" src="${ROOT_DIR}/userspace/$2.c" out="${BUILD_DIR}/$2"; shift 2
-    [ -f "${src}" ] || return 0
     rm -f "${out}"
+    if [ ! -f "${src}" ]; then
+        echo "[DATA-DISK] FATAL: ${src} is missing — not building an image without ${name}" >&2
+        exit 1
+    fi
     bash "${ROOT_DIR}/scripts/guest-libc.sh" cc "${libc}" "${out}" "${src}" "$@" 2>&1 \
         | sed 's/^/[DATA-DISK] /' || guest_libc_failed $? "compiling ${name}.c (${libc})"
     echo "[DATA-DISK] Compiled ${name} (${libc}, $(stat -c%s "${out}") bytes)"
 }
 
-# check_isa REPORT [--runtime] FILE... — stop unless every FILE runs on the
+# check_isa WHAT REPORT [--runtime] FILE... — stop unless every FILE runs on the
 # guest's x86-64 baseline CPU.  The JSON evidence goes to build/REPORT.
 check_isa() {
-    local report="${BUILD_DIR}/$1" files; shift
-    files=("$@"); [ "${files[0]:-}" != --runtime ] || files=("${files[@]:1}")
-    [ "${#files[@]}" -gt 0 ] || return 0
-    if ! python3 "${ROOT_DIR}/scripts/check-isa.py" "$@" > "${report}"; then
+    local what="$1" report="${BUILD_DIR}/$2" runtime=(); shift 2
+    [ "${1:-}" != --runtime ] || { runtime=(--runtime); shift; }
+    if [ $# = 0 ]; then
+        echo "[DATA-DISK] ISA check: no ${what} on this image, nothing checked"
+        return
+    fi
+    if ! python3 "${ROOT_DIR}/scripts/check-isa.py" "${runtime[@]}" "$@" > "${report}"; then
         echo "[DATA-DISK] REFUSED: a file for the guest needs more than the x86-64 baseline, or could not be checked (see above and ${report}) — not building an image" >&2
         exit 3
     fi
-    echo "[DATA-DISK] ISA check: ${#files[@]} files are x86-64 baseline (${report})"
+    echo "[DATA-DISK] ISA check: ${what}: $# files accepted (how: ${report})"
 }
 
 case "${FIREFOX_VARIANT}" in
@@ -623,12 +629,16 @@ else
     echo "[DATA-DISK]          fontconfig stub's pattern resolves on the data disk."
 fi
 
+# The steps that copy libraries from this machine's packages name them here.
+HOST_LIBS="${BUILD_DIR}/host-libs.txt"
+rm -f "${HOST_LIBS}"
+
 if [ "${FIREFOX_VARIANT}" = "glibc" ]; then
 # ── Stage the pinned glibc runtime libraries ──────────────────────────────────
 # From the packages in scripts/upstream.lock, into build/disk/lib64 and
 # build/disk/lib/x86_64-linux-gnu.  An image with another glibc, or none, is not
-# built.
-if [ "${WILL_WRITE}" = true ] && [ -f "${ROOT_DIR}/scripts/install-glibc.sh" ]; then
+# built: `install-glibc.sh --check` below looks again after the other steps.
+if [ "${WILL_WRITE}" = true ]; then
     bash "${ROOT_DIR}/scripts/install-glibc.sh" 2>&1 | sed 's/^/[DATA-DISK] /' || \
         guest_libc_failed $? "install-glibc.sh"
 fi
@@ -754,7 +764,7 @@ if [ -d "${INTERPOSER_DIR}" ] && command -v gcc &>/dev/null; then
     INTERPOSER_OUT="${BUILD_DIR}/disk/lib64/${INTERPOSER_SO}"
     if [ ! -f "${INTERPOSER_OUT}" ] || [ "${FORCE}" = true ] || \
        [ "${INTERPOSER_DIR}/interposer.c" -nt "${INTERPOSER_OUT}" ]; then
-        if make -C "${INTERPOSER_DIR}" \
+        if make -B -C "${INTERPOSER_DIR}" \
                 SONAME="${INTERPOSER_SO}" \
                 OUTDIR="${BUILD_DIR}/disk/lib64" \
                 >/dev/null 2>&1; then
@@ -1087,13 +1097,18 @@ mkdir -p "${BUILD_DIR}"
 # at the top of its source.  The musl ones are static, so the kernel's ELF loader
 # handles them without PT_INTERP.  hello is also the child that test_sigchld and
 # test_ascension_init start; glibc_hello is the oracle for the glibc dynamic
-# linker.  scripts/guest-libc.sh says what they are linked with.
+# linker, so only an image with a glibc has it.  scripts/guest-libc.sh says what
+# they are linked with.
 build_test_prog musl hello
 build_test_prog musl wait_test
 build_test_prog musl timerfd_poll_test
 build_test_prog musl syscall_state_test -pthread
 build_test_prog musl mprotect_test
-build_test_prog glibc glibc_hello
+if [ "${FIREFOX_VARIANT}" = glibc ]; then
+    build_test_prog glibc glibc_hello
+else
+    rm -f "${BUILD_DIR}/glibc_hello" "${BUILD_DIR}/disk/bin/glibc_hello"
+fi
 
 echo "[DATA-DISK] Creating ${SIZE_MB} MiB ext2 data disk..."
 
@@ -1214,8 +1229,9 @@ printf 'AstryxOS documentation placeholder.\n' \
 #                              build-tcc.sh).  If the file is already at the
 #                              destination we skip the copy (same inode is fine).
 USERSPACE="${ROOT_DIR}/userspace"
+TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test timerfd_poll_test syscall_state_test mprotect_test socket_test alias_test vdso_probe busybox tcc)
 # glibc_hello is the oracle binary for all glibc compat work
-TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test timerfd_poll_test syscall_state_test mprotect_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
+[ "${FIREFOX_VARIANT}" != glibc ] || TEST_BINS+=(glibc_hello)
 for bin in "${TEST_BINS[@]}"; do
     SRC=""
     if [ -f "${BUILD_DIR}/${bin}" ]; then
@@ -1237,33 +1253,59 @@ done
 
 # ── Everything above must run on the guest's CPU ─────────────────────────────
 # The guest provides the x86-64 baseline only.  Check what was staged, whatever it
-# came from: the programs by their instructions, the C library's shared objects by
-# what they declare (they select newer code at run time).
+# came from: programs, libraries compiled on this machine and musl by their
+# instructions (none of them selects code at run time), glibc's shared objects by
+# what they declare (they do).
 ISA_FILES=()
 for bin in "${TEST_BINS[@]}"; do
     [ ! -f "${STAGING_TREE}/bin/${bin}" ] || ISA_FILES+=("${STAGING_TREE}/bin/${bin}")
 done
-check_isa isa-programs.json "${ISA_FILES[@]}"
+check_isa "test programs" isa-programs.json "${ISA_FILES[@]}"
+
+# Staged by build-musl.sh or an Alpine package set; /lib/ld-musl-x86_64.so.1 is
+# the interpreter of dynamic_hello.
 ISA_FILES=()
-for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1 \
-           libresolv.so.2 libstdc++.so.6 libgcc_s.so.1; do
-    for dir in lib64 lib/x86_64-linux-gnu; do
+for lib in ld-musl-x86_64.so.1 libc.musl-x86_64.so.1 libc.so; do
+    for dir in lib usr/lib; do
         [ ! -f "${STAGING_TREE}/${dir}/${lib}" ] || ISA_FILES+=("${STAGING_TREE}/${dir}/${lib}")
     done
 done
-check_isa isa-runtime.json --runtime "${ISA_FILES[@]}"
+check_isa "musl C library" isa-musl.json "${ISA_FILES[@]}"
 
-# Some browser libraries are copied from, or built on, this machine.  The dynamic
-# linker refuses one that needs a newer symbol version than the pinned glibc has.
-if [ -f "${STAGING_TREE}/lib64/libc.so.6" ]; then
-    max_glibc() { readelf -V "$1" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1 || true; }
-    HAVE="$(max_glibc "${STAGING_TREE}/lib64/libc.so.6")"
-    for lib in "${STAGING_TREE}"/lib64/*.so*; do
-        [ ! -L "${lib}" ] || continue
-        NEED="$(max_glibc "${lib}")"
-        [ "$(printf '%s\n' "${HAVE}" "${NEED}" | sort -V | tail -1)" = "${HAVE}" ] \
-            || echo "[DATA-DISK] WARNING: ${lib##*/} needs ${NEED}, but the image's glibc is ${HAVE}: it will not load in the guest" >&2
+if [ "${FIREFOX_VARIANT}" = glibc ]; then
+    bash "${ROOT_DIR}/scripts/install-glibc.sh" --check 2>&1 | sed 's/^/[DATA-DISK] /' || \
+        guest_libc_failed $? "install-glibc.sh --check"
+    ISA_FILES=() ISA_BUILT=()
+    for dir in lib64 lib/x86_64-linux-gnu; do
+        for lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1 \
+                   libresolv.so.2 libstdc++.so.6 libgcc_s.so.1; do
+            ISA_FILES+=("${STAGING_TREE}/${dir}/${lib}")
+        done
+        # The stubs that no real library replaced, and the interposer.
+        for lib in "${BUILD_DIR}"/firefox-stubs/*.so* "${STAGING_TREE}/${dir}/libfontconfig-interposer.so"; do
+            ! cmp -s "${lib}" "${STAGING_TREE}/${dir}/${lib##*/}" || ISA_BUILT+=("${STAGING_TREE}/${dir}/${lib##*/}")
+        done
     done
+    check_isa "glibc C library" isa-runtime.json --runtime "${ISA_FILES[@]}"
+    check_isa "browser stub libraries compiled here" isa-stubs.json "${ISA_BUILT[@]}"
+fi
+
+# Libraries copied from this machine's own packages are neither pinned nor built
+# for a known CPU level.  Only the browser and the optional oracle program use
+# them, so one above the baseline is reported and does not stop the image.
+if [ "${FIREFOX_VARIANT}" = glibc ] && [ -s "${HOST_LIBS}" ]; then
+    ISA_FILES=()
+    while read -r lib; do
+        for dir in lib64 lib/x86_64-linux-gnu; do
+            [ ! -f "${STAGING_TREE}/${dir}/${lib}" ] || ISA_FILES+=("${STAGING_TREE}/${dir}/${lib}")
+        done
+    done < <(sort -u "${HOST_LIBS}")
+    echo "[DATA-DISK] NOTE: copied from this machine's packages, not pinned: $(sort -u "${HOST_LIBS}" | paste -sd ' ')"
+    if [ "${#ISA_FILES[@]}" -gt 0 ] && ! python3 "${ROOT_DIR}/scripts/check-isa.py" --runtime "${ISA_FILES[@]}" \
+            2>&1 > "${BUILD_DIR}/isa-host-libs.json" \
+            | sed 's/REFUSED:/above the baseline:/; s/^/[DATA-DISK]   /'; then
+        echo "[DATA-DISK] WARNING: the files named above may need more than the x86-64 baseline; unless they select that code at run time, a program that uses them dies in the guest with an invalid-opcode fault (${BUILD_DIR}/isa-host-libs.json)" >&2
+    fi
 fi
 
 # ── mke2fs -d: format + populate in one unprivileged step ───────────────────
