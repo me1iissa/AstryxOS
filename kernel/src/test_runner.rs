@@ -615,6 +615,8 @@ pub fn run() -> ! {
         if test_terminal_drain_step() { passed += 1; }
         total += 1;
         if test_terminal_drain_thread_idles_at_eof() { passed += 1; }
+        total += 1;
+        if test_terminal_reap_keeps_output() { passed += 1; }
     }
 
     // ── Test 0b: eventfd wake hook (Stream A) ────────────────────────────
@@ -46780,6 +46782,62 @@ fn terminal_drain_thread_at_eof(ended: u64, next: u64) -> Result<(), alloc::stri
             pipe::pipe_has_data(next), followed.why()));
     }
     Ok(())
+}
+
+/// A child that wrote more than one read's worth and was reaped before the
+/// drain thread woke: `poll_output()` must take all of it before it closes the
+/// pipe.  A second read end held here keeps the pipe, so what was left shows.
+#[cfg(feature = "test-mode")]
+fn test_terminal_reap_keeps_output() -> bool {
+    use crate::gui::terminal::{self, console_drain_pipe_id, drain_probe, drain_thread_owns_pipe};
+    use crate::ipc::pipe;
+
+    test_header!("terminal reap drains everything the child left in the pipe");
+    if drain_thread_owns_pipe() || console_drain_pipe_id() != 0 {
+        test_fail!("terminal_reap_output", "the drain thread or a console pipe is already in use");
+        return false;
+    }
+    fn child_entry() { crate::proc::exit_thread(0); }
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    const OUTPUT: usize = 20 * 1024;
+    let p = pipe::create_pipe();
+    pipe::pipe_add_reader(p);
+    let line = [b'.'; 1024];
+    let wrote: usize = (0..OUTPUT / line.len())
+        .map(|_| pipe::pipe_write(p, &line).unwrap_or(0)).sum();
+    pipe::pipe_close_writer(p);
+
+    let pid = crate::proc::create_kernel_process("drain_reap_child", child_entry as *const () as u64);
+    let exited = tick_wait(500, || crate::proc::THREAD_TABLE.lock().iter()
+        .filter(|t| t.pid == pid).all(|t| t.state == crate::proc::ThreadState::Dead));
+
+    drain_probe::set_owned_by_sleeper(true);
+    terminal::test_set_exec_pid(pid);
+    terminal::test_set_console_drain_pipe(p);
+    terminal::poll_output();
+    let reaped = console_drain_pipe_id() == 0;
+    drain_probe::set_owned_by_sleeper(false);
+
+    let mut left = 0;
+    let mut raw = [0u8; 1024];
+    while let Some(n @ 1..) = pipe::pipe_read(p, &mut raw) { left += n; }
+    // `poll_output()` closed one read end; close the other, and that one too
+    // if it never got there.
+    pipe::pipe_close_reader(p);
+    if !reaped { terminal::reset_exec_tracking(); }
+    if !was_active { crate::sched::disable(); }
+
+    test_println!("  wrote {} bytes, child reaped: {}, {} bytes left behind", wrote, reaped, left);
+    if wrote != OUTPUT || !reaped || left != 0 {
+        test_fail!("terminal_reap_output", "wrote {} of {} bytes, reaped {} (child exited: {}), {} \
+            bytes left undrained when the read end was closed", wrote, OUTPUT, reaped, exited.met(), left);
+        return false;
+    }
+    terminal::reset_exec_tracking();
+    test_pass!("terminal reap drains everything the child left in the pipe");
+    true
 }
 
 // ── Test 0c: virtio-serial driver smoke test (Phase QGA-1) ───────────────────
