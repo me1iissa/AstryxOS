@@ -562,14 +562,26 @@ class SourcesTest(unittest.TestCase):
 
     def test_alternate_with_other_bytes_is_reported_and_never_accepted(self):
         evil = hashlib.sha256(EVIL).hexdigest()
-        self.answers = {self.ONE: EVIL, self.TWO: GOOD}
+        self.answers = {self.LOCKED: 503, self.ONE: EVIL, self.TWO: GOOD}
         out = self.assertServed(self.TWO, [self.LOCKED, self.ONE, self.TWO])
         self.assertEqual(out["failed_sources"][1]["state"], "mismatch")
         self.assertIn(evil, self.err)
         self.dest.unlink()
-        for other in (GOOD + b"x", GOOD[:-1], EVIL):
-            self.answers = {self.ONE: other}
-            self.assertFailed(3, self.ONE, "does not match", SHA, self.TWO)
+
+    def test_other_bytes_at_an_alternate_do_not_make_an_outage_a_refusal(self):
+        # They say that the alternate is bad, not that the locked file changed.
+        for down in (503, 429, self.DOWN, TimeoutError("timed out")):
+            for other in (GOOD + b"x", GOOD[:-1], EVIL):
+                with self.subTest(down=down, size=len(other)):
+                    self.answers = {self.LOCKED: down, self.ONE: other}
+                    self.assertFailed(4, f"mismatch: art: what {self.ONE} serves does not match",
+                                      SHA, hashlib.sha256(other).hexdigest(), self.TWO)
+        # Every alternate bad, and a locked URL that is retired rather than down.
+        self.answers = {self.LOCKED: 503, self.ONE: EVIL, self.TWO: EVIL}
+        self.assertFailed(4, f"what {self.ONE} serves", f"what {self.TWO} serves")
+        for status in (404, 410):
+            self.answers[self.LOCKED] = status
+            self.assertFailed(3, f"no longer served (HTTP {status})", f"what {self.ONE} serves")
 
     def test_locked_url_with_other_bytes_is_refused_outright(self):
         self.answers = {self.LOCKED: EVIL, self.ONE: GOOD, self.TWO: GOOD}
@@ -612,6 +624,16 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(self.asked, ["https://locked.test/a"] * 5 + ["https://one.test/a"]
                          + ["https://locked.test/b", "https://one.test/b"])
 
+    def test_the_last_source_gets_all_the_patience_on_a_host_given_up_on(self):
+        self.lock.write_text("".join(
+            f"{n} {SHA} {len(GOOD)} https://locked.test/{n} origin=held sets=s {kv}\n"
+            for n, kv in (("a", f"mirror={self.ONE}"), ("b", ""))))
+        self.answers = {self.ONE: GOOD, "https://locked.test/b": [503] * 4 + [GOOD]}
+        rc, out = self.run_("get-set", "s", "--cache", str(self.tmp / "cache"))
+        self.assertEqual(self.asked, ["https://locked.test/a"] * 5 + [self.ONE]
+                         + ["https://locked.test/b"] * 5, self.err)
+        self.assertEqual((rc, out["files"][1]["source"]), (0, "https://locked.test/b"), self.err)
+
     def test_snapshot_deb_has_a_derived_alternate(self):
         name = "libstdc++6_14.2.0-4ubuntu2~24.04.2_amd64.deb"
         url = f"https://snapshot.ubuntu.com/ubuntu/20261221T230000Z/pool/main/g/gcc-14/{name}"
@@ -622,6 +644,11 @@ class SourcesTest(unittest.TestCase):
         self.write(url=url.replace("snapshot.ubuntu.com", "elsewhere.test"))
         self.dest.unlink()
         self.assertFailed(4, "elsewhere.test")
+        # Offsets and encoding describe the locked URL's own file, as for mirror=.
+        for kv in ("range=0+5", "unpack=gzip"):
+            self.write(kv, url=url)
+            self.assertFailed(4, url)
+            self.assertEqual(set(self.asked), {url}, kv)
 
     def test_unpinned_entry_never_uses_an_alternate(self):
         self.write(f"mirror={self.ONE} reason=r", sha="-", size="-")
@@ -750,6 +777,10 @@ class LintTest(unittest.TestCase):
         self.assertIn("repeats a source", lint(launchpad, deb))
         self.assertEqual(lint(a, deb), "")
         self.assertEqual(self.sources, {"recorded": 1, "derived": 1, "entries_without": 0})
+        for key in ("range=0+5", "unpack=gzip"):
+            self.lock.write_text(f"{deb} {key}\n")
+            self.assertEqual(self.problems(), "")
+            self.assertEqual(self.sources, {"recorded": 0, "derived": 0, "entries_without": 1})
 
     def test_committed_guest_libraries_have_an_alternate(self):
         # Without them no image is built, so one unreachable host must not be enough.

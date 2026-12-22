@@ -23,6 +23,7 @@
 #             that keeps old versions, and prove it: upstream-fetch.py
 #             verify-sources ID.  A .deb in snapshot.ubuntu.com's pool needs no
 #             mirror=: its alternate on launchpad.net is derived from the file name
+#             (none with range= or unpack=, here too)
 #   range=    OFFSET+LENGTH: only these bytes of the remote file are fetched
 #   unpack=   gzip or deflate: decompress after download; digest, size and the
 #             cached file are those of the decompressed content

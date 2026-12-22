@@ -27,7 +27,10 @@ invocation that prints JSON on stdout and messages on stderr.
   verify-sources ID...                   download the entries from every source
                                          they have and report on each; keeps no
                                          file.  State ok, mismatch, unreachable or
-                                         gone (HTTP 404/410)
+                                         gone (HTTP 404/410).  Every source gets the
+                                         long timeout and there is no overall time
+                                         limit, so a run with a silent host can take
+                                         minutes
   lint                                   lock schema + raw-download ratchet
   update ID [--url U]                    record a new digest on purpose
   update-set SET --used-by F --cache D [PKG...]
@@ -44,9 +47,10 @@ waives a digest that IS recorded.
 
 Exit status: 0 ok; 2 usage; 3 refused (digest, size or signature, not what the
 lock says, the locked artefact is no longer served, or a set that could not be
-installed or checked); 4 network failure.  If no
-source delivers: 3 if the locked URL is retired or any source served other bytes,
-else 4.  Callers may tolerate 4; they must never tolerate 3.
+installed or checked); 4 network failure.  If no source delivers: 3 if the
+locked URL is retired or served other bytes, else 4, even if an alternate served
+other bytes (reported, never accepted).  Callers may tolerate 4; they must never
+tolerate 3.
 """
 import argparse
 import contextlib
@@ -123,9 +127,15 @@ class Entry:
         return [v for v in self.kv.get(key, "").split(",") if v]
 
     @property
+    def partial(self):
+        """The artefact is not the remote file as it is.  The offsets and the encoding
+        belong to the locked URL's own file, so there can be no alternate."""
+        return bool(self.kv.get("range") or self.kv.get("unpack"))
+
+    @property
     def derived(self):
         """The alternate that follows from the locked URL and needs no mirror=."""
-        m = SNAPSHOT_DEB.fullmatch(self.url)
+        m = None if self.partial else SNAPSHOT_DEB.fullmatch(self.url)
         return [LAUNCHPAD + m[1]] if m else []
 
     @property
@@ -348,7 +358,9 @@ def obtain(e, tmp):
     the sources that failed before it.  Other bytes at the locked URL end the
     search: a release that was replaced in place is what the lock is there to
     catch, and an alternate would hide it.  A retired URL (404/410) does not, but
-    the warning says how to bump it."""
+    the warning says how to bump it.  If every source fails, only the locked URL's
+    answer can make that a refusal: other bytes at an alternate (an error page, a
+    cut-off body) say that the alternate is bad, not that the locked file changed."""
     failed, urls = [], e.sources
     for n, url in enumerate(urls):
         say(f"downloading {url}" + (f" (alternate {n} of {len(urls) - 1} for {e.id})" if n else ""))
@@ -366,7 +378,8 @@ def obtain(e, tmp):
         failed.append({"url": url, "state": state, "reason": why})
         if state == "mismatch" and not n:
             break
-    refuse = failed[0]["state"] == "gone" and e.sha or "mismatch" in [f["state"] for f in failed]
+    locked = failed[0]["state"]
+    refuse = locked == "mismatch" or locked == "gone" and e.sha
     why = failed[0]["reason"] if len(failed) == 1 else "\n    ".join(
         [f"{e.id}: none of its {len(urls)} sources delivered the locked file"]
         + [f"{f['state']}: {f['reason']}" for f in failed])
@@ -701,8 +714,8 @@ def cmd_verify(lock, a):
 
 
 def cmd_verify_sources(lock, a):
-    """Does each source hold the file?  A slow one does, so it gets all the time an
-    only source has."""
+    """Does each source hold the file?  A slow one does, so every source gets the long
+    timeout, and with no overall limit a run with a silent host can take minutes."""
     rows = []
     with tempfile.TemporaryDirectory(prefix="astryx-sources-") as t:
         for e in map(lock.need, a.ids):
@@ -788,8 +801,7 @@ def lint_lock(lock, root):
             every = [e.url, *e.many("mirror"), *e.derived]
             if len(set(every)) < len(every):
                 err("mirror repeats a source of this entry")
-            # The offsets and the encoding belong to the locked URL's own file.
-            if e.kv.get("range") or e.kv.get("unpack"):
+            if e.partial:
                 err("mirror cannot be combined with range or unpack")
         if e.id.startswith("apk:") and not e.file.startswith(e.id[4:] + "-"):
             err("file name does not match the package")
