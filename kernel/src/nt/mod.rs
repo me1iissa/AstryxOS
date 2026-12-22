@@ -528,6 +528,8 @@ fn caller_is_nt_personality() -> bool {
 /// # Safety
 /// `gprs` must point at the frame `isr_syscall_int2e` built.
 pub unsafe extern "C" fn dispatch_nt_int2e(gprs: *mut u64) {
+    crate::arch::x86_64::idt::note_entry_direction_flag(
+        crate::arch::x86_64::idt::NT_SYSCALL_VECTOR);
     let frame = gprs.add(INT2E_IRET_FRAME) as *mut crate::arch::x86_64::idt::InterruptFrame;
     // The gate is DPL 3, so CPL 0 could execute INT 0x2E too.  No kernel code
     // does (kernel callers use `dispatch_nt_kernel`), and everything below

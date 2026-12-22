@@ -248,6 +248,27 @@ pub(crate) fn installed_handler(vector: u8) -> Option<u64> {
     Some(e.offset_low as u64 | (e.offset_mid as u64) << 16 | (e.offset_high as u64) << 32)
 }
 
+/// Per-vector count of entries whose Rust handler began with RFLAGS.DF set.
+/// Any non-zero count is a bug in that vector's stub.  Test builds only.
+#[cfg(feature = "test-mode")]
+pub(crate) static ENTRIES_WITH_DF: [AtomicU64; IDT_ENTRIES] =
+    [const { AtomicU64::new(0) }; IDT_ENTRIES];
+
+/// First statement of every handler a gate stub calls: count the entry if the
+/// stub left the direction flag set.  Compiled out of non-test builds.
+#[inline(always)]
+pub(crate) fn note_entry_direction_flag(_vector: u8) {
+    #[cfg(feature = "test-mode")]
+    {
+        let rflags: u64;
+        // SAFETY: stack-balanced read of RFLAGS; changes no flag.
+        unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(preserves_flags)); }
+        if rflags & (1 << 10) != 0 {
+            ENTRIES_WITH_DF[_vector as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Address `init` writes into the IDT for `handler` (mcmodel=kernel fixup
 /// applied).
 pub(crate) fn gate_address(handler: extern "C" fn()) -> u64 {
@@ -307,6 +328,7 @@ pub fn init() {
 /// Common exception handler called from stubs.
 #[no_mangle]
 extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut InterruptFrame) {
+    note_entry_direction_flag(vector as u8);
     // W215 Arm-1 diagnostic: a `#DB` (vector 1) trap may originate from the
     // hardware write-watchpoint armed by the cache CRC walker.  Dispatch
     // to the W215 handler first; if it consumes the trap, return to the
@@ -4098,12 +4120,25 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
 //   frame[-14]= r13
 //   frame[-15]= r14
 //   frame[-16]= r15
+//
+// ── Direction flag ──────────────────────────────────────────────────────────
+// The first instruction of EVERY gate stub, here and in irq.rs, is CLD.  An
+// interrupt or trap gate clears TF, NT, RF and VM (and IF for an interrupt
+// gate) but leaves DF as the interrupted code had it (Intel SDM Vol. 3A, "Flag
+// Usage By Exception- or Interrupt-Handler Procedure").  DF is not privileged,
+// and the kernel's own backwards memmove sets it too, so either can be
+// interrupted with DF=1.  Compiled code assumes DF=0 at every call (System V
+// AMD64 psABI §3.2.1): with DF=1 a REP MOVS/STOS writes below its target and
+// leaves the target itself unwritten.  CLD is unconditional — unlike CLAC it
+// exists on every CPU — and IRETQ reloads the interrupted RFLAGS, so the
+// interrupted code keeps its own DF.  SYSCALL clears DF through IA32_FMASK.
 macro_rules! isr_no_error {
     ($name:ident, $vector:expr) => {
         #[unsafe(naked)]
         extern "C" fn $name() {
             // Naked ISR stub. Saves all GPRs, calls handler, restores, irets.
             core::arch::naked_asm!(
+                "cld",              // DF=0 for compiled code (see "Direction flag" above)
                 // ── SMAP entry guard ────────────────────────────────────
                 // Force EFLAGS.AC=0 at the gate.  An IDT entry leaves AC
                 // at whatever the interrupted context held; for a ring-3
@@ -4172,6 +4207,7 @@ macro_rules! isr_with_error {
         extern "C" fn $name() {
             // Naked ISR stub for exceptions that push an error code.
             core::arch::naked_asm!(
+                "cld",              // DF=0 for compiled code (see "Direction flag" above)
                 // ── SMAP entry guard ────────────────────────────────────
                 // See `isr_no_error!` for the threat model.  Same
                 // rationale: clear EFLAGS.AC at the IDT gate so a
@@ -4255,6 +4291,7 @@ isr_no_error!(isr_simd_fp, 19u64);
 #[unsafe(naked)]
 extern "C" fn isr_syscall_int80() {
     core::arch::naked_asm!(
+        "cld",              // DF=0 for compiled code (see "Direction flag" above)
         // ── SMAP entry guard ────────────────────────────────────────────
         // INT 0x80 enters from ring 3 with the user RFLAGS preserved per
         // Intel SDM Vol. 3A §6.4 (interrupt RFLAGS preserve).  An
@@ -4326,6 +4363,7 @@ extern "C" fn isr_syscall_int80() {
 #[unsafe(naked)]
 extern "C" fn isr_syscall_int2e() {
     core::arch::naked_asm!(
+        "cld",              // DF=0 for compiled code (see "Direction flag" above)
         // ── SMAP entry guard ────────────────────────────────────────────
         // Same threat model as isr_syscall_int80 above: a ring-3
         // attacker can pre-set EFLAGS.AC=1 and INT 0x2E into the kernel

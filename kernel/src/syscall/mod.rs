@@ -1227,6 +1227,8 @@ pub fn restore_entry_state(s: SyscallEntryState) {
 /// a child from that earlier call's registers.  Entered with interrupts
 /// disabled (interrupt gate), so the clear cannot race a context switch.
 pub extern "C" fn dispatch_int80(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    crate::arch::x86_64::idt::note_entry_direction_flag(
+        crate::arch::x86_64::idt::INT80_SYSCALL_VECTOR);
     let _ = take_entry_state();
     dispatch(num, arg1, arg2, arg3, arg4, arg5, 0)
 }
