@@ -1263,6 +1263,12 @@ pub fn run() -> ! {
     total += 1;
     if test_wait4_status_userspace() { passed += 1; }
 
+    total += 1;
+    if test_wait_reports_stop_and_continue() { passed += 1; }
+
+    total += 1;
+    if test_terminating_child_reports_no_stop() { passed += 1; }
+
     // ── Test 46d: rename/clone3 state survives a park of the caller ──────
 
     total += 1;
@@ -18247,6 +18253,100 @@ fn test_wait4_status_userspace() -> bool {
         test_fail!(NAME,
             "wait_test reported {} failed case(s) (exit_code={}, term_signal={}) — \
              see [WAIT_TEST] FAIL lines", exit_code, exit_code, term_signal);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── wait4/waitid report stopped and continued children (userspace) ──────────
+//
+// Runs /disk/bin/wait_stop_test (userspace/wait_stop_test.c).  Nothing in the
+// kernel stops a process yet, so the program sets the events itself, through
+// the side channel in `proc::exit_test_hook::at_syscall_end`, which ends in
+// `proc::post_child_event`.  Exit status = number of failed cases.  Every
+// blocking wait in it is ended by the child's exit if no event ends it, so a
+// kernel that reports nothing fails the cases instead of hanging.
+
+fn test_wait_reports_stop_and_continue() -> bool {
+    use crate::proc::{exit_test_hook as hook, ProcessState, PROCESS_TABLE};
+    const NAME: &str = "wait4/waitid report stopped and continued children";
+    const PATH: &str = "/disk/bin/wait_stop_test";
+    test_header!(NAME);
+
+    let Some(user_pid) = crate::vfs::read_file(PATH).ok()
+        .and_then(|elf| blocked_user_process("wait_stop_test", &elf, &["wait_stop_test"]))
+    else {
+        test_fail!(NAME, "cannot start {} — rebuild data.img", PATH);
+        return false;
+    };
+    let out_pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, out_pipe);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    hook::count_lives(true); // opens the program's side channel
+    crate::proc::unblock_process(user_pid);
+
+    let mut outcome = None;
+    let mut out = alloc::vec::Vec::new();
+    yield_until_ticks(120 * crate::arch::x86_64::irq::TICK_HZ, || {
+        // State first, output second: nothing is written after the exit.
+        outcome = PROCESS_TABLE.lock().iter().find(|p| p.pid == user_pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal));
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(out_pipe, &mut buf) {
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
+        }
+        !matches!(outcome, Some((s, ..)) if s != ProcessState::Zombie)
+    });
+    hook::count_lives(false);
+    if !was_active { crate::sched::disable(); }
+    crate::ipc::pipe::pipe_close_reader(out_pipe);
+    for l in core::str::from_utf8(&out).unwrap_or("<non-utf8>").lines() {
+        test_println!("  {}", l);
+    }
+    let _ = crate::proc::waitpid(0, user_pid as i64);
+    if outcome != Some((ProcessState::Zombie, 0, 0)) {
+        test_fail!(NAME, "(state, failed cases, signal)={:?} (Zombie expected within 120 s); \
+            see [WAIT_STOP] FAIL lines", outcome);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// A child whose exit has begun but is not yet waitable (`Exiting`) reports no
+/// stop or continue: a scan passes over the event it still holds, and
+/// `post_child_event` records no new one.  User space cannot hold a child in
+/// that state, so the test sets it.
+fn test_terminating_child_reports_no_stop() -> bool {
+    use crate::proc::{self, ChildEvent, ProcessState, WaitMode, WaitScan, WaitSelector, PROCESS_TABLE};
+    const NAME: &str = "a terminating child reports no stop or continue";
+    test_header!(NAME);
+    let Some(pid) = blocked_user_process("wait_exiting", &proc::hello_elf::HELLO_ELF, &["x"]) else {
+        test_fail!(NAME, "no process"); return false;
+    };
+    let set_state = |s| if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) { p.state = s; };
+    let all = WaitMode { exited: true, stopped: true, continued: true, consume: false };
+    let scan = || proc::wait_child(0, WaitSelector::Pid(pid), all);
+    let event = |scan| match scan { WaitScan::Changed(c) => Some(c.event), _ => None };
+
+    let stopped = ChildEvent::Stopped(crate::signal::SIGSTOP);
+    proc::post_child_event(pid, stopped);
+    let alive = scan();
+    set_state(ProcessState::Exiting);
+    let exiting = scan();
+    proc::post_child_event(pid, ChildEvent::Continued);
+    // Alive again only to read back which event is recorded.
+    set_state(ProcessState::Active);
+    let kept = scan();
+    set_state(ProcessState::Zombie);
+    let _ = proc::waitpid(0, pid as i64);
+
+    if event(alive) != Some(stopped) || exiting != WaitScan::NotYet || event(kept) != Some(stopped) {
+        test_fail!(NAME, "alive {:?}, exiting {:?} (want NotYet), after a late continue {:?} \
+            (want the stop)", alive, exiting, kept);
         return false;
     }
     test_pass!(NAME);
@@ -60336,7 +60436,7 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
     }
     // A stop/continue-only wait (waitid without WEXITED) must neither report
     // nor count a terminated child: ECHILD, and the zombie stays waitable.
-    let stop_only = WaitMode { exited: false, consume: true };
+    let stop_only = WaitMode { exited: false, stopped: true, continued: true, consume: true };
     let so = crate::proc::wait_child(parent_pid, sel, stop_only);
     let still_there = PROCESS_TABLE.lock().iter().any(|p| p.pid == child_pid);
     if so != crate::proc::WaitScan::NoChild || !still_there {
@@ -60348,7 +60448,7 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
     }
     test_println!("  stop-only scan ignores the zombie (NoChild, not consumed) ✓");
     let reaped = match crate::syscall::wait_child_round(parent_pid, parent_tid, sel, WaitMode::REAP) {
-        Some(Ok(Some(c))) => Some((c.pid, c.exit_code)),
+        Some(Ok(Some(crate::proc::ChildReport::Exited(c)))) => Some((c.pid, c.exit_code)),
         other => {
             fail_cleanup();
             test_fail!("waitpid_p2w_race", "zombie child: round returned {:?}", other);

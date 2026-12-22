@@ -387,6 +387,11 @@ pub struct SignalState {
     /// Per `man 2 sigaction`, this mask is implicitly augmented with the
     /// signal being delivered unless `SA_NODEFER` is set.
     pub action_mask: [u64; MAX_SIGNAL as usize],
+    /// The latest stop or continue of this process that its parent has not yet
+    /// collected with wait4/waitid.  Written by [`crate::proc::post_child_event`]
+    /// and cleared by [`crate::proc::wait_child`].  It belongs to this process
+    /// alone: a fork child starts with `None`.
+    pub child_event: Option<crate::proc::ChildEvent>,
 }
 
 impl SignalState {
@@ -397,6 +402,7 @@ impl SignalState {
             actions: [SigAction::Default; MAX_SIGNAL as usize],
             action_flags: [0u64; MAX_SIGNAL as usize],
             action_mask:  [0u64; MAX_SIGNAL as usize],
+            child_event: None,
         }
     }
 
@@ -829,6 +835,9 @@ pub fn check_signals() -> bool {
 /// Handler is SA_SIGINFO style: void handler(int, siginfo_t *, ucontext_t *).
 /// Stored in SignalState::action_flags[]; value matches Linux x86_64 ABI.
 pub const SA_SIGINFO: u64 = 0x0000_0004;
+/// In the SIGCHLD action: no SIGCHLD when a child stops or continues.  It says
+/// nothing about a child's end, nor about wait4/waitid.
+pub const SA_NOCLDSTOP: u64 = 0x0000_0001;
 
 // ── sigaction(2) handler-address bound ──────────────────────────────────────
 

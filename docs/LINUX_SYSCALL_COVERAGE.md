@@ -174,7 +174,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 58 | `vfork` | Full; clone(56) with CLONE_VM, CLONE_VFORK and SIGCHLD on the caller's stack |
 | 59 | `execve` | Full; reads C-string path, delegates to exec subsystem |
 | 60 | `exit` | Full; exit_thread |
-| 61 | `wait4` | Full; delegates to sys_waitpid |
+| 61 | `wait4` | Exit status, WNOHANG, pid selectors; WUNTRACED/WCONTINUED report recorded events, but nothing stops a process yet; `rusage` is zeros |
 | 62 | `kill` | Full; signal delivery |
 | 63 | `uname` | Full; returns AstryxOS utsname |
 | 65 | `shmctl` (note: UAPI 65 is `semop`) | Dispatches to sysv_shm::shmctl — **number mismatch: UAPI 65=semop, 31=shmdt, 67=shmdt** |
@@ -230,7 +230,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 232 | `epoll_wait` | Full |
 | 233 | `epoll_ctl` | Full |
 | 234 | `tgkill` | Full; signal by tgid |
-| 247 | `waitid` | Full; fills siginfo_t |
+| 247 | `waitid` | P_ALL/P_PID/P_PGID, WNOWAIT, fills siginfo_t; WSTOPPED/WCONTINUED as for `wait4` |
 | 253 | `inotify_init` | Full |
 | 254 | `inotify_add_watch` | Partial; does not check that the path exists, watches by path name |
 | 255 | `inotify_rm_watch` | Partial; queues no IN_IGNORED event |
