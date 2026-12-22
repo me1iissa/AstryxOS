@@ -40,6 +40,39 @@ pub const SIGWINCH: u8 = 28;
 // `pending` and `blocked` are u64 so all 64 valid signal bits already fit.
 pub const MAX_SIGNAL: u8 = 64;
 
+// ── Signal sets ─────────────────────────────────────────────────────────────
+//
+// Every set of signals in the kernel — pending, blocked, `sa_mask`, a
+// signalfd's mask, the mask saved in a signal frame — is a `u64` holding
+// signal N at bit N-1.  That is the x86-64 `sigset_t` layout sigsetops(3)
+// builds, so sets cross the user boundary unchanged.  `sigbit` and
+// `lowest_signal` are the only places that convert between a signal number
+// and a bit; do not open-code the shift.
+
+/// The set containing only signal `sig`, or the empty set if `sig` is not a
+/// signal number (0, or above 64).
+pub const fn sigbit(sig: u8) -> u64 {
+    if sig == 0 || sig > 64 { 0 } else { 1u64 << (sig - 1) }
+}
+
+/// The lowest-numbered signal in `set`; the inverse of [`sigbit`].
+pub const fn lowest_signal(set: u64) -> Option<u8> {
+    if set == 0 { None } else { Some(set.trailing_zeros() as u8 + 1) }
+}
+
+/// The signal number in a system-call argument register, or `None` if it is not
+/// one.  The argument is a C `int` (kill(2)), so only the low 32 bits count, but
+/// all of them do: narrowing straight to `u8` would turn 266 into SIGUSR1.
+/// 0 is returned as is; it means "no signal" to kill(2).
+pub const fn signal_arg(arg: u64) -> Option<u8> {
+    let sig = arg as u32;
+    if sig > 64 { None } else { Some(sig as u8) }
+}
+
+/// Signals that can be neither blocked nor taken through a signalfd
+/// (sigprocmask(2), signalfd(2)).
+pub const UNBLOCKABLE_SIGNALS: u64 = sigbit(SIGKILL) | sigbit(SIGSTOP);
+
 /// Signal whose default action describes a user-mode CPU exception the kernel
 /// cannot hand to a handler, by IDT vector (Intel SDM Vol. 3A §6.15).  Used to
 /// record how a process killed by such a fault terminated, so wait4(2) reports
@@ -311,9 +344,10 @@ pub enum SigAction {
 
 /// Per-process signal state.
 pub struct SignalState {
-    /// Bitmask of pending signals (bit N = signal N is pending).
+    /// Set of pending signals (see [`sigbit`]).
     pub pending: u64,
-    /// Bitmask of blocked signals.
+    /// Set of blocked signals (see [`sigbit`]).  Assign it through
+    /// [`SignalState::set_blocked`], which keeps SIGKILL and SIGSTOP out.
     pub blocked: u64,
     /// Action table indexed by signal number (0..MAX_SIGNAL).
     pub actions: [SigAction; MAX_SIGNAL as usize],
@@ -345,16 +379,14 @@ impl SignalState {
     /// Queue a signal (set its pending bit).
     pub fn send(&mut self, sig: u8) {
         if sig > 0 && sig < MAX_SIGNAL {
-            // Explicit u64 literal: with MAX_SIGNAL=64, `sig` reaches 63 and a
-            // bare `1 << 63` would overflow the default i32 inference.
-            self.pending |= 1u64 << sig;
+            self.pending |= sigbit(sig);
         }
     }
 
     /// Queue a signal and update the fast-path hint for `pid`.
     pub fn send_for_pid(&mut self, sig: u8, pid: u64) {
         if sig > 0 && sig < MAX_SIGNAL {
-            self.pending |= 1u64 << sig;
+            self.pending |= sigbit(sig);
             crate::proc::signal_pending_hint_set(pid, self.pending);
         }
     }
@@ -362,24 +394,32 @@ impl SignalState {
     /// Dequeue the highest-priority deliverable signal.
     /// Returns the signal number if one is pending and not blocked.
     pub fn dequeue(&mut self) -> Option<u8> {
-        let deliverable = self.pending & !self.blocked;
-        if deliverable == 0 {
-            return None;
-        }
-        // Find lowest set bit
-        let sig = deliverable.trailing_zeros() as u8;
-        self.pending &= !(1u64 << sig);
+        let sig = lowest_signal(self.pending & !self.blocked)?;
+        self.pending &= !sigbit(sig);
         Some(sig)
     }
 
     /// Dequeue and clear the fast-path hint for `pid`.
     pub fn dequeue_for_pid(&mut self, pid: u64) -> Option<u8> {
-        let deliverable = self.pending & !self.blocked;
-        if deliverable == 0 { return None; }
-        let sig = deliverable.trailing_zeros() as u8;
-        self.pending &= !(1u64 << sig);
+        let sig = lowest_signal(self.pending & !self.blocked)?;
+        self.pending &= !sigbit(sig);
         crate::proc::signal_pending_hint_set(pid, self.pending);
         Some(sig)
+    }
+
+    /// Replace the blocked set.  SIGKILL and SIGSTOP are silently left out
+    /// (sigprocmask(2)).
+    pub fn set_blocked(&mut self, set: u64) {
+        self.blocked = set & !UNBLOCKABLE_SIGNALS;
+    }
+
+    /// Block what must stay blocked while the handler for `sig` runs: `sig`
+    /// itself and the `sa_mask` it was installed with (sigaction(2)).  The
+    /// caller has already saved the previous set in the signal frame, from
+    /// which sigreturn restores it.  SA_NODEFER is not honoured yet: `sig` is
+    /// always blocked.
+    fn block_for_handler(&mut self, sig: u8) {
+        self.set_blocked(self.blocked | self.action_mask[sig as usize] | sigbit(sig));
     }
 
     /// Check if any signal is pending and not blocked.
@@ -487,6 +527,15 @@ pub fn map_trampoline(cr3: u64) {
 pub fn init() {
     init_trampoline();
     crate::serial_println!("[SIGNAL] Signal subsystem initialized");
+}
+
+/// [`kill`] for a signal number taken unchecked from a system-call argument:
+/// EINVAL if it is out of range (kill(2)).
+pub fn kill_arg(target_pid: u64, sig: u64) -> i64 {
+    match signal_arg(sig) {
+        Some(sig) => kill(target_pid, sig),
+        None => -22, // EINVAL
+    }
 }
 
 /// Send a signal to a process by PID.
@@ -1118,10 +1167,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 *frame.add(16) = handler_addr; // RIP  → handler
             }
 
-            // Block the current signal during handler execution.
-            sig_state.blocked |= 1u64 << sig;
-            // SIGKILL/SIGSTOP can never be blocked.
-            sig_state.blocked &= !((1u64 << SIGKILL) | (1u64 << SIGSTOP));
+            sig_state.block_for_handler(sig);
 
             crate::serial_println!(
                 "[SIGNAL] Delivering signal {} to PID {} handler={:#x} frame={:#x} siginfo={}",
@@ -1489,9 +1535,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
         *p_rdx = ucontext_ptr as u64;   // RDX = &ucontext_t (arg3, SA_SIGINFO only)
     }
 
-    // Block this signal during handler execution (re-enabled by sigreturn).
-    sig_state.blocked |= 1u64 << signo;
-    sig_state.blocked &= !((1u64 << SIGKILL) | (1u64 << SIGSTOP));
+    sig_state.block_for_handler(signo);
 
     // Drop PROCESS_TABLE before the serial writes — COM1 is slow and should
     // never block other CPUs from looking up their own process entry.

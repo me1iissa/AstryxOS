@@ -2210,6 +2210,9 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     //    own lock).  Holding two locks in that order could deadlock with the
     //    PMM's internal locking.  Instead we take ownership of the old VmSpace
     //    here, release PROCESS_TABLE, and free afterwards (below).
+    #[cfg(feature = "test-mode")]
+    let audit = exec_audit::begin(is_shared_vm_child);
+    let mut cloexec_fds: alloc::vec::Vec<crate::vfs::FileDescriptor> = alloc::vec::Vec::new();
     let old_vm_space = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         let mut extracted = None;
@@ -2237,51 +2240,37 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
             // its own location (Mozilla's dependentlibs.list is the W120
             // motivating case).
             p.exe_path = Some(final_path.clone());
-            // Close all FDs marked close-on-exec (O_CLOEXEC / FD_CLOEXEC).
-            //
-            // Pipes, unix sockets, and other refcount-bearing objects
-            // need their open-file-description count dropped HERE, not
-            // just the fd slot zeroed.  Without this, the canonical musl
-            // posix_spawn(3) cancel-pipe pattern hangs: the parent calls
-            // `pipe2(O_CLOEXEC)` then clones; the child execve(2) into
-            // the new image purges its CLOEXEC fds but never tells the
-            // pipe that one writer just left, so the parent's blocked
-            // `read(2)` on the other end never observes EOF (per POSIX
-            // `read(2)`: "If no process has the pipe open for writing,
-            // read() shall return 0 to indicate end-of-file").  W101
-            // sc=1972 plateau motivating case.
+            // Take every descriptor marked close-on-exec out of the table;
+            // the objects behind them are released below, once PROCESS_TABLE
+            // is free.
             for fd_slot in p.file_descriptors.iter_mut() {
-                if let Some(f) = fd_slot.as_ref() {
-                    if f.cloexec {
-                        // Drop pipe refcounts before clearing the slot.
-                        crate::proc::close_pipe_fd(f);
-                        // Drop unix-socket refcount too — parallel of the
-                        // same gap for AF_UNIX inherit-through-vfork.  An
-                        // AF_INET socket reaches `crate::net::socket` via
-                        // its own table and is not refcounted via the
-                        // unix layer; gate accordingly.
-                        if f.file_type == crate::vfs::FileType::Socket
-                            && f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0
-                        {
-                            crate::net::unix::close(f.inode);
-                        }
-                        // Drop the eventfd open-file-description ref too —
-                        // the slot is freed only on the LAST reference
-                        // (POSIX close(2)), so a CLOEXEC-marked eventfd
-                        // inherited from the parent does not destroy the
-                        // counter the parent still posts to.
-                        if f.file_type == crate::vfs::FileType::EventFd {
-                            crate::ipc::eventfd::close(f.inode);
-                        }
-                    }
-                }
-                if matches!(fd_slot, Some(f) if f.cloexec) {
-                    *fd_slot = None;
+                if fd_slot.as_ref().map_or(false, |f| f.cloexec) {
+                    cloexec_fds.extend(fd_slot.take());
                 }
             }
         }
         extracted
     };
+
+    // 2a. Release the close-on-exec descriptors.
+    //
+    //     Pipes, unix sockets and eventfds need their open-file-description
+    //     count dropped, not just the fd slot cleared.  Without this, the
+    //     canonical musl posix_spawn(3) cancel-pipe pattern hangs: the parent
+    //     calls `pipe2(O_CLOEXEC)` then clones; the child execve(2) into the
+    //     new image purges its CLOEXEC fds but never tells the pipe that one
+    //     writer just left, so the parent's blocked `read(2)` on the other end
+    //     never observes EOF (per POSIX `read(2)`: "If no process has the pipe
+    //     open for writing, read() shall return 0 to indicate end-of-file").
+    //
+    //     No lock may be held here: dropping the last reference wakes waiters
+    //     and rings the poll bell, and pollers take PROCESS_TABLE while
+    //     holding the bell (`ipc::waitlist::wait_poll_event`).  It runs before
+    //     the vfork parent is woken (step 5b), so the parent finds the
+    //     descriptors already closed.
+    for fd in cloexec_fds {
+        crate::proc::release_detached_fd(&fd);
+    }
 
     // 3. Get kernel stack info for this thread.
     let kstack_top = {
@@ -2295,7 +2284,19 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     // 4. Switch to the new page table.
     //    This MUST happen before free_vm_space() so the hardware CR3 no longer
     //    references the old page tables when we free their backing frames.
-    unsafe { crate::mm::vmm::switch_cr3(new_cr3); }
+    //
+    //    The load is bracketed with the active-CPU bookkeeping that TLB
+    //    shootdown and address-space teardown rely on, in the usual order: set
+    //    the NEW bit, write CR3, clear the OLD bit, so at least one of the two
+    //    sets names this CPU at every point (see `mm::tlb`; Intel SDM Vol. 3A
+    //    §4.10.5).  For a shared-VM child the old space is the parent's, which
+    //    lives on: a bit left there would name a CPU that no longer runs it.
+    let old_cr3 = crate::mm::vmm::get_cr3();
+    if old_cr3 != new_cr3 {
+        crate::mm::tlb::note_cr3_load(new_cr3);
+        unsafe { crate::mm::vmm::switch_cr3(new_cr3); }
+        crate::mm::tlb::note_cr3_unload(old_cr3);
+    }
 
     // 4a. K2b F3 foreign-frame writer trap arm — gated on `f3-watch` and
     //     additionally guarded by the F3 module's own path-substring check
@@ -2544,6 +2545,9 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
         *((kstack_top - 88) as *mut u64) = 0;           // R15
     }
 
+    #[cfg(feature = "test-mode")]
+    audit.finish(new_cr3);
+
     crate::serial_println!("[SYSCALL] exec: process image replaced, returning to new entry");
 
     // (vfork wake already happened in step 5b above — see comment there.)
@@ -2553,6 +2557,66 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     // Note: for a true exec, the return value in RAX is irrelevant because
     // the new process image doesn't expect a return value from exec.
     0
+}
+
+/// Test builds only: what one execve(2) left behind, recorded by `sys_exec`
+/// itself because a context switch or the parent's next run repairs a wrong
+/// active-CPU set before any other thread could look.  Kernel code is not
+/// preempted, so everything between `begin` and `finish` runs on one CPU.
+#[cfg(feature = "test-mode")]
+pub mod exec_audit {
+    use crate::ipc::waitlist::{BELL_RINGS_BY_SOURCE, PollBellSource};
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    pub static ARMED: AtomicBool = AtomicBool::new(false);
+    pub static RECORDS: spin::Mutex<alloc::vec::Vec<Record>> =
+        spin::Mutex::new(alloc::vec::Vec::new());
+
+    /// The sources a close-on-exec pipe, AF_UNIX socket and eventfd ring.
+    const SOURCES: [PollBellSource; 3] =
+        [PollBellSource::Pipe, PollBellSource::UnixShutdown, PollBellSource::Eventfd];
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Record {
+        /// The caller had borrowed its parent's address space.
+        pub shared_vm: bool,
+        old_cr3: u64,
+        /// This CPU was in the old space's set when the exec began.
+        pub old_set_before: bool,
+        /// This CPU is still in the old space's set at the end.
+        pub old_set_after: bool,
+        /// This CPU is in the new space's set at the end.
+        pub new_set_after: bool,
+        /// Bell rings during the exec, in `SOURCES` order.
+        pub rings: [u64; 3],
+    }
+
+    fn this_cpu_in(cr3: u64) -> bool {
+        crate::mm::tlb::active_cpu_mask(cr3) >> crate::arch::x86_64::apic::cpu_index() & 1 != 0
+    }
+
+    fn rings() -> [u64; 3] {
+        SOURCES.map(|s| BELL_RINGS_BY_SOURCE[s as usize].load(Ordering::Relaxed))
+    }
+
+    pub(super) fn begin(shared_vm: bool) -> Record {
+        let old_cr3 = crate::mm::vmm::get_cr3();
+        Record {
+            shared_vm, old_cr3, old_set_before: this_cpu_in(old_cr3),
+            old_set_after: false, new_set_after: false, rings: rings(),
+        }
+    }
+
+    impl Record {
+        pub(super) fn finish(mut self, new_cr3: u64) {
+            if !ARMED.load(Ordering::Acquire) { return; }
+            self.old_set_after = this_cpu_in(self.old_cr3);
+            self.new_set_after = this_cpu_in(new_cr3);
+            let now = rings();
+            for i in 0..now.len() { self.rings[i] = now[i] - self.rings[i]; }
+            RECORDS.lock().push(self);
+        }
+    }
 }
 
 /// Wake the vfork parent if the current thread is a vfork child.
@@ -5467,6 +5531,19 @@ pub(crate) fn sys_dup(old_fd: usize) -> i64 {
     // close-on-exec flag cleared."
     fd_clone.cloexec = false;
 
+    // Choose the lowest free slot before taking the reference below, so a
+    // full table (EMFILE) leaves the object's count alone.  A reference no
+    // descriptor owns would keep the pipe or socket open for good, and its
+    // peer would never see the last close.
+    let slot = match proc.file_descriptors.iter().position(|f| f.is_none()) {
+        Some(i) => i,
+        None if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS => {
+            proc.file_descriptors.push(None);
+            proc.file_descriptors.len() - 1
+        }
+        None => return -24, // EMFILE
+    };
+
     // Bump the underlying resource's open-file-description refcount so
     // that a close(2) on either the old or new fd does not prematurely
     // destroy the shared object.  Per POSIX.1-2017 §2.14 and dup(2):
@@ -5500,21 +5577,8 @@ pub(crate) fn sys_dup(old_fd: usize) -> i64 {
         crate::ipc::eventfd::inc_ref(fd_clone.inode);
     }
 
-    // Find lowest free fd
-    for i in 0..proc.file_descriptors.len() {
-        if proc.file_descriptors[i].is_none() {
-            proc.file_descriptors[i] = Some(fd_clone);
-            return i as i64;
-        }
-    }
-
-    if proc.file_descriptors.len() < crate::vfs::MAX_FDS_PER_PROCESS {
-        let idx = proc.file_descriptors.len();
-        proc.file_descriptors.push(Some(fd_clone));
-        return idx as i64;
-    }
-
-    -24 // EMFILE
+    proc.file_descriptors[slot] = Some(fd_clone);
+    slot as i64
 }
 
 pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
@@ -5537,6 +5601,15 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
         Some(fd) => fd.clone(),
         None => return -9,
     };
+
+    // POSIX dup2(): EBADF if `fildes2` is negative or not below {OPEN_MAX}
+    // (the soft RLIMIT_NOFILE, as for open(2)).  A negative int arrives here
+    // as a huge usize.  Checked before a reference is taken and before the
+    // table is grown to reach `new_fd`.
+    let limit = proc.rlimits_soft[7].min(crate::vfs::MAX_FDS_PER_PROCESS as u64);
+    if new_fd as u64 >= limit {
+        return -9;
+    }
 
     // Per POSIX dup2(2): the duplicate's close-on-exec flag is cleared.
     fd_clone.cloexec = false;
@@ -5572,22 +5645,15 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
 
     // Close existing fd at new_fd: per POSIX dup2(2), "If `fildes2` is
     // already a valid open file descriptor, it shall be closed first,
-    // unless `fildes` is equal to `fildes2`."  Drop pipe-end refcounts
-    // (and unix-socket refcounts) on the displaced fd before overwriting
-    // the slot, so the underlying object sees the close.
-    if let Some(prev) = proc.file_descriptors[new_fd].take() {
-        crate::proc::close_pipe_fd(&prev);
-        if prev.file_type == crate::vfs::FileType::Socket
-            && prev.flags & UNIX_SOCKET_FLAG != 0
-        {
-            crate::net::unix::close(prev.inode);
-        }
-        // A displaced eventfd loses one open-file-description ref too.
-        if prev.file_type == crate::vfs::FileType::EventFd {
-            crate::ipc::eventfd::close(prev.inode);
-        }
+    // unless `fildes` is equal to `fildes2`."  The slot changes hands under
+    // the lock; the displaced descriptor's object is released after it,
+    // because the release may ring the poll bell (see
+    // `proc::release_detached_fd`).
+    let displaced = proc.file_descriptors[new_fd].replace(fd_clone);
+    drop(procs);
+    if let Some(prev) = displaced {
+        crate::proc::release_detached_fd(&prev);
     }
-    proc.file_descriptors[new_fd] = Some(fd_clone);
     new_fd as i64
 }
 
@@ -6217,6 +6283,8 @@ pub(crate) fn sys_sigaction(sig: u8, handler_addr: u64) -> i64 {
     0
 }
 
+/// Native (Aether) sigprocmask.  `new_mask` and the returned old mask hold
+/// signal N at bit N-1, as every signal set does (see `signal::sigbit`).
 pub(crate) fn sys_sigprocmask(how: u32, new_mask: u64) -> i64 {
     const SIG_BLOCK: u32 = 0;
     const SIG_UNBLOCK: u32 = 1;
@@ -6237,14 +6305,11 @@ pub(crate) fn sys_sigprocmask(how: u32, new_mask: u64) -> i64 {
     let old_mask = sig_state.blocked;
 
     match how {
-        SIG_BLOCK => sig_state.blocked |= new_mask,
-        SIG_UNBLOCK => sig_state.blocked &= !new_mask,
-        SIG_SETMASK => sig_state.blocked = new_mask,
+        SIG_BLOCK => sig_state.set_blocked(old_mask | new_mask),
+        SIG_UNBLOCK => sig_state.set_blocked(old_mask & !new_mask),
+        SIG_SETMASK => sig_state.set_blocked(new_mask),
         _ => return -22,
     }
-
-    // SIGKILL and SIGSTOP can never be blocked
-    sig_state.blocked &= !((1u64 << crate::signal::SIGKILL) | (1u64 << crate::signal::SIGSTOP));
 
     old_mask as i64
 }
@@ -6359,9 +6424,7 @@ pub(crate) fn sys_sigreturn() -> i64 {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(proc_entry) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(ref mut ss) = proc_entry.signal_state {
-                ss.blocked = saved_mask;
-                // SIGKILL/SIGSTOP can never be blocked.
-                ss.blocked &= !((1u64 << crate::signal::SIGKILL) | (1u64 << crate::signal::SIGSTOP));
+                ss.set_blocked(saved_mask);
             }
         }
     }

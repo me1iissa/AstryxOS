@@ -386,8 +386,8 @@ class InstallGlibcTest(Tree):
 class DataDiskTest(Tree):
     """create-data-disk.sh must not build an image from what is refused."""
 
-    PROGRAMS = ("hello", "wait_test", "timerfd_poll_test", "syscall_state_test", "mprotect_test",
-                "glibc_hello")
+    PROGRAMS = ("hello", "wait_test", "sigabi_test", "timerfd_poll_test", "syscall_state_test",
+                "mprotect_test", "exec_cloexec_test", "glibc_hello")
 
     def setUp(self):
         super().setUp()
@@ -397,12 +397,20 @@ class DataDiskTest(Tree):
         self.script("bin/mke2fs", '#!/bin/sh\n[ "$1" = -V ] || touch "$REACHED"\n')
         self.reached = self.root / "reached"
         self.env.update(PATH=f"{self.root}/bin:{self.env['PATH']}", REACHED=str(self.reached))
-        for name in self.PROGRAMS:
-            self.script(f"userspace/{name}.c", "")
+        # Every source in the repository, so that a step for a program that is not
+        # in PROGRAMS runs here too; and compilers that work and are not to be used.
+        for src in (REPO / "userspace").glob("*.c"):
+            self.script(f"userspace/{src.name}", "")
+        for cc in ("cc", "gcc", "clang", "musl-gcc", "x86_64-linux-musl-gcc"):
+            self.script(f"bin/{cc}", f"""#!/bin/bash
+echo "HOST COMPILER {cc} $*" >> "$LOG"
+while [ $# -gt 1 ] && [ "$1" != -o ]; do shift; done; [ $# = 1 ] || cp "$GOOD" "$2"
+""")
         self.script("scripts/install-glibc.sh", 'echo "install-glibc $*" >> "$LOG"\n')
         self.log = self.root / "log"
         self.env["LOG"] = str(self.log)
         self.good, self.bad = self.asm(BASELINE, "good"), self.asm(BASELINE + NEWER["BMI1"], "bad")
+        self.env["GOOD"] = str(self.good)
         self.compiler(f'cp {self.good} "$3"')
         for lib in InstallGlibcTest.SONAMES:
             for d in ("lib64", "lib/x86_64-linux-gnu"):
@@ -428,16 +436,26 @@ class DataDiskTest(Tree):
 
     def test_every_program_is_made_from_the_pinned_libraries(self):
         musl = [f"guest-libc cc musl {p}" for p in self.PROGRAMS[:-1]]
-        self.build(0, "ISA check: test programs: 6 files accepted",
+        self.build(0, "ISA check: test programs: 8 files accepted",
                    "ISA check: glibc C library: 18 files accepted", "18 scanned",
                    "no musl C library on this image")
         self.assertEqual(self.log.read_text().splitlines(), [
             "install-glibc ", *musl, "guest-libc cc glibc glibc_hello", "install-glibc --check"])
         self.assertTrue((self.root / "build/disk/bin/glibc_hello").exists())
         # An image without a glibc does not need the glibc packages.
-        self.build(0, "ISA check: test programs: 5 files accepted", variant="musl")
+        self.build(0, "ISA check: test programs: 7 files accepted", variant="musl")
         self.assertEqual(self.log.read_text().splitlines(), musl)
         self.assertFalse((self.root / "build/disk/bin/glibc_hello").exists())
+
+    def test_every_staged_program_is_checked(self):
+        for name in ("mmap_test", "vdso_probe"):        # committed as binaries
+            shutil.copy(self.good, self.script(f"userspace/{name}", ""))
+        for variant, compiled in (("glibc", self.PROGRAMS), ("musl", self.PROGRAMS[:-1])):
+            self.build(0, variant=variant)
+            staged = {p.name for p in (self.root / "build/disk/bin").iterdir()}
+            self.assertEqual(staged, {*compiled, "mmap_test", "vdso_probe"})
+            report = json.loads((self.root / "build/isa-programs.json").read_text())
+            self.assertEqual({Path(f["path"]).name for f in report["files"]}, staged)
 
     def test_a_missing_source_stops_the_image(self):
         self.build(0)       # leaves build/wait_test, which must not be used

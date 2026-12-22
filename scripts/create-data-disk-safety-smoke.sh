@@ -83,7 +83,7 @@ mkroot() {
     printf 'printf x > "$3"\n' > "${r}/scripts/guest-libc.sh"
     printf 'print("{}")\n' > "${r}/scripts/check-isa.py"
     mkdir -p "${r}/userspace"
-    touch "${r}"/userspace/{hello,wait_test,timerfd_poll_test,syscall_state_test,mprotect_test,glibc_hello}.c
+    touch "${r}"/userspace/{hello,wait_test,sigabi_test,timerfd_poll_test,syscall_state_test,mprotect_test,exec_cloexec_test,glibc_hello}.c
     printf 'VERSION=1\n' > "${r}/build/disk/marker.txt"
 }
 run_cdd() {  # run_cdd <root> <output-or-empty> <extra-args...>

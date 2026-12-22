@@ -343,12 +343,15 @@ pub fn dispatch(
         }
         SYS_KILL => {
             // kill(pid, sig) -> 0 or -errno
-            crate::signal::kill(arg1, arg2 as u8)
+            crate::signal::kill_arg(arg1, arg2)
         }
         SYS_SIGACTION => {
             // sigaction(sig, handler_addr) -> 0 or -errno
             // Simplified: arg1 = signal, arg2 = handler address (0 = SIG_DFL, 1 = SIG_IGN)
-            crate::syscall::sys_sigaction(arg1 as u8, arg2)
+            match crate::signal::signal_arg(arg1) {
+                Some(sig) => crate::syscall::sys_sigaction(sig, arg2),
+                None => -22, // EINVAL
+            }
         }
         SYS_SIGPROCMASK => {
             // sigprocmask(how, new_mask) -> old_mask or -errno

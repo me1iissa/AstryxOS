@@ -279,9 +279,10 @@ guest_libc_failed() {
 }
 
 # build_test_prog musl|glibc NAME [CFLAGS...] — compile userspace/NAME.c for the
-# guest into build/NAME.  Always from scratch: it takes under a second, and a
-# binary left by an older version of this script may be linked with the build
-# machine's C library.
+# guest into build/NAME, and have it staged as /bin/NAME and checked.  Always from
+# scratch: it takes under a second, and a binary left by an older version of this
+# script may be linked with the build machine's C library.
+COMPILED_BINS=()
 build_test_prog() {
     local libc="$1" name="$2" src="${ROOT_DIR}/userspace/$2.c" out="${BUILD_DIR}/$2"; shift 2
     rm -f "${out}"
@@ -291,6 +292,7 @@ build_test_prog() {
     fi
     bash "${ROOT_DIR}/scripts/guest-libc.sh" cc "${libc}" "${out}" "${src}" "$@" 2>&1 \
         | sed 's/^/[DATA-DISK] /' || guest_libc_failed $? "compiling ${name}.c (${libc})"
+    COMPILED_BINS+=("${name}")
     echo "[DATA-DISK] Compiled ${name} (${libc}, $(stat -c%s "${out}") bytes)"
 }
 
@@ -1098,12 +1100,14 @@ mkdir -p "${BUILD_DIR}"
 # handles them without PT_INTERP.  hello is also the child that test_sigchld and
 # test_ascension_init start; glibc_hello is the oracle for the glibc dynamic
 # linker, so only an image with a glibc has it.  scripts/guest-libc.sh says what
-# they are linked with.
+# they are linked with.  To add one, add its line here: nothing else is needed.
 build_test_prog musl hello
 build_test_prog musl wait_test
+build_test_prog musl sigabi_test
 build_test_prog musl timerfd_poll_test
 build_test_prog musl syscall_state_test -pthread
 build_test_prog musl mprotect_test
+build_test_prog musl exec_cloexec_test
 if [ "${FIREFOX_VARIANT}" = glibc ]; then
     build_test_prog glibc glibc_hello
 else
@@ -1229,9 +1233,7 @@ printf 'AstryxOS documentation placeholder.\n' \
 #                              build-tcc.sh).  If the file is already at the
 #                              destination we skip the copy (same inode is fine).
 USERSPACE="${ROOT_DIR}/userspace"
-TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test timerfd_poll_test syscall_state_test mprotect_test socket_test alias_test vdso_probe busybox tcc)
-# glibc_hello is the oracle binary for all glibc compat work
-[ "${FIREFOX_VARIANT}" != glibc ] || TEST_BINS+=(glibc_hello)
+TEST_BINS=("${COMPILED_BINS[@]}" mmap_test dynamic_hello dynamic_hello_pie clone_thread_test socket_test alias_test vdso_probe busybox tcc)
 for bin in "${TEST_BINS[@]}"; do
     SRC=""
     if [ -f "${BUILD_DIR}/${bin}" ]; then
