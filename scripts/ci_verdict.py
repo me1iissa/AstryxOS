@@ -31,7 +31,8 @@ must hold:
      An older kernel (no suffix) must name exactly F distinct failing tests.
      Either way a test that fails without being named can never be hidden;
   5b. when an expected-skip list is given (``ci/expected-skip.json``), every
-     skipped name matches an entry (whole name, as for the allow list);
+     skipped name matches an entry (whole name, as for the allow list).  An
+     entry with ``max_cpus: N`` does not apply to a run with more CPUs;
      a listed skip that did not occur is only a warning, and not even that
      for an entry marked ``"optional": true``;
   6. the QEMU exit status is one the kernel produces for that outcome
@@ -45,7 +46,12 @@ must hold:
      A log that does not is INCOMPLETE, whatever the suite said: it holds no
      evidence about the kernel under test, which is neither a FAIL (a test
      of that kernel failed) nor a PASS.  Exception: a guest that hung, timed
-     out or crashed before printing the line keeps that class.
+     out or crashed before printing the line keeps that class;
+
+  8. when the caller names the CPU count (``--expect-cpus``), that many CPUs
+     came online.  A complete suite on any other count is a FAIL (a CPU that
+     does not start is a defect, not a reason to retry); a log that does not
+     give the count is INCOMPLETE.
 
 Anything else is not a pass.  An idle or hard timeout is never a pass and is
 never downgraded by the allow regex.  Keyword scans ("panic", "page fault")
@@ -106,6 +112,10 @@ _BUILD_RE = re.compile(
     r"tree=([0-9a-f]{12}|unknown) features=([a-z0-9,-]*) "
     r"profile=(release|debug)")
 
+# How many CPUs the boot ended up with (kernel/src/arch/x86_64/apic.rs).
+_ONLINE_RE = re.compile(
+    r"\[SMP\] AP bootstrap complete: (\d+) CPU\(s\) online")
+
 # Diagnostics only — never part of the pass decision.
 _DIAG = {
     "kernel_panic": re.compile(r"!!! KERNEL PANIC !!!"),
@@ -156,8 +166,9 @@ def load_expected_skips(path: Union[str, Path, None] = None) -> list:
     ``ci/expected-skip.json``; same layout as ``ci/allow-fail.json``).
 
     Raises ``ValueError`` if the file is missing or unreadable, an entry has
-    no ``name``, or a ``"regex": true`` entry does not compile: a broken
-    list must never quietly stop gating skips."""
+    no ``name``, a ``"regex": true`` entry does not compile, or an
+    ``optional`` / ``max_cpus`` value has the wrong type: a broken list must
+    never quietly stop gating skips."""
     p = Path(path) if path else DEFAULT_EXPECTED_SKIP_FILE
     try:
         data = json.loads(p.read_text())
@@ -180,6 +191,10 @@ def load_expected_skips(path: Union[str, Path, None] = None) -> list:
         if not isinstance(e.get("optional", False), bool):
             raise ValueError(f"{p}: 'optional' of {e['name']!r} must be "
                              "true or false")
+        mc = e.get("max_cpus")
+        if "max_cpus" in e and (type(mc) is not int or mc < 1):
+            raise ValueError(f"{p}: 'max_cpus' of {e['name']!r} must be a "
+                             "positive integer")
     return entries
 
 
@@ -303,14 +318,16 @@ def decide(serial_text: str,
            require_audit: bool = True,
            expected_skips: Optional[list] = None,
            expect_commit: Optional[str] = None,
-           expect_features=()) -> dict:
+           expect_features=(),
+           expect_cpus: Optional[int] = None) -> dict:
     """Return the structured verdict for one run.  See the module docstring.
 
     ``qemu_rc`` is QEMU's exit status, or None when it was not observed
     (killed by the watcher, or an unrelated process).  ``expected_skips``
     is the entry list from ``load_expected_skips()``; None reports skips
     without gating them.  ``expect_commit`` (hash or prefix) and
-    ``expect_features`` name the kernel under test (rule 7).  Raises
+    ``expect_features`` name the kernel under test (rule 7);
+    ``expect_cpus`` is the CPU count the guest was given (rule 8).  Raises
     ``re.error`` for an invalid allow regex and ``ValueError`` for an unknown
     class or a malformed commit."""
     if watcher_class not in WATCHER_CLASSES:
@@ -320,6 +337,11 @@ def decide(serial_text: str,
         check_expected_commit(expect_commit)
     text = _clean(serial_text)
     builds = _build_lines(text)
+    onlines = [int(n) for n in _ONLINE_RE.findall(text)]
+    online_cpus = onlines[-1] if onlines else None
+    wrong_cpus = next((f"{n} CPU(s) online, expected {expect_cpus}"
+                       for n in onlines if n != expect_cpus), None) \
+        if expect_cpus is not None else None
 
     # ── Parse ──────────────────────────────────────────────────────────────
     results = list(_RESULTS_RE.finditer(text))
@@ -423,6 +445,9 @@ def decide(serial_text: str,
     unexpected_skips: list[str] = []
     expected_skip_missing: list[str] = []
     if expected_skips is not None:
+        cpus = online_cpus if expect_cpus is None else expect_cpus
+        expected_skips = [e for e in expected_skips if cpus is None
+                          or cpus <= e.get("max_cpus", cpus)]
         unexpected_skips = [n for n in gated_skips
                             if not any(skip_entry_matches(e, n)
                                        for e in expected_skips)]
@@ -496,6 +521,8 @@ def decide(serial_text: str,
             "elapsed_s": None if elapsed_s is None else round(elapsed_s, 1),
             "diagnostics": diagnostics,
             "build": builds[0] if builds else None,
+            "online_cpus": online_cpus,
+            "expect_cpus": expect_cpus,
             "reason": "; ".join(reasons) if reasons else "ok",
             "reasons": list(reasons),
         }
@@ -511,13 +538,14 @@ def decide(serial_text: str,
 
     # ── Timeouts: never a pass, never downgraded ───────────────────────────
     if watcher_class == CLASS_HARD:
-        reasons.extend(filter(None, ["hard timeout", no_identity]))
+        reasons.extend(filter(None, ["hard timeout", no_identity,
+                                     wrong_cpus]))
         return _out(EXIT_TIMEOUT)
     if watcher_class == CLASS_IDLE:
         reasons.append("hung: no serial output for the idle window"
                        + (" (after the suite completed)" if suite_complete
                           else " before the suite completed"))
-        reasons.extend(filter(None, [no_identity]))
+        reasons.extend(filter(None, [no_identity, wrong_cpus]))
         return _out(EXIT_HUNG)
 
     # ── QEMU ended (on its own or killed after a marker) ───────────────────
@@ -528,7 +556,7 @@ def decide(serial_text: str,
             reasons.insert(0, f"QEMU exited with status {qemu_rc}, which the "
                               "kernel never produces")
             return _out(EXIT_CRASH)
-        reasons.extend(filter(None, [no_identity]))
+        reasons.extend(filter(None, [no_identity, wrong_cpus]))
         if diagnostics["bugcheck"]:
             reasons.insert(0, "kernel bugcheck")
         elif diagnostics["kernel_panic"]:
@@ -537,6 +565,10 @@ def decide(serial_text: str,
 
     if no_identity:
         reasons.append(no_identity)
+        return _out(EXIT_INCOMPLETE)
+    if expect_cpus is not None and online_cpus is None:
+        reasons.append("no '[SMP] AP bootstrap complete' line: cannot tell "
+                       "how many CPUs ran")
         return _out(EXIT_INCOMPLETE)
 
     # Complete evidence.  The exit status must match the outcome.
@@ -551,6 +583,8 @@ def decide(serial_text: str,
                        f"'{end_kind}' end marker")
         return _out(EXIT_INCOMPLETE)
 
+    if wrong_cpus:
+        reasons.append(wrong_cpus)
     if total < min_total:
         reasons.append(f"only {total} tests ran; floor is {min_total}")
     if audit == "violation":
@@ -666,6 +700,9 @@ def add_identity_arguments(ap) -> None:
     ap.add_argument("--expect-feature", action="append", default=[],
                     metavar="NAME", dest="expect_features",
                     help="the kernel must have this cargo feature; repeatable")
+    ap.add_argument("--expect-cpus", type=int, default=None, metavar="N",
+                    help="this many CPUs must have come online (default: not "
+                         "checked)")
 
 
 def main(argv=None) -> int:
@@ -715,7 +752,8 @@ def main(argv=None) -> int:
     v = decide(read_log_text(a.serial_log), a.qemu_rc, a.watcher_class,
                a.allow_fail, mt, expected_skips=skips,
                expect_commit=a.expect_commit,
-               expect_features=a.expect_features)
+               expect_features=a.expect_features,
+               expect_cpus=a.expect_cpus)
     print(json.dumps(v, indent=2, ensure_ascii=False))
     return v["exit_code"]
 

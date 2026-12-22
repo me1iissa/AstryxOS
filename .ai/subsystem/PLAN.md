@@ -84,7 +84,8 @@ Move implementation bodies out of `syscall/mod.rs`:
 - `getgroups/setgroups` (115/116) ✅ — 0/stub
 - `setresuid/getresuid/setresgid/getresgid` (117-120) ✅ — stubs/zero-fill
 - `setpgid/getpgrp/setsid/getpgid/getsid` (109/111/112/121/122) ✅ — stubs
-- `rt_sigpending/rt_sigtimedwait/rt_sigsuspend` (127/128/130) ✅ — 0/EINTR
+- `rt_sigpending` (127) ✅ — pending & blocked signals
+- `rt_sigtimedwait/rt_sigsuspend` (128/130) — stubs, return EINTR and ignore the set
 - `chroot` (161) ✅ — stub 0
 - `sync` (162) ✅ — calls vfs::sync_all()
 - `uname` (63) ✅ — delegates to sys_uname()
