@@ -9497,7 +9497,7 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
         prior_sa_flags = sig_state.action_flags[sig as usize];
         prior_sa_mask  = sig_state.action_mask[sig as usize];
         if let Some(new) = new_action {
-            sig_state.actions[sig as usize] = new;
+            sig_state.set_action_for_pid(sig, new, pid);
             sig_state.action_flags[sig as usize] = new_sa_flags;
             sig_state.action_mask[sig as usize]  = new_sa_mask;
         }
@@ -9584,9 +9584,9 @@ fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -
         let prior = sig_state.blocked;
         if let Some(nm) = new_mask {
             match how {
-                SIG_BLOCK => sig_state.set_blocked(prior | nm),
-                SIG_UNBLOCK => sig_state.set_blocked(prior & !nm),
-                SIG_SETMASK => sig_state.set_blocked(nm),
+                SIG_BLOCK => sig_state.set_blocked_for_pid(prior | nm, pid),
+                SIG_UNBLOCK => sig_state.set_blocked_for_pid(prior & !nm, pid),
+                SIG_SETMASK => sig_state.set_blocked_for_pid(nm, pid),
                 _ => unreachable!(), // already validated above
             }
         }
@@ -11470,6 +11470,7 @@ pub(crate) fn epoll_poll_events(pid: u64, fd: usize) -> u32 {
 }
 
 /// Returns true if a deliverable (pending && !blocked) signal is queued for `pid`.
+/// An ignored signal never is: see `SignalState::pending`.
 /// Used by blocking syscalls (epoll_wait, select) to honour the POSIX contract
 /// that they must abort with EINTR when a signal is delivered during the wait.
 fn signal_pending(pid: u64) -> bool {
@@ -12108,10 +12109,7 @@ fn check_and_deliver_alarm(pid: u64) {
                 p.alarm_deadline_ticks = 0; // one-shot: disarm
             }
             if let Some(ref mut ss) = p.signal_state {
-                ss.send(crate::signal::SIGALRM);
-                // Keep the fast-path hint coherent after the direct
-                // `send` (the `ss.send` overload doesn't update it).
-                crate::proc::signal_pending_hint_set(pid, ss.pending);
+                ss.send_for_pid(crate::signal::SIGALRM, pid);
                 queued = true;
             }
         }

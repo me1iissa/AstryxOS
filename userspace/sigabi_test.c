@@ -1,4 +1,4 @@
-/* sigabi_test.c — signal sets as a program sees them.
+/* sigabi_test.c — signal sets and signal disposal as a program sees them.
  *
  * Compiled by scripts/create-data-disk.sh:
  *   musl-gcc -static -no-pie -O2 -o build/sigabi_test userspace/sigabi_test.c
@@ -12,9 +12,15 @@
  * proc_pid_status(5).  Also checks that no route to the mask can block SIGKILL
  * or SIGSTOP, and that out-of-range signal numbers are refused (kill(2)).
  *
- * Single-threaded; every signal is sent to self, so ordering follows from
- * kill(2): an unblocked signal sent to the only thread is delivered before
- * kill() returns.  One "[SIGABI] PASS|FAIL <case>" line per case; the exit
+ * The disposal cases check that a signal whose action is to ignore it is thrown
+ * away when it is generated, or when it is unblocked or set to be ignored while
+ * pending, so that it can never interrupt a blocking call (POSIX.1-2017 XSH
+ * 2.4.1 and 2.4.3, sigaction(2)); a blocked one stays pending for sigpending(2)
+ * and signalfd(2).
+ *
+ * Single-threaded.  Except for SIGCHLD every signal is sent to self, so ordering
+ * follows from kill(2): an unblocked signal sent to the only thread is delivered
+ * before kill() returns.  Children are ordered by pipes.  One "[SIGABI] PASS|FAIL <case>" line per case; the exit
  * status is the number of failed cases.
  */
 #define _GNU_SOURCE
@@ -27,9 +33,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -357,6 +365,182 @@ static void case_proc_status(void) {
     reset();
 }
 
+static void install_default(int sig) { install(sig, SIG_DFL, 0); }
+
+/* A child that exits when the parent writes to *go. */
+static pid_t child_exits_on(int *go) {
+    int p[2];
+    char c;
+    if (pipe(p) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[1]);
+        read(p[0], &c, 1);
+        _exit(0);
+    }
+    close(p[0]);
+    *go = p[1];
+    return pid;
+}
+
+/* A child exits while its parent, which leaves SIGCHLD at its default, is in a
+ * timed wait.  The wait is repeated until the child is reaped, so the exit
+ * always falls inside one. */
+static void case_chld_timed_wait(int use_epoll, const char *name) {
+    char d[200];
+    int p[2], go = -1, r, err = 0, status = -1, tries = 0;
+    pid_t got = 0;
+    reset();
+    install_default(SIGCHLD);
+    pipe(p);                    /* never written: the wait can only time out */
+    struct pollfd pf = { .fd = p[0], .events = POLLIN };
+    struct epoll_event ev = { .events = EPOLLIN };
+    int ep = epoll_create1(0);
+    epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+    pid_t pid = child_exits_on(&go);
+    write(go, "x", 1);
+    do {
+        errno = 0;
+        r = use_epoll ? epoll_wait(ep, &ev, 1, 200) : poll(&pf, 1, 200);
+        err = errno;
+        if (r == 0) got = waitpid(pid, &status, WNOHANG);
+    } while (r == 0 && got == 0 && ++tries < 50);
+    uint64_t pend = pending_set();
+    snprintf(d, sizeof d, "wait returned %d errno=%d (want 0), reaped %d of %d, "
+             "pending=%#llx", r, err, (int)got, (int)pid, (unsigned long long)pend);
+    report(name, ep >= 0 && pid > 0 && r == 0 && got == pid && pend == 0, d);
+    if (got != pid && pid > 0) waitpid(pid, &status, 0);
+    close(go); close(ep); close(p[0]); close(p[1]);
+}
+
+/* The same with read(): end of file is the child's exit closing the pipe. */
+static void case_chld_read(void) {
+    char d[200], c;
+    int p[2], status = -1;
+    reset();
+    install_default(SIGCHLD);
+    pipe(p);
+    pid_t pid = fork();
+    if (pid == 0) _exit(0);
+    close(p[1]);
+    errno = 0;
+    ssize_t n = read(p[0], &c, 1);
+    int err = errno;
+    pid_t got = waitpid(pid, &status, 0);
+    uint64_t pend = pending_set();
+    snprintf(d, sizeof d, "read=%zd errno=%d (want 0), reaped %d of %d, pending=%#llx",
+             n, err, (int)got, (int)pid, (unsigned long long)pend);
+    report("default SIGCHLD does not interrupt read",
+           pid > 0 && n == 0 && got == pid && pend == 0, d);
+    close(p[0]);
+}
+
+/* Whether the wait itself returns EINTR is not asserted, only the handler. */
+static void case_chld_handler(void) {
+    char d[160];
+    int go = -1, status = -1;
+    reset();
+    install(SIGCHLD, on_signal, 0);
+    pid_t pid = child_exits_on(&go);
+    write(go, "x", 1);
+    for (int i = 0; i < 50 && count[SIGCHLD] == 0; i++) poll(NULL, 0, 200);
+    pid_t got = waitpid(pid, &status, 0);
+    poll(NULL, 0, 0);
+    uint64_t pend = pending_set();
+    snprintf(d, sizeof d, "handler ran %d times (want 1), reaped %d of %d, pending=%#llx",
+             (int)count[SIGCHLD], (int)got, (int)pid, (unsigned long long)pend);
+    report("SIGCHLD handler runs once per child", pid > 0 && count[SIGCHLD] == 1 &&
+           got == pid && pend == 0, d);
+    close(go);
+    install_default(SIGCHLD);
+}
+
+static void case_chld_signalfd(void) {
+    char d[200];
+    sigset_t set;
+    struct signalfd_siginfo si;
+    int status = -1, signo = 0;
+    reset();
+    install_default(SIGCHLD);
+    change_mask(SIG_BLOCK, BIT(SIGCHLD));
+    sigemptyset(&set); sigaddset(&set, SIGCHLD);
+    int fd = signalfd(-1, &set, SFD_NONBLOCK);
+    pid_t pid = fork();
+    if (pid == 0) _exit(0);
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    int r = poll(&p, 1, 10000);
+    uint64_t pend = pending_set();
+    if (read(fd, &si, sizeof si) == (ssize_t)sizeof si) signo = (int)si.ssi_signo;
+    uint64_t left = pending_set();
+    pid_t got = waitpid(pid, &status, 0);
+    snprintf(d, sizeof d, "signalfd=%d poll=%d pending=%#llx (want %#llx) ssi_signo=%d "
+             "pending after read=%#llx", fd, r, (unsigned long long)pend, BIT(SIGCHLD),
+             signo, (unsigned long long)left);
+    report("blocked default SIGCHLD pends for signalfd", r == 1 && pend == BIT(SIGCHLD) &&
+           signo == SIGCHLD && left == 0 && got == pid, d);
+    close(fd);
+}
+
+/* Changing the action of a blocked pending signal to "ignore" discards it: the
+ * handler installed afterwards must not run when the signal is unblocked. */
+static void case_ignore_discards(int sig, void (*ignore)(int), const char *name) {
+    char d[200];
+    reset();
+    install(sig, on_signal, 0);
+    change_mask(SIG_BLOCK, BIT(sig));
+    kill(getpid(), sig);
+    uint64_t before = pending_set();
+    install(sig, ignore, 0);
+    uint64_t after = pending_set();
+    install(sig, on_signal, 0);
+    change_mask(SIG_UNBLOCK, BIT(sig));
+    int ran = count[sig];
+    snprintf(d, sizeof d, "pending before=%#llx (want %#llx) after=%#llx (want 0), "
+             "handler ran %d times (want 0)", (unsigned long long)before, BIT(sig),
+             (unsigned long long)after, ran);
+    report(name, before == BIT(sig) && after == 0 && ran == 0, d);
+    install_default(sig);
+}
+
+static void case_ignored_when_sent(void) {
+    char d[160];
+    reset();
+    install(SIGUSR1, SIG_IGN, 0);
+    kill(getpid(), SIGUSR1);
+    uint64_t pend = pending_set();
+    install(SIGUSR1, on_signal, 0);
+    int early = count[SIGUSR1];
+    kill(getpid(), SIGUSR1);
+    snprintf(d, sizeof d, "pending=%#llx, handler ran %d times before and %d after the "
+             "second signal (want 0, 1)", (unsigned long long)pend, early, (int)count[SIGUSR1]);
+    report("SIGUSR1 sent while ignored is gone", pend == 0 && early == 0 &&
+           count[SIGUSR1] == 1, d);
+}
+
+/* In a child, because a wrong default action would kill the whole program.  The
+ * child's exit status says which step failed first. */
+static void case_default_ignored(int sig, int block, const char *name) {
+    char d[160];
+    int status = -1;
+    reset();
+    pid_t pid = fork();
+    if (pid == 0) {
+        install_default(sig);
+        change_mask(SIG_SETMASK, block ? BIT(sig) : 0);
+        if (kill(getpid(), sig) != 0) _exit(1);
+        if (pending_set() != (block ? BIT(sig) : 0)) _exit(2);
+        change_mask(SIG_SETMASK, 0);
+        if (pending_set() != 0) _exit(3);
+        if (poll(NULL, 0, 50) != 0) _exit(4);
+        _exit(0);
+    }
+    pid_t got = waitpid(pid, &status, 0);
+    snprintf(d, sizeof d, "wait=%d of %d, killed by signal %d, failed step %d", (int)got,
+             (int)pid, WIFSIGNALED(status) ? WTERMSIG(status) : 0,
+             WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    report(name, pid > 0 && got == pid && status == 0, d);
+}
+
 int main(void) {
     char buf[64];
     write(1, "[SIGABI] start\n", 15);
@@ -372,6 +556,18 @@ int main(void) {
     case_unblockable();
     case_out_of_range();
     case_proc_status();
+    case_chld_timed_wait(0, "default SIGCHLD does not interrupt poll");
+    case_chld_timed_wait(1, "default SIGCHLD does not interrupt epoll_wait");
+    case_chld_read();
+    case_chld_handler();
+    case_chld_signalfd();
+    case_ignore_discards(SIGUSR1, SIG_IGN, "SIG_IGN discards a blocked pending SIGUSR1");
+    case_ignore_discards(SIGCHLD, SIG_DFL, "SIG_DFL discards a blocked pending SIGCHLD");
+    case_ignored_when_sent();
+    case_default_ignored(SIGURG, 0, "default SIGURG is ignored");
+    case_default_ignored(SIGWINCH, 0, "default SIGWINCH is ignored");
+    case_default_ignored(SIGURG, 1, "default SIGURG is discarded on unblock");
+    case_default_ignored(SIGWINCH, 1, "default SIGWINCH is discarded on unblock");
     int n = snprintf(buf, sizeof buf, "[SIGABI] done failures=%d\n", failures);
     write(1, buf, (size_t)n);
     return failures;
