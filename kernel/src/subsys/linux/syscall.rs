@@ -565,15 +565,14 @@ fn in_own_frame(arm: impl FnOnce() -> i64) -> i64 {
 ///     [`crate::syscall::validate_user_ptr`] before Phase A.
 ///   * Each individual string pointer is range-checked before its
 ///     cstring scan begins.
-///   * A bad pointer aborts the read at that index — the caller sees a
-///     truncated argv, matching the existing pre-coalesce behaviour
-///     (which silently treated any faulting cstring as empty).
+///   * An array or string address outside the user half yields `None`, which
+///     the caller reports as EFAULT (execve(2)).
 ///
 /// References:
 ///   * Intel SDM Vol. 3A §4.6 — SMAP / CR4.SMAP / EFLAGS.AC semantics.
 ///   * POSIX `execve(2)` — argv / envp pointer-array shape and
 ///     `ARG_MAX` byte budget.
-pub(crate) fn read_user_argv(ptr: u64) -> alloc::vec::Vec<alloc::string::String> {
+pub(crate) fn read_user_argv(ptr: u64) -> Option<alloc::vec::Vec<alloc::string::String>> {
     /// Max number of argv/envp entries we will copy.  Matches the
     /// pre-coalesce loop bound; chosen well above any realistic argv
     /// or envp (Mozilla content processes peak at ~14 args / ~40 env).
@@ -587,9 +586,11 @@ pub(crate) fn read_user_argv(ptr: u64) -> alloc::vec::Vec<alloc::string::String>
     /// page.
     const STRING_SCAN_MAX: usize = USER_CSTR_MAX;
 
-    let mut result = alloc::vec::Vec::new();
     if ptr == 0 {
-        return result;
+        return Some(alloc::vec::Vec::new());
+    }
+    if !crate::syscall::user_buf_ok(ptr, 8) {
+        return None;
     }
 
     // Phase A — validate the pointer-array range.  We pessimistically
@@ -617,7 +618,7 @@ pub(crate) fn read_user_argv(ptr: u64) -> alloc::vec::Vec<alloc::string::String>
         probe /= 2;
     }
     if probe < 16 {
-        return result;
+        return Some(alloc::vec::Vec::new());
     }
     read_user_argv_bounded(ptr, probe / 8 - 1, ARG_MAX_BYTES, STRING_SCAN_MAX)
 }
@@ -637,7 +638,7 @@ fn read_user_argv_bounded(
     max_entries: usize,
     arg_max_bytes: usize,
     string_scan_max: usize,
-) -> alloc::vec::Vec<alloc::string::String> {
+) -> Option<alloc::vec::Vec<alloc::string::String>> {
     let mut result = alloc::vec::Vec::new();
 
     // Phase A — pointer-array snapshot under ONE SMAP bracket.  We
@@ -674,24 +675,14 @@ fn read_user_argv_bounded(
     }
     ptrs.truncate(count);
     if count == 0 {
-        return result;
+        return Some(result);
     }
 
-    // Per-string range checks — pure arithmetic, no bracket.  A bad
-    // pointer truncates the argv at that index, matching the
-    // pre-coalesce behaviour where the per-string copy would
-    // silently return an empty slice on a NULL/invalid pointer.
-    let mut valid_count = 0usize;
-    while valid_count < count {
-        let p = ptrs[valid_count];
-        if p == 0 || !crate::syscall::validate_user_ptr(p, 1) {
-            break;
-        }
-        valid_count += 1;
+    // Per-string range checks — pure arithmetic, no bracket.
+    if ptrs.iter().any(|&p| !crate::syscall::validate_user_ptr(p, 1)) {
+        return None;
     }
-    if valid_count == 0 {
-        return result;
-    }
+    let mut valid_count = count;
 
     // Phase B — measure every cstring length under ONE SMAP bracket so
     // Phase C can size the staging allocation exactly (avoiding the
@@ -707,8 +698,11 @@ fn read_user_argv_bounded(
         let _g = crate::arch::x86_64::smap::UserGuard::new();
         for i in 0..valid_count {
             let src = ptrs[i] as *const u8;
+            // Each pointer is below the limit (checked above); stop there.
+            let scan_max = string_scan_max
+                .min((crate::syscall::USER_VA_LIMIT - ptrs[i]) as usize);
             let mut len = 0usize;
-            while len < string_scan_max {
+            while len < scan_max {
                 if *src.add(len) == 0 {
                     break;
                 }
@@ -733,7 +727,7 @@ fn read_user_argv_bounded(
         total_len = total_len.saturating_sub(lens[valid_count]);
     }
     if valid_count == 0 {
-        return result;
+        return Some(result);
     }
 
     // Phase C — allocate exact-sized staging buffer (one allocation,
@@ -785,7 +779,7 @@ fn read_user_argv_bounded(
         let bytes = &staging[offsets[i]..offsets[i] + lens[i]];
         result.push(alloc::string::String::from_utf8_lossy(bytes).into_owned());
     }
-    result
+    Some(result)
 }
 
 /// Marshal a Linux `struct sockaddr_in` into a user buffer for
@@ -1264,6 +1258,22 @@ pub(crate) fn dispatch_body_addr() -> *const u8 {
     dispatch_body as *const u8
 }
 
+/// Range check of the addresses clone(2) / clone3(2) will use, given `flags`:
+/// the thread-ID words (NULL is skipped, as before) and the TLS base, which is
+/// loaded into IA32_FS_BASE and must be a canonical user address (Intel SDM
+/// Vol. 3A §3.4.4.1).  Done before the child exists.
+fn clone_user_ptrs_ok(flags: u64, parent_tid: u64, child_tid: u64, tls: u64) -> bool {
+    const CLONE_SETTLS:         u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID:  u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID:   u64 = 0x0100_0000;
+    let ok = |used: u64, ptr: u64, len: usize|
+        flags & used == 0 || ptr == 0 || crate::syscall::user_buf_ok(ptr, len);
+    ok(CLONE_PARENT_SETTID, parent_tid, 4)
+        && ok(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID, child_tid, 4)
+        && ok(CLONE_SETTLS, tls, 1)
+}
+
 /// Inner body of Linux syscall dispatch.  Isolated from the public
 /// `dispatch()` wrapper so an early `return` inside any match arm still
 /// falls through to the exit hooks (ring::end(), [SC-RET]) rather than
@@ -1277,6 +1287,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
     const CLONE_SIGHAND:       u64 = 0x00000800;
     const CLONE_VFORK:         u64 = 0x00004000;
     const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+    // sizeof(struct sockaddr_un), unix(7): the longest socket address read.
+    const SOCKADDR_UN_LEN: usize = 110;
 
     match num {
         // 0: read(fd, buf, count)
@@ -1437,8 +1449,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let pid  = crate::proc::current_pid_lockless();
             let timeout_ms = arg3 as i64; // -1 = block; 0 = no wait
 
-            if nfds <= 0 || arg1 == 0 {
+            if nfds <= 0 {
                 return 0;
+            }
+            if !crate::syscall::user_buf_ok(arg1, (nfds as usize).saturating_mul(8)) {
+                return -14; // EFAULT — poll(2)
             }
 
             // Poll entry logging disabled — deep call stack + serial formatting
@@ -1575,6 +1590,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let buf = arg2 as *mut u8;
             let count = arg3 as usize;
             let offset = arg4 as i64;
+            if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
             // Save, seek, read, restore
             let saved = crate::syscall::sys_lseek(fd, 0, 1 /*SEEK_CUR*/);
@@ -1593,6 +1609,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let buf = arg2 as *const u8;
             let count = arg3 as usize;
             let offset = arg4 as i64;
+            if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
             let saved = crate::syscall::sys_lseek(fd, 0, 1);
             let sk = crate::syscall::sys_lseek(fd, offset, 0);
@@ -1716,6 +1733,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen = arg3 as usize;
             if addrlen < 2 || addr_ptr == 0 { return -22; }
+            if !crate::syscall::user_buf_ok(addr_ptr, addrlen.min(SOCKADDR_UN_LEN)) { return -14; }
             // SMAP bracket — the family read derefs a user pointer.
             let family = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -1955,6 +1973,27 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 (sock.local_port, fd_nb)
             };
 
+            // Check where the peer address goes before a connection is taken
+            // off the queue: a refused call leaves it pending.  POSIX permits
+            // both `addr` and `addrlen` to be NULL when the caller does not
+            // care about the peer name.  When `addr` is given, `*addrlen` is
+            // the input capacity (max bytes to write into `addr`).
+            //
+            // sockaddr_in: u16 sin_family + u16 sin_port (be) + 4-byte sin_addr + 8 pad = 16.
+            const SOCKADDR_IN_LEN: usize = 16;
+            let write_bytes = if addr_ptr != 0 {
+                if !crate::syscall::user_buf_ok(addrlen_ptr, 4) { return -14; } // EFAULT
+                let cap = unsafe {
+                    let _g = crate::arch::x86_64::smap::UserGuard::new();
+                    core::ptr::read_unaligned(addrlen_ptr as *const u32) as usize
+                };
+                let n = cap.min(SOCKADDR_IN_LEN);
+                if !crate::syscall::user_buf_ok(addr_ptr, n) { return -14; } // EFAULT
+                n
+            } else {
+                0
+            };
+
             // Dequeue one accept-pending child TCB on this listener's
             // local port.  When the pending queue is empty either
             // block (BLOCKing socket) until the NIC RX path drives a
@@ -2003,39 +2042,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let child_id = crate::net::socket::socket_create_accepted(
                 listener_port, peer_ip, peer_port);
 
-            // Write the peer address back to user space if requested.
-            // POSIX permits both `addr` and `addrlen` to be NULL when
-            // the caller does not care about the peer name.  When
-            // `addrlen` is non-NULL, treat it as input capacity (max
-            // bytes to write into `addr`) and overwrite it with the
-            // actual sockaddr size produced.
-            //
-            // SMAP (Intel SDM Vol 3A §4.6): all user-page accesses
-            // performed under AC=1 via UserGuard.  Range-validate
-            // first so a kernel-VA addr_ptr cannot direct supervisor
-            // writes at arbitrary kernel memory (CWE-823) — SMAP's
-            // AC=1 guard catches user-page misses but does not catch
-            // kernel-VA dereferences.
+            // Write the peer address back to user space if requested, at most
+            // `write_bytes` of it (both pointers were range-checked above), and
+            // set `*addrlen` to the actual sockaddr size produced.
             if addr_ptr != 0 {
-                if addrlen_ptr == 0
-                    || !crate::syscall::validate_user_ptr(addrlen_ptr, 4)
-                {
-                    crate::net::socket::socket_close(child_id);
-                    return -14; // EFAULT
-                }
-                let cap = unsafe {
-                    let _g = crate::arch::x86_64::smap::UserGuard::new();
-                    core::ptr::read_unaligned(addrlen_ptr as *const u32) as usize
-                };
-                // sockaddr_in: u16 sin_family + u16 sin_port (be) + 4-byte sin_addr + 8 pad = 16.
-                const SOCKADDR_IN_LEN: usize = 16;
-                let write_bytes = cap.min(SOCKADDR_IN_LEN);
-                if write_bytes > 0
-                    && !crate::syscall::validate_user_ptr(addr_ptr, write_bytes)
-                {
-                    crate::net::socket::socket_close(child_id);
-                    return -14; // EFAULT
-                }
                 // Build the sockaddr_in locally then copy.  AF_INET = 2,
                 // sin_port network-byte-order, sin_addr is the raw 4-byte
                 // big-endian IPv4 address per RFC 791 §3.1.
@@ -2066,6 +2076,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let fd = arg1 as usize;
             let buf_ptr = arg2 as *const u8;
             let len = arg3 as usize;
+            if !crate::syscall::user_buf_ok(arg2, len) { return -14; } // EFAULT
             // SMAP bracket — slice materialised under AC=1 because every
             // path below copies (unix::write / socket_send / socket_sendto)
             // reads through `data`.  The downstream net code is kernel-only
@@ -2086,6 +2097,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let addr_ptr = arg5;
                 let addrlen = arg6 as usize;
                 if addr_ptr != 0 && addrlen >= 16 {
+                    if !crate::syscall::user_buf_ok(addr_ptr, 16) { return -14; } // EFAULT
                     let mut bytes = [0u8; 16];
                     unsafe {
                         let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -2144,7 +2156,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let pid = crate::proc::current_pid_lockless();
             let fd = arg1 as usize;
             let buf_ptr = arg2 as *mut u8;
-            let len = arg3 as usize;
+            let len = (arg3 as usize).min(crate::syscall::MAX_RW_COUNT);
             // flags (arg4): MSG_DONTWAIT = 0x40 (per <sys/socket.h>).
             // MSG_PEEK / MSG_WAITALL not yet wired (out of scope here);
             // userspace DNS resolvers (musl getaddrinfo, busybox nslookup)
@@ -2155,6 +2167,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addrlen_ptr  = arg6 as *mut u32;
             if crate::syscall::is_unix_socket_fd(pid, fd) {
                 let unix_id = crate::syscall::get_unix_socket_id(pid, fd);
+                if !crate::syscall::user_buf_ok(arg2, len) { return -14; } // EFAULT
                 // SMAP bracket — `buf` is a user slice; unix::read writes
                 // into it.  Bracket spans the call so the writes inside
                 // unix::read run with AC=1.
@@ -2164,6 +2177,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             } else {
                 if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
+                // Every result address is checked before the wait and before
+                // anything is dequeued: a refused call loses no data.  The
+                // capacity in `*addrlen` is read here, once, and that value
+                // bounds the address copy after the wait.
+                if !crate::syscall::user_buf_ok(arg2, len) { return -14; } // EFAULT
+                let addr_cap = if addr_ptr != 0 {
+                    if !crate::syscall::user_buf_ok(arg6, 4) { return -14; } // EFAULT
+                    let cap = unsafe {
+                        let _g = crate::arch::x86_64::smap::UserGuard::new();
+                        core::ptr::read_unaligned(addrlen_ptr)
+                    } as usize;
+                    if !crate::syscall::user_buf_ok(addr_ptr, cap.min(16)) { return -14; } // EFAULT
+                    cap
+                } else {
+                    0
+                };
                 // O_NONBLOCK on the fd makes the call non-blocking even
                 // without MSG_DONTWAIT.  Per IEEE 1003.1 §recvfrom the
                 // two flag sources are independent and either disables
@@ -2272,13 +2301,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // the contents of the sockaddr buffer are
                         // unspecified when no message was received.
                         if n > 0 && addr_ptr != 0 && !addrlen_ptr.is_null() {
-                            let cap = unsafe {
-                                let _g = crate::arch::x86_64::smap::UserGuard::new();
-                                core::ptr::read(addrlen_ptr)
-                            } as usize;
                             // write_sockaddr_in opens its own UserGuard
                             // for the marshalled writes.
-                            write_sockaddr_in(addr_ptr, addrlen_ptr, src_ip, src_port, cap);
+                            write_sockaddr_in(addr_ptr, addrlen_ptr, src_ip, src_port, addr_cap);
                         }
                         n as i64
                     }
@@ -2315,6 +2340,22 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iov_len as usize).to_vec()
             };
+            // One bad segment refuses the whole call, before any descriptor or
+            // byte is queued.
+            if iovecs_owned.iter().any(|v| !crate::syscall::user_buf_ok(v[0], v[1] as usize)) {
+                return -14; // EFAULT
+            }
+            // So does a bad control buffer (msg_control, msg_controllen): the
+            // data must not go out without the descriptors meant to travel
+            // with it.  NULL means there is none.
+            let (ctrl, ctrl_len) = unsafe {
+                let _g = crate::arch::x86_64::smap::UserGuard::new();
+                (core::ptr::read_unaligned(msghdr_ptr.add(4)),
+                 core::ptr::read_unaligned(msghdr_ptr.add(5)) as usize)
+            };
+            if ctrl != 0 && !crate::syscall::user_buf_ok(ctrl, ctrl_len) {
+                return -14; // EFAULT — sendmsg(2)
+            }
             // SCM_RIGHTS first-byte bind: capture the peer's recv-stream
             // position BEFORE any data iovec of this frame is pushed, so a
             // queued ancillary fd batch binds to the FIRST byte of the frame
@@ -2699,6 +2740,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let bytes_read: i64;
             if crate::syscall::is_unix_socket_fd(pid, fd) {
                 let unix_id = crate::syscall::get_unix_socket_id(pid, fd);
+                if !crate::syscall::user_buf_ok(dst as u64, cap) { return -14; } // EFAULT
                 // Blocking recvmsg(2) on AF_UNIX: an empty receive queue on a
                 // *blocking* socket must wait for a message, never return
                 // -EAGAIN.  Per IEEE 1003.1 §recvmsg, EAGAIN/EWOULDBLOCK is
@@ -2986,6 +3028,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             } else {
                 if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
                 let socket_id = crate::syscall::get_socket_id(pid, fd);
+                if !crate::syscall::user_buf_ok(dst as u64, cap) { return -14; } // EFAULT
                 // msghdr.msg_name / msg_namelen (x86_64 ABI): msg_name is the
                 // first 8-byte word (offset 0), msg_namelen is the socklen_t at
                 // offset 8 (low 32 bits of the second word).  recvmsg(2): on a
@@ -2998,6 +3041,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                      core::ptr::read_unaligned(msghdr_ptr.add(1)) as u32 as usize)
                 };
                 if crate::net::socket::socket_is_udp(socket_id) {
+                    if name_ptr != 0 && !crate::syscall::user_buf_ok(name_ptr, name_cap.min(16)) {
+                        return -14; // EFAULT — before the datagram is dequeued
+                    }
                     // Datagram path.  Use the source-address-bearing receive so
                     // the reply's origin can be marshalled into msg_name — this
                     // is REQUIRED by userspace DNS resolvers (RFC 1035 §4.2.1,
@@ -3103,6 +3149,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen = arg3 as usize;
             if addrlen < 2 || addr_ptr == 0 { return -22; }
+            if !crate::syscall::user_buf_ok(addr_ptr, addrlen.min(SOCKADDR_UN_LEN)) { return -14; }
             // SMAP bracket family read.
             let family = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -3195,6 +3242,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen_ptr = arg3 as *mut u32;
             if addr_ptr == 0 || addrlen_ptr.is_null() { return -22; }
+            if !crate::syscall::user_buf_ok(arg3, 4) { return -14; } // EFAULT
             let cap = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::ptr::read(addrlen_ptr)
@@ -3209,6 +3257,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let mut tmp = [0u8; 110];
                 tmp[0] = 1; // AF_UNIX
                 let n = cap.min(want);
+                if !crate::syscall::user_buf_ok(addr_ptr, n) { return -14; } // EFAULT
                 unsafe {
                     let _g = crate::arch::x86_64::smap::UserGuard::new();
                     core::ptr::copy_nonoverlapping(tmp.as_ptr(), addr_ptr as *mut u8, n);
@@ -3219,6 +3268,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             if !crate::syscall::is_socket_fd(pid, fd) { return -9; }
             let socket_id = crate::syscall::get_socket_id(pid, fd);
             let (ip, port) = crate::net::socket::socket_local_addr(socket_id);
+            if !crate::syscall::user_buf_ok(addr_ptr, cap.min(16)) { return -14; } // EFAULT
             write_sockaddr_in(addr_ptr, addrlen_ptr, ip, port, cap);
             0
         }
@@ -3234,6 +3284,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let addr_ptr = arg2;
             let addrlen_ptr = arg3 as *mut u32;
             if addr_ptr == 0 || addrlen_ptr.is_null() { return -22; }
+            if !crate::syscall::user_buf_ok(arg3, 4) { return -14; } // EFAULT
             let cap = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::ptr::read(addrlen_ptr)
@@ -3251,6 +3302,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let mut tmp = [0u8; 110];
                 tmp[0] = 1;
                 let n = cap.min(want);
+                if !crate::syscall::user_buf_ok(addr_ptr, n) { return -14; } // EFAULT
                 unsafe {
                     let _g = crate::arch::x86_64::smap::UserGuard::new();
                     core::ptr::copy_nonoverlapping(tmp.as_ptr(), addr_ptr as *mut u8, n);
@@ -3262,6 +3314,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let socket_id = crate::syscall::get_socket_id(pid, fd);
             match crate::net::socket::socket_peer_addr(socket_id) {
                 Some((ip, port)) => {
+                    if !crate::syscall::user_buf_ok(addr_ptr, cap.min(16)) { return -14; } // EFAULT
                     write_sockaddr_in(addr_ptr, addrlen_ptr, ip, port, cap);
                     0
                 }
@@ -3304,6 +3357,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 5 => crate::net::unix::SockKind::SeqPacket,
                 _ => return -93, // EPROTONOSUPPORT
             };
+            if !crate::syscall::user_buf_ok(arg4, 8) { return -14; } // EFAULT
             // Reject any unknown bits in `type` (Linux ignores them, but
             // surfacing rather than silently dropping aids debugging; the
             // common known bits are SOCK_CLOEXEC and SOCK_NONBLOCK only).
@@ -3355,6 +3409,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let fd    = arg1 as usize;
             let level = arg2;
             let opt   = arg3;
+            if arg4 != 0 && !crate::syscall::user_buf_ok(arg4, 4) { return -14; } // EFAULT
             let val   = if arg4 != 0 { unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
                 core::ptr::read_unaligned(arg4 as *const u32)
@@ -3375,6 +3430,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let opt    = arg3;
             let optval = arg4 as *mut u32;
             let optlen = arg5 as *mut u32;
+            // getsockopt(2): optval may be NULL when no value is wanted; optlen
+            // may not.
+            if (arg4 != 0 && !crate::syscall::user_buf_ok(arg4, 4))
+                || !crate::syscall::user_buf_ok(arg5, 4)
+            {
+                return -14; // EFAULT
+            }
             // Check AF_UNIX FIRST — unix socket fds also have the
             // 0x4000_0000 socket flag set, so is_socket_fd returns true
             // for them.  But TCP/UDP socket_getsockopt returns 0 when the
@@ -3466,6 +3528,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             const CLONE_THREAD: u64 = 0x00010000;
             const CLONE_VM:     u64 = 0x00000100;
             const CLONE_SETTLS: u64 = 0x00080000;
+            if !clone_user_ptrs_ok(flags, arg3, arg4, tls) { return -14; } // EFAULT
             if flags & CLONE_THREAD != 0 && flags & CLONE_VM != 0 {
                 // pthread_create-style clone: new thread in same address space.
                 let user_rip = unsafe { crate::syscall::get_user_rip() };
@@ -4378,11 +4441,11 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 131: sigaltstack(ss, old_ss) — stub
         131 => 0,
         // 158: arch_prctl(code, addr) — user-mode entry gate on addr for
-        // ARCH_GET_FS/ARCH_GET_GS only.  For ARCH_SET_FS/ARCH_SET_GS, the
-        // `addr` arg is the MSR value to write (not a pointer), so no
-        // range check applies.  CWE-823.  Stricter low-canonical bound
-        // rejects the non-canonical hole — a non-canonical write would
-        // #GP rather than #PF and panic the kernel.
+        // ARCH_GET_FS/ARCH_GET_GS only.  For ARCH_SET_FS/ARCH_SET_GS, `addr`
+        // is the MSR value to write (not a pointer); the handler checks it.
+        // CWE-823.  Stricter low-canonical bound rejects the non-canonical
+        // hole — a non-canonical write would #GP rather than #PF and panic
+        // the kernel.
         158 => {
             const ARCH_GET_FS: u64 = 0x1003;
             const ARCH_GET_GS: u64 = 0x1004;
@@ -4648,6 +4711,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // CLONE_ARGS_SIZE_VER0 = 64 bytes (covers flags..tls).  Anything
             // smaller cannot supply a tls offset; reject per clone(2).
             if arg2 < 64 || arg1 == 0 { return -22i64; } // EINVAL: struct too small
+            if !crate::syscall::user_buf_ok(arg1, 64) { return -14; } // EFAULT
             // SMAP bracket the struct clone_args reads.
             let (clone_flags, stack_ptr, stack_size, tls, child_tidptr, parent_tidptr) = unsafe {
                 let _g = crate::arch::x86_64::smap::UserGuard::new();
@@ -4658,6 +4722,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                  *((arg1 + 16) as *const u64),
                  *((arg1 + 24) as *const u64))
             };
+            if !clone_user_ptrs_ok(clone_flags, parent_tidptr, child_tidptr, tls) {
+                return -14; // EFAULT
+            }
             // Test-only: park here, after the clone_args read, as a demand
             // fault on a file-backed clone_args page would.
             #[cfg(feature = "test-mode")]
@@ -5276,6 +5343,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // Delegate to poll (syscall 7), ignoring sigmask.
             // NULL tmo_p (arg3==0) = block indefinitely (-1).
             // Non-NULL tmo_p = parse struct timespec and convert to ms.
+            if arg3 != 0 && !crate::syscall::user_buf_ok(arg3, 16) {
+                return -14; // EFAULT — ppoll(2)
+            }
             let timeout_ms: i64 = if arg3 == 0 {
                 -1 // NULL timeout = block indefinitely (POSIX)
             } else {
@@ -6066,6 +6136,15 @@ fn sys_select_linux(
 ) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let nfds = nfds.min(1024) as usize;
+    // A set is optional; one that is given spans the bytes that hold `nfds` bits.
+    for set in [readfds, writefds] {
+        if set != 0 && !crate::syscall::user_buf_ok(set, nfds.div_ceil(8)) {
+            return -14; // EFAULT
+        }
+    }
+    if timeout != 0 && !crate::syscall::user_buf_ok(timeout, 16) {
+        return -14; // EFAULT — not an endless wait
+    }
     let mut ready = 0i64;
 
     // When called from kernel-test dispatch (dispatch_linux_kernel / KernelDispatchGuard),
@@ -6230,8 +6309,6 @@ fn sys_select_linux(
         crate::x11::poll();
         let timeout_ms: i64 = if timeout == 0 {
             -1 // NULL → infinite
-        } else if !kernel_dispatch && !crate::syscall::validate_user_ptr(timeout, 16) {
-            -1 // bad user pointer — treat as infinite to be conservative
         } else {
             // struct timeval { tv_sec: i64, tv_usec: i64 } on x86_64.
             let (tv_sec, tv_usec) = unsafe {
@@ -6619,8 +6696,84 @@ fn preflight_mremap_dest(dest: u64, len: usize) -> bool {
         crate::mm::vmm::get_cr3(), dest, len) == len
 }
 
+/// Descriptors that a call serves from the terminal when they have no file
+/// behind them: standard input for read/readv ([`read_trusted`]), standard
+/// output and error for write/writev ([`write_trusted`]), none for the
+/// positioned calls.
+const TTY_READ_FDS: &[u64] = &[0];
+const TTY_WRITE_FDS: &[u64] = &[1, 2];
+const NO_TTY_FDS: &[u64] = &[];
+
+/// The error for a read/write call whose user range was refused: EBADF if
+/// `fd` is not open (it takes precedence over a bad buffer), else EFAULT.
+/// Descriptors in `tty_fds` are the terminal when no file is behind them, so
+/// they count as open.  Only reached on the refusal path; accepted calls pay no
+/// fd lookup.
+#[cold]
+fn bad_range_errno(fd: u64, tty_fds: &[u64]) -> i64 {
+    let pid = crate::proc::current_pid_lockless();
+    let open = tty_fds.contains(&fd) || crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get(fd as usize))
+        .map_or(false, |f| f.is_some());
+    if open { -14 } else { -9 }
+}
+
+/// Refuse a read/write data buffer that is not wholly in user space, before
+/// anything is transferred, waited for or consumed (POSIX.1-2017 read(),
+/// write(): EFAULT).  A zero-length transfer touches no memory, so its address
+/// is not examined.  `tty_fds`: see [`bad_range_errno`].
+#[inline]
+fn check_rw_buffer(fd: u64, tty_fds: &[u64], buf: u64, count: usize) -> Result<(), i64> {
+    if count == 0 || crate::syscall::validate_user_or_kdispatch_ptr(buf, count) {
+        Ok(())
+    } else {
+        Err(bad_range_errno(fd, tty_fds))
+    }
+}
+
+/// Import the iovec array of readv/writev/preadv/pwritev and check all of it
+/// before the caller transfers, seeks or consumes anything.
+///
+/// EINVAL: more than IOV_MAX entries, or an `iov_len` sum that does not fit in
+/// `ssize_t` (POSIX.1-2017 readv(), writev()).  EFAULT: the array, or any
+/// segment of non-zero length, is not wholly in user space.  POSIX would also
+/// allow a partial count for a bad later segment; refusing the whole call keeps
+/// the outcome independent of how much data happened to be ready.
+fn import_iovec(fd: u64, tty_fds: &[u64], iov_ptr: u64, iovcnt: u64)
+    -> Result<alloc::vec::Vec<[u64; 2]>, i64>
+{
+    if iovcnt > 1024 { return Err(-22); } // EINVAL: IOV_MAX
+    // struct iovec { void *iov_base; size_t iov_len; } = [u64; 2]
+    check_rw_buffer(fd, tty_fds, iov_ptr, iovcnt as usize * 16)?;
+    // SAFETY: range-checked above.  Copied into kernel memory under one SMAP
+    // bracket (Intel SDM Vol. 3A §4.6), so the entries checked below are the
+    // entries used.
+    let iovecs = unsafe {
+        let _g = crate::arch::x86_64::smap::UserGuard::new();
+        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
+    };
+    let mut total = 0u64;
+    for &[_, len] in &iovecs {
+        total = total.checked_add(len).filter(|&t| t <= i64::MAX as u64).ok_or(-22i64)?;
+    }
+    for &[base, len] in &iovecs {
+        check_rw_buffer(fd, tty_fds, base, len as usize)?;
+    }
+    Ok(iovecs)
+}
+
 /// Linux read(fd, buf, count) — same semantics as AstryxOS read.
 pub fn sys_read_linux(fd: u64, buf: u64, count: u64) -> i64 {
+    match check_rw_buffer(fd, TTY_READ_FDS, buf, count as usize) {
+        Ok(()) => read_trusted(fd, buf, count),
+        Err(e) => e,
+    }
+}
+
+/// read(2) into a buffer the caller vouches for: one already range-checked, or
+/// one owned by kernel code.  Never pass it an address taken from user space.
+pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
     let buf_ptr = buf as *mut u8;
     let count = count as usize;
     let pid = crate::proc::current_pid_lockless();
@@ -6629,6 +6782,9 @@ pub fn sys_read_linux(fd: u64, buf: u64, count: u64) -> i64 {
     // Must check these BEFORE the `fd == 0` stdin branch because kernel tests
     // and user processes may allocate eventfd/pipe/socket at fd 0.
     if crate::syscall::is_pipe_fd(pid, fd as usize) {
+        // POSIX.1-2017 read(): `nbyte` 0 returns 0.  Below, a transfer of 0
+        // bytes means "pipe empty, wait for data", so it must not get there.
+        if count == 0 { return 0; }
         let pipe_id = crate::syscall::get_pipe_id(pid, fd as usize);
         let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, count) };
         // Per `man 7 pipe` and `man 2 read`: a read on an empty pipe with the
@@ -6995,6 +7151,14 @@ fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Linux write(fd, buf, count) — same semantics as AstryxOS write.
 pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
+    match check_rw_buffer(fd, TTY_WRITE_FDS, buf, count as usize) {
+        Ok(()) => write_trusted(fd, buf, count),
+        Err(e) => e,
+    }
+}
+
+/// write(2) from a buffer the caller vouches for; see [`read_trusted`].
+pub(crate) fn write_trusted(fd: u64, buf: u64, count: u64) -> i64 {
     let buf_ptr = buf as *const u8;
     let count = count as usize;
 
@@ -7119,16 +7283,6 @@ pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
                     && crate::syscall::is_eventfd_fd(pid, fd as usize);
 
     if is_pipe || is_unix || is_inet || is_evfd {
-        // User-pointer check: required for real user-space callers to prevent
-        // ring-0 from writing kernel memory on behalf of a user process (CWE-823).
-        // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard),
-        // where the caller deliberately passes kernel-resident buffers — the
-        // test_runner pipe write/read path is the canonical example.
-        if !crate::syscall::user_ptr_check_bypassed()
-            && !crate::syscall::validate_user_ptr(buf as u64, count)
-        {
-            return -14; // EFAULT
-        }
         // Snapshot the entire buffer to kernel memory.  For user-mode callers,
         // the SMAP bracket (STAC/CLAC) prevents the copy from trapping on a
         // user page with CR4.SMAP set.  For kernel-dispatch callers the bracket
@@ -7189,13 +7343,6 @@ pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
     // the special-fd paths above: TTY's write() reads every byte of the slice
     // into the line buffer, holding the read past the UserGuard would risk a
     // mismatched bracket.  Snapshot first.
-    // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard):
-    // kernel-test callers legitimately pass kernel-resident buffers.
-    if !crate::syscall::user_ptr_check_bypassed()
-        && !crate::syscall::validate_user_ptr(buf as u64, count)
-    {
-        return -14; // EFAULT
-    }
     let tty_snap: alloc::vec::Vec<u8> = unsafe {
         let _g = crate::arch::x86_64::smap::UserGuard::new();
         core::slice::from_raw_parts(buf_ptr, count).to_vec()
@@ -7939,6 +8086,12 @@ pub fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
     const ARCH_GET_FS: u64 = 0x1003;
     const ARCH_GET_GS: u64 = 0x1004;
 
+    // A segment base outside the process address space is EPERM (arch_prctl(2)).
+    // WRMSR of a non-canonical one raises #GP (Intel SDM Vol. 2, WRMSR).
+    if matches!(code, ARCH_SET_FS | ARCH_SET_GS) && addr >= crate::syscall::USER_VA_LIMIT {
+        return -1; // EPERM
+    }
+
     match code {
         ARCH_SET_FS => {
             // FS_BASE-trace probe — record the explicit user-mode WRMSR
@@ -8463,35 +8616,17 @@ fn mprotect_note_enomem(pid: u64, base: u64, end: u64, first_unmapped: u64) {
 
 /// writev(fd, iov, iovcnt) — Write from multiple buffers.
 pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
-    // struct iovec { void *iov_base; size_t iov_len; } = [u64; 2]
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX per POSIX writev(2)
-    // Range-validate iov_ptr is in user space and the entire array fits.
-    // CWE-823: Use of Out-of-range Pointer Offset. Without this a caller
-    // can pass a kernel address as iov_ptr and direct the kernel to read
-    // arbitrary kernel memory as the iov_base/iov_len descriptor.
-    //
-    // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard):
-    // kernel-test callers legitimately pass kernel-resident iovec arrays.
-    // Intel SDM Vol. 3A §4.6.1: STAC/CLAC guards cover user-mode pages only;
-    // kernel-VA accesses are always permitted in ring-0.
-    if !crate::syscall::user_ptr_check_bypassed()
-        && !crate::syscall::validate_user_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16))
-    {
-        return -14; // EFAULT
-    }
-    // SMAP-bracketed copy of the iovec array into kernel memory so the
-    // loop body below never re-derefs user storage.
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
+    let iovecs_owned = match import_iovec(fd, TTY_WRITE_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
         let len = iov[1] as usize;
         if len == 0 { continue; }
-        let result = sys_write_linux(fd, base, len as u64);
+        let result = write_trusted(fd, base, len as u64); // checked at import
         // POSIX writev(2): the return value is the number of bytes written,
         // which is always a CONTIGUOUS PREFIX of the gathered iovec sequence.
         // If a single buffer is short-written (e.g. a byte-stream socket whose
@@ -8517,25 +8652,16 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
 /// struct iovec { void *iov_base; size_t iov_len; } = [u64; 2] on x86_64.
 fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX per POSIX readv(2)
-    // CWE-823: range-validate iov_ptr (see sys_writev for full rationale).
-    // Bypassed when called from dispatch_linux_kernel (KernelDispatchGuard):
-    // kernel-test callers legitimately pass kernel-resident iovec arrays.
-    if !crate::syscall::user_ptr_check_bypassed()
-        && !crate::syscall::validate_user_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16))
-    {
-        return -14; // EFAULT
-    }
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
+    let iovecs_owned = match import_iovec(fd, TTY_READ_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
         let len = iov[1] as usize;
         if len == 0 { continue; }
-        let result = sys_read_linux(fd, base, len as u64);
+        let result = read_trusted(fd, base, len as u64); // checked at import
         if result < 0 { return if total > 0 { total } else { result }; }
         total += result;
         if (result as usize) < len { break; } // short read — stop
@@ -9394,8 +9520,8 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
     const SA_RESTORER: u64 = 0x04000000;
     /// Minimum valid user-space pointer: reject anything below one page.
     const USER_PTR_MIN: u64 = 0x1000;
-    /// Maximum valid user-space pointer (below the kernel half).
-    const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
+    // The whole 32-byte struct must fit below the user limit, not only its start.
+    let in_range = |ptr: u64| ptr >= USER_PTR_MIN && crate::syscall::validate_user_ptr(ptr, 32);
 
     let sig = crate::signal::signal_arg(sig).unwrap_or(0);
     if sig == 0 || sig >= MAX_SIGNAL || sig == SIGKILL || sig == SIGSTOP {
@@ -9409,10 +9535,10 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
     // rt_sigaction has NO under-bypass rejection canary — its Test-240 matrix
     // entry uses dispatch_linux (bypass inactive) — so this is safe.
     let kbypass = crate::syscall::user_ptr_check_bypassed();
-    if oldact != 0 && !kbypass && (oldact < USER_PTR_MIN || oldact >= USER_PTR_MAX) {
+    if oldact != 0 && !kbypass && !in_range(oldact) {
         return -14; // EFAULT
     }
-    if act != 0 && !kbypass && (act < USER_PTR_MIN || act >= USER_PTR_MAX) {
+    if act != 0 && !kbypass && !in_range(act) {
         return -14; // EFAULT
     }
 
@@ -9539,11 +9665,12 @@ fn sys_rt_sigaction_linux(sig: u64, act: u64, oldact: u64, _sigsetsize: u64) -> 
 /// per-thread serialized.
 fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -> i64 {
     const USER_PTR_MIN: u64 = 0x1000;
-    const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
-    if oldset != 0 && (oldset < USER_PTR_MIN || oldset >= USER_PTR_MAX) {
+    // The whole 8-byte sigset_t must fit below the user limit.
+    let in_range = |ptr: u64| ptr >= USER_PTR_MIN && crate::syscall::validate_user_ptr(ptr, 8);
+    if oldset != 0 && !in_range(oldset) {
         return -14; // EFAULT
     }
-    if set != 0 && (set < USER_PTR_MIN || set >= USER_PTR_MAX) {
+    if set != 0 && !in_range(set) {
         return -14; // EFAULT
     }
 
@@ -11534,7 +11661,10 @@ fn sys_epoll_ctl(epfd: usize, op: u64, fd: usize, event_ptr: u64) -> i64 {
     let pid = crate::proc::current_pid_lockless();
 
     // Read the caller's epoll_event (only needed for ADD / MOD).
-    let (events, data) = if event_ptr != 0 && op != EPOLL_CTL_DEL {
+    let (events, data) = if matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_MOD) {
+        if !crate::syscall::user_buf_ok(event_ptr, core::mem::size_of::<EpollEvent>()) {
+            return -14; // EFAULT
+        }
         let ev = unsafe {
             let _g = crate::arch::x86_64::smap::UserGuard::new();
             core::ptr::read_unaligned(event_ptr as *const EpollEvent)
@@ -11634,6 +11764,13 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
             (w.fd, w.events, w.data, w.last_ready, w.et_rise, evfd_slot)
         }).collect()
     }; // lock released here
+
+    // At most one event per watch is stored.  Checked before the wait and before
+    // any edge is consumed: a refused call leaves every event pending.
+    let max_out = maxevents.min(watches_snap.len());
+    if !crate::syscall::user_buf_ok(events_ptr, max_out * core::mem::size_of::<EpollEvent>()) {
+        return -14; // EFAULT — epoll_wait(2)
+    }
 
     use crate::ipc::epoll::{EPOLLET, EPOLLIN};
 
@@ -12479,24 +12616,16 @@ fn sys_getdents(fd: u64, buf: u64, count: u64) -> i64 {
 /// iovec array.  Per POSIX, the file offset is preserved after the call.
 fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX
-    // CWE-823: range-validate iov_ptr (see sys_writev for full rationale).
-    if !crate::syscall::validate_user_or_kdispatch_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16)) {
-        return -14; // EFAULT
-    }
+    // Before the seek, so a refused call leaves the file offset alone.
+    let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let pid = crate::proc::current_pid_lockless();
-    // Save, seek to offset, scatter-read, restore.
+    // Save, seek to offset, transfer, restore.
     let saved = crate::syscall::sys_lseek(fd as usize, 0, 1 /*SEEK_CUR*/);
     let sk = crate::syscall::sys_lseek(fd as usize, offset, 0 /*SEEK_SET*/);
     if sk < 0 { return sk; }
-    // SAFETY: iov_ptr range-validated above; iov_base/iov_len validated by
-    // the per-iov fd_read path (vfs handles short reads).  SMAP-bracketed
-    // copy into kernel Vec so the loop reads the descriptor table from
-    // kernel memory.
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
-    };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
@@ -12523,21 +12652,16 @@ fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
 /// preserved after the call (same contract as pread64).
 fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
-    if iovcnt > 1024 { return -22; } // EINVAL: IOV_MAX
-    // CWE-823: range-validate iov_ptr (see sys_writev for full rationale).
-    if !crate::syscall::validate_user_or_kdispatch_ptr(iov_ptr, (iovcnt as usize).saturating_mul(16)) {
-        return -14; // EFAULT
-    }
+    // Before the seek, so a refused call leaves the file offset alone.
+    let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let pid = crate::proc::current_pid_lockless();
+    // Save, seek to offset, transfer, restore.
     let saved = crate::syscall::sys_lseek(fd as usize, 0, 1 /*SEEK_CUR*/);
     let sk = crate::syscall::sys_lseek(fd as usize, offset, 0 /*SEEK_SET*/);
     if sk < 0 { return sk; }
-    // SAFETY: iov_ptr range-validated above; iov_base/iov_len reach fd_write
-    // via the vfs which handles short writes.  SMAP-bracketed copy.
-    let iovecs_owned: alloc::vec::Vec<[u64; 2]> = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        core::slice::from_raw_parts(iov_ptr as *const [u64; 2], iovcnt as usize).to_vec()
-    };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];

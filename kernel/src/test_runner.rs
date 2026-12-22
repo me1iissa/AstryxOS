@@ -3150,6 +3150,24 @@ pub fn run() -> ! {
     // process can issue a kernel-mode arbitrary read/write primitive.
     total += 1;
     if test_security_user_ptr_validation_cwe823() { passed += 1; }
+    // The calls outside the vector family, one row per pointer argument.
+    total += 1;
+    if test_user_range_socket_calls() { passed += 1; }
+    total += 1;
+    if test_user_range_readiness_calls() { passed += 1; }
+    total += 1;
+    if test_user_range_clone_native_signal() { passed += 1; }
+    total += 1;
+    if test_user_range_ioctls() { passed += 1; }
+
+    // ── read/write family: buffers and iovec segments outside user space ─
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_rw_buffer_range_efault() { passed += 1; }
+        total += 1;
+        if test_pipe_read_zero_length() { passed += 1; }
+    }
 
     // ── Test 220b: SMAP CR4 + UserGuard coherence (H1-SMAP) ──────────────
     // Verifies CR4.SMAP, CPUID, and smap::SMAP_ENABLED are mutually
@@ -6173,12 +6191,14 @@ fn test_exec_fork() -> bool {
     // 8) Test exec syscall path (kernel caller → creates new process).
     test_println!("  Testing exec syscall path...");
     let path = "/bin/hello";
+    let bypass = crate::syscall::KernelDispatchGuard::new(); // kernel-resident path
     let result = crate::syscall::dispatch(
         astryx_shared::syscall::SYS_EXEC,
         path.as_ptr() as u64,
         path.len() as u64,
         0, 0, 0, 0
     );
+    drop(bypass);
     if result > 0 {
         test_println!("  exec syscall returned PID {} ✓", result);
         // Mark the created process as dead for cleanup.
@@ -6642,6 +6662,7 @@ fn test_tty_subsystem() -> bool {
     // 2) Verify TCGETS ioctl returns valid termios.
     {
         let mut buf = [0u8; core::mem::size_of::<crate::drivers::tty::Termios>()];
+        let _g = crate::syscall::KernelDispatchGuard::new(); // kernel buffer
         let ret = crate::drivers::tty::tty_ioctl(
             crate::drivers::tty::TCGETS,
             buf.as_mut_ptr(),
@@ -6667,6 +6688,7 @@ fn test_tty_subsystem() -> bool {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        let _g = crate::syscall::KernelDispatchGuard::new(); // kernel buffer
         let ret = crate::drivers::tty::tty_ioctl(
             crate::drivers::tty::TIOCGWINSZ,
             &mut ws as *mut _ as *mut u8,
@@ -22739,13 +22761,8 @@ fn test_kernel32_stubs() -> bool {
 
     // ─── Sub-test 2: WriteConsoleA in stub table ──────────────────────────────
     //
-    // `WriteConsoleA` internally calls `dispatch_linux(1, fd, buf, count, …)`
-    // which runs the `sys_write_linux` SMAP-bracketed user-pointer check
-    // (CWE-823 gate).  Real Ring-3 callers pass a user-VA buffer that passes
-    // `validate_user_ptr` and the SMAP `UserGuard` bracket; this test runs in
-    // kernel context with a static `.rodata` buffer (kernel VA), so we wrap
-    // the call in `KernelDispatchGuard` to set the per-CPU bypass flag — the
-    // same pattern documented for `dispatch_linux_kernel` in `syscall/mod.rs`.
+    // The stub's direct-call entry runs in the kernel's own mode, so a static
+    // `.rodata` buffer is a legitimate argument without any bypass.
     {
         let va = crate::nt::lookup_stub("kernel32.dll", "WriteConsoleA");
         test_println!("  [2] WriteConsoleA stub VA:     {:#x}", va);
@@ -22759,7 +22776,6 @@ fn test_kernel32_stubs() -> bool {
             static MSG: &[u8] = b"[TEST62] Hello from Win32 stubs\n";
             let mut written: u32 = 0;
             let r = unsafe {
-                let _g = crate::syscall::KernelDispatchGuard::new();
                 call_stub(va, 1, MSG.as_ptr() as u64, MSG.len() as u64,
                           &mut written as *mut u32 as u64, 0)
             };
@@ -23115,6 +23131,24 @@ fn test_nt_dispatch_previous_mode() -> bool {
         test_fail!(NAME, "user path wrote a kernel data buffer");
         ok = false;
     }
+
+    // The kernel path transfers kernel buffers with no test bypass in force:
+    // WriteFile then ReadFile on a file, and WriteConsoleW, which hands the
+    // Linux write path a kernel-resident ASCII copy in either mode.
+    use crate::nt::K32_WRITE_CONSOLE_W;
+    let fd = crate::syscall::sys_open_test("/tmp/nt_kernel_rw", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */) as u64;
+    let w = dispatch_nt_kernel(K32_WRITE_FILE, fd, b"kernel".as_ptr() as u64, 6, 0, 0);
+    crate::syscall::dispatch_linux_kernel(8 /* lseek */, fd, 0, 0, 0, 0, 0);
+    let r = dispatch_nt_kernel(K32_READ_FILE, fd, kb, 6, 0, 0);
+    let wide = [b'n' as u16, b't' as u16, b'\n' as u16];
+    let c = dispatch_nt_kernel(K32_WRITE_CONSOLE_W, fd, wide.as_ptr() as u64, 3, 0, 0);
+    let term = dispatch_nt_kernel(K32_WRITE_CONSOLE_W, 1, wide.as_ptr() as u64, 3, 0, 0);
+    let got = unsafe { core::ptr::read_volatile(kb as *const [u8; 6]) };
+    if (w, r, c, term) != (1, 1, 1, 1) || &got != b"kernel" {
+        test_fail!(NAME, "kernel path: WriteFile {} ReadFile {} WriteConsoleW {} (terminal {}), read back {:x?}", w, r, c, term, got);
+        ok = false;
+    }
+    crate::syscall::sys_close_test(fd as usize);
     if ok {
         test_pass!(NAME);
     }
@@ -44518,7 +44552,7 @@ fn test_ipver_connect_af_inet6_enetunreach() -> bool {
     sa6[1] = ((AF_INET6_T >> 8) & 0xff) as u8;
     let addr_ptr = sa6.as_ptr() as u64;
 
-    let rc = dispatch(42, fd as u64, addr_ptr, sa6.len() as u64, 0, 0, 0);
+    let rc = crate::syscall::dispatch_linux_kernel(42, fd as u64, addr_ptr, sa6.len() as u64, 0, 0, 0);
     let _ = dispatch(3, fd as u64, 0, 0, 0, 0, 0); // close(2)
     ipver::set_ipv6_enabled(saved_v6);
 
@@ -53442,8 +53476,17 @@ fn test_security_user_ptr_validation_cwe823() -> bool {
     // false, so the arm's gate reduces to pure validate_user_ptr and must still
     // reject KBASE.  The under-bypass purity of validate_user_ptr is guarded by
     // the STRICT arms below (getrandom) and by sysinfo/getrusage (Tests 248/249).
-    let r_preadv  = crate::syscall::dispatch_linux(295, 0, KBASE, 1, 0, 0, 0);
-    let r_pwritev = crate::syscall::dispatch_linux(296, 1, KBASE, 1, 0, 0, 0);
+    // Unlike readv/writev, these two have no terminal behind descriptors 0-2,
+    // so they need a descriptor that is known to be open: on a closed one the
+    // right answer is EBADF.
+    let fd = crate::syscall::sys_open_test("/tmp/cwe823_positioned", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */);
+    if fd < 0 {
+        test_fail!("security_user_ptr_validation_cwe823", "open of a scratch file returned {}", fd);
+        return false;
+    }
+    let r_preadv  = crate::syscall::dispatch_linux(295, fd as u64, KBASE, 1, 0, 0, 0);
+    let r_pwritev = crate::syscall::dispatch_linux(296, fd as u64, KBASE, 1, 0, 0, 0);
+    crate::syscall::sys_close_test(fd as usize);
     test_println!("  preadv  = {}, pwritev = {}", r_preadv, r_pwritev);
     if r_preadv != EFAULT || r_pwritev != EFAULT {
         test_fail!("security_user_ptr_validation_cwe823",
@@ -53481,6 +53524,983 @@ fn test_security_user_ptr_validation_cwe823() -> bool {
 
     test_pass!("kernel-half pointers rejected with -EFAULT across writev/readv/preadv/pwritev/sendmsg/recvmsg/getrandom");
     true
+}
+
+// ── Out-of-range addresses at the system-call boundary ───────────────────────
+//
+// A user-supplied address must lie below the user limit for the whole length
+// the call will access; anything else is EFAULT (POSIX.1-2017 §2.3; the
+// man-pages of the calls POSIX does not define).  Each row drives one pointer
+// argument through the real dispatcher with no in-kernel bypass, exactly as a
+// program's call arrives, and passes in turn: a kernel-owned canary buffer, a
+// non-canonical address, a range that crosses the limit by one byte, and a
+// range that wraps.  The canary goes first and is harmless on a kernel that
+// lacks the check; the other three could fault there, so they are tried only
+// once the canary was refused.
+
+/// A canary in the kernel half and one page mapped in the user half.
+struct RangeProbe {
+    canary: alloc::vec::Vec<u8>,
+    frame: u64,
+    cr3: u64,
+    rows: u32,
+    red: u32,
+}
+
+impl RangeProbe {
+    const FILL: u8 = 0x7F;
+    /// PML4[0], beyond the low identity map; absent before and after the test.
+    const VA: u64 = 0x0000_0051_0000_0000;
+    /// Second half of the page: valid values for the arguments not under test.
+    const AUX: u64 = Self::VA + 2048;
+    const EFAULT: i64 = -14;
+    /// A user page, so that with SMAP on (Intel SDM Vol. 3A §4.6) a handler
+    /// that touches it outside a `UserGuard` faults, as for a program's page.
+    const USER_RW: u64 = crate::mm::vmm::PAGE_PRESENT | crate::mm::vmm::PAGE_WRITABLE
+        | crate::mm::vmm::PAGE_USER | crate::mm::vmm::PAGE_NO_EXECUTE;
+
+    fn new() -> Option<Self> {
+        use crate::mm::vmm;
+        let cr3 = vmm::get_kernel_cr3() & vmm::ADDR_MASK;
+        let live: u64;
+        unsafe { core::arch::asm!("mov {}, cr3", out(reg) live, options(nomem, nostack, preserves_flags)); }
+        if live & vmm::ADDR_MASK != cr3 || vmm::read_leaf(cr3, Self::VA).is_some() {
+            return None;
+        }
+        let frame = crate::mm::pmm::alloc_page()?;
+        if !vmm::map_page_in(cr3, Self::VA, frame, Self::USER_RW) {
+            crate::mm::pmm::free_page(frame);
+            return None;
+        }
+        vmm::invlpg(Self::VA);
+        let p = Self { canary: alloc::vec![Self::FILL; 4096], frame, cr3, rows: 0, red: 0 };
+        p.put(0, &[0u8; 4096]);
+        Some(p)
+    }
+
+    /// The user page through the kernel's own mapping of its frame.
+    fn put(&self, off: usize, bytes: &[u8]) {
+        assert!(off + bytes.len() <= 4096);
+        let dst = (0xFFFF_8000_0000_0000 + self.frame) as *mut u8;
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(off), bytes.len()); }
+    }
+    fn put_u64s(&self, off: usize, words: &[u64]) {
+        for (i, w) in words.iter().enumerate() { self.put(off + i * 8, &w.to_le_bytes()); }
+    }
+    fn u32_at(&self, off: usize) -> u32 {
+        let src = (0xFFFF_8000_0000_0000 + self.frame) as *const u8;
+        unsafe { core::ptr::read_unaligned(src.add(off) as *const u32) }
+    }
+
+    fn check(&mut self, ok: bool, what: &str, got: i64) -> bool {
+        self.rows += 1;
+        if !ok {
+            self.red += 1;
+            test_println!("  ROW FAILED: {}: got {}", what, got);
+        }
+        ok
+    }
+
+    /// One pointer argument.  `len` is what the call accesses there; `good`
+    /// judges the result for the user page, which is passed last: a value that
+    /// needs the call's data, connection or event proves the refused calls
+    /// consumed none.  Returns that last result.
+    fn row(&mut self, what: &str, len: usize, good: fn(i64) -> bool,
+           mut call: impl FnMut(u64) -> i64) -> i64 {
+        self.rows += 1;
+        self.canary.fill(Self::FILL);
+        let r = call(self.canary.as_ptr() as u64);
+        let written = self.canary.iter().any(|&b| b != Self::FILL);
+        let mut bad = r != Self::EFAULT || written;
+        if bad {
+            test_println!("  ROW FAILED: {}: kernel address returned {}{}", what, r,
+                if written { ", kernel memory OVERWRITTEN" } else { "" });
+        } else {
+            let limit = crate::syscall::USER_VA_LIMIT;
+            let l = len as u64;
+            for (kind, addr) in [
+                ("non-canonical address", limit + 0x1000),
+                ("range across the user limit", limit - l + 1),
+                ("range that wraps", 0u64.wrapping_sub(l - 1)),
+            ] {
+                if len < 2 && addr != limit + 0x1000 { continue; }
+                let r = call(addr);
+                if r != Self::EFAULT {
+                    test_println!("  ROW FAILED: {}: {} returned {}", what, kind, r);
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        let r = call(Self::VA);
+        if !bad && !good(r) {
+            test_println!("  ROW FAILED: {}: user address returned {}", what, r);
+            bad = true;
+        }
+        self.red += bad as u32;
+        r
+    }
+
+    fn finish(self, name: &str) -> bool {
+        crate::mm::vmm::unmap_page_in(self.cr3, Self::VA);
+        crate::mm::vmm::invlpg(Self::VA);
+        crate::mm::pmm::free_page(self.frame);
+        test_println!("  {} rows, {} failed", self.rows, self.red);
+        if self.red != 0 {
+            test_fail!(name, "{} of {} rows failed", self.red, self.rows);
+            return false;
+        }
+        test_pass!(name);
+        true
+    }
+}
+
+fn not_efault(r: i64) -> bool { r != RangeProbe::EFAULT }
+fn is_zero(r: i64) -> bool { r == 0 }
+
+/// Close through the dispatcher; a negative `fd` was never opened.
+fn close_fds(fds: &[i64]) {
+    for &fd in fds {
+        if fd >= 0 { let _ = crate::syscall::dispatch_linux(3, fd as u64, 0, 0, 0, 0, 0); }
+    }
+}
+
+/// A connected non-blocking AF_UNIX stream pair.
+fn unix_pair() -> (i64, i64) {
+    let mut fds = [-1i32; 2];
+    let _ = crate::syscall::dispatch_linux_kernel(53, 1, 0x801, 0, fds.as_mut_ptr() as u64, 0, 0);
+    (fds[0] as i64, fds[1] as i64)
+}
+
+fn sockaddr_in(port: u16) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[0] = 2; // AF_INET
+    a[2..4].copy_from_slice(&port.to_be_bytes());
+    a[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    a
+}
+
+fn test_user_range_socket_calls() -> bool {
+    const NAME: &str = "user range: socket calls refuse out-of-range addresses";
+    test_header!(NAME);
+    use crate::syscall::{dispatch_linux as sc, dispatch_linux_kernel as ksc};
+    const TCP_PORT: u16 = 17177;
+    const UDP_PORT: u16 = 17178;
+    const AUX: u64 = RangeProbe::AUX;
+    const DONTWAIT: u64 = 0x40;
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+    let pid = crate::proc::current_pid_lockless();
+
+    // ── AF_UNIX pair: creation, transmit, receive ──
+    p.row("socketpair sv", 8, is_zero, |a| sc(53, 1, 0x801, 0, a, 0, 0));
+    close_fds(&[p.u32_at(0) as i32 as i64, p.u32_at(4) as i32 as i64]);
+    let (w, r) = unix_pair();
+    let (wf, rf) = (w as u64, r as u64);
+    p.row("sendto buf (unix)", 64, |r| r == 64, |a| sc(44, wf, a, 64, DONTWAIT, 0, 0));
+    p.row("recvfrom buf (unix)", 64, |r| r == 64, |a| sc(45, rf, a, 64, DONTWAIT, 0, 0));
+    // The first segment is good, so a call that stops at the second would
+    // already have queued it; the receive below must see one message's worth.
+    p.put_u64s(2048, &[0, 0, AUX + 64, 2, 0, 0, 0]);
+    p.put_u64s(2048 + 64, &[AUX + 256, 8, 0, 8]);
+    let slot = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 80) as *mut u64;
+    p.row("sendmsg iov[1].base (unix)", 8, |r| r == 16, |a| {
+        unsafe { slot.write_volatile(a); }
+        sc(46, wf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    let n = sc(45, rf, AUX + 512, 64, DONTWAIT, 0, 0);
+    p.check(n == 16, "sendmsg refused calls queued no data (unix)", n);
+    // Good data with a bad control buffer: neither may go out.
+    p.put(0, &[0u8; 16]); // a cmsghdr that carries no descriptors
+    p.put_u64s(2048, &[0, 0, AUX + 64, 1, 0, 16, 0]);
+    let ctl = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 32) as *mut u64;
+    p.row("sendmsg msg_control (unix)", 16, |r| r == 8, |a| {
+        unsafe { ctl.write_volatile(a); }
+        sc(46, wf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    p.put_u64s(2048 + 32, &[0, 0]);
+    // A length no buffer can have still receives what is there.
+    let n = sc(45, rf, AUX + 512, u64::MAX, DONTWAIT, 0, 0);
+    p.check(n == 8, "recvfrom with an oversized length, one message queued (unix)", n);
+    let _ = ksc(1, wf, b"12345678".as_ptr() as u64, 8, 0, 0, 0);
+    p.put_u64s(2048 + 24, &[1]);
+    p.put_u64s(2048 + 64, &[0, 64]);
+    let iov0 = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 64) as *mut u64;
+    p.row("recvmsg iov[0].base (unix)", 64, |r| r == 8, |a| {
+        unsafe { iov0.write_volatile(a); }
+        sc(47, rf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    // An empty transfer does not look at the address; a closed descriptor is
+    // reported before the address.
+    let kbuf = p.canary.as_ptr() as u64;
+    let e = sc(44, wf, kbuf, 0, DONTWAIT, 0, 0);
+    p.check(not_efault(e), "sendto of 0 bytes ignores buf", e);
+    let e = sc(45, rf, kbuf, 0, DONTWAIT, 0, 0);
+    p.check(not_efault(e), "recvfrom of 0 bytes ignores buf", e);
+    let e = sc(45, 9999, kbuf, 64, DONTWAIT, 0, 0);
+    p.check(e == -9, "recvfrom on a closed fd is EBADF", e);
+
+    // ── Socket options ──
+    let opt = sc(41, 2, 0x802, 0, 0, 0, 0);
+    p.put(0, &1u32.to_le_bytes());
+    p.row("setsockopt optval", 4, is_zero, |a| sc(54, opt as u64, 1, 2, a, 4, 0));
+    p.put(2048, &4u32.to_le_bytes());
+    p.row("getsockopt optval", 4, is_zero, |a| sc(55, wf, 1, 3, a, AUX, 0));
+    p.put(0, &4u32.to_le_bytes());
+    p.row("getsockopt optlen", 4, is_zero, |a| sc(55, wf, 1, 3, AUX + 8, a, 0));
+    let e = sc(55, wf, 1, 3, AUX + 8, 0, 0);
+    p.check(e == -14, "getsockopt with NULL optlen", e);
+    let e = sc(55, wf, 1, 3, 0, AUX, 0);
+    p.check(e == 0, "getsockopt with NULL optval stays optional", e);
+
+    // ── AF_UNIX addresses: longer than the AF_INET ones below ──
+    let (ul, uc) = (sc(41, 1, 0x801, 0, 0, 0, 0), sc(41, 1, 0x801, 0, 0, 0, 0));
+    let mut sun = [0u8; 110];
+    sun[0] = 1; // AF_UNIX
+    sun[2..18].copy_from_slice(b"/tmp/uprobe.sock");
+    p.put(0, &sun);
+    p.row("bind addr (unix)", 110, is_zero, |a| sc(49, ul as u64, a, 110, 0, 0, 0));
+    let _ = sc(50, ul as u64, 8, 0, 0, 0, 0);
+    p.row("connect addr (unix)", 110, is_zero, |a| sc(42, uc as u64, a, 110, 0, 0, 0));
+    close_fds(&[uc, ul]);
+
+    // ── TCP: bind, connect, accept with two connections pending ──
+    let lfd = sc(41, 2, 0x801, 0, 0, 0, 0);
+    let (c1, c2) = (sc(41, 2, 1, 0, 0, 0, 0), sc(41, 2, 1, 0, 0, 0, 0));
+    p.put(0, &sockaddr_in(TCP_PORT));
+    p.row("bind addr", 16, is_zero, |a| sc(49, lfd as u64, a, 16, 0, 0, 0));
+    let _ = sc(50, lfd as u64, 8, 0, 0, 0, 0);
+    p.row("connect addr", 16, is_zero, |a| sc(42, c1 as u64, a, 16, 0, 0, 0));
+    p.put(2048, &sockaddr_in(TCP_PORT));
+    let e = sc(42, c2 as u64, AUX, 16, 0, 0, 0);
+    p.check(e == 0, "second connect", e);
+    let _ = poll_net_until(|| crate::net::tcp::has_pending_accept(TCP_PORT));
+    for (what, nr, fd) in [("getsockname", 51u64, c1), ("getpeername", 52, c1),
+                           ("getsockname (unix)", 51, w), ("getpeername (unix)", 52, w)] {
+        let len = if fd == w { 2 } else { 16 };
+        p.put(2048, &16u32.to_le_bytes());
+        p.row(&alloc::format!("{} addr", what), len, is_zero, |a| sc(nr, fd as u64, a, AUX, 0, 0, 0));
+        p.put(0, &16u32.to_le_bytes());
+        p.row(&alloc::format!("{} addrlen", what), 4, is_zero, |a| sc(nr, fd as u64, AUX + 64, a, 0, 0, 0));
+    }
+    // One connection per row: it must still be there for the last call.
+    p.put(2048, &16u32.to_le_bytes());
+    let a1 = p.row("accept addr, connection still pending", 16, |r| r >= 0,
+        |a| sc(43, lfd as u64, a, AUX, 0, 0, 0));
+    p.put(0, &16u32.to_le_bytes());
+    let a2 = p.row("accept4 addrlen, connection still pending", 4, |r| r >= 0,
+        |a| sc(288, lfd as u64, AUX + 64, a, 0x800, 0, 0));
+    close_fds(&[a1, a2, c1, c2, lfd, opt, w, r]);
+
+    // ── UDP: destination and source addresses, one datagram per row ──
+    let u = sc(41, 2, 0x802, 0, 0, 0, 0);
+    let uf = u as u64;
+    p.put(2048, &sockaddr_in(UDP_PORT));
+    let e = sc(49, uf, AUX, 16, 0, 0, 0);
+    p.check(e == 0, "bind the datagram socket", e);
+    let sid = crate::syscall::get_socket_id(pid, u as usize);
+    let arrive = || {
+        crate::net::udp::send([127, 0, 0, 1], 50177, UDP_PORT, b"range-probe");
+        let _ = poll_net_until(|| crate::net::socket::socket_has_data(sid));
+    };
+    arrive();
+    p.row("recvfrom buf (udp)", 64, |r| r == 11, |a| sc(45, uf, a, 64, DONTWAIT, 0, 0));
+    arrive();
+    let e = sc(45, uf, AUX + 64, u64::MAX, DONTWAIT, 0, 0);
+    p.check(e == 11, "recvfrom with an oversized length (udp)", e);
+    p.put(2048, &16u32.to_le_bytes());
+    arrive();
+    p.row("recvfrom src_addr (udp)", 16, |r| r == 11, |a| sc(45, uf, AUX + 64, 64, DONTWAIT, a, AUX));
+    p.put(0, &16u32.to_le_bytes());
+    arrive();
+    p.row("recvfrom addrlen (udp)", 4, |r| r == 11, |a| sc(45, uf, AUX + 64, 64, DONTWAIT, AUX + 256, a));
+    p.put_u64s(2048, &[0, 16, AUX + 64, 1, 0, 0, 0]);
+    p.put_u64s(2048 + 64, &[0, 64]);
+    arrive();
+    p.row("recvmsg iov[0].base (udp)", 64, |r| r == 11, |a| {
+        unsafe { iov0.write_volatile(a); }
+        sc(47, uf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    p.put_u64s(2048 + 64, &[AUX + 128, 64]);
+    let hdr = (0xFFFF_8000_0000_0000 + p.frame + 2048) as *mut u64;
+    arrive();
+    p.row("recvmsg msg_name (udp)", 16, |r| r == 11, |a| {
+        unsafe { hdr.write_volatile(a); hdr.add(1).write_volatile(16); }
+        sc(47, uf, AUX, DONTWAIT, 0, 0, 0)
+    });
+    p.put(2048, &sockaddr_in(UDP_PORT));
+    p.row("sendto buf (udp)", 64, |r| r == 64, |a| sc(44, uf, a, 64, DONTWAIT, AUX, 16));
+    p.put(0, &sockaddr_in(UDP_PORT));
+    p.row("sendto dest_addr (udp)", 16, |r| r == 8, |a| sc(44, uf, AUX, 8, DONTWAIT, a, 16));
+    crate::net::poll();
+    close_fds(&[u]);
+    p.finish(NAME)
+}
+
+fn test_user_range_readiness_calls() -> bool {
+    const NAME: &str = "user range: poll, select and epoll refuse out-of-range addresses";
+    test_header!(NAME);
+    use crate::syscall::{dispatch_linux as sc, dispatch_linux_kernel as ksc};
+    const AUX: u64 = RangeProbe::AUX; // 16 zero bytes: a zero timeval / timespec
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+    p.put(0, &(-1i32).to_le_bytes()); // a pollfd that poll(2) skips
+    p.row("poll fds", 8, is_zero, |a| sc(7, a, 1, 0, 0, 0, 0));
+    if p.red == 0 {
+        // Only on a kernel that checks: elsewhere this walks off the page.
+        let e = sc(7, RangeProbe::VA, 1 << 61, 0, 0, 0, 0);
+        p.check(e == -14, "poll with nfds * 8 overflowing", e);
+    }
+    let e = sc(7, 0, 1, 0, 0, 0, 0);
+    p.check(e == -14, "poll with NULL fds and nfds = 1", e);
+    let e = sc(7, p.canary.as_ptr() as u64, 0, 0, 0, 0, 0);
+    p.check(e == 0, "poll with nfds = 0 ignores fds", e);
+
+    p.put(0, &[0u8; 8]);
+    p.row("select readfds", 8, is_zero, |a| sc(23, 64, a, 0, 0, AUX, 0));
+    p.row("select writefds", 8, is_zero, |a| sc(23, 64, 0, a, 0, AUX, 0));
+    p.row("pselect6 readfds", 8, is_zero, |a| sc(270, 64, a, 0, 0, AUX, 0));
+    p.row("pselect6 writefds", 8, is_zero, |a| sc(270, 64, 0, a, 0, AUX, 0));
+    let e = sc(23, 64, 0, 0, 0, AUX, 0);
+    p.check(e == 0, "select with NULL sets stays optional", e);
+
+    let ep = sc(291, 0, 0, 0, 0, 0, 0) as u64;
+    let (w, r) = unix_pair();
+    let _ = ksc(1, w as u64, b"x".as_ptr() as u64, 1, 0, 0, 0);
+    // Timeouts.  `w` is writable, so a call that overlooks the bad address
+    // returns 1 instead of waiting; the same holds for an empty pollfd array.
+    p.put_u64s(2048 + 256, &[1u64 << w]);
+    for (what, nr) in [("select timeout", 23u64), ("pselect6 timeout", 270)] {
+        p.row(what, 16, |r| r == 1, |a| sc(nr, 64, 0, AUX + 256, 0, a, 0));
+    }
+    p.row("ppoll timeout", 16, is_zero, |a| sc(271, 0, 0, a, 0, 0, 0));
+    // EPOLLIN | EPOLLET: the edge is reported once, so the final call sees it
+    // only if no refused call harvested it.
+    let mut ev = [0u8; 12];
+    ev[..4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+    p.put(0, &ev);
+    p.row("epoll_ctl ADD event", 12, is_zero, |a| sc(233, ep, 1, r as u64, a, 0, 0));
+    p.row("epoll_ctl MOD event", 12, is_zero, |a| sc(233, ep, 3, r as u64, a, 0, 0));
+    let e = sc(233, ep, 1, w as u64, 0, 0, 0);
+    p.check(e == -14, "epoll_ctl ADD with NULL event", e);
+    let _ = sc(233, ep, 2, w as u64, 0, 0, 0);
+    let rearm = || {
+        let _ = ksc(233, ep, 2, r as u64, 0, 0, 0);
+        let _ = ksc(233, ep, 1, r as u64, ev.as_ptr() as u64, 0, 0);
+    };
+    rearm();
+    p.row("epoll_wait events, event still pending", 12, |r| r == 1, |a| sc(232, ep, a, 4, 0, 0, 0));
+    rearm();
+    p.row("epoll_pwait events, event still pending", 12, |r| r == 1, |a| sc(281, ep, a, 4, 0, 0, 0));
+    rearm();
+    p.row("epoll_pwait2 events, event still pending", 12, |r| r == 1, |a| sc(441, ep, a, 4, AUX, 0, 0));
+    rearm();
+    let e = sc(232, ep, 0, 4, 0, 0, 0);
+    p.check(e == -14, "epoll_wait with NULL events", e);
+    let e = sc(232, 9999, p.canary.as_ptr() as u64, 4, 0, 0, 0);
+    p.check(e == -9, "epoll_wait on a closed fd is EBADF", e);
+    close_fds(&[ep as i64, w, r]);
+    p.finish(NAME)
+}
+
+/// arch_prctl(2) SET_FS / SET_GS: the argument is a segment base, and one
+/// outside the user half is EPERM.  The kernel uses neither register, so the
+/// bases can be changed and put back here.
+fn segment_base_rows(p: &mut RangeProbe) {
+    const EPERM: i64 = -1;
+    let limit = crate::syscall::USER_VA_LIMIT;
+    let saved = unsafe { (crate::hal::rdmsr(0xC000_0100), crate::hal::rdmsr(0xC000_0101)) };
+    for (abi, call) in [
+        ("Linux", crate::syscall::dispatch_linux as fn(u64, u64, u64, u64, u64, u64, u64) -> i64),
+        ("native", crate::subsys::aether::dispatch),
+    ] {
+        for (name, code) in [("SET_FS", 0x1002u64), ("SET_GS", 0x1001)] {
+            let mut r = EPERM;
+            // The kernel-half base first: only the others fault if unchecked.
+            for base in [p.canary.as_ptr() as u64, limit, limit + 0x1000] {
+                r = call(158, code, base, 0, 0, 0, 0);
+                if r != EPERM { break; }
+            }
+            p.check(r == EPERM, &alloc::format!("{} arch_prctl {} outside the user half", abi, name), r);
+            let r = call(158, code, limit - 0x1000, 0, 0, 0, 0);
+            p.check(r == 0, &alloc::format!("{} arch_prctl {} in the user half", abi, name), r);
+        }
+    }
+    let _ = crate::syscall::sys_arch_prctl(0x1002, saved.0); // also the saved thread state
+    unsafe {
+        crate::hal::wrmsr(0xC000_0100, saved.0);
+        crate::hal::wrmsr(0xC000_0101, saved.1);
+    }
+}
+
+/// execve(2) argv and envp: the arrays and the strings they name.  The file is
+/// no executable, so a call that accepts its vectors ends in ENOEXEC.
+fn exec_vector_rows(p: &mut RangeProbe) {
+    use crate::mm::vmm;
+    use crate::syscall::dispatch_linux as sc;
+    const AUX: u64 = RangeProbe::AUX;
+    const FILE: &str = "/tmp/uprobe.txt";
+    fn enoexec(r: i64) -> bool { r == -8 }
+    let made = crate::vfs::create_file(FILE).is_ok()
+        && crate::vfs::write_file(FILE, b"not a program").is_ok();
+    p.check(made, "create the file for execve", 0);
+    p.put(2048, b"/tmp/uprobe.txt\0");
+    p.put(0, &[0u8; 64]); // an empty vector, or an empty string
+    let vec0 = (0xFFFF_8000_0000_0000 + p.frame + 2048 + 64) as *mut u64;
+    p.put_u64s(2048 + 64, &[0, 0]);
+    p.row("execve argv", 8, enoexec, |a| sc(59, AUX, a, 0, 0, 0, 0));
+    p.row("execve envp", 8, enoexec, |a| sc(59, AUX, 0, a, 0, 0, 0));
+    p.row("execve argv[0]", 1, enoexec, |a| {
+        unsafe { vec0.write_volatile(a); }
+        sc(59, AUX, AUX + 64, 0, 0, 0, 0)
+    });
+    p.row("execve envp[0]", 1, enoexec, |a| {
+        unsafe { vec0.write_volatile(a); }
+        sc(59, AUX, 0, AUX + 64, 0, 0, 0)
+    });
+    let _ = crate::vfs::remove(FILE);
+
+    // An unterminated string in the last user page: the scan stops at the
+    // limit.  Without the bound it would run into the non-canonical hole.
+    // Whatever is mapped there (the signal trampoline) is put back afterwards.
+    let top = crate::syscall::USER_VA_LIMIT - 4096;
+    let before = vmm::read_leaf(p.cr3, top).map(|(pte, _)| pte);
+    let mapped = vmm::map_page_in(p.cr3, top, p.frame, RangeProbe::USER_RW);
+    p.check(mapped, "map the last user page", 0);
+    if mapped {
+        vmm::invlpg(top);
+        p.put(4092, b"tail");
+        p.put_u64s(0, &[top + 4092, 0]);
+        let argv = crate::subsys::linux::syscall::read_user_argv(RangeProbe::VA);
+        let ok = argv.as_ref().is_some_and(|v| v.len() == 1 && v[0] == "tail");
+        p.check(ok, "argv string that ends at the user limit", 0);
+        match before {
+            Some(pte) => {
+                vmm::map_page_in(p.cr3, top, pte & vmm::ADDR_MASK, pte & !vmm::ADDR_MASK);
+            }
+            None => vmm::unmap_page_in(p.cr3, top),
+        }
+        vmm::invlpg(top);
+    }
+}
+
+fn test_user_range_clone_native_signal() -> bool {
+    const NAME: &str = "user range: clone, native calls and the signal frame";
+    test_header!(NAME);
+    use crate::subsys::aether::dispatch as native;
+    use crate::syscall::dispatch_linux as sc;
+    use astryx_shared::syscall::*;
+    const AUX: u64 = RangeProbe::AUX;
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+
+    // This thread made no system call from ring 3, so with an empty entry frame
+    // a clone that passes its argument checks ends in EAGAIN and creates
+    // nothing, with or without the range checks.
+    let clone = |nr: u64, a: [u64; 5]| {
+        crate::syscall::invalidate_syscall_frame();
+        sc(nr, a[0], a[1], a[2], a[3], a[4], 0)
+    };
+    fn eagain(r: i64) -> bool { r == -11 }
+    const VM: u64 = 0x100;
+    const THREAD: u64 = 0x1_0000;
+    const SETTLS: u64 = 0x8_0000;
+    const PARENT_SETTID: u64 = 0x10_0000;
+    const CHILD_CLEARTID: u64 = 0x20_0000;
+    const CHILD_SETTID: u64 = 0x100_0000;
+    let args = (0xFFFF_8000_0000_0000 + p.frame + 2048) as *mut u64;
+    for (kind, base) in [("thread", VM | THREAD), ("fork", 0)] {
+        // (argument, flag, length, clone(2) position, clone_args word)
+        for (arg, flag, len, pos, word) in [
+            ("parent_tid", PARENT_SETTID, 4usize, 2usize, 3usize),
+            ("child_tid (SETTID)", CHILD_SETTID, 4, 3, 2),
+            ("child_tid (CLEARTID)", CHILD_CLEARTID, 4, 3, 2),
+            ("tls", SETTLS, 1, 4, 7),
+        ] {
+            p.row(&alloc::format!("clone {} {}", kind, arg), len, eagain, |a| {
+                let mut regs = [base | flag, 0, 0, 0, 0];
+                regs[pos] = a;
+                clone(56, regs)
+            });
+            p.row(&alloc::format!("clone3 {} {}", kind, arg), len, eagain, |a| {
+                unsafe {
+                    core::ptr::write_bytes(args, 0, 8);
+                    args.write_volatile(base | flag);
+                    args.add(word).write_volatile(a);
+                }
+                clone(435, [AUX, 64, 0, 0, 0])
+            });
+        }
+    }
+    p.put(0, &[0u8; 64]);
+    p.row("clone3 clone_args", 64, eagain, |a| clone(435, [a, 64, 0, 0, 0]));
+    let e = clone(56, [VM | THREAD | PARENT_SETTID | CHILD_SETTID | CHILD_CLEARTID, 0, 0, 0, 0]);
+    p.check(e == -11, "clone with NULL tid pointers stays optional", e);
+
+    // Native calls: the canary is a relative name that does not exist.
+    p.put(0, b"/tmp/upt");
+    for (what, nr, good) in [
+        ("native mkdir path", SYS_MKDIR, is_zero as fn(i64) -> bool),
+        ("native stat path", SYS_STAT, not_efault),
+        ("native rmdir path", SYS_RMDIR, is_zero),
+        ("native chdir path", SYS_CHDIR, not_efault), // just removed: ENOENT
+        ("native unlink path", SYS_UNLINK, not_efault),
+        ("native exec path", SYS_EXEC, not_efault),
+    ] {
+        p.row(what, 8, good, |a| native(nr, a, 8, AUX, 0, 0, 0));
+    }
+    p.row("native arch_prctl GET_FS addr", 8, is_zero, |a| native(158, 0x1003, a, 0, 0, 0, 0));
+    p.row("native arch_prctl GET_GS addr", 8, is_zero, |a| native(158, 0x1004, a, 0, 0, 0, 0));
+    segment_base_rows(&mut p);
+    exec_vector_rows(&mut p);
+    // The start alone being in range is not enough for these structures.
+    p.put(0, &[0u8; 32]); // SIG_DFL, or an empty set
+    p.row("rt_sigaction act", 32, is_zero, |a| sc(13, 10, a, 0, 8, 0, 0));
+    p.row("rt_sigaction oldact", 32, is_zero, |a| sc(13, 10, 0, a, 8, 0, 0));
+    p.put(0, &[0u8; 32]);
+    p.row("rt_sigprocmask set", 8, is_zero, |a| sc(14, 0, a, 0, 8, 0, 0));
+    p.row("rt_sigprocmask oldset", 8, is_zero, |a| sc(14, 0, 0, a, 8, 0, 0));
+
+    use crate::net::socket::{self, SocketType};
+    const PORT: u16 = 17179;
+    let id = socket::socket_create(SocketType::Udp);
+    let bound = socket::socket_bind(id, PORT).is_ok();
+    p.check(bound, "bind the native datagram socket", 0);
+    p.row("native sendto buf", 11, |r| r == 11,
+        |a| native(SYS_SENDTO, id, a, 11, 0x7F00_0001, PORT as u64, 0));
+    let _ = poll_net_until(|| socket::socket_has_data(id));
+    p.row("native recvfrom buf, data still queued", 64, |r| r > 0,
+        |a| native(SYS_RECVFROM, id, a, 64, 0, 0, 0));
+    let _ = native(SYS_SENDTO, id, RangeProbe::VA, 11, 0x7F00_0001, PORT as u64, 0);
+    let _ = poll_net_until(|| socket::socket_has_data(id));
+    let e = native(SYS_RECVFROM, id, RangeProbe::VA, u64::MAX, 0, 0, 0);
+    p.check(e > 0, "native recvfrom with an oversized length", e);
+    socket::socket_close(id);
+
+    // A signal frame below a kernel-half stack pointer: the direct map uses
+    // large pages, which the page walk alone took for user-writable.
+    let writable = crate::signal::is_user_writable_range(p.cr3, 0xFFFF_8000_0000_0000 + p.frame, 64);
+    p.check(!writable, "signal frame in the kernel half", writable as i64);
+    p.finish(NAME)
+}
+
+fn test_user_range_ioctls() -> bool {
+    const NAME: &str = "user range: ioctl arguments";
+    test_header!(NAME);
+    use crate::drivers::tty::*;
+    use crate::syscall::{dispatch_linux as sc, sys_open_test};
+    let Some(mut p) = RangeProbe::new() else {
+        test_fail!(NAME, "could not map the user page");
+        return false;
+    };
+    let saved = TTY0.lock().get_termios();
+    let tty = sys_open_test("/dev/tty", 2);
+    let ptmx = sys_open_test("/dev/ptmx", 2);
+    p.check(tty >= 0 && ptmx >= 0, "open /dev/tty and /dev/ptmx", tty.min(ptmx));
+
+    let mut io = |p: &mut RangeProbe, dev: &str, name: &str, fd: i64, req: u64, len: usize, good| {
+        p.row(&alloc::format!("ioctl {} {}", dev, name), len, good, |a| sc(16, fd as u64, req, a, 0, 0, 0))
+    };
+    io(&mut p, "ptmx", "TIOCSPTLCK", ptmx, 0x4004_5431, 4, is_zero); // 0 = unlock
+    io(&mut p, "ptmx", "TIOCGPTLCK", ptmx, 0x8004_5439, 4, is_zero);
+    io(&mut p, "ptmx", "TIOCGPTN", ptmx, 0x8004_5430, 4, is_zero);
+    let pts = sys_open_test(&alloc::format!("/dev/pts/{}", p.u32_at(0)), 2);
+    p.check(pts >= 0, "open the pty slave", pts);
+    // Each "get" leaves in the user page the object its "set" then reads.
+    for (dev, fd) in [("tty", tty), ("ptmx", ptmx), ("pts", pts)] {
+        for (name, req, len) in [
+            ("TCGETS", TCGETS, 36usize), ("TCSETS", TCSETS, 36),
+            ("TCSETSW", TCSETSW, 36), ("TCSETSF", TCSETSF, 36),
+            ("TIOCGWINSZ", TIOCGWINSZ, 8), ("TIOCSWINSZ", TIOCSWINSZ, 8),
+            ("TIOCGPGRP", TIOCGPGRP, 4), ("TIOCSPGRP", TIOCSPGRP, 4),
+            ("TIOCGETSID", TIOCGETSID, 4),
+        ] {
+            io(&mut p, dev, name, fd, req, len, not_efault);
+        }
+    }
+    let e = sc(16, ptmx as u64, 0x8004_5430, 0, 0, 0, 0);
+    p.check(e == -14, "ioctl ptmx TIOCGPTN with NULL", e);
+    let kbuf = p.canary.as_ptr() as u64;
+    let e = sc(16, ptmx as u64, TIOCSCTTY, kbuf, 0, 0, 0);
+    p.check(not_efault(e), "ioctl TIOCSCTTY takes no address", e);
+
+    let evdev = sys_open_test("/dev/input/event0", 0);
+    p.check(evdev >= 0, "open /dev/input/event0", evdev);
+    io(&mut p, "evdev", "EVIOCGVERSION", evdev, 0x8004_4501, 4, is_zero);
+    io(&mut p, "evdev", "EVIOCGID", evdev, 0x8008_4502, 8, is_zero);
+    io(&mut p, "evdev", "EVIOCGNAME", evdev, 0x8040_4506, 1, |r| r == 1);
+
+    // Opening /dev/dsp needs the audio device; its handler does not.
+    for (name, req, val) in [("SPEED", 0xC004_5002u64, 48_000u32),
+                             ("SETFMT", 0xC004_5005, 0x10), ("CHANNELS", 0xC004_5006, 2)] {
+        p.put(0, &val.to_le_bytes());
+        p.row(&alloc::format!("ioctl dsp {}", name), 4, is_zero,
+            |a| crate::syscall::sys_dsp_ioctl(req, a as *mut u8));
+    }
+    // The framebuffer handler checks the address before it looks for the
+    // device, which the test guest does not have.
+    p.put(0, &[0u8; 160]); // a zero mode is ignored
+    for (name, req, len) in [("FBIOGET_VSCREENINFO", 0x4600u64, 160usize),
+                             ("FBIOPUT_VSCREENINFO", 0x4601, 8), ("FBIOGET_FSCREENINFO", 0x4602, 80)] {
+        p.row(&alloc::format!("ioctl fb {}", name), len, not_efault,
+            |a| crate::syscall::sys_fbdev_ioctl(req, a as *mut u8));
+    }
+    close_fds(&[evdev, pts, ptmx, tty]);
+    TTY0.lock().set_termios(&saved);
+    p.finish(NAME)
+}
+
+// ── read/write family: a buffer outside user space is refused with EFAULT ────
+
+/// Descriptors shared by the rows of [`test_rw_buffer_range_efault`].
+#[cfg(feature = "test-mode")]
+struct RwFds { file: u64, pipe_r: u64, pipe_w: u64, unix: u64, unix_peer: u64, efd: u64, tfd: u64, zero: u64 }
+
+/// Everything a refused call must leave as it was.
+#[cfg(feature = "test-mode")]
+#[derive(PartialEq)]
+struct RwState { file_off: i64, file: [u8; 64], pipe_bytes: usize, unix_bytes: usize, efd: Option<u64>, timer_ready: bool }
+
+#[cfg(feature = "test-mode")]
+impl RwState {
+    /// Names of the properties that differ between `self` and `now`.
+    fn changes(&self, now: &Self) -> alloc::vec::Vec<&'static str> {
+        [("file offset moved", self.file_off != now.file_off),
+         ("file contents changed", self.file != now.file),
+         ("pipe bytes changed", self.pipe_bytes != now.pipe_bytes),
+         ("socket bytes consumed", self.unix_bytes != now.unix_bytes),
+         ("eventfd count changed", self.efd != now.efd),
+         ("timer expiry consumed", self.timer_ready != now.timer_ready)]
+            .iter().filter(|c| c.1).map(|c| c.0).collect()
+    }
+}
+
+#[cfg(feature = "test-mode")]
+impl RwFds {
+    /// `None` names a fixture that could not be built.
+    fn open() -> Result<Self, &'static str> {
+        use crate::syscall::dispatch_linux_kernel as k;
+        const NONBLOCK: u64 = 0x800;
+        let file = crate::syscall::sys_open_test("/tmp/rw_range_test", 0x242 /* O_RDWR|O_CREAT|O_TRUNC */);
+        let zero = crate::syscall::sys_open_test("/dev/zero", 0);
+        let (mut p, mut u) = ([0u32; 2], [0u32; 2]);
+        if file < 0 || zero < 0 { return Err("open"); }
+        if k(293, p.as_mut_ptr() as u64, NONBLOCK, 0, 0, 0, 0) != 0 { return Err("pipe2"); }
+        if k(53, 1, 1 | NONBLOCK, 0, u.as_mut_ptr() as u64, 0, 0) != 0 { return Err("socketpair"); }
+        let efd = k(290, 5, NONBLOCK, 0, 0, 0, 0);
+        let tfd = k(283, 1, NONBLOCK, 0, 0, 0, 0);
+        if efd < 0 || tfd < 0 { return Err("eventfd2/timerfd_create"); }
+        let f = RwFds { file: file as u64, pipe_r: p[0] as u64, pipe_w: p[1] as u64, unix: u[0] as u64,
+                        unix_peer: u[1] as u64, efd: efd as u64, tfd: tfd as u64, zero: zero as u64 };
+        let data = [0x41u8; 64];
+        for fd in [f.file, f.pipe_w, f.unix_peer] {
+            if k(1, fd, data.as_ptr() as u64, 64, 0, 0, 0) != 64 { return Err("fill"); }
+        }
+        // File offset 4: distinct from 0, the offset every positioned row uses.
+        if k(8, f.file, 4, 0, 0, 0, 0) != 4 { return Err("lseek"); }
+        let once = [0u64, 0, 0, 1]; // one shot, 1 ns
+        if k(286, f.tfd, 0, once.as_ptr() as u64, 0, 0, 0) != 0 { return Err("timerfd_settime"); }
+        let start = crate::arch::x86_64::irq::get_ticks();
+        while !f.state().timer_ready {
+            if crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) > 100 { return Err("timer never expired"); }
+            core::hint::spin_loop();
+        }
+        Ok(f)
+    }
+
+    fn state(&self) -> RwState {
+        use crate::syscall::dispatch_linux_kernel as k;
+        let pid = crate::proc::current_pid_lockless();
+        let mut file = [0u8; 64];
+        k(17, self.file, file.as_mut_ptr() as u64, 64, 0, 0, 0);
+        let pipe = crate::syscall::get_pipe_id(pid, self.pipe_r as usize);
+        RwState {
+            file_off: k(8, self.file, 0, 1 /* SEEK_CUR */, 0, 0, 0),
+            file,
+            pipe_bytes: crate::ipc::pipe::pipe_capacity(pipe).unwrap_or(0) - crate::ipc::pipe::pipe_space(pipe),
+            unix_bytes: crate::net::unix::bytes_available(
+                crate::syscall::get_unix_socket_id(pid, self.unix as usize)),
+            efd: crate::ipc::eventfd::peek_counter(crate::syscall::get_eventfd_id(pid, self.efd as usize)),
+            timer_ready: crate::ipc::timerfd::is_readable(crate::syscall::get_timerfd_id(pid, self.tfd as usize)),
+        }
+    }
+
+    fn close(&self) {
+        for fd in [self.file, self.pipe_r, self.pipe_w, self.unix, self.unix_peer, self.efd, self.tfd, self.zero] {
+            crate::syscall::dispatch_linux_kernel(3, fd, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
+/// POSIX.1-2017 read(), write(), pread(), pwrite(), readv(), writev() and the
+/// preadv(2)/pwritev(2) man page: a buffer outside the caller's address space
+/// is EFAULT.  Every call is made through the real dispatcher WITHOUT the
+/// in-kernel bypass, so it takes the path a user program's call takes.
+///
+/// The first hostile address is a kernel buffer holding a known pattern: a
+/// kernel without the check reads or overwrites it harmlessly and visibly.
+/// Where the argument is the iovec array, that buffer is a well-formed array
+/// naming a good segment, so a kernel that reads it completes the transfer.
+/// The other addresses would fault such a kernel, so a row tries them only
+/// after it has refused the first one.
+#[cfg(feature = "test-mode")]
+fn test_rw_buffer_range_efault() -> bool {
+    const NAME: &str = "read/write family: out-of-range buffer is EFAULT with no side effect";
+    test_header!(NAME);
+    use crate::syscall::{dispatch_linux as sc, USER_VA_LIMIT};
+    use crate::mm::vmm::{self, PAGE_PRESENT, PAGE_WRITABLE, PAGE_NO_EXECUTE};
+    const EFAULT: i64 = -14;
+    const EBADF: i64 = -9;
+    const LEN: u64 = 16;
+    const CANARY: u8 = 0x5A;
+    /// What the hostile address is passed as.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Arg { Buffer, IovArray, SecondSegment }
+
+    // A user-half page (PML4[0], 256 GiB) in the kernel address space the
+    // suite runs on: iovec arrays, good segments and the positive controls.
+    const UVA: u64 = 0x0000_0040_0000_0000;
+    let cr3 = vmm::get_cr3() & vmm::ADDR_MASK;
+    if vmm::read_leaf(cr3, UVA).is_some() {
+        test_fail!(NAME, "test page {:#x} already mapped", UVA);
+        return false;
+    }
+    let Some(frame) = crate::mm::pmm::alloc_page() else { test_fail!(NAME, "alloc_page"); return false; };
+    if !vmm::map_page_in(cr3, UVA, frame, PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE) {
+        crate::mm::pmm::free_page(frame);
+        test_fail!(NAME, "map_page_in");
+        return false;
+    }
+    vmm::invlpg(UVA);
+    // The same page through the direct map.
+    let page = (0xFFFF_8000_0000_0000u64 + frame) as *mut u8;
+    // SAFETY (all accesses through `page`): the frame is owned by this test.
+    let user = |off: usize, n: usize| unsafe { core::slice::from_raw_parts(page.add(off) as *const u8, n) };
+    let fill = |off: usize, b: u8, n: usize| unsafe { core::ptr::write_bytes(page.add(off), b, n) };
+    // iovec array at UVA+0, segment buffers at UVA+0x100 and UVA+0x200.
+    let iov = |segs: [[u64; 2]; 2]| { unsafe { core::ptr::write_volatile(page as *mut [[u64; 2]; 2], segs) }; UVA };
+    const SEG0: u64 = UVA + 0x100;
+    const SEG1: u64 = UVA + 0x200;
+
+    let mut canary = alloc::boxed::Box::new([CANARY; 64]);
+    let kva = canary.as_mut_ptr();
+    let canary_ok = || (0..64).all(|i| unsafe { core::ptr::read_volatile(kva.add(i)) } == CANARY);
+    // The kernel-owned buffer of the iovec-array rows.  Nothing writes it.
+    let kiov = alloc::boxed::Box::new([[SEG0, 8u64], [0, 0]]);
+    let kiov_va = kiov.as_ptr() as u64;
+
+    let mut ok = true;
+    macro_rules! check {
+        ($c:expr, $($m:tt)*) => { if !$c { test_fail!(NAME, $($m)*); ok = false; } };
+    }
+
+    use Arg::*;
+    let kernel_buf = |arg: Arg| if arg == IovArray { kiov_va } else { kva as u64 };
+    let call = |nr: u64, fd: u64, arg: Arg, p: u64| match arg {
+        Buffer => sc(nr, fd, p, LEN, 0, 0, 0),
+        IovArray => sc(nr, fd, p, 1, 0, 0, 0),
+        SecondSegment => sc(nr, fd, iov([[SEG0, 8], [p, LEN]]), 2, 0, 0, 0),
+    };
+    // Every call of the family, with the descriptors it serves from the
+    // terminal when they have no file behind them.
+    let family: [(&str, u64, &[u64]); 8] = [
+        ("read", 0, &[0]), ("write", 1, &[1, 2]), ("pread64", 17, &[]), ("pwrite64", 18, &[]),
+        ("readv", 19, &[0]), ("writev", 20, &[1, 2]), ("preadv", 295, &[]), ("pwritev", 296, &[]),
+    ];
+
+    // Descriptors 0-2 with no file, and one that was never open.  Lift out
+    // whatever the suite left at 0-2 for each call.  One the call serves from
+    // the terminal is EFAULT; any other is EBADF, with a bad buffer and with a
+    // good one alike.
+    let pid = crate::proc::current_pid_lockless();
+    let swap_fd = |n: usize, new: Option<crate::vfs::FileDescriptor>| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let slot = procs.iter_mut().find(|p| p.pid == pid)?.file_descriptors.get_mut(n)?;
+        core::mem::replace(slot, new)
+    };
+    for (name, nr, tty_fds) in family {
+        for fd in [0u64, 1, 2, 4000] {
+            let tty = tty_fds.contains(&fd);
+            let want = if tty { EFAULT } else { EBADF };
+            for &arg in if nr <= 18 { &[Buffer][..] } else { &[IovArray, SecondSegment][..] } {
+                let saved = swap_fd(fd as usize, None);
+                let r = call(nr, fd, arg, kernel_buf(arg));
+                // Not made on the terminal, where it would transfer.
+                let good = if tty { want } else { call(nr, fd, arg, if arg == IovArray { iov([[SEG0, 8], [0, 0]]) } else { SEG1 }) };
+                swap_fd(fd as usize, saved);
+                check!(r == want && canary_ok(), "{}(fd {}, no file) {:?} = kernel buffer: returned {}, want {}", name, fd, arg, r, want);
+                check!(good == want, "{}(fd {}, no file) {:?} = user buffer: returned {}, want {}", name, fd, arg, good, want);
+                unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+            }
+        }
+    }
+
+    match RwFds::open() {
+        Err(what) => { check!(false, "fixture: {}", what); }
+        Ok(f) => {
+            let rows: [(&str, u64, u64, &[Arg]); 18] = [
+                ("read(file)", 0, f.file, &[Buffer]),
+                ("read(pipe)", 0, f.pipe_r, &[Buffer]),
+                ("read(unix)", 0, f.unix, &[Buffer]),
+                ("read(eventfd)", 0, f.efd, &[Buffer]),
+                ("read(timerfd)", 0, f.tfd, &[Buffer]),
+                ("read(/dev/zero)", 0, f.zero, &[Buffer]),
+                ("write(file)", 1, f.file, &[Buffer]),
+                ("write(pipe)", 1, f.pipe_w, &[Buffer]),
+                ("write(unix)", 1, f.unix, &[Buffer]),
+                ("write(eventfd)", 1, f.efd, &[Buffer]),
+                ("pread64(file)", 17, f.file, &[Buffer]),
+                ("pwrite64(file)", 18, f.file, &[Buffer]),
+                ("readv(file)", 19, f.file, &[IovArray, SecondSegment]),
+                ("readv(pipe)", 19, f.pipe_r, &[IovArray, SecondSegment]),
+                ("writev(file)", 20, f.file, &[IovArray, SecondSegment]),
+                ("writev(pipe)", 20, f.pipe_w, &[IovArray, SecondSegment]),
+                ("preadv(file)", 295, f.file, &[IovArray, SecondSegment]),
+                ("pwritev(file)", 296, f.file, &[IovArray, SecondSegment]),
+            ];
+            let hostile = [
+                ("kernel buffer", 0), // replaced by `kernel_buf(arg)`
+                ("non-canonical", 0x0000_9000_0000_0000),
+                ("straddles the user limit", USER_VA_LIMIT - 8),
+                ("address + length wraps", u64::MAX - 7),
+            ];
+            for (name, nr, fd, args) in rows {
+                for &arg in args {
+                    for (what, p) in hostile {
+                        let p = if p == 0 { kernel_buf(arg) } else { p };
+                        let before = f.state();
+                        fill(0x100, 0xEE, 8);
+                        let r = call(nr, fd, arg, p);
+                        let after = f.state();
+                        let mut bad = before.changes(&after);
+                        if !canary_ok() { bad.push("kernel buffer overwritten"); }
+                        if unsafe { core::ptr::read_volatile(&*kiov) } != [[SEG0, 8], [0, 0]] { bad.push("kernel iovec array overwritten"); }
+                        if user(0x100, 8) != [0xEE; 8] { bad.push("first segment transferred"); }
+                        check!(r == EFAULT && bad.is_empty(), "{} {:?} = {} {:#x}: returned {}, want {}; {:?}",
+                               name, arg, what, p, r, EFAULT, bad);
+                        unsafe { core::ptr::write_bytes(kva, CANARY, 64) };
+                        if r != EFAULT { break; } // the remaining addresses could fault this kernel
+                    }
+                }
+            }
+
+            // A zero-length transfer touches no memory and is not refused.
+            for (name, nr) in [("read", 0u64), ("write", 1), ("pread64", 17), ("pwrite64", 18)] {
+                let r = sc(nr, f.file, kva as u64, 0, 0, 0, 0);
+                check!(r == 0, "{}(file, kernel buffer, 0): returned {}, want 0", name, r);
+            }
+            // POSIX readv(): EINVAL if the iov_len sum overflows ssize_t.
+            for (name, nr) in [("readv", 19u64), ("preadv", 295)] {
+                let before = f.state();
+                let r = sc(nr, f.file, iov([[SEG0, 8], [SEG1, i64::MAX as u64]]), 2, 0, 0, 0);
+                check!(r == -22 && f.state() == before, "{}: length sum overflow returned {}, want -22", name, r);
+            }
+
+            // Positive controls: the same calls with user-half buffers.  They
+            // also show the refused calls above consumed nothing.
+            let good = |name: &str, r: i64, want: i64, off: usize, bytes: &[u8]| -> bool {
+                if r == want && user(off, bytes.len()) == bytes { return true; }
+                test_fail!(NAME, "control {}: returned {}, want {}; buffer {:x?}", name, r, want, user(off, bytes.len()));
+                false
+            };
+            fill(0x100, 0, 0x200);
+            if ok {
+                ok &= good("read(eventfd)", sc(0, f.efd, SEG0, 8, 0, 0, 0), 8, 0x100, &5u64.to_le_bytes());
+                ok &= good("read(timerfd)", sc(0, f.tfd, SEG0, 8, 0, 0, 0), 8, 0x100, &1u64.to_le_bytes());
+                ok &= good("read(pipe)", sc(0, f.pipe_r, SEG0, 32, 0, 0, 0), 32, 0x100, &[0x41; 32]);
+                ok &= good("read(unix)", sc(0, f.unix, SEG1, 100, 0, 0, 0), 64, 0x200, &[0x41; 64]);
+                fill(0x100, 0x42, 8);
+                fill(0x200, 0x43, 8);
+                let two = [[SEG0, 8], [SEG1, 8]];
+                check!(sc(1, f.file, SEG0, 8, 0, 0, 0) == 8, "control write(file)");              // 4..12  = B
+                check!(sc(20, f.file, iov(two), 2, 0, 0, 0) == 16, "control writev(file)");       // 12..28 = B C
+                check!(sc(18, f.file, SEG1, 4, 0, 0, 0) == 4, "control pwrite64(file)");          // 0..4   = C
+                check!(sc(296, f.file, iov(two), 2, 40, 0, 0) == 16, "control pwritev(file)");    // 40..56 = B C
+                let mut want = [0x41u8; 64];
+                want[..4].fill(0x43); want[4..20].fill(0x42); want[20..28].fill(0x43);
+                want[40..48].fill(0x42); want[48..56].fill(0x43);
+                let st = f.state();
+                check!(st.file == want && st.file_off == 28, "control writes: offset {} file {:x?}", st.file_off, st.file);
+                ok &= good("pread64(file)", sc(17, f.file, SEG0, 8, 0, 0, 0), 8, 0x100, &want[..8]);
+                ok &= good("preadv(file)", sc(295, f.file, iov(two), 2, 40, 0, 0), 16, 0x200, &want[48..56]);
+                ok &= good("readv(file)", sc(19, f.file, iov(two), 2, 0, 0, 0), 16, 0x200, &want[36..44]);
+                ok &= good("read(file)", sc(0, f.file, SEG0, 8, 0, 0, 0), 8, 0x100, &want[44..52]);
+                check!(sc(1, f.pipe_w, SEG0, 8, 0, 0, 0) == 8 && f.state().pipe_bytes == 40, "control write(pipe)");
+            }
+            f.close();
+            crate::syscall::dispatch_linux_kernel(87, b"/tmp/rw_range_test\0".as_ptr() as u64, 0, 0, 0, 0, 0);
+        }
+    }
+
+    vmm::unmap_page_in(cr3, UVA);
+    vmm::invlpg(UVA);
+    crate::mm::pmm::free_page(frame);
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+/// POSIX.1-2017 read(): with `nbyte` 0 the call returns 0.  On a pipe it must
+/// not wait for data, nor loop because the pipe already has some.
+///
+/// The wait is bounded by a signal left pending for the process during the
+/// calls on blocking descriptors: a handler that enters the pipe wait loop
+/// leaves it at once with EINTR (-4), and one on a non-blocking descriptor
+/// with EAGAIN (-11), so a regression is a wrong result, not a hang.
+#[cfg(feature = "test-mode")]
+fn test_pipe_read_zero_length() -> bool {
+    const NAME: &str = "read(pipe, buf, 0) returns 0 at once, with and without data";
+    test_header!(NAME);
+    use crate::syscall::dispatch_linux_kernel as k;
+    let pid = crate::proc::current_pid_lockless();
+    // Replace the process's signal state by one with SIGUSR1 pending; returns
+    // the previous state for the caller to put back.
+    let swap_signals = |new: Option<crate::signal::SignalState>| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid)?;
+        let hint = new.as_ref().map_or(0, |s| s.pending);
+        let old = core::mem::replace(&mut p.signal_state, new);
+        crate::proc::signal_pending_hint_set(pid, hint);
+        old
+    };
+    let mut ok = true;
+    for (flags, mode) in [(0u64, "blocking"), (0x800, "non-blocking")] {
+        for with_data in [false, true] {
+            let mut p = [0u32; 2];
+            if k(293, p.as_mut_ptr() as u64, flags, 0, 0, 0, 0) != 0 {
+                test_fail!(NAME, "pipe2");
+                return false;
+            }
+            let (r, w) = (p[0] as u64, p[1] as u64);
+            if with_data { k(1, w, b"abc".as_ptr() as u64, 3, 0, 0, 0); }
+            let mut buf = [0u8; 4];
+            let mut pending = crate::signal::SignalState::new();
+            pending.pending = crate::signal::sigbit(10 /* SIGUSR1 */);
+            let old = swap_signals(Some(pending));
+            let got = k(0, r, buf.as_mut_ptr() as u64, 0, 0, 0, 0);
+            swap_signals(old);
+            if got != 0 {
+                test_fail!(NAME, "{} pipe, data queued {}: read(.., 0) returned {}, want 0", mode, with_data, got);
+                ok = false;
+            }
+            if with_data {
+                let n = k(0, r, buf.as_mut_ptr() as u64, 4, 0, 0, 0);
+                if n != 3 || &buf[..3] != b"abc" {
+                    test_fail!(NAME, "{} pipe: queued bytes lost, next read returned {}", mode, n);
+                    ok = false;
+                }
+            }
+            k(3, r, 0, 0, 0, 0, 0);
+            k(3, w, 0, 0, 0, 0, 0);
+        }
+    }
+    if ok { test_pass!(NAME); }
+    ok
 }
 
 // ── Test 221: SMAP STAC/CLAC bracket regression ──────────────────────────────
