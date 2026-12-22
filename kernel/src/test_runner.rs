@@ -2904,6 +2904,10 @@ pub fn run() -> ! {
     total += 1;
     if test_clone3_clear_sighand() { passed += 1; }
 
+    // ── signal actions, mask and pending set over fork, clone and execve ──
+    total += 1;
+    if test_signal_state_across_fork_and_exec() { passed += 1; }
+
     // ── Test 208: clone3 + wake_vfork_parent on execve ────────────────────
     total += 1;
     if test_clone3_wake_vfork_on_execve() { passed += 1; }
@@ -52602,9 +52606,20 @@ fn test_clone3_clear_sighand() -> bool {
     };
     test_println!("  child PID {}", child_pid);
 
-    // Verify pre-clear: child's table starts at the per-process default
-    // (SignalState::new()).  We won't assert that — what matters is what
-    // happens AFTER clear_sighand.
+    // Before the clear the child has a copy of the parent's table.
+    let inherited = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        procs.iter().find(|p| p.pid == child_pid).and_then(|p| p.signal_state.as_ref()).map_or(false, |ss| {
+            let usr1 = crate::signal::SIGUSR1 as usize;
+            matches!(ss.actions[usr1], crate::signal::SigAction::Handler { addr: 0xCAFE_0001, .. })
+                && ss.action_flags[usr1] == 0x1234_5678 && ss.action_mask[usr1] == 0x0F0F_F0F0
+                && matches!(ss.actions[crate::signal::SIGUSR2 as usize], crate::signal::SigAction::Ignore)
+        })
+    };
+    if !inherited {
+        test_fail!("clone3_clear_sighand", "the child did not inherit the parent's signal actions");
+        return false;
+    }
 
     // Apply CLONE_CLEAR_SIGHAND.
     let ok = crate::proc::clear_sighand(child_pid);
@@ -52634,21 +52649,19 @@ fn test_clone3_clear_sighand() -> bool {
         test_fail!("clone3_clear_sighand", "child SIGUSR1 not Default after clear: {:?}", c_usr1);
         return false;
     }
-    // SIGUSR2 must be preserved as Ignore... but the child's table is fresh,
-    // so SIGUSR2 starts as Default (not Ignore).  Per the spec, SIG_IGN is
-    // preserved.  Since the child's table came from SignalState::new() at
-    // fork_process_share_vm time, SIGUSR2 is Default both before and after
-    // — that's the documented behaviour.  However, to actually exercise the
-    // SIG_IGN-preserved branch, we directly set SIGUSR2 to Ignore on the
-    // CHILD (post-fork, pre-clear) and re-run clear_sighand.
+    // SIGUSR2 must be preserved as Ignore; SIGINT (Handler) must be reset.
+    if !matches!(c_usr2, crate::signal::SigAction::Ignore)
+        || !matches!(c_int, crate::signal::SigAction::Default) {
+        test_fail!("clone3_clear_sighand", "after clear: SIGUSR2={:?} (want Ignore), SIGINT={:?} (want Default)",
+            c_usr2, c_int);
+        return false;
+    }
 
-    // Re-prime: set child's SIGUSR2 to Ignore and SIGINT to a Handler, then
-    // re-clear.  This proves the SIG_IGN preservation arm.
+    // Again with sa_flags set and a caught signal pending.
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         let p = procs.iter_mut().find(|p| p.pid == child_pid).unwrap();
         let ss = p.signal_state.as_mut().unwrap();
-        ss.actions[crate::signal::SIGUSR2 as usize] = crate::signal::SigAction::Ignore;
         ss.actions[crate::signal::SIGINT  as usize] =
             crate::signal::SigAction::Handler { addr: 0xC0DE_0001, restorer: 0 };
         ss.action_flags[crate::signal::SIGINT as usize] = 0xCAFEBABE;
@@ -52749,6 +52762,46 @@ fn test_clone3_clear_sighand() -> bool {
     }
 
     test_pass!("clone3 + CLONE_CLEAR_SIGHAND");
+    true
+}
+
+/// Runs /disk/bin/signal_inherit_test (userspace/signal_inherit_test.c): a new
+/// process has its creator's signal actions and mask and nothing pending; a new
+/// program image has no caught signal left, and the ignored, blocked and pending
+/// ones as they were (POSIX.1-2017 fork(), exec).
+fn test_signal_state_across_fork_and_exec() -> bool {
+    const NAME: &str = "signal state across fork, clone and execve";
+    const PATH: &str = "/disk/bin/signal_inherit_test";
+    test_header!(NAME);
+    let elf = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e); return false; }
+    };
+    let Some(pid) = blocked_user_process("signal_inherit_test", &elf, &[PATH]) else {
+        test_fail!(NAME, "cannot create the process"); return false;
+    };
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe_id);
+    let ended = run_until_ended(pid);
+    // About 1 KiB of output, well inside the pipe's capacity.
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 512];
+    while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
+    for line in text.lines() { test_println!("  {}", line); }
+    if ended.is_none() {
+        crate::proc::exit_group_pid(pid, 0); // not into the rest of the suite
+    }
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if ended != Some((0, 0)) || !text.contains("[SIGINHERIT] done failures=0") {
+        test_fail!(NAME, "(exit status, signal) = {:?} — see [SIGINHERIT] FAIL lines", ended);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 

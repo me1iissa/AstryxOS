@@ -2290,6 +2290,13 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
             // its own location (Mozilla's dependentlibs.list is the W120
             // motivating case).
             p.exe_path = Some(final_path.clone());
+            // Handlers are addresses in the old image: caught signals go back
+            // to the default action (POSIX.1-2017 exec).  In the same lock hold
+            // as the swap, so no signal finds the new image with old handlers,
+            // and a call that fails has changed nothing.
+            if let Some(ss) = p.signal_state.as_mut() {
+                ss.reset_caught_for_pid(pid);
+            }
             // Take every descriptor marked close-on-exec out of the table;
             // the objects behind them are released below, once PROCESS_TABLE
             // is free.
@@ -2753,10 +2760,11 @@ pub(crate) fn sys_fork() -> i64 {
 }
 
 /// Fork implementation shared by sys_fork() (syscall 57) and clone()-style fork (syscall 56).
-/// `clone_flags` and `child_tidptr` are only used when called from clone().
+/// `clone_flags` and `child_tidptr` are only used when called from clone() or clone3().
 pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
     const CLONE_CHILD_SETTID: u64 = 0x01000000;
     const CLONE_CHILD_CLEARTID: u64 = 0x00200000;
+    const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000; // clone3(2) only
 
     let parent_pid = crate::proc::current_pid_lockless();
     let parent_tid = crate::proc::current_tid();
@@ -2789,6 +2797,10 @@ pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
             // CLONE_CHILD_CLEARTID: store child_tidptr in thread so exit() can futex-wake it.
             if clone_flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
                 crate::proc::set_clear_child_tid(child_pid, child_tid, child_tidptr);
+            }
+
+            if clone_flags & CLONE_CLEAR_SIGHAND != 0 {
+                crate::proc::clear_sighand(child_pid);
             }
 
             // Now that fork_user_regs are written, unblock the child so the scheduler
