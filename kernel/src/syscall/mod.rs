@@ -3804,7 +3804,7 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     // `open(2)` guarantees the lowest free descriptor.  Routing by
     // file_type instead of by fd number keeps the per-pair termios
     // contract intact for those callers.
-    let (open_path, file_type, inode, is_console, fd_present) = {
+    let (open_path, file_type, inode, is_console, fd_present, flags) = {
         let pid = crate::proc::current_pid_lockless();
         let procs = crate::proc::PROCESS_TABLE.lock();
         let fd_opt = procs.iter()
@@ -3812,8 +3812,8 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
             .and_then(|p| p.file_descriptors.get(fd_num))
             .and_then(|f| f.as_ref());
         match fd_opt {
-            Some(f) => (f.open_path.clone(), f.file_type, f.inode, f.is_console, true),
-            None    => (alloc::string::String::new(), crate::vfs::FileType::RegularFile, 0, false, false),
+            Some(f) => (f.open_path.clone(), f.file_type, f.inode, f.is_console, true, f.flags),
+            None    => (alloc::string::String::new(), crate::vfs::FileType::RegularFile, 0, false, false, crate::vfs::flags::O_RDWR),
         }
     };
 
@@ -3830,7 +3830,8 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     // `is_console=false` (e.g. an `open("/dev/ptmx")` that happens to
     // land on fd 0 after `close(0)`) still routes by file_type below.
     if is_console || (!fd_present && fd_num <= 2) {
-        return crate::drivers::tty::tty_ioctl(request, arg_ptr);
+        let may_read = flags & 3 != crate::vfs::flags::O_WRONLY;
+        return crate::drivers::tty::TTY0.ioctl(request, arg_ptr as u64, may_read);
     }
 
     // PTY ioctls.  Both ends route through per-pair handlers so a TUI
@@ -3852,7 +3853,7 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
         sys_fbdev_ioctl(request, arg_ptr)
     } else if open_path.starts_with("/dev/input/") {
         sys_input_ioctl(request, arg_ptr)
-    } else if open_path.starts_with("/dev/tty") || open_path.starts_with("/dev/pts") || open_path == "/dev/console" {
+    } else if open_path.starts_with("/dev/pts") {
         crate::drivers::tty::tty_ioctl(request, arg_ptr)
     } else if open_path == "/dev/dsp" {
         sys_dsp_ioctl(request, arg_ptr)
@@ -3943,7 +3944,8 @@ pub(crate) fn sys_pty_master_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) ->
         TIOCSPGRP => {
             if !arg_ptr.is_null() {
                 let pgid = unsafe { core::ptr::read_unaligned(arg_ptr as *const i32) };
-                crate::drivers::pty::set_fg_pgid(pty_n, pgid as u32);
+                let sid = crate::drivers::tty::Caller::current().map_or(0, |c| c.sid);
+                crate::drivers::pty::set_fg_pgid(pty_n, pgid as u32, sid);
             }
             0
         }
@@ -3999,7 +4001,15 @@ pub(crate) fn sys_pty_slave_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) -> 
         }
         TIOCGPGRP => {
             if !arg_ptr.is_null() {
-                let pgid = crate::drivers::pty::get_fg_pgid(pty_n) as i32;
+                // Until the caller's session sets a foreground group, its
+                // processes are in the foreground.  An interactive shell sends
+                // itself SIGTTIN until tcgetpgrp() is its own group, so any
+                // other answer keeps it from starting.
+                use crate::drivers::pty::{fg_pgid_set_by_session, get_fg_pgid};
+                let pgid = match crate::drivers::tty::Caller::current() {
+                    Some(c) => fg_pgid_set_by_session(pty_n, c.sid).unwrap_or(c.pgid),
+                    None => get_fg_pgid(pty_n),
+                } as i32;
                 unsafe { core::ptr::write_unaligned(arg_ptr as *mut i32, pgid); }
             }
             0
@@ -4007,7 +4017,8 @@ pub(crate) fn sys_pty_slave_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) -> 
         TIOCSPGRP => {
             if !arg_ptr.is_null() {
                 let pgid = unsafe { core::ptr::read_unaligned(arg_ptr as *const i32) };
-                crate::drivers::pty::set_fg_pgid(pty_n, pgid as u32);
+                let sid = crate::drivers::tty::Caller::current().map_or(0, |c| c.sid);
+                crate::drivers::pty::set_fg_pgid(pty_n, pgid as u32, sid);
             }
             0
         }
@@ -6015,6 +6026,12 @@ pub(crate) fn poll_revents(pid: u64, fd: usize, events: u16) -> u16 {
     // `poll(2)` must surface.  This mirrors the `is_console || (!fd_present
     // && fd_num <= 2)` test used by the TTY/ioctl path, and the `is_console`
     // dispatch in `epoll_poll_events`.
+    // A console descriptor of any number is ready when a read of the terminal
+    // would return; output never blocks.
+    if fd_is_console(pid, fd) {
+        let readable = events & POLLIN != 0 && crate::drivers::tty::TTY0.readable_by(pid);
+        return events & if readable { POLLIN | POLLOUT } else { POLLOUT };
+    }
     if fd <= 2 && fd_is_console_or_absent(pid, fd) {
         return if fd == 0 { events & POLLIN } else { events & POLLOUT };
     }
@@ -6173,6 +6190,35 @@ fn fd_is_console_or_absent(pid: u64, fd: usize) -> bool {
         // Slot absent or closed: fall back to the default-console assumption.
         _ => true,
     }
+}
+
+/// Returns true if `fd` is open in `pid` and refers to the system console.
+pub(crate) fn fd_is_console(pid: u64, fd: usize) -> bool {
+    console_fd_flags(pid, fd).is_some()
+}
+
+/// The open flags of `fd` in `pid` if it refers to the system console.
+pub(crate) fn console_fd_flags(pid: u64, fd: usize) -> Option<u32> {
+    let procs = crate::proc::PROCESS_TABLE.lock();
+    procs.iter().find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get(fd)?.as_ref())
+        .filter(|f| f.is_console)
+        .map(|f| f.flags)
+}
+
+/// read(2) (`write` false) or write(2) on a console descriptor; `None` if `fd`
+/// is something else.  The caller has range-checked the buffer.
+pub(crate) fn console_rw(pid: u64, fd: usize, buf: u64, count: usize, write: bool) -> Option<i64> {
+    let flags = console_fd_flags(pid, fd)?;
+    let refused = if write { crate::vfs::flags::O_RDONLY } else { crate::vfs::flags::O_WRONLY };
+    let tty = &crate::drivers::tty::TTY0;
+    Some(if flags & 3 == refused {
+        -9 // EBADF: not open for this
+    } else if write {
+        tty.write_user(buf as *const u8, count)
+    } else {
+        tty.read_user(buf as *mut u8, count, flags & 0x0800 != 0)
+    })
 }
 
 // ── AF_UNIX socket helpers ────────────────────────────────────────────────────

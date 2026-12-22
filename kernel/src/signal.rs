@@ -805,7 +805,8 @@ pub fn kill(target_pid: u64, sig: u8) -> i64 {
     0
 }
 
-/// Ring the poll bell for a signal-injection event.  Encapsulated so
+/// Ring the poll bell for a signal-injection event, and wake the readers of the
+/// console, who are not on it and end with EINTR (read(2)).  Encapsulated so
 /// `kill()` and any future signal-source helper share a single
 /// attribution point under `PollBellSource::SignalInject`.
 #[inline]
@@ -818,6 +819,7 @@ fn ring_signal_bell() {
     crate::ipc::waitlist::BELL_RINGS_BY_SOURCE
         [crate::ipc::waitlist::PollBellSource::Signalfd as usize]
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::drivers::tty::TTY0.wake_readers();
 }
 
 // ── Waiting for a signal ────────────────────────────────────────────────────

@@ -515,20 +515,22 @@ pub enum PollBellSource {
     /// honest — exactly the rationale that split `UnixRead` from
     /// `UnixWrite`.
     InetTx       = 10,
+    /// `crate::drivers::tty` — input a read of the terminal would return.
+    Terminal     = 11,
     /// Catch-all for ad-hoc readiness sources that have not yet been
     /// given their own variant (kept last for ABI tail-stability).
-    Other        = 11,
+    Other        = 12,
 }
 
 /// Number of `PollBellSource` variants — keep in sync with the enum.
-pub const N_BELL_SOURCES: usize = 12;
+pub const N_BELL_SOURCES: usize = 13;
 
 /// Stable string label for each `PollBellSource`, used by kdb to
 /// render the per-source counters.  Indexed by the enum's discriminant.
 pub const BELL_SOURCE_NAMES: [&str; N_BELL_SOURCES] = [
     "pipe", "eventfd", "unix_write", "unix_shutdown",
     "timerfd", "signalfd", "inotify", "signal_inject", "inet_rx",
-    "unix_read", "inet_tx", "other",
+    "unix_read", "inet_tx", "terminal", "other",
 ];
 
 /// Per-source ring counters.  Bumped (Relaxed) at every successful
@@ -540,6 +542,7 @@ pub static BELL_RINGS_BY_SOURCE: [AtomicU64; N_BELL_SOURCES] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0),
 ];
 
 /// Cumulative number of `wait_poll_event` calls that woke via a bell

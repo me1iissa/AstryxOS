@@ -60,6 +60,8 @@ pub struct PtyPair {
     /// by `tcsetpgrp(3)`; v1 returns 0 if never set (POSIX leaves the
     /// return value implementation-defined for an un-associated TTY).
     pub fg_pgid: u32,
+    /// Session of the process that set `fg_pgid`.
+    pub fg_sid: u32,
 }
 
 impl PtyPair {
@@ -80,6 +82,7 @@ impl PtyPair {
                 ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0,
             },
             fg_pgid: 0,
+            fg_sid: 0,
         }
     }
 }
@@ -139,6 +142,7 @@ pub fn alloc() -> Option<u8> {
                     ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0,
                 },
                 fg_pgid: 0,
+                fg_sid: 0,
             });
             crate::serial_println!("[PTY] Allocated pair {}", i);
             return Some(i as u8);
@@ -335,12 +339,21 @@ pub fn get_fg_pgid(n: u8) -> u32 {
         .unwrap_or(0)
 }
 
-/// Set the foreground process group.  Modified by `tcsetpgrp(3)` /
-/// `ioctl(TIOCSPGRP)`.  v1 does not enforce session/process-group
-/// membership — the value is recorded and returned faithfully.
-pub fn set_fg_pgid(n: u8, pgid: u32) {
+/// The foreground process group of `n` if a process of session `sid` set it.
+/// A group that another session left behind means nothing to this one.
+pub fn fg_pgid_set_by_session(n: u8, sid: u32) -> Option<u32> {
+    PAIRS.lock().get(n as usize)?.as_ref()
+        .filter(|p| p.fg_pgid != 0 && p.fg_sid == sid)
+        .map(|p| p.fg_pgid)
+}
+
+/// Set the foreground process group, for a caller in session `sid`.  Modified
+/// by `tcsetpgrp(3)` / `ioctl(TIOCSPGRP)`.  v1 does not enforce
+/// session/process-group membership.
+pub fn set_fg_pgid(n: u8, pgid: u32, sid: u32) {
     let mut pairs = PAIRS.lock();
     if let Some(Some(p)) = pairs.get_mut(n as usize) {
         p.fg_pgid = pgid;
+        p.fg_sid = sid;
     }
 }

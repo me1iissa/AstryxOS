@@ -5284,6 +5284,7 @@ fn release_descriptors(pid: Pid) {
     for fd in detach_counted_fds(pid) {
         release_detached_fd(&fd);
     }
+    crate::drivers::tty::TTY0.process_exited(pid);
     #[cfg(feature = "test-mode")]
     exit_test_hook::after_release(pid);
 }

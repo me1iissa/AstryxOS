@@ -179,8 +179,11 @@ pub fn set_tsc_calibration(tsc_per_10ms: u64) {
     crate::proc::vdso::publish_tsc_calibration(tsc_at_boot, tsc_per_tick);
 }
 
-/// Keyboard scancode buffer (simple ring buffer).
-static mut KEYBOARD_BUFFER: [u8; 256] = [0; 256];
+/// Scan codes from the keyboard interrupt to whoever reads the keyboard (see
+/// `drivers::tty` for who that is).  The indices only grow; one interrupt
+/// handler writes, readers claim an entry by advancing `KEYBOARD_READ`.
+const KEYBOARD_RING: usize = 256;
+static KEYBOARD_BUFFER: [AtomicU8; KEYBOARD_RING] = [const { AtomicU8::new(0) }; KEYBOARD_RING];
 static KEYBOARD_WRITE: AtomicU64 = AtomicU64::new(0);
 static KEYBOARD_READ: AtomicU64 = AtomicU64::new(0);
 
@@ -250,18 +253,33 @@ fn io_wait() {
     }
 }
 
-/// Read a scancode from the keyboard buffer.
-/// Returns None if the buffer is empty.
+/// Take the oldest unread scan code, if there is one.
 pub fn read_scancode() -> Option<u8> {
-    let r = KEYBOARD_READ.load(Ordering::Relaxed);
-    let w = KEYBOARD_WRITE.load(Ordering::Relaxed);
-    if r == w {
-        return None;
+    loop {
+        let r = KEYBOARD_READ.load(Ordering::Acquire);
+        if r == KEYBOARD_WRITE.load(Ordering::Acquire) { return None; }
+        // Before the entry is given back: the interrupt may reuse it at once.
+        let code = KEYBOARD_BUFFER[r as usize % KEYBOARD_RING].load(Ordering::Relaxed);
+        if KEYBOARD_READ.compare_exchange(r, r + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return Some(code);
+        }
     }
-    // SAFETY: We maintain read/write indices correctly for the ring buffer.
-    let code = unsafe { KEYBOARD_BUFFER[(r % 256) as usize] };
-    KEYBOARD_READ.store(r + 1, Ordering::Relaxed);
-    Some(code)
+}
+
+/// True if [`read_scancode`] would return a scan code.
+pub fn scancode_pending() -> bool {
+    KEYBOARD_READ.load(Ordering::SeqCst) != KEYBOARD_WRITE.load(Ordering::SeqCst)
+}
+
+/// A key was pressed or released: queue its scan code and wake the terminal.
+/// Runs in the keyboard interrupt, so it takes no lock and allocates nothing.
+/// While nobody reads, the oldest codes are kept and later ones dropped.
+pub fn keyboard_scancode_arrived(scancode: u8) {
+    let w = KEYBOARD_WRITE.load(Ordering::Relaxed);
+    if w - KEYBOARD_READ.load(Ordering::Acquire) >= KEYBOARD_RING as u64 { return; }
+    KEYBOARD_BUFFER[w as usize % KEYBOARD_RING].store(scancode, Ordering::Relaxed);
+    KEYBOARD_WRITE.store(w + 1, Ordering::SeqCst);
+    crate::drivers::tty::wake_input_worker_from_irq();
 }
 
 /// Get the current tick count.
@@ -1208,8 +1226,9 @@ pub fn with_timer_interrupt_mark_for_test<R>(f: impl FnOnce() -> R) -> R {
 ///    most once per arm cycle (the hint is bumped to `u64::MAX` on fire), so
 ///    a quiescent armed timer costs no ring storm.  See
 ///    `crate::ipc::timerfd::maybe_ring_from_tick`.
+/// 3. Wake the console's input worker if the keyboard interrupt could not.
 ///
-/// Neither step waits for a lock: system calls hold `POLL_BELL` and
+/// No step waits for a lock: system calls hold `POLL_BELL` and
 /// `THREAD_TABLE` with interrupts enabled, so this tick may have pre-empted a
 /// holder on this CPU.  A ring that finds either lock busy stays pending and
 /// step 1 of the next tick on any CPU (or the next thread-context flush,
@@ -1217,6 +1236,7 @@ pub fn with_timer_interrupt_mark_for_test<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn timer_tick_ipc_delivery(tick: u64) {
     crate::ipc::waitlist::retry_deferred_ring_from_tick();
     crate::ipc::timerfd::maybe_ring_from_tick(tick);
+    crate::drivers::tty::retry_worker_wake_from_tick();
 }
 
 /// Timer interrupt logic.
@@ -1719,13 +1739,7 @@ extern "C" fn keyboard_interrupt() {
     // SAFETY: Reading keyboard data port 0x60.
     let scancode = unsafe { hal::inb(0x60) };
 
-    // Store in ring buffer
-    let w = KEYBOARD_WRITE.load(Ordering::Relaxed);
-    // SAFETY: Ring buffer write with atomic index.
-    unsafe {
-        KEYBOARD_BUFFER[(w % 256) as usize] = scancode;
-    }
-    KEYBOARD_WRITE.store(w + 1, Ordering::Relaxed);
+    keyboard_scancode_arrived(scancode);
 
     // Send EOI: use APIC if enabled, otherwise fall back to PIC.
     if super::apic::is_enabled() {

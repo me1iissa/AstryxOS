@@ -5,6 +5,7 @@
 //! FIFO-based 2D acceleration (fill, copy, update), and hardware cursor support.
 
 use spin::Mutex;
+use crate::mm::vmm::PHYS_OFF;
 
 // ── PCI Identification ──────────────────────────────────────────────────────
 
@@ -344,7 +345,9 @@ pub fn init() -> bool {
         fb_size,
         fifo_phys: fifo_base,
         fifo_size,
-        fifo_virt: fifo_base, // identity-mapped
+        // Not the identity mapping: a program's write(2) to the console ends
+        // here too, and only the higher half is mapped in its address space.
+        fifo_virt: fifo_base + PHYS_OFF,
         width: actual_w,
         height: actual_h,
         bpp: actual_bpp,
@@ -574,7 +577,6 @@ pub fn fill_rect(color: u32, x: u32, y: u32, w: u32, h: u32) {
         // Software fallback: write directly to the framebuffer.
         // fb_phys is a physical address; access it via the kernel's higher-half
         // (PHYS_OFF + phys) which is mapped for all physical addresses 0..4 GiB.
-        const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
         let fb_virt = if svga.fb_phys < PHYS_OFF { svga.fb_phys + PHYS_OFF } else { svga.fb_phys };
         let fb = fb_virt as *mut u32;
         let pitch_pixels = svga.pitch / 4;

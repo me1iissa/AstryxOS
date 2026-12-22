@@ -876,6 +876,30 @@ pub fn run() -> ! {
     total += 1;
     if test_tty_subsystem() { passed += 1; }
 
+    // ── The console as a terminal ───────────────────────────────────
+    // Before the desktop tests: a desktop takes the keyboard and the display.
+
+    total += 1;
+    if test_console_blocking_read() { passed += 1; }
+
+    total += 1;
+    if test_console_readiness() { passed += 1; }
+
+    total += 1;
+    if test_console_signal_keys() { passed += 1; }
+
+    total += 1;
+    if test_console_controlling_terminal() { passed += 1; }
+
+    total += 1;
+    if test_shell_start_on_pty() { passed += 1; }
+
+    total += 1;
+    if test_console_not_held_by_the_dead() { passed += 1; }
+
+    total += 1;
+    if test_terminal_output_lock() { passed += 1; }
+
     // ── Test 16: FAT32 Write Support ────────────────────────────────
 
     total += 1;
@@ -1171,6 +1195,9 @@ pub fn run() -> ! {
 
     total += 1;
     if test_desktop_launch() { passed += 1; }
+
+    total += 1;
+    if test_console_not_given_away_by_desktop() { passed += 1; }
 
     // ── Test 41: AC97 Audio Subsystem ────────────────────────────────────
 
@@ -6847,9 +6874,9 @@ fn test_tty_subsystem() -> bool {
         tty.set_termios(&t);
 
         // Feed characters: "hi\n"
-        tty.process_input(b'h');
-        tty.process_input(b'i');
-        tty.process_input(b'\n');
+        let _ = tty.process_input(b'h');
+        let _ = tty.process_input(b'i');
+        let _ = tty.process_input(b'\n');
 
         let mut buf = [0u8; 16];
         let n = tty.read(&mut buf, 16);
@@ -6864,6 +6891,289 @@ fn test_tty_subsystem() -> bool {
     }
 
     test_pass!("TTY subsystem");
+    true
+}
+
+// ── The console as a terminal, seen from a program (userspace) ──────────────
+//
+// Runs /disk/bin/console_tty_test (userspace/console_tty_test.c) once per mode,
+// with the console as its descriptor 0 and as the controlling terminal of its
+// session.  The program asks for key strokes with a "KEYS <hex bytes>" line on
+// its standard output (a pipe); half a second later their scan codes are fed to
+// `irq::keyboard_scancode_arrived`, the function the keyboard interrupt calls,
+// with interrupts disabled as they are there.  Contract: POSIX.1-2017 XBD
+// chapter 11, poll(), tcsetpgrp(), setsid(); ioctl_tty(2).
+
+/// Press and release the key (with Ctrl if needed) that types `byte`.
+fn press_key_for(byte: u8) {
+    const ROWS: [(u8, &[u8]); 3] =
+        [(0x10, b"qwertyuiop"), (0x1E, b"asdfghjkl"), (0x2C, b"zxcvbnm")];
+    let letter = |c: u8| ROWS.iter()
+        .find_map(|(first, row)| row.iter().position(|&k| k == c).map(|i| first + i as u8))
+        .expect("no key for this byte");
+    let (ctrl, code) = match byte {
+        b'\r' => (false, 0x1C),
+        0x7F => (false, 0x0E),
+        0x1C => (true, 0x2B), // Ctrl-backslash
+        1..=26 => (true, letter(byte + b'a' - 1)),
+        _ => (false, letter(byte)),
+    };
+    let mut codes = alloc::vec::Vec::new();
+    if ctrl { codes.push(0x1D); }
+    codes.extend_from_slice(&[code, code | 0x80]);
+    if ctrl { codes.push(0x9D); }
+    for c in codes {
+        crate::hal::disable_interrupts();
+        crate::arch::x86_64::irq::keyboard_scancode_arrived(c);
+        crate::hal::enable_interrupts();
+    }
+}
+
+/// Create the test program, not running yet.
+fn create_console_tty(mode: &str) -> Option<crate::proc::Pid> {
+    let elf = match crate::vfs::read_file("/disk/bin/console_tty_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!("console terminal", "cannot read /disk/bin/console_tty_test: {:?}", e);
+            return None;
+        }
+    };
+    match crate::proc::usermode::create_user_process_with_args_blocked(
+        "console_tty_test", &elf, &["console_tty_test", mode], &[],
+    ) {
+        Ok(pid) => Some(pid),
+        Err(e) => {
+            test_fail!("console terminal", "cannot start console_tty_test: {:?}", e);
+            None
+        }
+    }
+}
+
+/// End a program made by `create_console_tty` that never ran, and reap it.
+fn discard_console_tty(pid: crate::proc::Pid) {
+    let parent = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid).map(|p| p.parent_pid);
+    crate::proc::exit_group_pid(pid, 0);
+    if let Some(parent) = parent { let _ = crate::proc::waitpid(parent, pid as i64); }
+}
+
+fn run_console_tty(mode: &str) -> bool {
+    use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+    use crate::proc::ProcessState;
+    let Some(pid) = create_console_tty(mode) else { return false };
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe_id);
+    crate::drivers::tty::TTY0.give_to(pid);
+    crate::proc::unblock_process(pid);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let deadline = get_ticks() + 180 * TICK_HZ;
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut keys: Option<(u64, alloc::vec::Vec<u8>)> = None;
+    let mut end = None;
+    while end.is_none() && get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        // Looked at before the pipe is drained, so that the last lines are read.
+        end = match crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid) {
+            Some(p) if p.state != ProcessState::Zombie => None,
+            Some(p) => Some((p.exit_code, p.term_signal, p.parent_pid)),
+            None => Some((-1, 0, 0)),
+        };
+        let mut buf = [0u8; 256];
+        while let Some(n @ 1..) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            for &b in &buf[..n] {
+                if b != b'\n' { line.push(b); continue; }
+                let text = core::str::from_utf8(&line).unwrap_or("<non-utf8>");
+                test_println!("  {}", text);
+                if let Some(hex) = text.strip_prefix("KEYS ") {
+                    let bytes = (0..hex.len() / 2)
+                        .filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok())
+                        .collect();
+                    keys = Some((get_ticks() + TICK_HZ / 2, bytes));
+                }
+                line.clear();
+            }
+        }
+        if keys.as_ref().map_or(false, |(at, _)| get_ticks() >= *at) {
+            for b in keys.take().unwrap().1 { press_key_for(b); }
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..2000 { core::hint::spin_loop(); }
+    }
+    if end.is_none() {
+        // Do not leave a program behind that owns the console.
+        crate::proc::exit_group_pid(pid, -1);
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let Some((code, sig, parent)) = end else {
+        test_fail!("console terminal", "mode {}: no end within 180 s; the last [CONSOLE_TTY] line \
+                    names the case before the one that hangs", mode);
+        return false;
+    };
+    let _ = crate::proc::waitpid(parent, pid as i64);
+    if code != 0 || sig != 0 {
+        test_fail!("console terminal", "mode {}: {} failed case(s), signal {}; see the \
+                    [CONSOLE_TTY] FAIL lines", mode, code, sig);
+        return false;
+    }
+    if let Some(s) = crate::drivers::tty::TTY0.session() {
+        test_fail!("console terminal", "mode {}: session {} still owns the console after its \
+                    leader's exit", mode, s);
+        return false;
+    }
+    true
+}
+
+fn test_console_blocking_read() -> bool {
+    test_header!("console terminal: blocking read, line editing, end of file, MIN and TIME");
+    let ok = run_console_tty("read");
+    if ok { test_pass!("console terminal: read"); }
+    ok
+}
+
+fn test_console_readiness() -> bool {
+    test_header!("console terminal: poll, select and epoll report input when it arrives");
+    let rings = || crate::ipc::waitlist::BELL_RINGS_BY_SOURCE
+        [crate::ipc::waitlist::PollBellSource::Terminal as usize]
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let before = rings();
+    let mut ok = run_console_tty("poll");
+    if ok && rings() == before {
+        test_fail!("console terminal", "input woke no sleeper: they found it by rescanning");
+        ok = false;
+    }
+    if ok { test_pass!("console terminal: readiness"); }
+    ok
+}
+
+fn test_console_signal_keys() -> bool {
+    test_header!("console terminal: signal keys reach the foreground process group");
+    let ok = run_console_tty("signal");
+    if ok { test_pass!("console terminal: signal keys"); }
+    ok
+}
+
+fn test_console_controlling_terminal() -> bool {
+    test_header!("console terminal: session, foreground group, /dev/tty and /dev/console");
+    let ok = run_console_tty("session");
+    if ok { test_pass!("console terminal: controlling terminal"); }
+    ok
+}
+
+/// The console being a real terminal must not break shells on pseudo-terminals,
+/// which used to get their answers from the console through /dev/tty.
+fn test_shell_start_on_pty() -> bool {
+    test_header!("pseudo-terminal: a shell finds itself in the foreground; /dev/tty");
+    let ok = run_console_tty("pty");
+    if ok { test_pass!("pseudo-terminal: shell start"); }
+    ok
+}
+
+/// A session whose leader's exit has begun cannot get the console: the exit has
+/// looked at the terminal already, so nothing would release it again.
+fn test_console_not_held_by_the_dead() -> bool {
+    use crate::drivers::tty::TTY0;
+    test_header!("console terminal: not given to a session whose leader has exited");
+    let Some(pid) = create_console_tty("read") else { return false };
+    crate::proc::exit_group_pid(pid, 0);
+    TTY0.give_to(pid);
+    let holder = TTY0.session();
+    TTY0.process_exited(pid); // do not leave the console taken if the check fails
+    discard_console_tty(pid);
+
+    // The end of one session does not take the terminal from the next one.
+    let Some(pid) = create_console_tty("read") else { return false };
+    TTY0.give_to(pid);
+    let wrong = TTY0.release(pid as u32 + 1, &[crate::signal::SIGHUP]);
+    let kept = TTY0.session() == Some(pid as u32);
+    discard_console_tty(pid);
+    if wrong || !kept || TTY0.session().is_some() {
+        test_fail!("console terminal", "release for another session: released={} kept={}, \
+                    session after the leader's exit {:?}", wrong, kept, TTY0.session());
+        return false;
+    }
+    if let Some(s) = holder {
+        test_fail!("console terminal", "session {} got the console after its leader's exit", s);
+        return false;
+    }
+    test_pass!("console terminal: not held by the dead");
+    true
+}
+
+/// A terminal whose output function looks at the terminal while it is called.
+/// It answers the first output with input, as a key typed during a write.
+static OUTPUT_PROBE: crate::drivers::tty::Terminal =
+    crate::drivers::tty::Terminal::new(9, output_probe);
+static PROBE_SHOWN: spin::Mutex<alloc::vec::Vec<u8>> = spin::Mutex::new(alloc::vec::Vec::new());
+static PROBE_STATE_LOCKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static PROBE_OTHER_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn output_probe(unit: u8, bytes: &[u8]) {
+    use core::sync::atomic::Ordering;
+    let first = {
+        let mut shown = PROBE_SHOWN.lock();
+        shown.extend_from_slice(bytes);
+        shown.len() == bytes.len()
+    };
+    if unit != 9 || !OUTPUT_PROBE.state_is_free() {
+        PROBE_STATE_LOCKED.fetch_add(1, Ordering::Relaxed);
+    } else if first {
+        OUTPUT_PROBE.receive(b"k");
+    }
+    crate::sched::request_reschedule(); // as the wake of the input worker does
+}
+
+fn probe_other_thread() {
+    PROBE_OTHER_RAN.store(true, core::sync::atomic::Ordering::Release);
+    crate::proc::exit_thread(0);
+}
+
+/// Output is slow, so it must not hold up a poll of the terminal or its input:
+/// the state is not locked meanwhile, input is taken, its echo comes out after
+/// the piece being written, and other threads run between the pieces.
+fn test_terminal_output_lock() -> bool {
+    use core::sync::atomic::Ordering;
+    test_header!("terminal: output holds up neither readiness checks, input nor other threads");
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let started = crate::proc::create_thread(0, "tty-probe", probe_other_thread as *const () as u64);
+    OUTPUT_PROBE.write_bytes(&[b'.'; 64 * 256]);
+    let other_ran = PROBE_OTHER_RAN.load(Ordering::Acquire);
+    if !was_active { crate::sched::disable(); }
+
+    let shown = core::mem::take(&mut *PROBE_SHOWN.lock());
+    let locked = PROBE_STATE_LOCKED.load(Ordering::Relaxed);
+    let echo_at = shown.iter().position(|&b| b == b'k');
+    let ok = started.is_some() && locked == 0 && other_ran
+        && echo_at == Some(256) && shown.len() == 64 * 256 + 1;
+    if ok {
+        test_pass!("terminal: output lock");
+    } else {
+        test_fail!("terminal output", "state locked during {} outputs, other thread ran: {}, \
+                    echo at {:?} (expected 256), {} bytes shown", locked, other_ran, echo_at, shown.len());
+    }
+    ok
+}
+
+/// The kernel shell's `desktop` command does not return, so what the desktop
+/// starts is started "by a shell command" as well.  Run after a desktop test.
+fn test_console_not_given_away_by_desktop() -> bool {
+    use crate::drivers::tty::{run_shell_command, TTY0};
+    test_header!("console terminal: programs started from the desktop do not get it");
+    if !crate::gui::compositor::is_active() || crate::proc::current_pid() != 0 {
+        test_fail!("console terminal", "the test needs a desktop, and to run in process 0");
+        return false;
+    }
+    let Some(pid) = run_shell_command(|| create_console_tty("read")) else { return false };
+    let holder = TTY0.session();
+    discard_console_tty(pid);
+    if let Some(s) = holder {
+        test_fail!("console terminal", "session {} got the console from the desktop", s);
+        return false;
+    }
+    test_pass!("console terminal: not given away by the desktop");
     true
 }
 
@@ -22573,10 +22883,11 @@ fn test_phase1_linux_syscalls() -> bool {
 
     // ─── setsid (112), getpgrp (111), getpgid (121) stubs ───────────────────
     {
+        // The test process leads its group, so setsid(2) is EPERM.
         let sid = dispatch(112, 0, 0, 0, 0, 0, 0);
         let pgrp = dispatch(111, 0, 0, 0, 0, 0, 0);
         let pgid = dispatch(121, 0, 0, 0, 0, 0, 0);
-        if sid >= 0 && pgrp == sid && pgid == sid {
+        if sid == -1 && pgrp == crate::proc::current_pid() as i64 && pgid == pgrp {
             test_println!("  setsid={} getpgrp={} getpgid(0)={} ✓", sid, pgrp, pgid);
         } else {
             test_fail!("setsid/getpgrp/getpgid", "sid={} pgrp={} pgid={}", sid, pgrp, pgid);
@@ -23911,6 +24222,9 @@ fn test_bash_compat() -> bool {
         }
     }
 
+    // The group and session requests need a controlling terminal (tcgetpgrp()).
+    crate::drivers::tty::TTY0.give_to(pid);
+
     // ─── 1. TIOCGPGRP (0x540f) on stdin/fd-0 ────────────────────────────────
     {
         let mut pgrp: i32 = -1;
@@ -23924,9 +24238,9 @@ fn test_bash_compat() -> bool {
         }
     }
 
-    // ─── 2. TIOCSPGRP (0x5410) on stdin — should silently succeed ────────────
+    // ─── 2. TIOCSPGRP (0x5410) on stdin, to the caller's own group ───────────
     {
-        let pgrp: i32 = crate::proc::current_pid() as i32;
+        let pgrp = dispatch(111, 0, 0, 0, 0, 0, 0) as i32; // getpgrp
         let r = dispatch(16, 0, 0x5410, &pgrp as *const i32 as u64, 0, 0, 0);
         if r == 0 {
             test_println!("  TIOCSPGRP on fd 0 → ok");
@@ -23936,7 +24250,7 @@ fn test_bash_compat() -> bool {
         }
     }
 
-    // ─── 3. TIOCSCTTY (0x540e) on stdin — should succeed ────────────────────
+    // ─── 3. TIOCSCTTY (0x540e) on stdin, already ours: succeeds ─────────────
     {
         let r = dispatch(16, 0, 0x540e, 0_u64, 0, 0, 0);
         if r == 0 {
@@ -23955,6 +24269,19 @@ fn test_bash_compat() -> bool {
             test_println!("  TIOCGETSID on fd 0 → sid={} ok", sid);
         } else {
             test_fail!("TIOCGETSID", "r={} sid={}", r, sid);
+            ok = false;
+        }
+    }
+
+    // Hand the console back: without it the same request is refused.
+    {
+        let gone = dispatch(16, 0, 0x5422, 0, 0, 0, 0); // TIOCNOTTY
+        let mut sid: i32 = -1;
+        let r = dispatch(16, 0, 0x5429, &mut sid as *mut i32 as u64, 0, 0, 0);
+        if gone == 0 && r == -25 {
+            test_println!("  TIOCNOTTY on fd 0 → ok, TIOCGETSID then ENOTTY");
+        } else {
+            test_fail!("TIOCNOTTY", "r={}, TIOCGETSID afterwards {}", gone, r);
             ok = false;
         }
     }
@@ -50000,10 +50327,10 @@ fn test_poll_bell_source_attribution() -> bool {
     }
 
     // Ring one of each tagged source.  Update the array length any time
-    // a new source variant lands in `PollBellSource` (currently 11 tagged
+    // a new source variant lands in `PollBellSource` (currently 12 tagged
     // variants — `Other` stays untagged by design so it can absorb
     // ad-hoc callers without skewing the per-source attribution).
-    let sources_to_ring: [PollBellSource; 11] = [
+    let sources_to_ring: [PollBellSource; 12] = [
         PollBellSource::Pipe,
         PollBellSource::Eventfd,
         PollBellSource::UnixWrite,
@@ -50015,6 +50342,7 @@ fn test_poll_bell_source_attribution() -> bool {
         PollBellSource::InetRx,
         PollBellSource::UnixRead,
         PollBellSource::InetTx,
+        PollBellSource::Terminal,
     ];
     for s in &sources_to_ring {
         ring_poll_bell_for(*s);
@@ -56807,6 +57135,7 @@ fn test_user_range_ioctls() -> bool {
         return false;
     };
     let saved = TTY0.lock().get_termios();
+    TTY0.give_to(crate::proc::current_pid()); // open("/dev/tty") needs it
     let tty = sys_open_test("/dev/tty", 2);
     let ptmx = sys_open_test("/dev/ptmx", 2);
     p.check(tty >= 0 && ptmx >= 0, "open /dev/tty and /dev/ptmx", tty.min(ptmx));
@@ -56859,6 +57188,7 @@ fn test_user_range_ioctls() -> bool {
             |a| crate::syscall::sys_fbdev_ioctl(req, a as *mut u8));
     }
     close_fds(&[evdev, pts, ptmx, tty]);
+    tty_ioctl(TIOCNOTTY, core::ptr::null_mut());
     TTY0.lock().set_termios(&saved);
     p.finish(NAME)
 }
