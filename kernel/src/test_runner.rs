@@ -50292,8 +50292,27 @@ fn test_clone3_clear_sighand() -> bool {
         ss.actions[crate::signal::SIGINT  as usize] =
             crate::signal::SigAction::Handler { addr: 0xC0DE_0001, restorer: 0 };
         ss.action_flags[crate::signal::SIGINT as usize] = 0xCAFEBABE;
+        // A pending SIGCHLD with a handler: the reset to SIG_DFL makes it an
+        // ignored signal, which must be discarded (sigaction()).
+        ss.actions[crate::signal::SIGCHLD as usize] =
+            crate::signal::SigAction::Handler { addr: 0xC0DE_0002, restorer: 0 };
+        ss.send_for_pid(crate::signal::SIGCHLD, child_pid);
     }
+    let pending_and_hint = || {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        let ss = procs.iter().find(|p| p.pid == child_pid).and_then(|p| p.signal_state.as_ref());
+        (ss.map_or(!0, |ss| ss.pending), crate::proc::signal_pending_hint_get(child_pid))
+    };
+    let before = pending_and_hint();
     crate::proc::clear_sighand(child_pid);
+    let after = pending_and_hint();
+    if before != (0x1_0000, 0x1_0000) || after != (0, 0) {
+        test_fail!("clone3_clear_sighand",
+            "pending SIGCHLD (set, hint): before={:x?} (want 10000), after={:x?} (want 0)",
+            before, after);
+        return false;
+    }
+    test_println!("  pending SIGCHLD discarded by the reset to Default ✓");
 
     let (c_usr1b, c_usr2b, c_intb, c_int_flags) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
