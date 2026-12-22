@@ -2851,6 +2851,14 @@ pub fn run() -> ! {
     total += 1;
     if test_exec_from_shared_vm_child() { passed += 1; }
 
+    // ── execve leaves the active-CPU sets of both address spaces exact ──
+    total += 1;
+    if test_exec_active_cpu_sets() { passed += 1; }
+
+    // ── execve and dup2 release descriptors without PROCESS_TABLE held ──
+    total += 1;
+    if test_exec_cloexec_lock_order() { passed += 1; }
+
     // ── Test 210: exit_group wakes parked sibling threads (W59) ───────────
     // Verifies that synchronous-fatal-exception teardown terminates the
     // entire thread group (POSIX signal(7)) and drains the futex wait
@@ -50224,6 +50232,140 @@ fn test_clone3_clear_sighand() -> bool {
     }
 
     test_pass!("clone3 + CLONE_CLEAR_SIGHAND");
+    true
+}
+
+/// Run /disk/bin/exec_cloexec_test (userspace/exec_cloexec_test.c) with the
+/// execve audit armed.  Returns the audit records and the number of poll-bell
+/// rings made under PROCESS_TABLE meanwhile, or `None` (failure reported) if
+/// the program did not finish with status 0.
+fn run_exec_cloexec_program(name: &str) -> Option<(Vec<crate::syscall::exec_audit::Record>, u64)> {
+    use core::sync::atomic::Ordering;
+    use crate::ipc::waitlist::BELL_RINGS_HOLDING_PROCESS_TABLE as INVERTED;
+    use crate::syscall::exec_audit;
+    const PATH: &str = "/disk/bin/exec_cloexec_test";
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => { test_fail!(name, "Cannot read {}: {:?} — rebuild data.img", PATH, e); return None; }
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "exec_cloexec_test", &elf_data, &["exec_cloexec_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => { test_fail!(name, "create_user_process: {:?}", e); return None; }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    exec_audit::RECORDS.lock().clear();
+    let inverted_before = INVERTED.load(Ordering::Relaxed);
+    exec_audit::ARMED.store(true, Ordering::Release);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut output: Vec<u8> = Vec::new();
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 120 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome;
+    loop {
+        crate::sched::yield_cpu();
+        // Sampled before the drain, so a Zombie's last output is not missed.
+        outcome = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
+        };
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            output.extend_from_slice(&buf[..n]);
+        }
+        if !matches!(outcome, Some((st, ..)) if st != crate::proc::ProcessState::Zombie)
+            || crate::arch::x86_64::irq::get_ticks() >= deadline { break; }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    exec_audit::ARMED.store(false, Ordering::Release);
+    let inverted = INVERTED.load(Ordering::Relaxed) - inverted_before;
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+    for line in output.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        test_println!("  {}", core::str::from_utf8(line).unwrap_or("<non-utf8>"));
+    }
+    match outcome {
+        Some((crate::proc::ProcessState::Zombie, code, sig, parent)) => {
+            let _ = crate::proc::waitpid(parent, user_pid as i64);
+            if (code, sig) != (0, 0) {
+                test_fail!(name, "program exit_code={} term_signal={} — see [EXEC_CLOEXEC_TEST] FAIL lines",
+                    code, sig);
+                return None;
+            }
+        }
+        other => {
+            test_fail!(name, "program did not finish within 120 s ({:?})", other);
+            return None;
+        }
+    }
+    let records = core::mem::take(&mut *exec_audit::RECORDS.lock());
+    // The program makes four execs that succeed: one from a shared-VM child,
+    // three from forked children.
+    let shared = records.iter().filter(|r| r.shared_vm).count();
+    if records.len() < 4 || shared == 0 || shared == records.len() {
+        test_fail!(name, "expected 4 audited execs, 1 with a borrowed address space: {:?}", records);
+        return None;
+    }
+    Some((records, inverted))
+}
+
+/// When execve(2) returns, the CPU that ran it is in the active-CPU set of the
+/// new address space (or a TLB shootdown for that space would skip it) and no
+/// longer in the old one's (after vfork(2) that is the parent's, whose teardown
+/// would wait for a CPU that left it).
+fn test_exec_active_cpu_sets() -> bool {
+    const NAME: &str = "execve active-CPU sets";
+    test_header!(NAME);
+    let Some((records, _)) = run_exec_cloexec_program(NAME) else { return false; };
+    let mut ok = true;
+    for r in &records {
+        // `old_set_before` also shows that the failed execs made just before
+        // left the caller's own set alone.
+        if !r.old_set_before || r.old_set_after || !r.new_set_after {
+            test_fail!(NAME, "wrong active-CPU set after exec: {:?}", r);
+            ok = false;
+        }
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+/// execve(2) releases close-on-exec descriptors, and dup2(2) the descriptor it
+/// replaces, with PROCESS_TABLE free: the release rings the poll bell, and
+/// pollers take PROCESS_TABLE while holding the bell.
+fn test_exec_cloexec_lock_order() -> bool {
+    const NAME: &str = "execve close-on-exec lock order";
+    test_header!(NAME);
+    let Some((records, inverted)) = run_exec_cloexec_program(NAME) else { return false; };
+    // Not vacuous: every exec case released at least one object of each kind.
+    for shared in [true, false] {
+        if !records.iter().any(|r| r.shared_vm == shared && r.rings.iter().all(|&n| n > 0)) {
+            test_fail!(NAME, "no exec (shared_vm={}) rang the bell for pipe, socket and eventfd: {:?}",
+                shared, records);
+            return false;
+        }
+    }
+    if inverted != 0 {
+        test_fail!(NAME, "{} poll-bell ring(s) made while holding PROCESS_TABLE", inverted);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 
