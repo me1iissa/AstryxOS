@@ -42,6 +42,7 @@
 //! against a concurrent unmap; the routines here need no pre-flight because
 //! the access itself is recoverable, so they will subsume both.
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering::Relaxed;
 
 use crate::arch::x86_64::uaccess as raw;
@@ -214,9 +215,22 @@ pub fn strncpy_in_user(dst: &mut [u8], src: u64) -> Result<usize, UserAccessErro
     strncpy_in_user_below(dst, src, crate::syscall::USER_VA_LIMIT)
 }
 
+/// [`strncpy_in_user`] into a buffer that need not be initialised first.  On
+/// `Ok(n)` the first `n` bytes of `dst` (and the NUL, if `n < dst.len()`)
+/// are initialised; after a fault none may be assumed to be.
+pub fn strncpy_in_user_uninit(dst: &mut [MaybeUninit<u8>], src: u64) -> Result<usize, UserAccessError> {
+    strncpy_below(dst, src, crate::syscall::USER_VA_LIMIT)
+}
+
 /// [`strncpy_in_user`] with the end of the readable range as a parameter, so
 /// the limit rule can be tested at a boundary the test builds itself.
 pub(crate) fn strncpy_in_user_below(dst: &mut [u8], src: u64, limit: u64) -> Result<usize, UserAccessError> {
+    // SAFETY: same layout; `strncpy_below` only ever stores initialised bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut MaybeUninit<u8>, dst.len()) };
+    strncpy_below(dst, src, limit)
+}
+
+fn strncpy_below(dst: &mut [MaybeUninit<u8>], src: u64, limit: u64) -> Result<usize, UserAccessError> {
     if dst.is_empty() {
         return Ok(0);
     }
@@ -226,8 +240,8 @@ pub(crate) fn strncpy_in_user_below(dst: &mut [u8], src: u64, limit: u64) -> Res
         (limit.saturating_sub(src) as usize).min(dst.len())
     };
     check(src, max.max(1))?;
-    kcheck(dst.as_ptr(), dst.len());
-    let d = dst.as_mut_ptr();
+    let d = dst.as_mut_ptr() as *mut u8;
+    kcheck(d, dst.len());
     let mut r = -1isize;
     // SAFETY: the read is bounded by `max`, which keeps it below the limit.
     nest_safe(|| transfer_with_retry(1, |_| {

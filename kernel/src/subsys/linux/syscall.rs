@@ -14,6 +14,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 // ── memfd sealing side-table ─────────────────────────────────────────────────
 //
@@ -382,7 +383,7 @@ pub(crate) fn is_linux_abi() -> bool {
 /// Returns `true` iff `ptr` is a non-null low-canonical user-space address.
 /// Used as the gate at the head of `sys_open`, `sys_openat`, `sys_access`,
 /// `sys_stat` (and other pathname-bearing syscalls) so that an out-of-range
-/// pathname is rejected with `-EFAULT` BEFORE `read_cstring_from_user` even
+/// pathname is rejected with `-EFAULT` BEFORE `UserCStr::copy_in` even
 /// runs.  Stricter than `validate_user_ptr(ptr, 1)` because it additionally
 /// rejects the non-canonical hole (`[USER_PTR_MAX, KERNEL_VIRT_BASE)`).
 ///
@@ -393,148 +394,133 @@ pub(crate) fn user_path_ptr_ok(ptr: u64) -> bool {
     ptr != 0 && ptr < USER_PTR_MAX
 }
 
-// ── per-CPU C-string staging arena ───────────────────────────────────────────
+// ── pathname copy-in ─────────────────────────────────────────────────────────
 //
-// Pre-#276, `read_cstring_from_user` returned a zero-copy `&[u8]` borrow into
-// user memory.  H1-SMAP (PR #276) made it return an owned `Vec<u8>` because
-// every dereference of user memory must be wrapped in a STAC/CLAC bracket
-// (Intel SDM Vol. 3A §4.6).  The cost of one Vec heap allocation per cstring
-// read, multiplied across ~40 call sites and a multi-cstring syscall like
-// `mount(2)` (4 cstrings) or `execve(2)` (N argv entries), halved the
-// Firefox sustained syscall plateau from sc≈2881 to sc≈1439.
+// A string a system call reads from user memory (a pathname, a mount option
+// string) is copied into a `UserCStr` owned by the calling thread's stack
+// frame and lives exactly as long as the system call keeps it.  The call may
+// sleep while it still uses the string — a directory block read from disk,
+// a contended lock, a demand fault on a later user argument — and whichever
+// threads run meanwhile on this CPU or any other can never observe or
+// overwrite it.  The borrow checker enforces that lifetime: the bytes are
+// reached only through `Deref` on the owner, so nothing derived from them
+// can outlive the call.
 //
-// Mitigation: a per-CPU 4-slot ring arena.  Each `read_cstring_from_user`
-// call advances a per-CPU slot cursor and writes the user bytes into the
-// next slot, then returns a `&'static [u8]` borrow of that slot.  The
-// borrow is valid until the same CPU performs `SLOTS_PER_CPU = 4` further
-// `read_cstring_from_user` calls — long enough for every observed call
-// pattern (`mount` takes 4 cstrings; nothing else takes more) but cheap
-// enough to avoid heap allocation entirely.
-//
-// Safety:
-//   - Per-CPU isolation rules out cross-CPU data races on the arena: each
-//     CPU only writes its own row of `CSTRING_ARENA` and only ever reads
-//     its own row immediately after that write.
-//   - On a single CPU, a `read_cstring_from_user` call cannot be reentered
-//     from an interrupt — the timer and IPI handlers do not parse user
-//     cstrings (per `arch::x86_64::irq` and `arch::x86_64::ipi`).  A NMI
-//     handler likewise never touches user memory.  The slot cursor is
-//     therefore an ordinary `u8` accessed without atomicity beyond the
-//     compiler-fence barrier implicit in raw-pointer writes.
-//   - Borrow lifetime is documented as `'static` in the type system, but
-//     callers MUST consume the borrow before the same CPU performs four
-//     further `read_cstring_from_user` calls.  Every existing call site
-//     does (see `dispatch_body` arms in this file): the bytes are
-//     immediately converted to `&str` or copied into a `String`, both of
-//     which complete before any further user-cstring read on the same CPU.
-//
-// Sizing: `MAX_CPUS = 16` × `SLOTS_PER_CPU = 4` × `SLOT_SIZE = 4096 B` =
-// 256 KiB of `.bss`.  `BOOT_INFO_PHYS_BASE` (see `shared/src/lib.rs`) sits
-// several MiB past the current BSS end, so this arena adds no risk of
-// clobbering the bootloader handoff page during `_start` BSS zeroing.
+// Cost: a string shorter than `USER_CSTR_INLINE` bytes (nearly every path a
+// program opens) is copied into the inline buffer with no heap allocation;
+// only a longer one takes a `PATH_MAX`-sized heap buffer.  The inline buffer
+// is kept small because pathname system calls nest deep into the VFS and the
+// block layer on a kernel stack that may be as small as 16 KiB.  For the same
+// reason a `UserCStr` is built in place in the frame of the handler that uses
+// it (`UserCStr::new` + `copy_in(&mut self)`, never returned by value, which
+// would cost a second ~280-byte slot per string), and the `dispatch_body` arms
+// that hold one run in their own frame (`in_own_frame`), so a system call that
+// takes no pathname does not carry the buffers on its stack.
 
-const CSTRING_SLOT_SIZE: usize = 4096;
-const CSTRING_SLOTS_PER_CPU: usize = 4;
+/// Bytes held inline before falling back to a heap buffer.
+const USER_CSTR_INLINE: usize = 256;
 
-/// Per-CPU cstring staging arena.  Indexed by `[cpu][slot]`.  Writes from
-/// each CPU only touch its own row, so SeqCst is unnecessary; the compiler
-/// fence implicit in raw-pointer stores plus the per-CPU rule above are
-/// sufficient.
-static mut CSTRING_ARENA:
-    [[[u8; CSTRING_SLOT_SIZE]; CSTRING_SLOTS_PER_CPU]; crate::arch::x86_64::apic::MAX_CPUS] =
-    [[[0u8; CSTRING_SLOT_SIZE]; CSTRING_SLOTS_PER_CPU]; crate::arch::x86_64::apic::MAX_CPUS];
+/// `PATH_MAX`, including the terminating NUL (POSIX.1-2017 `<limits.h>`).
+const USER_CSTR_MAX: usize = 4096;
 
-/// Per-CPU slot cursor (incrementing).  Modular arithmetic against
-/// `CSTRING_SLOTS_PER_CPU` selects the slot.  Single-CPU access pattern
-/// (each CPU writes only its own entry); `AtomicU8` is used for cross-CPU
-/// safety of the array element itself, not for cursor monotonicity.
-static CSTRING_CURSOR:
-    [core::sync::atomic::AtomicU8; crate::arch::x86_64::apic::MAX_CPUS] = {
-    const Z: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-    [Z; crate::arch::x86_64::apic::MAX_CPUS]
-};
-
-/// Read a null-terminated C string from user memory.
-/// Returns a byte slice (excluding the NUL terminator) limited to
-/// `CSTRING_SLOT_SIZE = 4096` bytes.
+/// A NUL-terminated string copied in from user memory for one system call.
+/// Derefs to the bytes before the NUL.  Declare it with `user_cstr!` (or
+/// `UserCStr::new` followed by `copy_in`) in the frame that uses it.
 ///
-/// The returned borrow is backed by a per-CPU staging slot and is valid
-/// until the same CPU performs `CSTRING_SLOTS_PER_CPU = 4` further
-/// `read_cstring_from_user` calls; see the arena documentation above.
-///
-/// **Pointer-validation policy** (CWE-823 / CWE-119):  user-mode-originated
-/// calls are gated by `user_path_ptr_ok(ptr)` at the dispatch layer (see
-/// `dispatch_body` arms 2/4/6/21/257) — those arms return `-14` (EFAULT)
-/// before this helper ever runs.  Kernel-internal callers (e.g.
-/// `sys_open_test`, in-kernel VFS bring-up) intentionally pass pointers
-/// into the kernel-mapped string table to drive the same handler with a
-/// known-good path, and rely on the bounded 4096-byte scan here as their
-/// only safety constraint.  Splitting validation this way protects every
-/// pathname-reading syscall (open, openat, access, stat, statx,
-/// readlink, rename, link, mkdir, mount, execve, …) against malicious
-/// userspace without breaking the in-kernel test API.
-fn read_cstring_from_user(ptr: u64) -> &'static [u8] {
-    if ptr == 0 {
-        return &[];
-    }
-    // The user/kernel boundary check is enforced at dispatch (see
-    // `user_path_ptr_ok` and the per-syscall dispatch arms in
-    // `dispatch_body`).  This helper is also called from kernel-internal
-    // glue (`sys_open_test`, in-kernel VFS bring-up) with pointers into
-    // the kernel-mapped read-only string table; rejecting those would
-    // break the test-runner and early-boot code.  We keep the bounded
-    // 4096-byte read as the only defensive limit here.
-    //
-    // SMAP bracket — every iteration below derefs through `start` which
-    // backs the user pointer in the syscall path.  Per Intel SDM Vol. 3A
-    // §4.6 the supervisor must hold AC=1 to touch a user page; the
-    // UserGuard issues STAC/CLAC accordingly when SMAP is active and
-    // collapses to a load + branch otherwise.
-    let cpu = crate::arch::x86_64::apic::cpu_index();
-    if cpu >= crate::arch::x86_64::apic::MAX_CPUS {
-        // Out-of-range CPU index would index past the arena.  In practice
-        // `cpu_index()` returns a value < MAX_CPUS for every CPU brought
-        // up via `start_aps`; this branch is defensive.
-        return &[];
-    }
-    let slot = (CSTRING_CURSOR[cpu].fetch_add(
-        1, core::sync::atomic::Ordering::Relaxed,
-    ) as usize) & (CSTRING_SLOTS_PER_CPU - 1);
+/// The buffers are not zeroed first: only `..len` is ever initialised for
+/// certain, and only `..len` is reachable.
+pub(crate) struct UserCStr {
+    /// Bytes before the NUL.  INVARIANT: that many leading bytes of the
+    /// active buffer (`long` if present, else `inline`) are initialised.
+    len: usize,
+    long: Option<alloc::boxed::Box<[MaybeUninit<u8>]>>,
+    inline: [MaybeUninit<u8>; USER_CSTR_INLINE],
+}
 
-    // SAFETY: `cpu < MAX_CPUS` and `slot < CSTRING_SLOTS_PER_CPU` so the
-    // indexing is in-bounds; the slot is written under a SMAP bracket
-    // before being read, and per the arena docs no other CPU writes this
-    // row.  We obtain a `*mut u8` to the slot's backing storage so we can
-    // copy from user memory directly without an intermediate stack buffer
-    // (the previous design's 4 KiB stack + heap allocation).
-    let dst: *mut u8 = unsafe {
-        let row = &raw mut CSTRING_ARENA[cpu][slot];
-        (*row).as_mut_ptr()
-    };
+impl UserCStr {
+    /// The empty string, ready for [`UserCStr::copy_in`].
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        UserCStr { len: 0, long: None, inline: [MaybeUninit::uninit(); USER_CSTR_INLINE] }
+    }
 
-    let start = ptr as *const u8;
-    let n = unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
-        let mut len = 0usize;
-        while len < CSTRING_SLOT_SIZE {
-            let b = *start.add(len);
-            if b == 0 { break; }
-            *dst.add(len) = b;
-            len += 1;
+    /// Copy the string at user address `ptr` into `self`.
+    ///
+    /// * `ptr == 0` yields the empty string (callers that need a pointer
+    ///   decide themselves what NULL means; `mount(2)` accepts a NULL
+    ///   option string).
+    /// * An address outside the user half, or one whose pages cannot be
+    ///   faulted in, fails with `-EFAULT` through the recoverable copy
+    ///   routine (`mm::uaccess::strncpy_in_user_uninit`), which also brackets the
+    ///   access for SMAP.
+    /// * A string with no NUL within `PATH_MAX` bytes fails with
+    ///   `-ENAMETOOLONG` (POSIX.1-2017 §4.13 pathname resolution and the
+    ///   ERRORS of open(2) et al.).
+    ///
+    /// On failure `self` is left empty.
+    #[inline(never)]
+    pub(crate) fn copy_in(&mut self, ptr: u64) -> Result<(), i64> {
+        #[cfg(feature = "test-mode")]
+        crate::syscall::TEST_STRING_COPIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.len = 0;
+        self.long = None;
+        if ptr == 0 {
+            return Ok(());
         }
-        len
-    };
-
-    // SAFETY: same indexing-in-bounds argument as above; the slot we just
-    // wrote `n` bytes into is now ours to lend as a `&'static [u8]`.  The
-    // borrow remains valid until the same CPU advances four further
-    // cursor positions, which observation confirms no existing caller
-    // does.  Cross-CPU readers cannot reach this slot because their
-    // `cpu_index()` differs.
-    unsafe {
-        let row = &raw const CSTRING_ARENA[cpu][slot];
-        core::slice::from_raw_parts((*row).as_ptr(), n)
+        let n = crate::mm::uaccess::strncpy_in_user_uninit(&mut self.inline, ptr)
+            .map_err(|e| e.errno())?;
+        if n < USER_CSTR_INLINE {
+            self.len = n;
+            return Ok(());
+        }
+        let mut buf = alloc::boxed::Box::<[u8]>::new_uninit_slice(USER_CSTR_MAX);
+        buf[..USER_CSTR_INLINE].copy_from_slice(&self.inline);
+        let rest = crate::mm::uaccess::strncpy_in_user_uninit(
+            &mut buf[USER_CSTR_INLINE..], ptr + USER_CSTR_INLINE as u64,
+        ).map_err(|e| e.errno())?;
+        if rest == USER_CSTR_MAX - USER_CSTR_INLINE {
+            return Err(-36); // ENAMETOOLONG
+        }
+        self.len = USER_CSTR_INLINE + rest;
+        self.long = Some(buf);
+        Ok(())
     }
+}
+
+impl core::ops::Deref for UserCStr {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        let buf: &[MaybeUninit<u8>] = match &self.long {
+            Some(b) => &b[..self.len],
+            None => &self.inline[..self.len],
+        };
+        // SAFETY: the first `len` bytes of the active buffer are initialised
+        // (invariant on `len`, established by `copy_in`).
+        unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) }
+    }
+}
+
+/// `user_cstr!(name, ptr)` declares `name: UserCStr` in the current frame
+/// and copies the string at `ptr` into it, returning the errno from the
+/// enclosing `-> i64` system-call handler on failure.
+macro_rules! user_cstr {
+    ($name:ident, $ptr:expr) => {
+        let mut $name = UserCStr::new();
+        if let Err(e) = $name.copy_in($ptr) {
+            return e;
+        }
+    };
+}
+
+/// Run one `dispatch_body` arm in a frame of its own.  `dispatch_body` is
+/// the entry of every Linux system call; an arm that holds `UserCStr`s
+/// inline would add their buffers to that frame for every call, pathname or
+/// not.  `inline(never)` keeps the closure's locals in this function's frame,
+/// which exists only while that arm runs.
+#[inline(never)]
+fn in_own_frame(arm: impl FnOnce() -> i64) -> i64 {
+    arm()
 }
 
 /// Read a null-terminated array of C string pointers (`char *argv[]`) from
@@ -596,10 +582,10 @@ pub(crate) fn read_user_argv(ptr: u64) -> alloc::vec::Vec<alloc::string::String>
     /// kernel-side ARG_MAX (POSIX `execve(2)`) and bounds the single
     /// staging allocation.
     const ARG_MAX_BYTES: usize = 128 * 1024;
-    /// Per-string scan bound — same as `CSTRING_SLOT_SIZE` so a runaway
+    /// Per-string scan bound — `PATH_MAX`, as for a pathname, so a runaway
     /// (un-NUL-terminated) user string cannot drag the scan past one
     /// page.
-    const STRING_SCAN_MAX: usize = CSTRING_SLOT_SIZE;
+    const STRING_SCAN_MAX: usize = USER_CSTR_MAX;
 
     let mut result = alloc::vec::Vec::new();
     if ptr == 0 {
@@ -693,7 +679,7 @@ fn read_user_argv_bounded(
 
     // Per-string range checks — pure arithmetic, no bracket.  A bad
     // pointer truncates the argv at that index, matching the
-    // pre-coalesce behaviour where `read_cstring_from_user` would
+    // pre-coalesce behaviour where the per-string copy would
     // silently return an empty slice on a NULL/invalid pointer.
     let mut valid_count = 0usize;
     while valid_count < count {
@@ -1272,10 +1258,17 @@ pub fn dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64,
     ret
 }
 
+/// Code address of [`dispatch_body`], for the test that bounds its frame.
+#[cfg(feature = "test-mode")]
+pub(crate) fn dispatch_body_addr() -> *const u8 {
+    dispatch_body as *const u8
+}
+
 /// Inner body of Linux syscall dispatch.  Isolated from the public
 /// `dispatch()` wrapper so an early `return` inside any match arm still
 /// falls through to the exit hooks (ring::end(), [SC-RET]) rather than
 /// bypassing them.
+#[inline(never)]
 fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64, arg6: u64) -> i64 {
     // Linux UAPI clone(2)/clone3(2) flag bits.  Hoisted to function scope so
     // the clone / clone3 / fork-style branches share a single source of truth
@@ -3550,7 +3543,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 // Share the parent's CR3 directly (no copy-on-write).  The
                 // child gets its own kernel stack but uses the parent's user
                 // address space until execve(2) installs a new one.
-                let parent_regs = crate::syscall::read_fork_user_regs();
+                let parent_regs = match crate::syscall::read_fork_user_regs() {
+                    Some(r) => r,
+                    None => return -11, // EAGAIN
+                };
                 let child_tidptr = arg4; // r10 = ctid
                 match crate::proc::fork_process_share_vm(pid, parent_tid, &parent_regs) {
                     Some((child_pid, child_tid)) => {
@@ -3843,20 +3839,20 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             }
         }
         // 82: rename(oldpath, newpath) — C strings
-        82 => {
-            let old_raw = read_cstring_from_user(arg1);
-            let new_raw = read_cstring_from_user(arg2);
+        82 => in_own_frame(move || {
+            user_cstr!(old_raw, arg1);
+            user_cstr!(new_raw, arg2);
             let old_str = core::str::from_utf8(&old_raw).unwrap_or("");
             let new_str = core::str::from_utf8(&new_raw).unwrap_or("");
             match crate::vfs::rename(old_str, new_str) {
                 Ok(()) => 0,
                 Err(e) => crate::subsys::linux::errno::vfs_err(e),
             }
-        }
+        }),
         // 89: readlink(path, buf, bufsiz) — C string path
         // Special-cased for /proc/self/exe → returns current process executable path.
-        89 => {
-            let raw = read_cstring_from_user(arg1);
+        89 => in_own_frame(move || {
+            user_cstr!(raw, arg1);
             let path_str = core::str::from_utf8(&raw).unwrap_or("");
             let buf = arg2 as *mut u8;
             let bufsiz = arg3 as usize;
@@ -3927,7 +3923,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     alloc::string::String::from(path_str)
                 } else {
                     const AT_FDCWD: i64 = -100;
-                    match resolve_at_path(AT_FDCWD as u64, arg1) {
+                    match resolve_at_str(AT_FDCWD as u64, path_str) {
                         Ok(p) => p,
                         Err(_) => return -22,
                     }
@@ -3947,7 +3943,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 }
             }
             len as i64
-        }
+        }),
         // 157: prctl(option, arg2, arg3, arg4, arg5) — per `man 2 prctl`.
         //
         // Op numbers are stable Linux-UAPI constants from `<sys/prctl.h>` /
@@ -4295,10 +4291,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             0
         }
         // 59: execve(pathname, argv, envp) — pathname is C string
-        59 => {
-            let path_bytes = read_cstring_from_user(arg1);
-            crate::syscall::sys_exec(arg1, path_bytes.len() as u64, arg2, arg3)
-        }
+        59 => in_own_frame(move || {
+            // Hand sys_exec the copied path, not the user pointer: a second
+            // read of user memory could see a string another thread has
+            // changed meanwhile.
+            user_cstr!(path_bytes, arg1);
+            crate::syscall::sys_exec(path_bytes.as_ptr() as u64, path_bytes.len() as u64, arg2, arg3)
+        }),
         // 60: exit(status)
         // exit_thread() diverges (`-> !`): this thread is parked until it is
         // switched away for good.  POSIX exit(2): "The exit() function shall
@@ -4338,8 +4337,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // relative (resolved at lookup time, not creation).  newpath is
         // the location where the symlink is created and follows normal
         // pathname resolution (relative paths anchored at CWD).
-        88 => {
-            let old_raw = read_cstring_from_user(arg1);
+        88 => in_own_frame(move || {
+            user_cstr!(old_raw, arg1);
             let old_str = core::str::from_utf8(&old_raw).unwrap_or("");
             let new_bytes = match resolve_user_path_to_owned(arg2) {
                 Ok(b) => b,
@@ -4354,7 +4353,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 Ok(()) => 0,
                 Err(e) => -(e as usize as i64),
             }
-        }
+        }),
         // 96: gettimeofday(tv, tz) — user-mode entry gate on tv (CWE-823).
         // Null tv is a valid no-op (handler returns 0 without writing).
         96 => {
@@ -4617,16 +4616,16 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 138: fstatfs(fd, buf) — filesystem statistics (fd-based)
         138 => sys_fstatfs_linux(arg1 as usize, arg2 as *mut u8),
         // 266: symlinkat(oldpath, newdirfd, newpath)
-        266 => {
-            let old_raw = read_cstring_from_user(arg1);
-            let new_raw = read_cstring_from_user(arg3);
+        266 => in_own_frame(move || {
+            user_cstr!(old_raw, arg1);
+            user_cstr!(new_raw, arg3);
             let old_str = core::str::from_utf8(&old_raw).unwrap_or("");
             let new_str = core::str::from_utf8(&new_raw).unwrap_or("");
             match crate::vfs::symlink(old_str, new_str) {
                 Ok(()) => 0,
                 Err(e) => -(e as usize as i64),
             }
-        }
+        }),
         // 269: faccessat(dirfd, pathname, mode, flags) — access + dirfd
         269 => sys_faccessat_linux(arg1, arg2, arg3),
         // 280: utimensat(dirfd, pathname, times, flags) — stub success
@@ -4659,6 +4658,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                  *((arg1 + 16) as *const u64),
                  *((arg1 + 24) as *const u64))
             };
+            // Test-only: park here, after the clone_args read, as a demand
+            // fault on a file-backed clone_args page would.
+            #[cfg(feature = "test-mode")]
+            crate::syscall::test_park_point();
             #[cfg(feature = "firefox-test-core")]
             crate::serial_println!(
                 "[CLONE3] flags={:#x} child_tid={:#x} parent_tid={:#x} arg2_size={}",
@@ -4738,7 +4741,10 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let original_rip = unsafe { crate::syscall::get_user_rip() };
                 let pid = crate::proc::current_pid_lockless();
                 let parent_tid = crate::proc::current_tid();
-                let parent_regs = crate::syscall::read_fork_user_regs();
+                let parent_regs = match crate::syscall::read_fork_user_regs() {
+                    Some(r) => r,
+                    None => return -11, // EAGAIN
+                };
 
                 // CLONE_CLEAR_SIGHAND lives in the upper half of clone_args.flags
                 // (bit 32) per clone3(2).  It cannot be combined with CLONE_SIGHAND.
@@ -5179,9 +5185,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             0
         }
         // 267: readlinkat(dirfd, pathname, buf, bufsiz)
-        267 => {
+        267 => in_own_frame(move || {
             const AT_FDCWD: i64 = -100;
-            let raw = read_cstring_from_user(arg2);
+            user_cstr!(raw, arg2);
             let path_str = core::str::from_utf8(&raw).unwrap_or("");
             // If AT_FDCWD or absolute path, delegate to readlink logic
             let full_path: alloc::string::String = if arg1 as i64 == AT_FDCWD || path_str.starts_with('/') {
@@ -5264,7 +5270,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 }
             }
             len as i64
-        }
+        }),
         // 271: ppoll(fds, nfds, tmo_p, sigmask, sigsetsize) — poll with timeout+mask
         271 => {
             // Delegate to poll (syscall 7), ignoring sigmask.
@@ -5452,8 +5458,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         //   offset 40: stx_size       u64
         //   offset 48: stx_blocks     u64
         //   offset 56: stx_attributes_mask u64
-        332 => {
-            let path_bytes = read_cstring_from_user(arg2);
+        332 => in_own_frame(move || {
+            user_cstr!(path_bytes, arg2);
             let path       = match core::str::from_utf8(&path_bytes) { Ok(s) => s, Err(_) => return -22 };
             if arg5 == 0 { return -14; } // EFAULT
             // arg4 = requested mask; we always fill all fields we have.
@@ -5490,7 +5496,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 }
                 Err(e) => crate::subsys::linux::errno::vfs_err(e),
             }
-        }
+        }),
 
         // ─── Phase 1 batch 2: small stubs / wrappers for bash + coreutils ─────
 
@@ -5624,24 +5630,24 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 164: settimeofday — stub
         164 => 0,
         // 165: mount(source, target, fstype, flags, data)
-        165 => {
-            let source_raw = read_cstring_from_user(arg1);
-            let target_raw = read_cstring_from_user(arg2);
-            let fstype_raw = read_cstring_from_user(arg3);
+        165 => in_own_frame(move || {
+            user_cstr!(source_raw, arg1);
+            user_cstr!(target_raw, arg2);
+            user_cstr!(fstype_raw, arg3);
             let flags = arg4;
-            let data_raw  = read_cstring_from_user(arg5);
+            user_cstr!(data_raw, arg5);
             let source = core::str::from_utf8(&source_raw).unwrap_or("");
             let target = core::str::from_utf8(&target_raw).unwrap_or("");
             let fstype = core::str::from_utf8(&fstype_raw).unwrap_or("");
             let data   = core::str::from_utf8(&data_raw).unwrap_or("");
             crate::vfs::sys_mount(source, target, fstype, flags, data)
-        }
+        }),
         // 166: umount(target)
-        166 => {
-            let target_raw = read_cstring_from_user(arg1);
+        166 => in_own_frame(move || {
+            user_cstr!(target_raw, arg1);
             let target = core::str::from_utf8(&target_raw).unwrap_or("");
             crate::vfs::sys_umount(target, 0)
-        }
+        }),
         // 167: swapon — stub ENOSYS (no swap on AstryxOS)
         167 => -38, // ENOSYS
         // 168: swapoff(path) — UAPI 168; previously mis-dispatched to poll (syscall 7)
@@ -5651,12 +5657,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             -38 // ENOSYS
         }
         // 169: umount2(target, flags)
-        169 => {
-            let target_raw = read_cstring_from_user(arg1);
+        169 => in_own_frame(move || {
+            user_cstr!(target_raw, arg1);
             let target = core::str::from_utf8(&target_raw).unwrap_or("");
             let flags  = arg2;
             crate::vfs::sys_umount(target, flags)
-        }
+        }),
         // 185: security (LSM hook entry point) — UAPI 185; previously mis-assigned to rt_sigaction.
         // No application legitimately calls rt_sigaction via 185; real rt_sigaction is syscall 13.
         185 => {
@@ -5812,16 +5818,16 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             dispatch(257, arg1, arg2, how_flags, how_mode, 0, 0) // openat
         }
         // 316: renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
-        316 => {
-            let old_raw = read_cstring_from_user(arg2);
-            let new_raw = read_cstring_from_user(arg4);
+        316 => in_own_frame(move || {
+            user_cstr!(old_raw, arg2);
+            user_cstr!(new_raw, arg4);
             let old_str = core::str::from_utf8(&old_raw).unwrap_or("");
             let new_str = core::str::from_utf8(&new_raw).unwrap_or("");
             match crate::vfs::rename(old_str, new_str) {
                 Ok(()) => 0,
                 Err(e) => crate::subsys::linux::errno::vfs_err(e),
             }
-        }
+        }),
         // 436: close_range(first, last, flags) — close a range of fds
         // (also mapped at 355 for backwards compat, but 436 is the correct x86_64 number)
         436 | 355 => {
@@ -5849,16 +5855,18 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // 152: munlockall()       — no-op
         152 => 0,
         // 322: execveat(dirfd, path, argv, envp, flags)
-        322 => {
+        322 => in_own_frame(move || {
             // If path is empty and AT_EMPTY_PATH (0x1000) set, exec fd directly — unsupported
-            let path_bytes = read_cstring_from_user(arg2);
+            user_cstr!(path_bytes, arg2);
             let path_str   = core::str::from_utf8(&path_bytes).unwrap_or("");
             if path_str.is_empty() {
                 return -38; // ENOSYS — fd-based execveat not supported
             }
-            // Otherwise delegate to execve (59) ignoring dirfd (absolute path required)
-            dispatch(59, arg2, arg3, arg4, 0, 0, 0)
-        }
+            // Otherwise execve the path ignoring dirfd (absolute path
+            // required), handing sys_exec the bytes copied above as arm 59
+            // does: no second read of the caller's string.
+            crate::syscall::sys_exec(path_bytes.as_ptr() as u64, path_bytes.len() as u64, arg3, arg4)
+        }),
         // 326: copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)
         // Delegate to sendfile (40); arg1=fd_in, arg3=fd_out, arg2=off_in, arg5=len
         326 => sys_sendfile(arg3 as usize, arg1 as usize, arg2, arg5 as usize),
@@ -7426,24 +7434,17 @@ fn pipe_write_blocking(pid: u64, fd: usize, pipe_id: u64, data: &[u8]) -> i64 {
 pub fn sys_open_linux(pathname: u64, flags: u64, _mode: u64) -> i64 {
     // NOTE on pointer validation: the user-mode dispatch path applies
     // `user_path_ptr_ok(pathname)` in `dispatch_body` BEFORE this handler
-    // is invoked (per CWE-823).  Internal kernel callers (`sys_open_test`,
-    // `vfs::sys_open` glue, …) deliberately call this function with
-    // kernel pointers and rely on `read_cstring_from_user` to NUL-walk
-    // a kernel-resident string.  Adding a strict range check here would
-    // break those legitimate kernel-internal call sites; the validation
-    // belongs at the user/kernel boundary, not inside the handler.
-    //
-    // Snapshot the path up front so `[FF/open-ret]` can quote it even if
-    // the path argument points into user memory that the handler later
-    // re-reads. The inner impl re-decodes for its own logic.  Trace-gated to
-    // match the emit below so the perf core boot pays neither the extra
-    // user-string read nor the allocation.
-    #[cfg(any(feature = "firefox-test-trace", feature = "test-mode-trace"))]
-    let path_snapshot: alloc::string::String = {
-        let bytes = read_cstring_from_user(pathname);
-        alloc::string::String::from_utf8_lossy(&bytes).into_owned()
-    };
-    let ret = sys_open_linux_inner(pathname, flags, _mode);
+    // is invoked (per CWE-823).  `UserCStr::copy_in` applies the same
+    // range rule again; in-kernel test callers that pass a kernel-resident
+    // string (`sys_open_test`) hold a `KernelDispatchGuard`, which lifts it.
+    user_cstr!(path, pathname);
+    sys_open_path(&path, flags, _mode)
+}
+
+/// open(2) on a pathname already copied in: the one copy `open` and `openat`
+/// make of the caller's string, so the call acts on a single snapshot of it.
+fn sys_open_path(path: &[u8], flags: u64, _mode: u64) -> i64 {
+    let ret = sys_open_path_inner(path, flags, _mode);
     // Per-open(2) diagnostic mirror — high-frequency; gated to the trace
     // features so the perf core boot does not pay a serial line per open.
     #[cfg(any(feature = "firefox-test-trace", feature = "test-mode-trace"))]
@@ -7452,14 +7453,14 @@ pub fn sys_open_linux(pathname: u64, flags: u64, _mode: u64) -> i64 {
         if pid == 1 || crate::syscall::ring::is_tracked(pid) {
             crate::serial_println!(
                 "[FF/open-ret] pid={} path={} ret={}",
-                pid, path_snapshot, ret,
+                pid, alloc::string::String::from_utf8_lossy(path), ret,
             );
         }
     }
     ret
 }
 
-fn sys_open_linux_inner(pathname: u64, flags: u64, _mode: u64) -> i64 {
+fn sys_open_path_inner(path_bytes: &[u8], flags: u64, _mode: u64) -> i64 {
     // O_TMPFILE (per open(2)) is encoded as 0x410000 (0x400000 | O_DIRECTORY).
     // The detection bit is 0x400000.  The flag asks the kernel to create an
     // unnamed inode under the given directory; we have no anonymous-inode
@@ -7470,8 +7471,7 @@ fn sys_open_linux_inner(pathname: u64, flags: u64, _mode: u64) -> i64 {
         return -95; // EOPNOTSUPP
     }
 
-    let path_bytes = read_cstring_from_user(pathname);
-    let path_raw = match core::str::from_utf8(&path_bytes) {
+    let path_raw = match core::str::from_utf8(path_bytes) {
         Ok(s) => s,
         Err(_) => return -22,
     };
@@ -7662,8 +7662,13 @@ fn sys_open_linux_inner(pathname: u64, flags: u64, _mode: u64) -> i64 {
 fn sys_stat_linux(pathname: u64, stat_buf: u64) -> i64 {
     // Pointer validation is done at the user/kernel boundary
     // (dispatch_body arms 4/6) — see sys_open_linux for the rationale.
-    let path_bytes = read_cstring_from_user(pathname);
-    let path = match core::str::from_utf8(&path_bytes) {
+    user_cstr!(path_bytes, pathname);
+    sys_stat_path(&path_bytes, stat_buf)
+}
+
+/// stat(2) on a pathname already copied in; shared with `newfstatat`.
+fn sys_stat_path(path_bytes: &[u8], stat_buf: u64) -> i64 {
+    let path = match core::str::from_utf8(path_bytes) {
         Ok(s) => s,
         Err(_) => return -22,
     };
@@ -7674,7 +7679,7 @@ fn sys_stat_linux(pathname: u64, stat_buf: u64) -> i64 {
         alloc::string::String::from(path)
     } else {
         const AT_FDCWD: i64 = -100;
-        match resolve_at_path(AT_FDCWD as u64, pathname) {
+        match resolve_at_str(AT_FDCWD as u64, path) {
             Ok(p) => p,
             Err(e) => return e,
         }
@@ -7742,7 +7747,7 @@ fn sys_fstat_linux(fd_num: usize, stat_buf: *mut u8) -> i64 {
 
 /// Linux chdir(pathname) — pathname is a C string.
 fn sys_chdir_linux(pathname: u64) -> i64 {
-    let path_bytes = read_cstring_from_user(pathname);
+    user_cstr!(path_bytes, pathname);
     crate::syscall::sys_chdir(path_bytes.as_ptr(), path_bytes.len())
 }
 
@@ -7788,7 +7793,7 @@ fn sys_faccessat_linux(dirfd: u64, pathname: u64, mode: u64) -> i64 {
             None => return -9,
         }
     };
-    let rel_bytes = read_cstring_from_user(pathname);
+    user_cstr!(rel_bytes, pathname);
     let rel = match core::str::from_utf8(&rel_bytes) {
         Ok(s) => s,
         Err(_) => return -22,
@@ -7823,7 +7828,8 @@ fn sys_faccessat_linux(dirfd: u64, pathname: u64, mode: u64) -> i64 {
 /// slash, the predecessor of the first filename in the pathname shall
 /// be taken to be the current working directory of the process."
 fn resolve_user_path_to_owned(pathname: u64) -> Result<alloc::vec::Vec<u8>, i64> {
-    let raw = read_cstring_from_user(pathname);
+    let mut raw = UserCStr::new();
+    raw.copy_in(pathname)?;
     let s = match core::str::from_utf8(&raw) {
         Ok(s) => s,
         Err(_) => return Err(-22),
@@ -7832,12 +7838,12 @@ fn resolve_user_path_to_owned(pathname: u64) -> Result<alloc::vec::Vec<u8>, i64>
         // Absolute or empty — clone into an owned buffer so downstream
         // (which expects a contiguous ptr + len) can consume uniformly.
         let mut out = alloc::vec::Vec::with_capacity(raw.len());
-        out.extend_from_slice(raw);
+        out.extend_from_slice(&raw);
         return Ok(out);
     }
     // Relative — prefix CWD.
     const AT_FDCWD: i64 = -100;
-    let full = resolve_at_path(AT_FDCWD as u64, pathname)?;
+    let full = resolve_at_str(AT_FDCWD as u64, s)?;
     let mut out = alloc::vec::Vec::with_capacity(full.len() + 1);
     out.extend_from_slice(full.as_bytes());
     out.push(0);
@@ -8922,7 +8928,7 @@ fn sys_access(pathname: u64, mode: u64) -> i64 {
     // Pointer validation is done at the user/kernel boundary
     // (dispatch_body arm 21) — see sys_open_linux for the rationale.
 
-    let path_bytes = read_cstring_from_user(pathname);
+    user_cstr!(path_bytes, pathname);
     let path_raw = match core::str::from_utf8(&path_bytes) {
         Ok(s) => s,
         Err(_) => return -22, // EINVAL
@@ -8933,7 +8939,7 @@ fn sys_access(pathname: u64, mode: u64) -> i64 {
         alloc::string::String::from(path_raw)
     } else {
         const AT_FDCWD: i64 = -100;
-        match resolve_at_path(AT_FDCWD as u64, pathname) {
+        match resolve_at_str(AT_FDCWD as u64, path_raw) {
             Ok(p) => p,
             Err(e) => return e,
         }
@@ -9246,25 +9252,24 @@ fn sys_openat(dirfd: u64, pathname: u64, flags: u64, mode: u64) -> i64 {
         // downstream sys_open_linux → crate::vfs::open chain calls
         // resolve_path which is CWD-blind, so we need to resolve relative
         // paths HERE against the process CWD before handing off.
-        let raw = read_cstring_from_user(pathname);
+        user_cstr!(raw, pathname);
         let rel_str = match core::str::from_utf8(&raw) {
             Ok(s) => s,
             Err(_) => return -22, // EINVAL
         };
         if rel_str.starts_with('/') || rel_str.is_empty() {
-            // Absolute path or empty (later rejected) — sys_open_linux is
-            // the right entry; it handles SMAP, ring tracking, /proc/self
-            // refresh, /dev/dsp routing, etc.
-            return sys_open_linux(pathname, flags, mode);
+            // Absolute path or empty (later rejected) — the open(2) body is
+            // the right entry; it handles ring tracking, /proc/self
+            // refresh, /dev/dsp routing, etc.  It takes the bytes copied
+            // above: one copy of the caller's string per call.
+            return sys_open_path(&raw, flags, mode);
         }
         // Relative path with AT_FDCWD — resolve against cwd, then call
-        // straight into vfs::open with the absolute path.  We bypass
-        // sys_open_linux's mainline because it re-reads pathname from
-        // user memory and we have only a kernel-side string now.  The
+        // straight into vfs::open with the absolute path.  The
         // /proc/self/* refresh and ring tracking are not needed for
         // CWD-relative cases (they fire only on absolute paths like
         // "/proc/self/maps").
-        let full_path = match resolve_at_path(AT_FDCWD as u64, pathname) {
+        let full_path = match resolve_at_str(AT_FDCWD as u64, rel_str) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -9276,7 +9281,7 @@ fn sys_openat(dirfd: u64, pathname: u64, flags: u64, mode: u64) -> i64 {
     }
 
     // Real directory fd — resolve pathname relative to it.
-    let path_bytes = read_cstring_from_user(pathname);
+    user_cstr!(path_bytes, pathname);
     let rel_path = match core::str::from_utf8(&path_bytes) {
         Ok(s) => s,
         Err(_) => return -22, // EINVAL
@@ -9284,7 +9289,7 @@ fn sys_openat(dirfd: u64, pathname: u64, flags: u64, mode: u64) -> i64 {
 
     // If pathname is absolute, ignore dirfd.
     if rel_path.starts_with('/') {
-        return sys_open_linux(pathname, flags, mode);
+        return sys_open_path(&path_bytes, flags, mode);
     }
 
     // Empty path with AT_EMPTY_PATH — not supported yet.
@@ -9335,23 +9340,12 @@ fn sys_openat(dirfd: u64, pathname: u64, flags: u64, mode: u64) -> i64 {
 }
 
 /// newfstatat(dirfd, pathname, statbuf, flags) — stat relative to directory fd.
-fn sys_newfstatat(dirfd: u64, pathname: u64, statbuf: u64, flags: u64) -> i64 {
+fn sys_newfstatat(dirfd: u64, pathname: u64, statbuf: u64, _flags: u64) -> i64 {
     const AT_FDCWD: i64 = -100;
-    const AT_EMPTY_PATH: u64 = 0x1000;
 
-    // AT_EMPTY_PATH with empty pathname → fstat the dirfd itself.
-    if flags & AT_EMPTY_PATH != 0 {
-        let path_bytes = read_cstring_from_user(pathname);
-        if path_bytes.is_empty() {
-            return sys_fstat_linux(dirfd as usize, statbuf as *mut u8);
-        }
-    }
-
-    if pathname == 0 {
-        return sys_fstat_linux(dirfd as usize, statbuf as *mut u8);
-    }
-
-    let path_bytes = read_cstring_from_user(pathname);
+    // An empty (or NULL) pathname means the dirfd itself, with or without
+    // AT_EMPTY_PATH.
+    user_cstr!(path_bytes, pathname);
     if path_bytes.is_empty() {
         return sys_fstat_linux(dirfd as usize, statbuf as *mut u8);
     }
@@ -9362,7 +9356,7 @@ fn sys_newfstatat(dirfd: u64, pathname: u64, statbuf: u64, flags: u64) -> i64 {
 
     // Absolute path or AT_FDCWD — resolve directly.
     if dirfd as i64 == AT_FDCWD || path_str.starts_with('/') {
-        return sys_stat_linux(pathname, statbuf);
+        return sys_stat_path(&path_bytes, statbuf);
     }
 
     // Relative path with real dirfd — resolve relative to dirfd's path.
@@ -10979,7 +10973,7 @@ fn sys_pipe2_linux(fds_out: *mut u32, flags: u32) -> i64 {
 ///   u64[4] f_spare
 fn sys_statfs_linux(path_ptr: u64, buf: *mut u8) -> i64 {
     if buf.is_null() { return -14; }
-    let path_raw = read_cstring_from_user(path_ptr);
+    user_cstr!(path_raw, path_ptr);
     let path = core::str::from_utf8(&path_raw).unwrap_or("");
 
     // Check the path exists (ignore error — statfs on /proc etc. always ok).
@@ -12039,7 +12033,7 @@ fn sys_inotify_add_watch(fd_num: u64, path_ptr: u64, mask: u32) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     if !crate::syscall::is_inotify_fd(pid, fd_num as usize) { return -9; } // EBADF
     let id = crate::syscall::get_inotify_id(pid, fd_num as usize);
-    let path_bytes = read_cstring_from_user(path_ptr);
+    user_cstr!(path_bytes, path_ptr);
     let path = core::str::from_utf8(&path_bytes).unwrap_or("");
     let wd = crate::ipc::inotify::add_watch(id, path, mask);
     if wd < 0 { -1 } else { wd as i64 }
@@ -12274,9 +12268,15 @@ fn sys_getitimer(which: u64, val_ptr: u64) -> i64 {
 /// Resolve a path relative to `dirfd` (or CWD when dirfd == AT_FDCWD).
 /// Returns the full absolute path as an owned String, or an errno on error.
 fn resolve_at_path(dirfd: u64, rel_ptr: u64) -> Result<alloc::string::String, i64> {
-    const AT_FDCWD: i64 = -100;
-    let path_bytes = read_cstring_from_user(rel_ptr);
+    let mut path_bytes = UserCStr::new();
+    path_bytes.copy_in(rel_ptr)?;
     let rel_str = core::str::from_utf8(&path_bytes).map_err(|_| -22i64)?;
+    resolve_at_str(dirfd, rel_str)
+}
+
+/// [`resolve_at_path`] on a pathname already copied in.
+fn resolve_at_str(dirfd: u64, rel_str: &str) -> Result<alloc::string::String, i64> {
+    const AT_FDCWD: i64 = -100;
     if rel_str.is_empty() {
         return Err(-2); // ENOENT
     }
@@ -12699,8 +12699,11 @@ fn trace_fileop(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, ret: i64) {
     let tid = crate::proc::current_tid();
     match path_arg {
         Some(p) => {
-            let bytes = read_cstring_from_user(p);
-            let s = core::str::from_utf8(bytes).unwrap_or("<non-utf8>");
+            let mut bytes = UserCStr::new();
+            let s = match bytes.copy_in(p) {
+                Ok(()) => core::str::from_utf8(&bytes).unwrap_or("<non-utf8>"),
+                Err(_) => "<efault>",
+            };
             crate::serial_println!(
                 "[FILEOP] pid={} tid={} {} path=\"{}\" a1={:#x} a3={:#x} a4={:#x} ret={}",
                 pid, tid, name, s, a1, a3, a4, ret,

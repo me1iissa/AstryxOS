@@ -1083,6 +1083,30 @@ if [ -f "${TFD_TEST_SRC}" ]; then
     fi
 fi
 
+# ── Compile syscall_state_test (musl static) if source present ───────────────
+# Checks that a system call's pathnames and entry registers belong to the
+# calling thread across a sleep inside the call.  Run by the kernel test
+# runner as /disk/bin/syscall_state_test.  Same compiler selection as above.
+SYSCALL_STATE_SRC="${ROOT_DIR}/userspace/syscall_state_test.c"
+SYSCALL_STATE_BIN="${BUILD_DIR}/syscall_state_test"
+if [ -f "${SYSCALL_STATE_SRC}" ]; then
+    if [ ! -f "${SYSCALL_STATE_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${SYSCALL_STATE_SRC}" -nt "${SYSCALL_STATE_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -pthread -o "${SYSCALL_STATE_BIN}" "${SYSCALL_STATE_SRC}"
+            echo "[DATA-DISK] Compiled syscall_state_test (musl static ELF, $(stat -c%s "${SYSCALL_STATE_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/syscall_state_test will be absent"
+        fi
+    fi
+fi
+
 # NOTE: host busybox-static fallback removed (PR #467 follow-up).
 # The Ubuntu 24.04 busybox-static package may ship a PT_INTERP-bearing binary
 # that the DT_NEEDED readelf check cannot detect; staging it causes a glibc
@@ -1236,7 +1260,7 @@ printf 'AstryxOS documentation placeholder.\n' \
 #                              destination we skip the copy (same inode is fine).
 USERSPACE="${ROOT_DIR}/userspace"
 # glibc_hello is the oracle binary for all glibc compat work
-TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test timerfd_poll_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
+TEST_BINS=(hello mmap_test dynamic_hello dynamic_hello_pie clone_thread_test wait_test timerfd_poll_test syscall_state_test socket_test glibc_hello alias_test vdso_probe busybox tcc)
 for bin in "${TEST_BINS[@]}"; do
     SRC=""
     if [ -f "${BUILD_DIR}/${bin}" ]; then

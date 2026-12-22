@@ -1996,7 +1996,30 @@ def _check(features: str, root: str = "") -> tuple[int, str]:
     # real error.  16 KB clears typical multi-error tails without
     # exploding the JSON envelope.
     tail = (proc.stderr or "")[-16384:]
+    # Warnings can push every error out of the tail; keep the error
+    # diagnostics themselves where `cmd_check` can report them.
+    _check.last_errors = _rustc_error_blocks(proc.stderr or "")
     return proc.returncode, tail
+
+
+def _rustc_error_blocks(stderr: str, limit: int = 20) -> list:
+    """Return the `error...` diagnostic blocks (header through the blank line
+    that ends them) from rustc stderr, at most `limit` of them."""
+    blocks, cur = [], None
+    for line in stderr.splitlines():
+        if line.startswith("error") and not line.startswith("error: could not compile"):
+            if cur:
+                blocks.append("\n".join(cur))
+            cur = [line]
+        elif cur is not None:
+            if line.strip() == "" or line.startswith("warning"):
+                blocks.append("\n".join(cur))
+                cur = None
+            else:
+                cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur))
+    return blocks[:limit]
 
 
 # ── Session-scoped ESP (concurrent-rebuild clobber fix) ──────────────────────
@@ -3945,6 +3968,7 @@ def cmd_check(args):
     }
     if rc != 0:
         out["stderr_tail"] = tail
+        out["errors"] = getattr(_check, "last_errors", [])
     print(json.dumps(out, indent=2))
     return rc
 

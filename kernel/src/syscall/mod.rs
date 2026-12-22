@@ -1154,6 +1154,83 @@ pub unsafe fn set_kernel_rsp(rsp: u64) {
     PER_CPU_SYSCALL[cpu].kernel_rsp = rsp;
 }
 
+/// The part of a CPU's [`PerCpuSyscallData`] that describes ONE thread's
+/// current system call: written by `syscall_entry` on the CPU the thread
+/// entered on, read later in the same call (clone/fork register capture,
+/// `sigreturn`, diagnostics).  A thread can sleep inside a system call and
+/// other threads then enter system calls on that CPU, so the record is
+/// carried across the context switch with the thread: see
+/// [`take_entry_state`] / [`restore_entry_state`], which the scheduler runs
+/// around its single `switch_context` call through
+/// `proc::stash_thread_cpu_state` / `proc::restore_thread_cpu_state`.
+/// INVARIANT: the per-CPU record always describes the system call the thread
+/// running on that CPU entered through `SYSCALL`, or is zero: for a thread
+/// that has not entered one since it started, and for a call that entered
+/// through the `INT 0x80` gate, which saves no such record and clears it
+/// ([`dispatch_int80`]).  A reader later in the same call therefore sees its
+/// own thread's entry or nothing, never a previous call's.  Exception: the
+/// `INT 0x2E` gate (`nt::dispatch_nt_int2e`) does not write the record or
+/// clear it on entry, so during such a call it may still describe the
+/// thread's previous `SYSCALL`.  Only diagnostics read it there (the trace
+/// features in the Linux dispatcher, which NT services call); a functional
+/// reader added there must clear the record on entry first, as
+/// `dispatch_int80` does.
+#[derive(Clone, Copy)]
+pub struct SyscallEntryState {
+    user_rsp: u64,
+    user_rip: u64,
+    frame_rsp: u64,
+}
+
+/// Detach the current CPU's syscall entry record from the outgoing thread
+/// and clear it, so a thread that starts fresh on this CPU never sees it.
+/// Called by the scheduler with interrupts disabled, immediately before
+/// `switch_context`.
+#[inline]
+pub fn take_entry_state() -> SyscallEntryState {
+    let cpu = cpu_index();
+    // SAFETY: this CPU's slot; interrupts are disabled, and `syscall_entry`
+    // (the only other writer) runs only on this CPU with interrupts off.
+    unsafe {
+        let pcs = &raw mut PER_CPU_SYSCALL[cpu];
+        let s = SyscallEntryState {
+            user_rsp: (*pcs).user_rsp,
+            user_rip: (*pcs).user_rip,
+            frame_rsp: (*pcs).frame_rsp,
+        };
+        (*pcs).user_rsp = 0;
+        (*pcs).user_rip = 0;
+        (*pcs).frame_rsp = 0;
+        s
+    }
+}
+
+/// Re-install a resumed thread's syscall entry record on the CPU it resumed
+/// on (which may differ from the one it slept on).  Called by the scheduler
+/// with interrupts disabled, immediately after `switch_context` returns.
+#[inline]
+pub fn restore_entry_state(s: SyscallEntryState) {
+    let cpu = cpu_index();
+    // SAFETY: as for `take_entry_state`.
+    unsafe {
+        let pcs = &raw mut PER_CPU_SYSCALL[cpu];
+        (*pcs).user_rsp = s.user_rsp;
+        (*pcs).user_rip = s.user_rip;
+        (*pcs).frame_rsp = s.frame_rsp;
+    }
+}
+
+/// Dispatch a system call that entered through the `INT 0x80` gate
+/// (`arch::x86_64::idt`).  That gate builds no `syscall_entry` frame, so the
+/// entry record left by this thread's previous `SYSCALL` is cleared first:
+/// fork/clone then fail cleanly (`read_fork_user_regs`) instead of starting
+/// a child from that earlier call's registers.  Entered with interrupts
+/// disabled (interrupt gate), so the clear cannot race a context switch.
+pub extern "C" fn dispatch_int80(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    let _ = take_entry_state();
+    dispatch(num, arg1, arg2, arg3, arg4, arg5, 0)
+}
+
 /// Read the saved user RIP for the **current** CPU.
 /// Used by clone() to know where the child should resume.
 #[inline]
@@ -1502,14 +1579,16 @@ pub fn dispatch_aether(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg
 ///   [0]=rdi  [1]=rsi  [2]=rdx  [3]=r8  [4]=r9  [5]=r10
 ///   [6]=r15  [7]=r14  [8]=r13  [9]=r12  [10]=rbx  [11]=rbp
 ///   [12]=r11  [13]=rcx  [14]=user_rsp  [15]=rip  [16]=rflags
-pub(crate) fn read_fork_user_regs() -> crate::proc::ForkUserRegs {
+///
+/// Returns `None`, after one log line, when the current thread has no
+/// syscall entry frame inside its own kernel stack (it did not enter
+/// through `syscall_entry`); the caller fails the fork/clone rather than
+/// start a child from registers that are not its parent's.
+pub(crate) fn read_fork_user_regs() -> Option<crate::proc::ForkUserRegs> {
     let cpu = cpu_index();
     let pcs = unsafe { &PER_CPU_SYSCALL[cpu as usize] };
     let rsp = pcs.frame_rsp;
     let kstack_top = pcs.kernel_rsp;
-    if rsp == 0 {
-        return crate::proc::ForkUserRegs::default();
-    }
     // Same bounds check as `get_user_rsp_rbp`: refuse to read from a
     // saved-frame pointer that does not lie inside the current thread's
     // kernel stack, which would otherwise risk a kernel #PF if the page
@@ -1518,16 +1597,21 @@ pub(crate) fn read_fork_user_regs() -> crate::proc::ForkUserRegs {
     // span matches the syscall_entry pushes (see layout comment above).
     const FRAME_TOP_OFF: u64 = 17 * 8;
     let stack_low = kstack_top.saturating_sub(KERNEL_STACK_SIZE_BYTES);
-    if kstack_top == 0
+    if rsp == 0
+        || kstack_top == 0
         || rsp < stack_low
         || rsp.saturating_add(FRAME_TOP_OFF) > kstack_top
         || rsp & 0x7 != 0
     {
-        return crate::proc::ForkUserRegs::default();
+        crate::serial_println!(
+            "[FORK] no syscall entry frame for tid={} (frame_rsp={:#x} kstack_top={:#x}); refusing to clone",
+            crate::proc::current_tid(), rsp, kstack_top,
+        );
+        return None;
     }
     unsafe {
         let p = rsp as *const u64;
-        crate::proc::ForkUserRegs {
+        Some(crate::proc::ForkUserRegs {
             rbp: *p.add(11),
             rbx: *p.add(10),
             r12: *p.add(9),
@@ -1538,7 +1622,7 @@ pub(crate) fn read_fork_user_regs() -> crate::proc::ForkUserRegs {
             // Captured so clone(CLONE_THREAD) children can preserve the
             // entry-function pointer that musl's `__clone` stashes there.
             r9:  *p.add(4),
-        }
+        })
     }
 }
 
@@ -2631,7 +2715,10 @@ pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
 
     // Capture parent's callee-saved regs from the syscall entry frame BEFORE
     // fork_process() takes THREAD_TABLE lock (which changes the frame context).
-    let parent_regs = read_fork_user_regs();
+    let parent_regs = match read_fork_user_regs() {
+        Some(r) => r,
+        None => return -11, // EAGAIN
+    };
 
     crate::serial_println!("[SYSCALL] fork() from PID {} TID {}", parent_pid, parent_tid);
 
@@ -6623,6 +6710,30 @@ impl Drop for KernelDispatchGuard {
     }
 }
 
+/// Test-only park point: the process the suite arms here sleeps for
+/// [`TEST_PARK_TICKS`] at each call of [`test_park_point`], so a test can
+/// hold one of its threads inside a system call at a chosen point while a
+/// sibling thread runs other system calls on the same CPU.  0 = disarmed.
+#[cfg(feature = "test-mode")]
+pub static TEST_PARK_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "test-mode")]
+const TEST_PARK_TICKS: u64 = 10;
+
+/// Strings copied in from user memory by Linux system calls so far, for the
+/// test that a call reads its pathname exactly once.
+#[cfg(feature = "test-mode")]
+pub static TEST_STRING_COPIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// See [`TEST_PARK_PID`].  Must be called with no lock held.
+#[cfg(feature = "test-mode")]
+pub fn test_park_point() {
+    let armed = TEST_PARK_PID.load(core::sync::atomic::Ordering::Acquire);
+    if armed != 0 && armed == crate::proc::current_pid_lockless() as u64 {
+        crate::proc::sleep_ticks(TEST_PARK_TICKS);
+    }
+}
+
 /// Kernel-test wrapper around [`dispatch_linux`] that bypasses the
 /// user-pointer range checks for its duration.  Use this from
 /// `test_runner.rs` when driving a syscall with kernel-resident buffers
@@ -6640,10 +6751,14 @@ pub fn dispatch_linux_kernel(num: u64, arg1: u64, arg2: u64, arg3: u64,
 }
 
 /// Open a file from a kernel string literal.  Equivalent to `open(path, flags, 0)`
-/// but callable without a user-space address-space context.
+/// but callable without a user-space address-space context.  Test builds
+/// only: the pathname is kernel-resident, which the copy-in accepts only under
+/// a [`KernelDispatchGuard`], and that guard exists only in test builds.
+#[cfg(feature = "test-mode")]
 pub fn sys_open_test(path: &str, flags: u32) -> i64 {
-    // Append a NUL so read_cstring_from_user can find the end.
-    // We construct a small stack buffer to avoid heap allocation in the hot path.
+    // Append a NUL so the pathname copy-in can find the end.  The string is
+    // kernel-resident, so lift the user-range rule for the call.
+    let _g = KernelDispatchGuard::new();
     use alloc::vec;
     let mut buf = vec![0u8; path.len() + 1];
     buf[..path.len()].copy_from_slice(path.as_bytes());

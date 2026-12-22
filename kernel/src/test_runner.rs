@@ -1206,6 +1206,19 @@ pub fn run() -> ! {
     total += 1;
     if test_wait4_status_userspace() { passed += 1; }
 
+    // ── Test 46d: rename/clone3 state survives a park of the caller ──────
+
+    total += 1;
+    if test_syscall_state_per_thread() { passed += 1; }
+
+    // ── Test 46e/46f: one copy per pathname; bounded dispatch frame ──────
+
+    total += 1;
+    if test_pathname_copied_once() { passed += 1; }
+
+    total += 1;
+    if test_dispatch_body_frame_bounded() { passed += 1; }
+
     total += 1;
     if test_wait_status_encoding() { passed += 1; }
 
@@ -2849,6 +2862,10 @@ pub fn run() -> ! {
     // pointer left behind by an earlier syscall on the same CPU.
     total += 1;
     if test_get_user_rsp_rbp_rejects_stale_frame() { passed += 1; }
+
+    // ── Test 211b: the INT 0x80 gate clears the SYSCALL entry record ──────
+    total += 1;
+    if test_int80_clears_syscall_entry_record() { passed += 1; }
 
     // ── Test 212: FAT32 lock-discipline (W92) ──────────────────────────────
     // Regression guard for the BUGCHECK_SCHEDULER_DEADLOCK (0xDEAD_0004)
@@ -16608,6 +16625,220 @@ fn test_wait4_status_userspace() -> bool {
             "wait_test reported {} failed case(s) (exit_code={}, term_signal={}) — \
              see [WAIT_TEST] FAIL lines", exit_code, exit_code, term_signal);
         return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 46d: system-call state belongs to the calling thread (userspace) ───
+//
+// Runs /disk/bin/syscall_state_test (userspace/syscall_state_test.c).  The
+// suite arms `syscall::TEST_PARK_PID` for it, which makes the kernel sleep
+// the program's thread inside rename(2) (after both names are copied in,
+// before the walk) and inside clone3(2) (after clone_args is read, before
+// the child's registers are taken) while a sibling thread makes system
+// calls on the same CPU.  Each call must still act on its own caller's
+// state.  The program also pins pathname-length handling (ENAMETOOLONG at
+// PATH_MAX), execve(2) with nine argument strings, and EFAULT for a
+// pathname in an unmapped page.  Exit status = number of failed cases.
+
+fn test_syscall_state_per_thread() -> bool {
+    const NAME: &str = "syscall state per thread";
+    test_header!("system-call state survives a park of the calling thread (userspace)");
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/syscall_state_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/syscall_state_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    // `--bench` times system-call loops for a before/after cost comparison;
+    // informational, and slow under TCG, so only on request.
+    let args: &[&str] = if cfg!(feature = "syscall-bench") {
+        &["syscall_state_test", "--bench"]
+    } else {
+        &["syscall_state_test"]
+    };
+    let user_pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "syscall_state_test", &elf_data, args, &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == user_pid) {
+            p.linux_abi = true;
+            p.subsystem = crate::win32::SubsystemType::Linux;
+        }
+    }
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(user_pid, pipe_id);
+    crate::syscall::TEST_PARK_PID.store(user_pid as u64, core::sync::atomic::Ordering::Release);
+    crate::proc::unblock_process(user_pid);
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut drain = |line: &mut alloc::vec::Vec<u8>| {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    test_println!("  {}", core::str::from_utf8(line).unwrap_or("<non-utf8>"));
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    };
+
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 300 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut outcome: Option<(crate::proc::ProcessState, i32, u8, crate::proc::Pid)> = None;
+    while crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        drain(&mut line);
+        outcome = {
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            procs.iter().find(|p| p.pid == user_pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal, p.parent_pid))
+        };
+        match outcome {
+            Some((crate::proc::ProcessState::Zombie, ..)) | None => break,
+            _ => {}
+        }
+        crate::hal::enable_interrupts();
+        for _ in 0..5000 { core::hint::spin_loop(); }
+    }
+    crate::syscall::TEST_PARK_PID.store(0, core::sync::atomic::Ordering::Release);
+    drain(&mut line);
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    if !was_active { crate::sched::disable(); }
+
+    let (state, exit_code, term_signal, parent) = match outcome {
+        Some(o) => o,
+        None => {
+            test_fail!(NAME, "syscall_state_test was reaped before its status could be read");
+            return false;
+        }
+    };
+    if state != crate::proc::ProcessState::Zombie {
+        test_fail!(NAME,
+            "syscall_state_test did not finish within 300 s (state={:?}); the last \
+             [SYSCALL_STATE] line names the case before it", state);
+        return false;
+    }
+    let _ = crate::proc::waitpid(parent, user_pid as i64);
+    if term_signal != 0 {
+        test_fail!(NAME,
+            "syscall_state_test was killed by signal {} (exit_code={}); the last \
+             [SYSCALL_STATE] line names the case it was in", term_signal, exit_code);
+        return false;
+    }
+    if exit_code != 0 {
+        test_fail!(NAME, "{} failed case(s); see [SYSCALL_STATE] FAIL lines", exit_code);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 46e: a system call copies its pathname in exactly once ─────────────
+//
+// A second read of the caller's string could see bytes another thread has
+// changed since the first, so the decision made on one copy (absolute or
+// relative, empty or not) would be applied to another.  Each call is made
+// three times and the smallest count is used, so a system call by an
+// unrelated thread cannot fail the test.
+
+fn test_pathname_copied_once() -> bool {
+    use crate::syscall::{dispatch_linux_kernel as sc, TEST_STRING_COPIES};
+    use core::sync::atomic::Ordering::Relaxed;
+    const NAME: &str = "pathname copied in once per system call";
+    test_header!(NAME);
+    const CWD: u64 = -100i64 as u64;
+    const O_CREAT_RDWR: u64 = 0o102;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let abs = b"/tmp/copy-once\0".as_ptr() as u64;
+    let rel = b"copy-once-absent\0".as_ptr() as u64;
+    let mut st = [0u64; 18]; // struct stat, 144 bytes
+    let st = st.as_mut_ptr() as u64;
+    let fd = sc(2, abs, O_CREAT_RDWR, 0o644, 0, 0, 0);
+    if fd < 0 { test_fail!(NAME, "cannot create /tmp/copy-once: {}", fd); return false; }
+    sc(3, fd as u64, 0, 0, 0, 0, 0);
+
+    // (label, number, args, expected: 0 = success, else that errno)
+    let cases: [(&str, u64, [u64; 4], i64); 9] = [
+        ("open absolute",        2,   [abs, 0, 0, 0], 0),
+        ("openat absolute",      257, [CWD, abs, 0, 0], 0),
+        ("openat relative",      257, [CWD, rel, 0, 0], -2),
+        ("stat absolute",        4,   [abs, st, 0, 0], 0),
+        ("stat relative",        4,   [rel, st, 0, 0], -2),
+        ("newfstatat absolute",  262, [CWD, abs, st, 0], 0),
+        ("newfstatat EMPTY_PATH",262, [CWD, abs, st, AT_EMPTY_PATH], 0),
+        ("access relative",      21,  [rel, 0, 0, 0], -2),
+        ("unlink relative",      87,  [rel, 0, 0, 0], -2),
+    ];
+    let mut ok = true;
+    for (label, nr, a, want) in cases {
+        let (mut copies, mut ret) = (u64::MAX, 0);
+        for _ in 0..3 {
+            let before = TEST_STRING_COPIES.load(Relaxed);
+            ret = sc(nr, a[0], a[1], a[2], a[3], 0, 0);
+            copies = copies.min(TEST_STRING_COPIES.load(Relaxed) - before);
+            // open/openat succeed with a descriptor, which may be 0 here.
+            if matches!(nr, 2 | 257) && ret >= 0 {
+                sc(3, ret as u64, 0, 0, 0, 0, 0);
+                ret = 0;
+            }
+        }
+        test_println!("  {}: copies={} ret={}", label, copies, ret);
+        if copies != 1 || ret != want { ok = false; }
+    }
+    sc(87, abs, 0, 0, 0, 0, 0);
+    if !ok { test_fail!(NAME, "a call copied its pathname more than once or failed (see above)"); return false; }
+    test_pass!(NAME);
+    true
+}
+
+// ── Test 46f: the common system-call frame carries no pathname buffer ───────
+//
+// `dispatch_body` is on the kernel stack of every Linux system call, above
+// the demand-fault, page-cache and block-driver chain, and a kernel stack may
+// be as small as 16 KiB.  An arm that holds a `UserCStr` must run in its own
+// frame (`in_own_frame`); held inline, its ~280 bytes per string are paid by
+// every call.  The frame size is read from the function's own prologue
+// (`sub rsp, imm`, Intel SDM Vol. 2B SUB: 48 81 EC id / 48 83 EC ib).
+
+fn test_dispatch_body_frame_bounded() -> bool {
+    const NAME: &str = "dispatch_body stack frame bounded";
+    const LIMIT: u32 = 768;
+    test_header!(NAME);
+    // SAFETY: kernel text, and dispatch_body is far longer than 64 bytes.
+    let code = unsafe {
+        core::slice::from_raw_parts(crate::subsys::linux::syscall::dispatch_body_addr(), 64)
+    };
+    let frame = code.windows(7).find_map(|w| match w {
+        [0x48, 0x81, 0xEC, a, b, c, d] => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+        [0x48, 0x83, 0xEC, a, ..] => Some(*a as u32),
+        _ => None,
+    });
+    match frame {
+        Some(n) if n <= LIMIT => { test_println!("  frame = {} bytes (limit {})", n, LIMIT); }
+        Some(n) => {
+            test_fail!(NAME, "frame is {} bytes (limit {}): move the arm's large locals \
+                              into their own frame", n, LIMIT);
+            return false;
+        }
+        None => { test_fail!(NAME, "no stack-frame prologue found"); return false; }
     }
     test_pass!(NAME);
     true
@@ -32007,7 +32238,8 @@ fn test_procfs_self_cwd_readlink() -> bool {
 
     let mut buf = [0u8; 256];
     let path_buf = b"/proc/self/cwd\0";
-    let r = crate::subsys::linux::syscall::dispatch(
+    // Kernel-resident path and buffer: lift the user-range rule.
+    let r = crate::syscall::dispatch_linux_kernel(
         89,
         path_buf.as_ptr() as u64,
         buf.as_mut_ptr() as u64,
@@ -50739,6 +50971,46 @@ fn test_get_user_rsp_rbp_rejects_stale_frame() -> bool {
     true
 }
 
+/// Test 211b — a system call entered through the `INT 0x80` gate builds no
+/// `syscall_entry` frame, so it must not inherit the entry record of the
+/// thread's previous `SYSCALL`: fork/clone would otherwise start a child
+/// from that earlier call's registers.  `syscall::dispatch_int80` (the
+/// gate's dispatcher) clears the record; the test plants a plausible one
+/// (a frame inside this thread's kernel stack), dispatches an unknown
+/// number through the gate's dispatcher, and checks that the record is
+/// gone and that the fork-register read then refuses.
+fn test_int80_clears_syscall_entry_record() -> bool {
+    const NAME: &str = "INT 0x80 clears the SYSCALL entry record";
+    test_header!(NAME);
+    let cpu = crate::arch::x86_64::apic::cpu_index();
+    // SAFETY: this CPU's slot; the test-runner thread is not inside a
+    // SYSCALL-entered call, and the slot is restored below.
+    let saved = unsafe { core::ptr::read(&raw const crate::syscall::PER_CPU_SYSCALL[cpu]) };
+    let local = 0u64;
+    let here = (&raw const local as u64) & !0xfff;
+    unsafe {
+        let pcs = &raw mut crate::syscall::PER_CPU_SYSCALL[cpu];
+        (*pcs).kernel_rsp = here + 0x1000;
+        (*pcs).frame_rsp = here;
+        (*pcs).user_rip = 0x4010_00;
+    }
+    let ret = crate::syscall::dispatch_int80(9999, 0, 0, 0, 0, 0);
+    let (frame_rsp, user_rip) = unsafe {
+        (crate::syscall::PER_CPU_SYSCALL[cpu].frame_rsp,
+         crate::syscall::PER_CPU_SYSCALL[cpu].user_rip)
+    };
+    let regs = crate::syscall::read_fork_user_regs();
+    unsafe { core::ptr::write(&raw mut crate::syscall::PER_CPU_SYSCALL[cpu], saved); }
+    if frame_rsp != 0 || user_rip != 0 || regs.is_some() {
+        test_fail!(NAME,
+            "record kept after INT 0x80 dispatch: frame_rsp={:#x} user_rip={:#x} fork_regs={} (ret={})",
+            frame_rsp, user_rip, regs.is_some(), ret);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 /// Test 212 — FAT32 lock discipline (W92 scheduler-deadlock regression).
 ///
 /// Reproduces the call pattern that wedged the kernel scheduler at sc=1161
@@ -52569,12 +52841,12 @@ fn test_222_syscall_arg_validation_matrix() -> bool {
         // dereference of unmapped user memory.  Futex pointer validation
         // is covered by Test 220 / the lost-wakeup regression tests.)
 
-        // ── Category (A) path strings — read_cstring_from_user validates ────
-        // Fixed in the GAP-CRIT-2 batch (see PR body): the helper now calls
-        // `validate_user_ptr(ptr, 1)` and returns an empty slice on failure;
-        // every pathname-reading syscall therefore sees an empty path and
-        // returns the downstream error (typically -ENOENT) instead of the
-        // kernel scanning its own memory for a NUL byte.
+        // ── Category (A) path strings — UserCStr::copy_in validates ─────────
+        // The pathname is copied in through the fault-recoverable user copy,
+        // which checks the user range first: a pathname pointer outside user
+        // space, or one that is not mapped, makes the call fail with -EFAULT
+        // (open(2), stat(2): EFAULT) instead of the kernel reading its own
+        // memory in search of a NUL byte.
         Entry { nr: 2,   name: "open-pathname",   ptr_label: "pathname",
                 build_args: |p| [p, 0, 0, 0, 0, 0],
                 discipline: Validated },
@@ -65116,7 +65388,7 @@ fn test_275_pty_syscall_smoke() -> bool {
     const O_RDWR: u64 = 2;
 
     // Path strings need a stable address; null-terminate explicitly because
-    // sys_open_linux's read_cstring_from_user reads until a NUL byte.
+    // the pathname copy-in reads until a NUL byte.
     let ptmx_path = b"/dev/ptmx\0";
 
     // ── Step 1: open /dev/ptmx → master fd ───────────────────────────────

@@ -4281,7 +4281,7 @@ extern "C" fn isr_syscall_int80() {
         "push r10",
         "push r11",
 
-        // Call dispatch(num=rax, a1=rdi, a2=rsi, a3=rdx, a4=r10, a5=r8)
+        // Call dispatch_int80(num=rax, a1=rdi, a2=rsi, a3=rdx, a4=r10, a5=r8)
         // Map to C calling convention: rdi, rsi, rdx, rcx, r8, r9
         // Save original arg values before shuffling
         "mov r11, r8",      // Save a5
@@ -4308,7 +4308,7 @@ extern "C" fn isr_syscall_int80() {
         "add rsp, 8",       // Pop fake error code
         "iretq",
 
-        dispatch = sym crate::syscall::dispatch,
+        dispatch = sym crate::syscall::dispatch_int80,
         smap_enabled = sym crate::arch::x86_64::smap::SMAP_ENABLED,
     );
 }
