@@ -541,23 +541,38 @@ pub fn kill(target_pid: u64, sig: u8) -> i64 {
     };
 
     let mut zombie_parent = None;
+    let mut run_exit = false;
     if let Some(ref mut sig_state) = proc.signal_state {
         sig_state.send_for_pid(sig, target_pid);
     } else {
         // No signal state — handle default action directly
         match SignalState::default_action(sig) {
-            SigDefault::Terminate | SigDefault::CoreDump => {
-                proc.state = crate::proc::ProcessState::Zombie;
-                proc.exit_code = -(sig as i32);
-                proc.term_signal = sig;
-                zombie_parent = Some(proc.parent_pid);
+            SigDefault::Terminate | SigDefault::CoreDump
+                if !proc.state.is_terminating() =>
+            {
+                if proc.vm_space.is_some() {
+                    run_exit = true;
+                } else {
+                    proc.state = crate::proc::ProcessState::Zombie;
+                    proc.exit_code = -(sig as i32);
+                    proc.term_signal = sig;
+                    zombie_parent = Some(proc.parent_pid);
+                }
             }
             _ => {}
         }
     }
     drop(procs);
-    // This arm makes the target a zombie without passing through the exit
-    // paths, which are what normally wake a parent parked in wait4/waitid.
+    // A process that owns an address space must release it before it becomes a
+    // zombie: run the full group exit on its behalf.
+    if run_exit {
+        if target_pid == crate::proc::current_pid_lockless() {
+            crate::proc::exit_group_signaled(sig, -(sig as i64));
+        }
+        crate::proc::exit_group_pid_signaled(target_pid, sig, -(sig as i64));
+    }
+    // A kernel process has none; it is made a zombie without passing through
+    // the exit paths, which normally wake a parent parked in wait4/waitid.
     if let Some(parent) = zombie_parent {
         crate::proc::wake_child_waiters(parent);
     }
@@ -609,9 +624,6 @@ pub fn check_signals() -> bool {
 
     // SIGKILL and SIGSTOP cannot be caught or ignored
     if sig == SIGKILL {
-        proc.state = crate::proc::ProcessState::Zombie;
-        proc.exit_code = -(sig as i32);
-        proc.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL", pid);
         drop(procs);
         // Per `signal(7)` ("Standard signals"): a lethal signal terminates
@@ -624,8 +636,7 @@ pub fn check_signals() -> bool {
         // never wakes (CWE-833 Deadlock).  Helper from PR #375 already
         // covers `exit_group(2)`; this is the K1 audit's lethal-signal
         // companion (F1b).
-        crate::proc::fire_cleartid_for_group(pid);
-        crate::proc::exit_thread(-(sig as i64));
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
     }
 
     match sig_state.actions[sig as usize] {
@@ -636,20 +647,19 @@ pub fn check_signals() -> bool {
         SigAction::Default => {
             match SignalState::default_action(sig) {
                 SigDefault::Terminate | SigDefault::CoreDump => {
-                    proc.state = crate::proc::ProcessState::Zombie;
-                    proc.exit_code = -(sig as i32);
-                    proc.term_signal = sig;
                     crate::serial_println!("[SIGNAL] Process {} terminated by signal {}", pid, sig);
                     drop(procs);
                     // See SIGKILL branch above: a default-action terminate
                     // (`signal(7)` "Term"/"Core") is also a group exit per
                     // POSIX-1.2017 `_exit(2)` / `kill(2)` and Linux
                     // `clone(2)`; CLEARTID for every sibling is required.
-                    crate::proc::fire_cleartid_for_group(pid);
-                    crate::proc::exit_thread(-(sig as i64));
+                    crate::proc::exit_group_signaled(sig, -(sig as i64));
                 }
                 SigDefault::Stop => {
-                    proc.state = crate::proc::ProcessState::Waiting;
+                    // Never take an exit another thread has begun back.
+                    if !proc.state.is_terminating() {
+                        proc.state = crate::proc::ProcessState::Waiting;
+                    }
                     crate::serial_println!("[SIGNAL] Process {} stopped by signal {}", pid, sig);
                     true
                 }
@@ -842,9 +852,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 
     // SIGKILL — terminate immediately.
     if sig == SIGKILL {
-        proc_entry.state = crate::proc::ProcessState::Zombie;
-        proc_entry.exit_code = -(sig as i32);
-        proc_entry.term_signal = sig;
         crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL (syscall return)", pid);
         drop(procs);
         // Mirror of the `check_signals()` SIGKILL branch.  Per `signal(7)`
@@ -853,8 +860,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         // `pthread_join(3)` waiters on this group block indefinitely
         // (CWE-833).  See `clone(2)` CLONE_CHILD_CLEARTID and `futex(2)`
         // NOTES on task-exit semantics.
-        crate::proc::fire_cleartid_for_group(pid);
-        crate::proc::exit_thread(-(sig as i64));
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
     }
 
     let action = sig_state.actions[sig as usize];
@@ -864,9 +870,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         SigAction::Default => {
             match SignalState::default_action(sig) {
                 SigDefault::Terminate | SigDefault::CoreDump => {
-                    proc_entry.state = crate::proc::ProcessState::Zombie;
-                    proc_entry.exit_code = -(sig as i32);
-                    proc_entry.term_signal = sig;
                     crate::serial_println!(
                         "[SIGNAL] Process {} terminated by signal {} (syscall return)",
                         pid, sig
@@ -874,11 +877,13 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                     drop(procs);
                     // Default-action terminate is also a group exit; see
                     // the SIGKILL branch above for the full citation.
-                    crate::proc::fire_cleartid_for_group(pid);
-                    crate::proc::exit_thread(-(sig as i64));
+                    crate::proc::exit_group_signaled(sig, -(sig as i64));
                 }
                 SigDefault::Stop => {
-                    proc_entry.state = crate::proc::ProcessState::Waiting;
+                    // As in `check_signals`: an exit already begun stands.
+                    if !proc_entry.state.is_terminating() {
+                        proc_entry.state = crate::proc::ProcessState::Waiting;
+                    }
                     0
                 }
                 SigDefault::Continue => {
@@ -991,9 +996,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                                  options(nomem, nostack, preserves_flags));
             }
             if !is_user_writable_range(cr3, new_rsp, total) {
-                proc_entry.state = crate::proc::ProcessState::Zombie;
-                proc_entry.exit_code = -(sig as i32);
-                proc_entry.term_signal = sig;
                 crate::serial_println!(
                     "[SIGNAL] Process {} signal {} delivery aborted: user stack \
                      {:#x}+{} not writable; terminating (POSIX.1-2017 sigaction(2) \
@@ -1001,8 +1003,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                     pid, sig, new_rsp, total
                 );
                 drop(procs);
-                crate::proc::fire_cleartid_for_group(pid);
-                crate::proc::exit_thread(-(sig as i64));
+                crate::proc::exit_group_signaled(sig, -(sig as i64));
             }
 
             // Write the signal frame to user memory.

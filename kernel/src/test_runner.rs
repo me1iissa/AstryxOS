@@ -1144,6 +1144,10 @@ pub fn run() -> ! {
     total += 1;
     if test_exit_never_returns_to_user() { passed += 1; }
 
+    // ── A child is waitable only after its memory is released; exits once ──
+    total += 1;
+    if test_exit_release_before_wait() { passed += 1; }
+
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
 
     total += 1;
@@ -15809,6 +15813,143 @@ fn test_exit_never_returns_to_user() -> bool {
     if was_active { crate::sched::enable(); } else { crate::sched::disable(); }
     if still_pending {
         test_fail!(NAME, "disarm did not cancel a pending timer re-enable");
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Exit releases a process's memory before a wait can report it, and runs once.
+///
+/// Runs /disk/bin/exit_release_test (userspace/exit_release_test.c), which
+/// compares free memory across each reap and checks each wait status, then
+/// checks the kernel's own count of every step for every process that ended
+/// meanwhile (`proc::exit_test_hook::LIFE`).  Finally kills a process that has
+/// no signal state (as Win32 processes are created): it must go through the
+/// same release, and the out-of-memory killer, which can only post a signal,
+/// must not choose it or a process that is already exiting.
+fn test_exit_release_before_wait() -> bool {
+    use crate::proc::{exit_test_hook as hook, ProcessState, PROCESS_TABLE};
+    use core::sync::atomic::Ordering;
+    const NAME: &str = "exit releases memory before wait reports it";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file("/disk/bin/exit_release_test") {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read /disk/bin/exit_release_test: {:?} — rebuild data.img", e);
+            return false;
+        }
+    };
+    let pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        "exit_release_test", &elf_data, &["exit_release_test"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => { test_fail!(NAME, "create_user_process: {:?}", e); return false; }
+    };
+    let parent = {
+        let mut procs = PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid).expect("just created");
+        p.linux_abi = true;
+        p.subsystem = crate::win32::SubsystemType::Linux;
+        p.parent_pid
+    };
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe_id);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    hook::count_lives(true);
+    crate::proc::unblock_process(pid);
+
+    let deadline = crate::arch::x86_64::irq::get_ticks()
+        + 240 * crate::arch::x86_64::irq::TICK_HZ;
+    let mut output: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut status = None;
+    while status.is_none() && crate::arch::x86_64::irq::get_ticks() < deadline {
+        crate::sched::yield_cpu();
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            output.extend_from_slice(&buf[..n]);
+        }
+        status = PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid && p.state == ProcessState::Zombie)
+            .map(|p| (p.exit_code, p.term_signal));
+        crate::hal::enable_interrupts();
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    for line in alloc::string::String::from_utf8_lossy(&output).lines() {
+        test_println!("  {}", line);
+    }
+    // The last thread of an exit may still be posting SIGCHLD when its
+    // process is first seen as a Zombie from another CPU.
+    crate::sched::wait_dead_stacks_quiesced();
+    if status.is_some() {
+        let _ = crate::proc::waitpid(parent, pid as i64);
+    }
+
+    // Every process that ended: one release (or nothing to release), one
+    // Zombie transition, one SIGCHLD (none for the program itself, whose
+    // parent is the idle process), and not reaped before the release.
+    let (mut lives, mut wrong) = (0u32, 0u32);
+    for (i, c) in hook::LIFE.iter().enumerate() {
+        let v = c.load(Ordering::SeqCst);
+        if v == 0 { continue; }
+        lives += 1;
+        let has_parent = i != pid as usize % hook::LIFE.len() || parent != 0;
+        let once = hook::ZOMBIE + if has_parent { hook::SIGCHLD } else { 0 };
+        if v != once + hook::RELEASED && v != once + hook::NOTHING_OWNED {
+            wrong += 1;
+            if wrong <= 5 {
+                test_println!("  pid {} (mod {}): released={} nothing_owned={} zombie={} sigchld={} \
+                     reaped_early={}", i, hook::LIFE.len(),
+                    v & 63, v >> 6 & 63, v >> 12 & 63, v >> 18 & 63, v >> 24);
+            }
+        }
+    }
+    test_println!("  status={:?} processes ended={} not exactly once={}", status, lives, wrong);
+    // Orphans handed to pid 1, which does not wait for them here.
+    while let Some((p, _)) = crate::proc::waitpid(1, -1) {
+        test_println!("  reaped orphan pid {}", p);
+    }
+
+    // A process without signal state.
+    let mut kill_ok = false;
+    if let Ok(victim) = crate::proc::usermode::create_user_process_with_args_blocked(
+        "exit_release_nosig", &elf_data, &["x"], &[],
+    ) {
+        let eligible = |f: &dyn Fn(&mut crate::proc::Process)| {
+            let mut procs = PROCESS_TABLE.lock();
+            let p = procs.iter_mut().find(|p| p.pid == victim).expect("just created");
+            f(p);
+            crate::mm::oom::is_eligible(p)
+        };
+        let normal = eligible(&|_| {});
+        let exiting = eligible(&|p| p.state = ProcessState::Exiting);
+        let no_signals = eligible(&|p| { p.state = ProcessState::Active; p.signal_state = None; });
+        let _ = crate::signal::kill(victim, crate::signal::SIGKILL);
+        let end = PROCESS_TABLE.lock().iter().find(|p| p.pid == victim)
+            .map(|p| (p.state, p.term_signal, p.vm_space.is_none(), p.parent_pid));
+        test_println!("  oom-eligible {} (exiting: {}, no signal state: {}), after SIGKILL {:?}",
+            normal, exiting, no_signals, end);
+        kill_ok = normal && !exiting && !no_signals
+            && matches!(end, Some((ProcessState::Zombie, 9, true, _)));
+        if let Some((.., pp)) = end { let _ = crate::proc::waitpid(pp, victim as i64); }
+    }
+    hook::count_lives(false);
+    if !was_active { crate::sched::disable(); }
+
+    if status != Some((0, 0)) {
+        test_fail!(NAME, "exit_release_test ended with {:?} (exit code = failed cases, None = \
+             timeout); see [EXIT_RELEASE] lines", status);
+        return false;
+    }
+    if wrong != 0 || lives < 100 {
+        test_fail!(NAME, "{} of {} processes did not end exactly once", wrong, lives);
+        return false;
+    }
+    if !kill_ok {
+        test_fail!(NAME, "SIGKILL of a process without signal state did not release its memory");
         return false;
     }
     test_pass!(NAME);

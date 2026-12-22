@@ -78,8 +78,20 @@ pub enum ProcessState {
     Active,
     /// All threads are blocked or sleeping.
     Waiting,
-    /// Terminated, waiting for parent to collect status.
+    /// Terminating: one thread owns the process's exit (`claim_exit`) and is
+    /// releasing its resources.  The exit status is recorded, but a wait does
+    /// not see it yet.
+    Exiting,
+    /// Terminated and waiting for the parent to collect its status.  The
+    /// address space has been released: `vm_space` is `None`.
     Zombie,
+}
+
+impl ProcessState {
+    /// The process has begun, or finished, terminating.
+    pub fn is_terminating(self) -> bool {
+        matches!(self, ProcessState::Exiting | ProcessState::Zombie)
+    }
 }
 
 /// Thread state.
@@ -2460,10 +2472,49 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
     note_kstack_alloc(pid, tid, stack_base, kstack_span);
     Some(tid)
 }
+/// Take ownership of `pid`'s exit and record how it ended.  Exactly one caller
+/// per process gets `true`: that one releases the address space, publishes the
+/// Zombie state and notifies the parent, and its status is the one a wait
+/// reports (POSIX.1-2017 `_exit()`: a process terminates once, with one
+/// status).  `false`: another thread owns the exit, or the process is gone.
+fn claim_exit(pid: Pid, exit_code: i64, term_signal: u8) -> bool {
+    let mut procs = PROCESS_TABLE.lock();
+    match procs.iter_mut().find(|p| p.pid == pid) {
+        Some(p) if !p.state.is_terminating() => {
+            p.state = ProcessState::Exiting;
+            p.exit_code = exit_code as i32;
+            p.term_signal = term_signal;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Make `pid` waitable, after its address space has been released.  From here
+/// on the parent can reap the process at any moment, which removes its entry
+/// and marks its threads Dead; the caller, still running on its own kernel
+/// stack, is protected by the reaper's on-CPU checks (`park_exited_thread`).
+///
+/// Returns the parent to wake and to send SIGCHLD to.  It is read here, not at
+/// the start of the exit, because the parent may have exited meanwhile and
+/// handed this process to pid 1.
+fn publish_zombie(pid: Pid) -> Pid {
+    let mut procs = PROCESS_TABLE.lock();
+    match procs.iter_mut().find(|p| p.pid == pid) {
+        Some(p) => {
+            p.state = ProcessState::Zombie;
+            #[cfg(feature = "test-mode")]
+            exit_test_hook::life(pid, exit_test_hook::ZOMBIE);
+            p.parent_pid
+        }
+        None => 0,
+    }
+}
+
 pub fn exit_thread(exit_code: i64) -> ! {
     let tid = recover_current_tid();
     let pid;
-    let parent_pid;
+    let mut parent_pid;
 
     // ── Stack canary check before cleanup ────────────────────────────
     {
@@ -2520,36 +2571,20 @@ pub fn exit_thread(exit_code: i64) -> ! {
         })
     };
 
-    // Step 3: If all dead, mark process as Zombie via PROCESS_TABLE only.
-    if all_dead {
-        let mut procs = PROCESS_TABLE.lock();
-        if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-            proc.state = ProcessState::Zombie;
-            proc.exit_code = exit_code as i32;
-        }
-    }
+    // Step 3: The last thread ends the process, unless a group exit already
+    // owns that (this thread was killed on its way here).
+    let ends_process = all_dead && claim_exit(pid, exit_code, 0);
 
     // ALWAYS switch to kernel CR3 before any cleanup or schedule().
     // This ensures the CPU never holds a stale user CR3 when entering
     // schedule() — the NT model (unconditional CR3 load) handles the
     // incoming thread's CR3, but the outgoing thread must not leave
     // a user CR3 that could be freed underneath it.
-    {
-        let kc3 = crate::mm::vmm::get_kernel_cr3();
-        let cur = crate::mm::vmm::get_cr3();
-        if kc3 != 0 && cur != kc3 {
-            // Order: set the NEW (kernel) bit, write CR3, clear the OLD bit.
-            // At every intermediate state at least one mask names this CPU
-            // so a concurrent shootdown cannot miss us; the IPI handler's
-            // running-CR3 equality check filters out wrong-CR3 invalidations.
-            crate::mm::tlb::note_cr3_load(kc3);
-            unsafe { crate::mm::vmm::switch_cr3(kc3); }
-            crate::mm::tlb::note_cr3_unload(cur);
-        }
-    }
+    leave_user_address_space();
 
-    // Free user memory now that the process is Zombie.  No locks held here.
-    if all_dead {
+    // Release the address space before the process becomes a Zombie, so that a
+    // parent that has collected the status finds the memory free.  No locks held.
+    if ends_process {
         free_process_memory(pid);
     }
 
@@ -2602,6 +2637,12 @@ pub fn exit_thread(exit_code: i64) -> ! {
                 t.vfork_isolated_tls = None;
             }
         }
+    }
+
+    // Everything is released: let a wait see the process.  Must precede every
+    // wake of the parent below.
+    if ends_process {
+        parent_pid = publish_zombie(pid);
     }
 
     // vfork completion: if this is a vfork child exiting without exec, wake parent.
@@ -2700,7 +2741,9 @@ pub fn exit_thread(exit_code: i64) -> ! {
     }
 
     // Deliver SIGCHLD to parent (no locks held).
-    if all_dead && parent_pid != 0 {
+    if ends_process && parent_pid != 0 {
+        #[cfg(feature = "test-mode")]
+        exit_test_hook::life(pid, exit_test_hook::SIGCHLD);
         let _ = crate::signal::kill(parent_pid, crate::signal::SIGCHLD);
     }
 
@@ -2712,10 +2755,10 @@ pub fn exit_thread(exit_code: i64) -> ! {
     // syscall-return path.  Without this clear, the dump would report
     // `STUCK_IN_NR=60@<N>t` (exit) for the now-zombie process every interval
     // until it is reaped.  Only clear when this thread's exit transitioned
-    // the process to Zombie (`all_dead`); other threads in the same process
+    // the process to Zombie (`ends_process`); other threads in the same process
     // may still be alive and their syscall activity will overwrite the slot
     // normally.
-    if all_dead {
+    if ends_process {
         proc_metrics::leave_syscall(pid);
     }
 
@@ -2750,21 +2793,30 @@ pub fn exit_thread(exit_code: i64) -> ! {
 ///   `park_if_killed`: its `ctx_rsp_valid` is still `true` from when it was
 ///   switched in, so only the first point protects it.
 pub fn park_exited_thread() -> ! {
-    // Leave the process address space (idempotent: the exit paths normally
-    // did this already).  Same set-new / write / clear-old bracket as there.
-    let kc3 = crate::mm::vmm::get_kernel_cr3();
-    let cur = crate::mm::vmm::get_cr3();
-    if kc3 != 0 && cur != kc3 {
-        crate::mm::tlb::note_cr3_load(kc3);
-        unsafe { crate::mm::vmm::switch_cr3(kc3); }
-        crate::mm::tlb::note_cr3_unload(cur);
-    }
+    // Idempotent: the exit paths normally did this already.
+    leave_user_address_space();
     loop {
         crate::sched::schedule();
         // Still here: the scheduler is disabled or had nothing to switch to.
         crate::arch::x86_64::irq::reset_watchdog_counter();
         crate::arch::x86_64::irq::sched_wait_quantum();
         crate::hal::enable_interrupts();
+    }
+}
+
+/// Switch this CPU to the kernel page tables if it is on any others.
+///
+/// Order: set the NEW (kernel) bit in the per-CR3 CPU masks, write CR3, clear
+/// the OLD bit.  At every intermediate state at least one mask names this CPU,
+/// so a concurrent shootdown cannot miss it; the IPI handler's running-CR3
+/// check filters out invalidations meant for the other one.
+fn leave_user_address_space() {
+    let kc3 = crate::mm::vmm::get_kernel_cr3();
+    let cur = crate::mm::vmm::get_cr3();
+    if kc3 != 0 && cur != kc3 {
+        crate::mm::tlb::note_cr3_load(kc3);
+        unsafe { crate::mm::vmm::switch_cr3(kc3); }
+        crate::mm::tlb::note_cr3_unload(cur);
     }
 }
 
@@ -2777,7 +2829,98 @@ pub fn park_exited_thread() -> ! {
 /// one CPU and cannot wedge the suite.
 #[cfg(feature = "test-mode")]
 pub mod exit_test_hook {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+    // ── Life-cycle counts (userspace/exit_release_test.c) ──────────────────
+    //
+    // Per process: how often its end went through each step.  A process that
+    // owned its address space must show exactly one RELEASED, one that ran on
+    // a borrowed one (or on the kernel's) exactly one NOTHING_OWNED; each must
+    // show one ZOMBIE and one SIGCHLD, and never REAPED_EARLY.
+
+    /// Set while the counts are kept and the side channel below is open.
+    pub static COUNTING: AtomicBool = AtomicBool::new(false);
+    /// The address space was taken out of the process and is being freed.
+    pub const RELEASED: u32 = 1;
+    /// A release was attempted and the process owned no address space.
+    pub const NOTHING_OWNED: u32 = 1 << 6;
+    pub const ZOMBIE: u32 = 1 << 12;
+    pub const SIGCHLD: u32 = 1 << 18;
+    /// Reaped while it still owned its address space.
+    pub const REAPED_EARLY: u32 = 1 << 24;
+    /// Indexed by pid modulo the length (pids only grow; the test uses ~150).
+    pub static LIFE: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+    static HOLD: AtomicBool = AtomicBool::new(false);
+    const HOLD_TICKS: u64 = 3;
+
+    pub fn count_lives(on: bool) {
+        HOLD.store(false, Ordering::SeqCst);
+        if on {
+            for c in &LIFE { c.store(0, Ordering::SeqCst); }
+        }
+        COUNTING.store(on, Ordering::SeqCst);
+    }
+    pub fn life(pid: super::Pid, step: u32) {
+        if COUNTING.load(Ordering::SeqCst) {
+            LIFE[pid as usize % LIFE.len()].fetch_add(step, Ordering::SeqCst);
+        }
+    }
+
+    /// Called with no lock held just before `pid`'s address space is released:
+    /// while a hold is on, sleep a few ticks so that the parent polls inside
+    /// this window even on one CPU.
+    pub(super) fn before_release(pid: super::Pid) {
+        if HOLD.load(Ordering::SeqCst)
+            && super::current_pid_lockless() == pid
+            && !super::current_is_dead(super::current_tid())
+        {
+            super::sleep_ticks(HOLD_TICKS);
+            // schedule() reloaded the process's CR3 when it resumed us.
+            super::leave_user_address_space();
+        }
+    }
+
+    /// Called at the end of every Linux system call, with no lock held.
+    ///
+    /// Serves the test program's side channel, getpid(CTL_MAGIC, op, arg):
+    /// op 1 turns the hold above on or off; op 2 makes the caller find itself
+    /// killed by a group exit that ran to completion while it was in the
+    /// kernel, which otherwise takes a sibling on another CPU.
+    ///
+    /// Then holds a killed thread, off its address space, until every other
+    /// thread of its process is Dead (0.5 s at most), as if the CPU had been
+    /// taken away from it here: whatever the dispatcher does with it next
+    /// happens after the group exit has completed.
+    pub fn at_syscall_end(num: u64, a1: u64, op: u64, arg: u64) {
+        const CTL_MAGIC: u64 = 0x4558_4954_524c_53;
+        if !COUNTING.load(Ordering::SeqCst) {
+            return;
+        }
+        let pid = super::current_pid_lockless();
+        if num == 39 && a1 == CTL_MAGIC {
+            match op {
+                1 => HOLD.store(arg != 0, Ordering::SeqCst),
+                2 => {
+                    super::leave_user_address_space();
+                    super::exit_group_pid(pid, arg as i64);
+                }
+                _ => {}
+            }
+        }
+        let tid = super::current_tid();
+        if super::current_is_dead(tid) {
+            super::leave_user_address_space();
+            let ticks = crate::arch::x86_64::irq::get_ticks;
+            let start = ticks();
+            while ticks().wrapping_sub(start) < 50
+                && super::THREAD_TABLE.lock().iter().any(|t| t.pid == pid
+                    && t.tid != tid && t.state != super::ThreadState::Dead)
+            {
+                for _ in 0..1000 { core::hint::spin_loop(); }
+            }
+        }
+    }
+
     /// Pid whose exit is watched/counted (0 = none).
     pub static WATCH_PID: AtomicU64 = AtomicU64::new(0);
     /// Pid whose next calling-thread `exit_group` disables the scheduler.
@@ -2937,13 +3080,17 @@ pub fn test_kill_check_would_park(tid: Tid) -> bool {
 /// (both anonymous and file-backed), and frees any whose refcount reaches zero.
 /// Also frees the private user-half page table structures (PT → PD → PDPT → PML4).
 ///
-/// Call after marking the process Zombie and after all threads are Dead, but
-/// before removing the process from PROCESS_TABLE.  Safe to call from the
-/// exiting thread's kernel stack since the scheduler will not reschedule any
-/// Dead thread.
+/// Call as the owner of the exit (`claim_exit`), after every other thread is
+/// Dead and before `publish_zombie`: a reaped process has no entry to release
+/// from, and dropping a `VmSpace` frees no frames.  Runs on the exiting
+/// thread's own kernel stack.  A process that borrows its parent's address
+/// space (vfork child, `vm_space == None`) releases nothing here.
 pub fn free_process_memory(pid: Pid) {
     use crate::mm::{refcount, pmm, vmm};
     use crate::mm::vma::VmBacking;
+
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::before_release(pid);
 
     // ── Cross-CPU CR3 drain wait ────────────────────────────────────────────
     // `exit_group` force-marks every sibling thread `Dead` up front, but a
@@ -3099,6 +3246,12 @@ pub fn free_process_memory(pid: Pid) {
             return;
         }
     };
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::life(pid, if vm_space.is_some() {
+        exit_test_hook::RELEASED
+    } else {
+        exit_test_hook::NOTHING_OWNED
+    });
 
     let vm_space = match vm_space {
         Some(vs) => vs,
@@ -3393,6 +3546,10 @@ fn free_user_page_tables(cr3: u64) {
 /// `exit_group_pid` to drive teardown on a synthetic target process without
 /// killing the test runner thread itself.
 pub fn exit_group(exit_code: i64) -> ! {
+    exit_group_with(exit_code, 0)
+}
+
+fn exit_group_with(exit_code: i64, term_signal: u8) -> ! {
     let tid = recover_current_tid();
     // Resolve the pid inside a SHORT `THREAD_TABLE` critical section and copy
     // it out, so the guard is released before any scheduling decision.  The
@@ -3438,25 +3595,26 @@ pub fn exit_group(exit_code: i64) -> ! {
         }
     }
 
-    exit_group_inner(pid, tid, exit_code, /* yield_self = */ true);
+    if claim_exit(pid, exit_code, term_signal) {
+        exit_group_inner(pid, tid, exit_code, /* yield_self = */ true);
+    } else if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        // Another thread owns the exit; this one only ends itself.
+        t.state = ThreadState::Dead;
+        t.exit_code = exit_code;
+        t.ctx_rsp_valid.store(false, core::sync::atomic::Ordering::Release);
+    }
     park_exited_thread();
 }
 
 /// exit_group(2) on behalf of a fatal signal the process could not handle
-/// (e.g. a user-mode CPU exception): records `sig` as the terminating signal
-/// so wait4(2)/waitid(2) report WIFSIGNALED, then tears the group down with
-/// the kernel-internal `exit_code` exactly as `exit_group` does.
+/// (a user-mode CPU exception, or a pending signal whose action is to
+/// terminate): records `sig` as the terminating signal so wait4(2)/waitid(2)
+/// report WIFSIGNALED, then tears the group down with the kernel-internal
+/// `exit_code` exactly as `exit_group` does.
 pub fn exit_group_signaled(sig: u8, exit_code: i64) -> ! {
-    let pid = current_pid_lockless();
     #[cfg(feature = "test-mode")]
-    exit_test_hook::note(pid, &exit_test_hook::FAULT_KILLS);
-    {
-        let mut procs = PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            p.term_signal = sig;
-        }
-    }
-    exit_group(exit_code);
+    exit_test_hook::note(current_pid_lockless(), &exit_test_hook::FAULT_KILLS);
+    exit_group_with(exit_code, sig);
 }
 
 /// Out-of-band exit_group: terminate every thread in `pid` and mark the
@@ -3467,12 +3625,22 @@ pub fn exit_group_signaled(sig: u8, exit_code: i64) -> ! {
 ///
 /// The calling thread is left in whatever state it was in (Running) and
 /// returns normally to its caller after teardown.
+///
+/// Does nothing if the process is already terminating.
 pub fn exit_group_pid(pid: Pid, exit_code: i64) {
-    // calling_tid = 0 means "no thread in the dying group is special";
-    // every thread gets the Dead transition in one pass.
-    exit_group_inner(pid, 0, exit_code, /* yield_self = */ false);
+    exit_group_pid_signaled(pid, 0, exit_code);
 }
 
+/// `exit_group_pid` for a process terminated by signal `sig` (0 = none).
+pub fn exit_group_pid_signaled(pid: Pid, sig: u8, exit_code: i64) {
+    if claim_exit(pid, exit_code, sig) {
+        // calling_tid = 0 means "no thread in the dying group is special";
+        // every thread gets the Dead transition in one pass.
+        exit_group_inner(pid, 0, exit_code, /* yield_self = */ false);
+    }
+}
+
+/// Body of a group exit.  The caller owns the exit (`claim_exit`).
 fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool) {
     crate::serial_println!(
         "[PROC] PID {} exit_group({}) caller_tid={}",
@@ -3549,7 +3717,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // word dies, the kernel owes any future operation a clean state.
     crate::syscall::futex_drain_pid(pid);
 
-    // Close pipe and socket fds before marking Zombie so peers see EOF / peer-close
+    // Close pipe and socket fds before releasing memory so peers see EOF / peer-close
     // promptly.  Iterate a snapshot to avoid holding PROCESS_TABLE while calling
     // into PIPE_TABLE / unix socket TABLE (lock ordering: resource table before
     // PROCESS_TABLE).
@@ -3602,8 +3770,9 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // Release POSIX file locks held by this process (C1).
     crate::vfs::FILE_LOCKS.lock().retain(|l| l.pid != pid);
 
-    // Mark the process as Zombie, record exit code, and re-parent its live children
-    // to PID 1 (orphan adoption) so they don't accumulate as un-reapable zombies.
+    // Re-parent the process's live children to PID 1 (orphan adoption) so they
+    // don't accumulate as un-reapable zombies.  A child that is itself Exiting
+    // counts as live: it looks its parent up again when it becomes a Zombie.
     //
     // Also collect any of THIS process's own Zombie children: their would-be
     // reaper (us) is now dying, so re-parenting them to PID 1 only helps if PID 1
@@ -3617,23 +3786,19 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // the init process shall inherit the child."  Without a userspace init,
     // we play that role here for any zombie whose adoptive parent (PID 1) is
     // itself exiting or already a zombie.
-    let (parent_pid, orphan_zombie_pids, pdeath_deliveries): (
+    let (mut parent_pid, orphan_zombie_pids, pdeath_deliveries): (
         Pid,
         alloc::vec::Vec<(Pid, alloc::vec::Vec<Tid>)>,
         alloc::vec::Vec<(Pid, u8)>,
     ) = {
         let mut procs = PROCESS_TABLE.lock();
         let pp = procs.iter().find(|p| p.pid == pid).map(|p| p.parent_pid).unwrap_or(0);
-        if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-            proc.state = ProcessState::Zombie;
-            proc.exit_code = exit_code as i32;
-        }
         // Determine whether the conventional adopter (PID 1) is alive and able
         // to eventually reap: if PID 1 is the dying process, missing, or itself
-        // a Zombie, downstream zombies will never be reaped through wait4().
+        // terminating, downstream zombies will never be reaped through wait4().
         // In that case promote them to "ready to reap" right here.
         let pid1_alive = pid != 1 && procs.iter().any(|p|
-            p.pid == 1 && p.state != ProcessState::Zombie);
+            p.pid == 1 && !p.state.is_terminating());
         // Re-parent surviving (non-Zombie) children to PID 1.  Their lifecycle
         // continues normally; PID 1's exit will sweep them via the same path.
         //
@@ -3671,6 +3836,10 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
             if direct_orphan || pid1_orphan {
                 let cpid = p.pid;
                 let tids = p.threads.clone();
+                #[cfg(feature = "test-mode")]
+                if p.vm_space.is_some() {
+                    exit_test_hook::life(cpid, exit_test_hook::REAPED_EARLY);
+                }
                 procs.swap_remove(i);
                 orphans.push((cpid, tids));
                 continue;
@@ -3712,15 +3881,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // Only relevant when the caller is on the user CR3 of the dying process —
     // out-of-band callers (yield_self == false) are already on the kernel CR3.
     if yield_self {
-        let kc3 = crate::mm::vmm::get_kernel_cr3();
-        let cur = crate::mm::vmm::get_cr3();
-        if kc3 != 0 && cur != kc3 {
-            // Same bracket order as elsewhere: set NEW bit, write CR3,
-            // clear OLD bit.  See sched/mod.rs for the rationale.
-            crate::mm::tlb::note_cr3_load(kc3);
-            unsafe { crate::mm::vmm::switch_cr3(kc3); }
-            crate::mm::tlb::note_cr3_unload(cur);
-        }
+        leave_user_address_space();
     }
     // Free user memory (no locks held).
     //
@@ -3792,6 +3953,10 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
         }
     }
 
+    // Everything is released: let a wait see the process.  Must precede every
+    // wake of the parent below.
+    parent_pid = publish_zombie(pid);
+
     // vfork completion: if the caller is a vfork child fatal-faulting mid-
     // execve (e.g. a synchronous fatal CPU exception routed here from
     // arch/x86_64/idt.rs), the parent is parked in TASK_KILLABLE-style sleep
@@ -3831,6 +3996,8 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
 
     // Deliver SIGCHLD to parent (no locks held).
     if parent_pid != 0 {
+        #[cfg(feature = "test-mode")]
+        exit_test_hook::life(pid, exit_test_hook::SIGCHLD);
         let _ = crate::signal::kill(parent_pid, crate::signal::SIGCHLD);
     }
 
@@ -5794,6 +5961,10 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
             return WaitScan::Reaped(exit);
         }
         let tids: Vec<Tid> = child.threads.clone();
+        #[cfg(feature = "test-mode")]
+        if child.vm_space.is_some() {
+            exit_test_hook::life(pid, exit_test_hook::REAPED_EARLY);
+        }
 
         // Remove the child process entry.
         procs.remove(idx);
@@ -5806,8 +5977,9 @@ pub fn wait_child(parent_pid: Pid, selector: WaitSelector, mode: WaitMode) -> Wa
     // Dead record once no CPU is on its kernel stack and releases that stack
     // through the dead-stack cache or the gated free quarantine; removing the
     // record here instead would bypass both, so the kernel stack would never be
-    // freed.  A zombie's threads are normally already Dead; any that are not
-    // are marked Dead, as `exit_group` does for an exiting group's siblings.
+    // freed.  A zombie's threads are normally already Dead; the one that
+    // published the Zombie state may still be on its way out, and is marked
+    // Dead here, as `exit_group` does for an exiting group's siblings.
     {
         let mut threads = THREAD_TABLE.lock();
         for t in threads.iter_mut().filter(|t| thread_tids.contains(&t.tid)) {

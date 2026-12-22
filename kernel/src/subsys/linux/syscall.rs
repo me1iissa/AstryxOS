@@ -1206,55 +1206,13 @@ pub fn dispatch(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64,
         ret as u64,
     );
 
-    // ── Dead-thread drain (exit_group SMP coherence) ──────────────────────
-    //
-    // A concurrent exit_group(2) from another thread in this process may
-    // have marked the current thread Dead while it was mid-syscall on a
-    // separate CPU.  Per POSIX exit_group(2), all threads in the process
-    // must terminate; returning to userspace with freed page tables would
-    // be a use-after-free (Intel SDM Vol. 3A §4.10 — CR3 loaded after PML4
-    // is freed causes unpredictable TLB behaviour).
-    //
-    // Check here, after all syscall-exit hooks have run and before the asm
-    // stub executes SYSRETQ.  If Dead, call exit_thread() which switches to
-    // the kernel CR3, marks this thread Zombie, and calls schedule() — so
-    // control never returns to userspace.  The check is a single lock +
-    // state comparison; on the common path (not Dead) it adds one
-    // THREAD_TABLE lock round-trip, which is negligible vs. the syscall cost.
-    //
-    // EXCLUDED: sys_exit (60) and sys_exit_group (231).  Those syscalls call
-    // free_process_memory() and exit_thread() directly as part of their own
-    // execution path (POSIX exit(2) / exit_group(2)).  Reaching this drain
-    // after either of them returns would invoke exit_thread() a second time,
-    // double-decrementing thread-resource refcounts on the kstack and signal
-    // stack before vm_space.take() can short-circuit — producing the
-    // REFCOUNT/DEC-UNDERFLOW seen on the Firefox demo path.  The drain is
-    // for SMP sibling cleanup only; the exit syscalls handle their own thread
-    // on the caller's path.
-    if num != 60 && num != 231 {
-        let tid = crate::proc::current_tid();
-        let is_dead = {
-            let threads = crate::proc::THREAD_TABLE.lock();
-            threads.iter()
-                .find(|t| t.tid == tid)
-                .map(|t| t.state == crate::proc::ThreadState::Dead)
-                .unwrap_or(false)
-        };
-        if is_dead {
-            // Switch to kernel CR3 before any teardown.
-            let kc3 = crate::mm::vmm::get_kernel_cr3();
-            if kc3 != 0 {
-                let cur = crate::mm::vmm::get_cr3();
-                if cur != kc3 {
-                    crate::mm::tlb::note_cr3_load(kc3);
-                    unsafe { crate::mm::vmm::switch_cr3(kc3); }
-                    crate::mm::tlb::note_cr3_unload(cur);
-                }
-            }
-            crate::proc::exit_thread(0);
-        }
-    }
+    #[cfg(feature = "test-mode")]
+    crate::proc::exit_test_hook::at_syscall_end(num, arg1, arg2, arg3);
 
+    // A thread killed by a sibling's exit_group(2) while it was in this call is
+    // parked by the caller, `syscall::dispatch` (`proc::park_if_killed`), as for
+    // the native ABI.  It must not run an exit of its own here: the group exit
+    // owns the process's status and its SIGCHLD.
     ret
 }
 

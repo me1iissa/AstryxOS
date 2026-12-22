@@ -1280,6 +1280,34 @@ for bin in "${TEST_BINS[@]}"; do
     fi
 done
 
+# ── exit_release_test (static musl): compile and stage ──────────────────────
+# Checks that a terminated child becomes waitable only once its memory has been
+# released, and that it terminates exactly once.  Run by the kernel test runner
+# as /disk/bin/exit_release_test.  Same layout as the mprotect_test block below.
+EXIT_RELEASE_SRC="${ROOT_DIR}/userspace/exit_release_test.c"
+EXIT_RELEASE_BIN="${BUILD_DIR}/exit_release_test"
+if [ -f "${EXIT_RELEASE_SRC}" ]; then
+    if [ ! -f "${EXIT_RELEASE_BIN}" ] || [ "${FORCE}" = true ] || \
+       [ "${EXIT_RELEASE_SRC}" -nt "${EXIT_RELEASE_BIN}" ]; then
+        MUSL_CC=""
+        if command -v x86_64-linux-musl-gcc &>/dev/null; then
+            MUSL_CC="x86_64-linux-musl-gcc"
+        elif command -v musl-gcc &>/dev/null; then
+            MUSL_CC="musl-gcc"
+        fi
+        if [ -n "${MUSL_CC}" ]; then
+            "${MUSL_CC}" -static -no-pie -O2 -pthread -o "${EXIT_RELEASE_BIN}" "${EXIT_RELEASE_SRC}"
+            echo "[DATA-DISK] Compiled exit_release_test (musl static ELF, $(stat -c%s "${EXIT_RELEASE_BIN}") bytes)"
+        else
+            echo "[DATA-DISK] WARNING: no musl compiler found (install musl-tools) — /disk/bin/exit_release_test will be absent"
+        fi
+    fi
+    if [ -f "${EXIT_RELEASE_BIN}" ]; then
+        cp -f "${EXIT_RELEASE_BIN}" "${STAGING_TREE}/bin/exit_release_test"
+        echo "[DATA-DISK] Staged exit_release_test to /bin/exit_release_test"
+    fi
+fi
+
 # ── mprotect_test (static musl): compile and stage ──────────────────────────
 # Checks that mprotect(2) never lets a store reach a frame another mapping or
 # process still owns (page cache, fork copy-on-write), that shared mappings
