@@ -269,6 +269,24 @@ pub(crate) fn note_entry_direction_flag(_vector: u8) {
     }
 }
 
+/// Per-vector count of ring-3 entries whose INTERRUPTED code had DF set, read
+/// from the RFLAGS the CPU pushed.  It shows that a test reached the vector
+/// with DF=1 at all: `ENTRIES_WITH_DF` is also 0 for an entry that never
+/// happened.  Counted for exceptions and the timer.  Test builds only.
+#[cfg(feature = "test-mode")]
+pub(crate) static USER_DF_INTERRUPTED: [AtomicU64; IDT_ENTRIES] =
+    [const { AtomicU64::new(0) }; IDT_ENTRIES];
+
+/// Count an entry from ring 3 whose saved RFLAGS has DF set.  Compiled out of
+/// non-test builds.
+#[inline(always)]
+pub(crate) fn note_interrupted_direction_flag(_vector: u8, _frame: &InterruptFrame) {
+    #[cfg(feature = "test-mode")]
+    if _frame.cs & 3 == 3 && _frame.rflags & (1 << 10) != 0 {
+        USER_DF_INTERRUPTED[_vector as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Address `init` writes into the IDT for `handler` (mcmodel=kernel fixup
 /// applied).
 pub(crate) fn gate_address(handler: extern "C" fn()) -> u64 {
@@ -329,6 +347,7 @@ pub fn init() {
 #[no_mangle]
 extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut InterruptFrame) {
     note_entry_direction_flag(vector as u8);
+    note_interrupted_direction_flag(vector as u8, frame);
     // W215 Arm-1 diagnostic: a `#DB` (vector 1) trap may originate from the
     // hardware write-watchpoint armed by the cache CRC walker.  Dispatch
     // to the W215 handler first; if it consumes the trap, return to the

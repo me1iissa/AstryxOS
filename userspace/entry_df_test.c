@@ -79,8 +79,11 @@ static int intact(const uint8_t *p, size_t pages, size_t skip)
 }
 
 /* int $0x80 with DF=1: the registers and DF come back as they were.  The call
- * is read(-1, NULL, 0), harmless whatever it returns.  Its result is not
- * checked: the gate does not hand results back (a defect of its own). */
+ * is number 0, read(-1, NULL, 0), harmless whatever it returns.  No other call
+ * is possible and no result can be checked while the gate has a defect of its
+ * own: it takes the call number from the wrong stack slot, so every call is
+ * number 0 whatever RAX holds, and it drops the result.  Once that is fixed,
+ * this case should make a call with a known result, such as getpid. */
 static int case_int80(void)
 {
     unsigned long fl, bx = 0x1122334455667788ul, r12;
@@ -170,7 +173,11 @@ static uint64_t now_ns(void)
 }
 
 /* Sit in ring 3 with DF=1, without a system call, while the timer ticks and a
- * sibling process competes for the CPU. */
+ * sibling process competes for the CPU.  A round lasts at least 300 ms and then
+ * until the sibling has run: the scheduler's time slice is counted in ticks
+ * delivered, and a host that does not run the virtual CPU delivers few.  With
+ * more than one CPU the sibling needs no tick at all, so the kernel side of
+ * this test checks that the timer did interrupt ring 3 with DF=1. */
 static int case_spin(void)
 {
     volatile uint64_t *beat = (void *)anon(PG, PROT_READ | PROT_WRITE, MAP_SHARED);
@@ -180,7 +187,7 @@ static int case_spin(void)
     pid_t c = fork();
     if (c < 0) return fail("fork");
     if (c == 0) {
-        while (!beat[1] && now_ns() - t0 < 30000000000ull) ++beat[0];
+        while (!beat[1] && now_ns() - t0 < 50000000000ull) ++beat[0];
         _exit(0);
     }
 
@@ -190,16 +197,21 @@ static int case_spin(void)
     uint64_t per_100ms = __builtin_ia32_rdtsc() - c0;
 
     for (int round = 0; round < 3 && !err; round++) {
-        uint64_t beat0 = *beat, end = __builtin_ia32_rdtsc() + 3 * per_100ms;
+        uint64_t beat0 = *beat, start = __builtin_ia32_rdtsc();
+        uint64_t end = start + 3 * per_100ms, limit = start + 100 * per_100ms;
         unsigned long fl;
         t0 = now_ns();
         __asm__ volatile("std\n"
                          "1:\trdtsc\n\tshlq $32, %%rdx\n\torq %%rdx, %%rax\n\t"
-                         "cmpq %1, %%rax\n\tjb 1b\n\t" READ_FLAGS("%0") "cld"
-                         : "=&r"(fl) : "r"(end) : "rax", "rdx", "memory", "cc");
+                         "cmpq %1, %%rax\n\tjb 1b\n\t"
+                         "cmpq %2, %%rax\n\tjae 2f\n\t"
+                         "cmpq %3, (%4)\n\tje 1b\n"
+                         "2:\t" READ_FLAGS("%0") "cld"
+                         : "=&r"(fl) : "r"(end), "r"(limit), "r"(beat0), "r"(beat)
+                         : "rax", "rdx", "memory", "cc");
         if (!(fl & DF)) err = fail("DF lost across timer interrupts");
         else if (now_ns() - t0 < 100000000ull) err = fail("the spin ended early");
-        else if (*beat == beat0) err = fail("the sibling never ran during the spin");
+        else if (*beat == beat0) err = fail("the sibling did not run within 10 s");
     }
     beat[1] = 1;
     waitpid(c, &st, 0);

@@ -17685,10 +17685,14 @@ fn test_mprotect_cow_userspace() -> bool {
 // fault, timer ticks with a competing process) and checks its own data and
 // that it gets DF=1 back.  Here, no handler may have begun with DF set: not
 // during a case, and not since boot (the kernel's own backwards memmove runs
-// with DF=1 and can be interrupted too).
+// with DF=1 and can be interrupted too).  A vector that was never entered with
+// DF=1 would satisfy that too, so a case that depends on a fault or a timer
+// tick must also show that its vector interrupted ring 3 with DF=1.  (The two
+// INT cases need no such proof: the instruction after STD is the entry.)
 
 fn test_entry_direction_flag_userspace() -> bool {
-    use crate::arch::x86_64::idt::ENTRIES_WITH_DF;
+    use crate::arch::x86_64::apic::TIMER_VECTOR;
+    use crate::arch::x86_64::idt::{ENTRIES_WITH_DF, USER_DF_INTERRUPTED};
     use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
     use core::sync::atomic::Ordering::Relaxed;
     const NAME: &str = "kernel entry with the direction flag set";
@@ -17718,8 +17722,14 @@ fn test_entry_direction_flag_userspace() -> bool {
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
     let mut bad = 0;
-    for case in ["int80", "int2e", "signal", "zero", "cow", "spin"] {
+    const PAGE_FAULT: u8 = 14;
+    for (case, must_interrupt) in [
+        ("int80", None), ("int2e", None), ("signal", Some(PAGE_FAULT)),
+        ("zero", Some(PAGE_FAULT)), ("cow", Some(PAGE_FAULT)), ("spin", Some(TIMER_VECTOR)),
+    ] {
         let before: alloc::vec::Vec<u64> = ENTRIES_WITH_DF.iter().map(|c| c.load(Relaxed)).collect();
+        let interrupted = |v: u8| USER_DF_INTERRUPTED[v as usize].load(Relaxed);
+        let interrupted_before = must_interrupt.map_or(0, interrupted);
         let pid = match crate::proc::usermode::create_user_process_with_args_blocked(
             "entry_df_test", &elf_data, &["entry_df_test", case], &[],
         ) {
@@ -17765,7 +17775,13 @@ fn test_entry_direction_flag_userspace() -> bool {
             _ => false,
         };
         if !ok { test_println!("  {}: program failed: {:?}", case, outcome); }
-        if report(case, &before) != 0 || !ok { bad += 1; }
+        let mut exposed = true;
+        if let Some(v) = must_interrupt {
+            let n = interrupted(v) - interrupted_before;
+            test_println!("  {}: vector {:#x} interrupted ring 3 with DF=1 {} time(s)", case, v, n);
+            exposed = n != 0;
+        }
+        if report(case, &before) != 0 || !ok || !exposed { bad += 1; }
     }
     if !was_active { crate::sched::disable(); }
 

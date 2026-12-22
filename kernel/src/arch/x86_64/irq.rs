@@ -1106,6 +1106,10 @@ extern "C" fn sample_tick_trampoline(
     _frame_ptr: *const super::idt::InterruptFrame,
     _saved_rbp: u64,
 ) {
+    // SAFETY: see the function-level doc comment.
+    #[cfg(feature = "test-mode")]
+    super::idt::note_interrupted_direction_flag(
+        super::apic::TIMER_VECTOR, unsafe { &*_frame_ptr });
     #[cfg(feature = "firefox-test-core")]
     {
         // Skip the sampler entirely while a bugcheck is in flight; the
