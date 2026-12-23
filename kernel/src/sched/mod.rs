@@ -757,6 +757,8 @@ fn due_wake_scan(threads: &mut alloc::vec::Vec<proc::Thread>, now: u64) -> u32 {
             woken += 1;
         }
     }
+    // Victims of the OOM killer, which may not take THREAD_TABLE itself.
+    crate::ipc::waitlist::serve_fatal_wakes_locked(threads);
     woken
 }
 

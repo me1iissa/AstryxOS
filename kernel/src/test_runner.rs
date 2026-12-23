@@ -1054,6 +1054,20 @@ pub fn run() -> ! {
     total += 1;
     if test_signal_frame_stack_pages() { passed += 1; }
 
+    // ── A fatal signal ends a sleeping process, userspace ───────────────
+    total += 1;
+    if test_fatal_signal_ends_sleep_userspace() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_ends_terminal_read_userspace() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_ends_sleeping_threads_userspace() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_ends_vfork_parent_userspace() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_wakes_one_killable_thread() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_ends_wait_deterministic() { passed += 1; }
+
     // ── Test 18g: bad user pointers return EFAULT ───────────────────────
 
     total += 1;
@@ -3100,7 +3114,7 @@ pub fn run() -> ! {
 
     // ── ... and stops waiting when it is killed or its time limit passes ──
     total += 1;
-    if test_vfork_parent_wait_is_bounded() { passed += 1; }
+    if test_vfork_parent_waits_for_child_or_death() { passed += 1; }
 
     // ── a new process or thread starts with its creator's registers; vfork(2)
     //    and a few other calls answer to their public numbers (userspace) ──
@@ -3554,6 +3568,12 @@ pub fn run() -> ! {
         total += 1;
         if test_fpu_ring3_new_thread_state() { passed += 1; }
     }
+
+    // ── A fatal signal around the start of a sleep, userspace ─────────────
+    // Not next to the other signal_wake_test sections: it uses up to 500 process
+    // ids, and the tests above read per-process tables that end at pid 1023.
+    total += 1;
+    if test_fatal_signal_race_userspace() { passed += 1; }
 
     // ── mm system calls: address ranges outside the user half ─────────────
     // mmap/munmap/mprotect/madvise/mremap/msync/mincore/mlock/brk/shmat refuse
@@ -11743,6 +11763,196 @@ fn test_signal_waits_userspace() -> bool {
         &["fd_wait_test", "sigwait"], "FDWAIT")
 }
 
+// ── A fatal signal ends a sleeping process (userspace) ──────────────────────
+//
+// Runs /disk/bin/signal_wake_test (userspace/signal_wake_test.c), one section
+// per test.
+
+fn test_fatal_signal_ends_sleep_userspace() -> bool {
+    run_case_program("a fatal signal ends a process asleep in a system call (userspace)",
+        &["signal_wake_test", "sites"], "SIGWAKE")
+}
+
+fn test_fatal_signal_ends_terminal_read_userspace() -> bool {
+    test_header!("a fatal signal ends a process that reads a terminal (userspace)");
+    let ok = run_terminal_test("signal_wake_test", "terminals");
+    if ok { test_pass!("a fatal signal ends a process that reads a terminal (userspace)"); }
+    ok
+}
+
+fn test_fatal_signal_ends_sleeping_threads_userspace() -> bool {
+    run_case_program("a fatal signal ends a process whose threads all sleep (userspace)",
+        &["signal_wake_test", "threads"], "SIGWAKE")
+}
+
+fn test_fatal_signal_ends_vfork_parent_userspace() -> bool {
+    run_case_program("a fatal signal ends a waiting vfork parent (userspace)",
+        &["signal_wake_test", "vfork"], "SIGWAKE")
+}
+
+fn test_fatal_signal_race_userspace() -> bool {
+    run_case_program("no fatal signal is lost around the start of a sleep (userspace)",
+        &["signal_wake_test", "race"], "SIGWAKE")
+}
+
+/// Which waiting threads a fatal signal makes runnable, through the way the OOM
+/// killer asks for it: `request_fatal_wake`, and the timer tick's half of it.
+/// One THREAD_TABLE hold per case, so neither a real tick nor a wake-up gets in.
+fn test_fatal_signal_wakes_one_killable_thread() -> bool {
+    use crate::ipc::waitlist::{request_fatal_wake, serve_fatal_wakes_locked};
+    use crate::proc::{ThreadState::{self, *}, WaitClass::{self, *}, THREAD_TABLE};
+    const NAME: &str = "a fatal signal wakes one thread that waits and may be interrupted";
+    const PID: u64 = 0x5EED_1B01;
+    const TID: u64 = 0x5EED_1B77;
+    test_header!(NAME);
+    let cases: [(ThreadState, WaitClass, u64, ThreadState); 7] = [
+        // (state, class, process that the signal is for) → state
+        (Blocked, Killable, PID, Ready),
+        (Blocked, Interruptible, PID, Ready),
+        (Sleeping, Killable, PID, Ready),
+        (Blocked, Uninterruptible, PID, Blocked),
+        (Sleeping, Uninterruptible, PID, Sleeping),
+        (Blocked, Killable, PID + 1, Blocked),
+        (Dead, Killable, PID, Dead),
+    ];
+    let mut bad = 0;
+    for (state, class, target, want) in cases {
+        // Two such threads: one is woken, not both.
+        let got = with_synthetic_thread(PID, TID, || with_synthetic_thread(PID, TID + 1, || {
+            let mut threads = THREAD_TABLE.lock();
+            for t in threads.iter_mut().filter(|t| t.pid == PID) {
+                (t.state, t.wait_class, t.wake_tick) = (state, class, u64::MAX);
+            }
+            request_fatal_wake(target);
+            serve_fatal_wakes_locked(&mut threads);
+            let mut states = threads.iter().filter(|t| t.pid == PID).map(|t| t.state);
+            (states.next(), states.next())
+        }));
+        let ok = got == (Some(want), Some(state));
+        test_println!("  {:?} {:?}: {:?} {}", state, class, got, if ok { "ok" } else { "FAILED" });
+        if !ok { bad += 1; }
+    }
+    if bad != 0 {
+        test_fail!(NAME, "{} of {} cases; see the lines above", bad, cases.len());
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The steps between a fatal signal and the end of the process that depend on a
+/// moment no program can hit at will.  A kernel worker with a signal state goes
+/// through each of them; the result does not depend on the number of CPUs.
+///
+///   0. SIGKILL is pending, and nobody was woken for it, when the worker has
+///      parked: `sleep_killable` must not go to sleep.
+///   1. SIGTERM is pending but the call ended by its event: a way out without
+///      signal delivery (`int 0x80`) must end the process all the same.
+///   2, 3. SIGTERM has ended the wait, then another thread changes its action to
+///      ignore it: it still ends the process, on both ways out.
+///   4. A signal for a handler that ended the wait becomes pending again on the
+///      way out without delivery, and the poll bell tells the other threads.
+fn test_fatal_signal_ends_wait_deterministic() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use crate::ipc::waitlist::{PollBellSource::SignalInject, BELL_RINGS_BY_SOURCE};
+    use crate::proc::{self, ProcessState, Slept, ThreadState, WaitClass, PROCESS_TABLE, THREAD_TABLE};
+    use crate::signal::{self, SigAction, SignalState, SIGKILL, SIGTERM, SIGUSR1};
+    const NAME: &str = "a fatal signal that is already there ends the wait and the process";
+    const HANDLER: SigAction = SigAction::Handler { addr: 0x1000, restorer: 0x1000 };
+    // Exit codes of a worker that was not ended by the signal.
+    const OK: i64 = 7;
+    const RAN_ON: i64 = 1;
+    // (signal, its action, expected (exit code or 0, terminating signal))
+    const CASES: [(u8, SigAction, (i32, u8)); 5] = [
+        (SIGKILL, SigAction::Default, (0, SIGKILL)),
+        (SIGTERM, SigAction::Default, (0, SIGTERM)),
+        (SIGTERM, SigAction::Default, (0, SIGTERM)),
+        (SIGTERM, SigAction::Default, (0, SIGTERM)),
+        (SIGUSR1, HANDLER, (OK as i32, 0)),
+    ];
+    static CASE: AtomicU64 = AtomicU64::new(0);
+    test_header!(NAME);
+
+    fn worker() {
+        crate::hal::enable_interrupts();
+        let (pid, tid) = (proc::current_pid(), proc::current_tid());
+        let case = CASE.load(SeqCst);
+        let mut good = true;
+        match case {
+            0 => {
+                if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+                    t.ctx_rsp_valid.store(false, SeqCst);
+                    proc::enter_wait_unless_dead(t, ThreadState::Blocked, u64::MAX, WaitClass::Killable);
+                }
+                good = proc::sleep_killable() == Slept::Interrupted
+                    && signal::interrupted(WaitClass::Killable);
+            }
+            1 => {}
+            _ => good = signal::interrupted(WaitClass::Interruptible),
+        }
+        if case == 2 || case == 3 {
+            if let Some(ss) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)
+                .and_then(|p| p.signal_state.as_mut())
+            {
+                ss.set_action_for_pid(SIGTERM, SigAction::Ignore, pid);
+            }
+        }
+        let rings = || BELL_RINGS_BY_SOURCE[SignalInject as usize].load(SeqCst);
+        let before = rings();
+        if good {
+            if case == 3 {
+                signal::signal_check_on_syscall_return([0u64; 18].as_mut_ptr());
+            } else {
+                signal::finish_wait_without_frame();
+            }
+        }
+        let pending = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .and_then(|p| p.signal_state.as_ref()).map_or(false, |ss| ss.has_pending());
+        proc::exit_thread(if good && pending && rings() != before { OK } else { RAN_ON });
+    }
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut bad = 0;
+    for (case, &(sig, action, want)) in CASES.iter().enumerate() {
+        CASE.store(case as u64, SeqCst);
+        let pid = proc::create_kernel_process_suspended("signal_step", worker as u64);
+        let mut tid = 0;
+        if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+            let mut ss = SignalState::new();
+            ss.set_action_for_pid(sig, action, pid);
+            ss.send_for_pid(sig, pid);
+            p.signal_state = Some(ss);
+            tid = p.threads.first().copied().unwrap_or(0);
+        }
+        proc::unblock_process(pid);
+        let end = || PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .filter(|p| p.state == ProcessState::Zombie)
+            .map(|p| (if p.term_signal == 0 { p.exit_code } else { 0 }, p.term_signal));
+        yield_until_ticks(300, || end().is_some());
+        let got = end();
+        let ok = got == Some(want);
+        test_println!("  case {}: signal {} -> (exit code, signal) {:?} {}", case, sig, got,
+            if ok { "ok" } else { "FAILED" });
+        if !ok { bad += 1; }
+        if got.is_none() {
+            // Asleep for good.  Retire it as a killed thread would be.
+            proc::test_mark_dead_by_other(tid);
+            if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+                p.state = ProcessState::Zombie;
+            }
+        }
+        let _ = proc::waitpid(0, pid as i64);
+    }
+    if !was_active { crate::sched::disable(); }
+    if bad != 0 {
+        test_fail!(NAME, "{} of {} cases; see the lines above", bad, CASES.len());
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 /// Run `/disk/bin/<argv[0]>` with `argv`, a program that prints one
 /// "[TAG] PASS|FAIL <case>" line per case and "[TAG] done failures=<n>" last,
 /// and exits with the number of failed cases.  At most 60 s.
@@ -17068,10 +17278,10 @@ fn test_exit_never_returns_to_user() -> bool {
 /// its entry must not stay behind as a Zombie; with pid 1 alive it must.
 /// (2) The shell's `kill <tid>` of a user process's only thread ends the
 /// process like SIGKILL does.
-/// (3) fork(2) from a vfork child whose parent has died: the address space is
-/// kept for the child and is copied while the parent's entry, which describes
-/// it, exists; once that is reaped there is nothing left to copy from, so fork
-/// must fail instead of starting a child on page tables nobody describes.
+/// (3) fork(2) from a vfork child whose parent has died: the address space is the
+/// child's now, and is copied before and after the parent is reaped.  A second
+/// child on the same memory gets it when the first one ends, and only the last
+/// one frees it.
 fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
     use crate::proc::{self, ProcessState, PROCESS_TABLE};
     let spawn = |parent: u64| {
@@ -17115,23 +17325,36 @@ fn test_exit_with_no_waiter(elf: &[u8]) -> bool {
     let Some(owner) = spawn(0) else { return false; };
     let regs = proc::ForkUserRegs::default();
     let Some((borrower, btid)) = proc::fork_process_share_vm(owner, 0, &regs) else { return false; };
+    let Some((second, _)) = proc::fork_process_share_vm(owner, 0, &regs) else { return false; };
+    let owns = |pid: u64| state_of(pid).map(|s| !s.2);
     let copy = proc::fork_process(borrower, btid, &regs);
-    let copied = copy.and_then(|(p, _)| state_of(p)).map(|s| !s.2);
+    let copied = copy.and_then(|(p, _)| owns(p));
     proc::exit_group_pid(owner, 0);
     let kept = proc::fork_process(borrower, btid, &regs);
-    let kept_copied = kept.and_then(|(p, _)| state_of(p)).map(|s| !s.2);
+    let kept_copied = kept.and_then(|(p, _)| owns(p));
     let _ = proc::waitpid(0, owner as i64);
     let orphaned = proc::fork_process(borrower, btid, &regs);
+    let orphaned_copied = orphaned.and_then(|(p, _)| owns(p));
     test_println!("  fork from a vfork child: own address space {:?}; after its parent's exit: {:?}; \
-        after its reaping: {:?}", copied, kept_copied, orphaned);
-    for pid in [copy, kept, orphaned].into_iter().flatten().map(|c| c.0).chain([borrower]) {
+        after its reaping: {:?}", copied, kept_copied, orphaned_copied);
+    for pid in [copy, kept, orphaned].into_iter().flatten().map(|c| c.0) {
         proc::exit_group_pid(pid, 0);
     }
+    let first = (owns(borrower), owns(second));
+    proc::exit_group_pid(borrower, 0);
+    let then = (owns(borrower), owns(second));
+    proc::exit_group_pid(second, 0);
+    let last = owns(second);
+    test_println!("  (first, second) child owns the memory: {:?}, after the first's end: {:?}, {:?} \
+        after both", first, then, last);
+    let handed = first == (Some(true), Some(false)) && then.0 != Some(true) && then.1 == Some(true)
+        && last != Some(true);
     for parent in [borrower, owner, 1, 0] {
         while let Some(_) = proc::waitpid(parent, if parent == 0 { owner as i64 } else { -1 }) {}
     }
 
-    copied == Some(true) && kept_copied == Some(true) && orphaned.is_none()
+    copied == Some(true) && kept_copied == Some(true) && orphaned_copied == Some(true)
+        && handed
         && without.is_none() && with_ok && killed == Some(true)
         && matches!(after_kill, Some((ProcessState::Zombie, 9, true)))
 }
@@ -17152,9 +17375,9 @@ fn test_exit_release_before_wait() -> bool {
     /// Children the test program starts on its own memory: two cases of 5, one
     /// of 3 with a second child inside each, two of 2, and three that outlive
     /// the owner of that memory.
-    const BORROWERS: u32 = 5 + 5 + 3 * 2 + 2 + 2 + KEPT;
+    const BORROWERS: u32 = 5 + 5 + 3 * 2 + 2 + 2 + PASSED_ON;
     /// Processes that end before a process that runs on their memory.
-    const KEPT: u32 = 3;
+    const PASSED_ON: u32 = 3;
     test_header!(NAME);
 
     let elf_data = match crate::vfs::read_file("/disk/bin/exit_release_test") {
@@ -17213,9 +17436,11 @@ fn test_exit_release_before_wait() -> bool {
     }
 
     // Every process that ended: one release (or nothing to release, or the
-    // memory kept for a process that still runs on it), one Zombie transition, one SIGCHLD (none for the program itself, whose
-    // parent is the idle process), and not reaped before the release.
-    let (mut lives, mut wrong, mut borrowers, mut kept) = (0u32, 0u32, 0u32, 0u32);
+    // memory passed on to a process that still runs on it), one Zombie
+    // transition, one SIGCHLD (none for the program itself, whose parent is the
+    // idle process), and not reaped before the release.
+    let (mut lives, mut wrong, mut borrowers) = (0u32, 0u32, 0u32);
+    let (mut passed_on, mut inherited) = (0u32, 0u32);
     // Processes ended by the last of several threads that called exit(2) together,
     // and those whose descriptors were not released, or too early.
     let (mut late_claims, mut late_bad) = (0u64, 0u32);
@@ -17229,22 +17454,27 @@ fn test_exit_release_before_wait() -> bool {
         lives += 1;
         let has_parent = i != pid as usize % hook::LIFE.len() || parent != 0;
         // Who must release depends on how the process started: one that runs
-        // on its parent's address space releases nothing, any other its own.
+        // on its parent's address space releases nothing, unless it got it when
+        // the parent ended; any other its own.
         let borrowed = v & hook::BORROWED != 0;
         let discarded = v & hook::DISCARDED != 0;
         borrowers += borrowed as u32;
-        // Which processes had to keep their memory is pinned by the total.
-        let keeps = v & hook::KEPT != 0;
-        kept += keeps as u32;
-        let want = if borrowed { hook::BORROWED + hook::NOTHING_OWNED }
-              else if keeps { hook::KEPT } else { hook::RELEASED }
+        // Which processes had to pass their memory on is pinned by the total.
+        let passes = v & hook::PASSED_ON != 0;
+        passed_on += passes as u32;
+        let inherits = v & hook::INHERITED != 0;
+        inherited += inherits as u32;
+        let want = if borrowed { hook::BORROWED } else { 0 }
+            + if inherits { hook::INHERITED } else { 0 }
+            + if borrowed && !inherits { hook::NOTHING_OWNED }
+              else if passes { hook::PASSED_ON } else { hook::RELEASED }
             + if discarded { hook::DISCARDED }
               else { hook::ZOMBIE + if has_parent { hook::SIGCHLD } else { 0 } };
         if v != want {
             wrong += 1;
             if wrong <= 5 {
                 test_println!("  pid {} (mod {}): released={} nothing_owned={} zombie={} sigchld={} \
-                     reaped_early={} borrowed={} discarded={} kept={}", i, hook::LIFE.len(),
+                     reaped_early={} borrowed={} discarded={} passed on={}", i, hook::LIFE.len(),
                     v & 63, v >> 6 & 63, v >> 12 & 63, v >> 18 & 63, v >> 24 & 63, borrowed, discarded,
                     v >> 32);
             }
@@ -17252,10 +17482,10 @@ fn test_exit_release_before_wait() -> bool {
     }
     let late = hook::LATE_THREADS.load(Ordering::SeqCst);
     let in_use = hook::FREED_IN_USE.load(Ordering::SeqCst);
-    test_println!("  status={:?} processes ended={} (on a parent's memory: {}, memory kept for one: {}) \
+    test_println!("  status={:?} processes ended={} (on a parent's memory: {}, memory passed on to one: {}, got by one: {}) \
          not exactly once={} threads created into an ended process={} freed in use={} \
          ended by the last of several exit(2)={} (wrong: {})",
-        status, lives, borrowers, kept, wrong, late, in_use, late_claims, late_bad);
+        status, lives, borrowers, passed_on, inherited, wrong, late, in_use, late_claims, late_bad);
     // Orphans handed to pid 1, which does not wait for them here.
     while let Some((p, _)) = crate::proc::waitpid(1, -1) {
         test_println!("  reaped orphan pid {}", p);
@@ -17304,9 +17534,9 @@ fn test_exit_release_before_wait() -> bool {
             late_claims, late_bad);
         return false;
     }
-    if kept != KEPT || in_use != 0 {
-        test_fail!(NAME, "{} address spaces kept for a process still running on them, want {}; \
-             {} freed under one", kept, KEPT, in_use);
+    if passed_on != PASSED_ON || inherited != PASSED_ON || in_use != 0 {
+        test_fail!(NAME, "{} address spaces passed on to a process still running on them, {} got, \
+             want {}; {} freed under one", passed_on, inherited, PASSED_ON, in_use);
         return false;
     }
     // Not deterministic, unlike the test before this one: the bound is wall-clock
@@ -17590,8 +17820,8 @@ fn test_clone_vm_refused_while_exiting() -> bool {
 /// borrows, not to whoever its parent is when it ends.  The parent of a child
 /// parked in read(2) dies; the child is then given to another process that has
 /// a page of its own at the same addresses, and execs or exits.  That page must
-/// survive; the range must be gone from the dead parent's records if they still
-/// exist (exec), and simply be forgotten if they do not (exit).
+/// survive, whether the dead parent has been reaped by then (exit) or not (exec).
+/// The dead parent holds no records: its address space went to the child.
 /// If the parent lives, the range goes whoever ends the child.
 fn test_vfork_ranges_after_parent_death() -> bool {
     use crate::mm::vma::{VmArea, VmBacking, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS};
@@ -17672,7 +17902,7 @@ fn test_vfork_ranges_after_parent_death() -> bool {
         let adopter_page = crate::mm::vmm::virt_to_phys_in(cr3, page).map(|p| p & !0xfff);
         let parent_vma = has_vma(parent, page);
         test_println!("  {}: child ended {:?}; new parent's record kept: {:?}, page kept: {}; \
-            record left in the dead parent: {:?}",
+            in the dead parent's address space: {:?}",
             arg, end, adopter_vma, adopter_page == Some(frame), parent_vma);
 
         let _ = proc::waitpid(adopter, child as i64);
@@ -17681,7 +17911,7 @@ fn test_vfork_ranges_after_parent_death() -> bool {
         if !reap_parent { let _ = proc::waitpid(0, parent as i64); }
         crate::ipc::pipe::pipe_close_reader(out);
         Some(end == Some((want_exit, 0)) && adopter_vma == Some(true) && adopter_page == Some(frame)
-            && parent_vma == if reap_parent { None } else { Some(false) })
+            && parent_vma.is_none())
     };
     // The parent lives and the child is ended by somebody else, not by the
     // thread the range is recorded on: the range must still go.
@@ -21548,7 +21778,7 @@ fn with_synthetic_thread<R>(pid: u64, tid: u64, f: impl FnOnce() -> R) -> R {
 fn test_futex_waiter_end_or_repark() -> bool {
     use crate::proc::{ThreadState::{self, Blocked, Dead, Ready}, THREAD_TABLE};
     use crate::syscall::{futex_shared_key_from_phys, futex_wait_end_or_repark, futex_wake_bucket_live,
-        FutexKey, FutexWaitEnd::{self, TimedOut, Woken}, FUTEX_REQUEUE_DEST, FUTEX_WAITERS};
+        FutexKey, FutexWaitEnd::{self, Interrupted, TimedOut, Woken}, FUTEX_REQUEUE_DEST, FUTEX_WAITERS};
     const NAME: &str = "futex waiter: end the wait or park again";
     const PID: u64 = 0x5EED_1A01;
     const OTHER_PID: u64 = 0x5EED_1A02;
@@ -21574,12 +21804,14 @@ fn test_futex_waiter_end_or_repark() -> bool {
         record: Option<u64>,
         /// A real FUTEX_WAKE has removed the entry before the look.
         woken: bool,
+        /// The thread has taken a signal that ends the process.
+        signal: bool,
         deadline: u64,
         /// `None`: the thread is parked again.
         end: Option<FutexWaitEnd>,
     }
     let base = Case { name: "", state: Ready, began: private, queue: private, record: None,
-        woken: false, deadline: NEVER, end: None };
+        woken: false, signal: false, deadline: NEVER, end: None };
     let cases = [
         Case { name: "stray wake-up", ..base },
         Case { name: "stray wake-up after a requeue", queue: private2, record: Some(PID), ..base },
@@ -21589,6 +21821,12 @@ fn test_futex_waiter_end_or_repark() -> bool {
         Case { name: "deadline", deadline: PAST, end: Some(TimedOut), ..base },
         Case { name: "deadline after a requeue", queue: private2, record: Some(PID),
             deadline: PAST, end: Some(TimedOut), ..base },
+        Case { name: "signal", signal: true, end: Some(Interrupted), ..base },
+        Case { name: "signal after a requeue", queue: private2, record: Some(PID), signal: true,
+            end: Some(Interrupted), ..base },
+        Case { name: "real wake and signal", woken: true, signal: true, end: Some(Woken), ..base },
+        Case { name: "shared, requeued by another process, signal", began: shared, queue: shared2,
+            record: Some(OTHER_PID), signal: true, end: Some(Interrupted), ..base },
         Case { name: "killed", state: Dead, end: Some(Woken), ..base },
         Case { name: "killed after a requeue", state: Dead, queue: private2, record: Some(PID),
             end: Some(Woken), ..base },
@@ -21611,7 +21849,7 @@ fn test_futex_waiter_end_or_repark() -> bool {
             let line = if c.woken { alloc::vec![TID, AFTER] } else { alloc::vec![BEFORE, TID, AFTER] };
             FUTEX_WAITERS.lock().insert(c.queue, line);
             if c.woken { futex_wake_bucket_live(&mut FUTEX_WAITERS.lock(), c.queue, 1, 0); }
-            let end = futex_wait_end_or_repark(PID, c.began, TID, c.deadline);
+            let end = futex_wait_end_or_repark(PID, c.began, TID, c.deadline, c.signal);
             let (state, wake_tick) = THREAD_TABLE.lock().iter().find(|t| t.tid == TID)
                 .map(|t| (t.state, t.wake_tick)).unwrap_or((Dead, 0));
             let queue = FUTEX_WAITERS.lock().remove(&c.queue).unwrap_or_default();
@@ -32731,8 +32969,8 @@ fn test_kill_spares_init() -> bool {
     let (sender, kernel) = (table[SENDER].pid, table[KERNEL].pid);
     let saved_hint = crate::proc::signal_pending_hint_get(1);
     let mut ok = true;
-    // Post, and compare the result (or number of actions due) and what is then
-    // pending, which is cleared.
+    // Post, and compare the result (or number of processes that the signal ends,
+    // whose sleeping thread has to run) and what is then pending, which is cleared.
     let mut check = |what: &str, table: &mut [crate::proc::Process], to, sig, from, want: (i64, [u64; 4])| {
         let result = post_signal(table, to, sig, from).map_or_else(|e| e, |due| due.len() as i64);
         let mut pending = [0u64; 4];
@@ -32745,14 +32983,14 @@ fn test_kill_spares_init() -> bool {
         }
     };
     let (from, init) = (Some(sender), Addressee::Process(1));
-    check("kill(-1)", &mut table, Addressee::Everyone, SIGUSR1, from, (0, [0, 0, sigbit(SIGUSR1), 0]));
+    check("kill(-1)", &mut table, Addressee::Everyone, SIGUSR1, from, (1, [0, 0, sigbit(SIGUSR1), 0]));
     check("kill(-1), nobody left", &mut table[..USER], Addressee::Everyone, SIGUSR1, from, (-3, [0; 4]));
     check("kill of a kernel process", &mut table, Addressee::Process(kernel), SIGKILL, from, (0, [0; 4]));
     for sig in [SIGTERM, SIGABRT, SIGTSTP, SIGKILL, SIGSTOP] {
         check(&alloc::format!("signal {} to process 1", sig), &mut table, init, sig, from, (0, [0; 4]));
     }
     check("SIGINT of the kernel to process 1", &mut table, init, SIGINT, None, (0, [0; 4]));
-    check("SIGKILL of the kernel to process 1", &mut table, init, SIGKILL, None, (0, [sigbit(SIGKILL), 0, 0, 0]));
+    check("SIGKILL of the kernel to process 1", &mut table, init, SIGKILL, None, (1, [sigbit(SIGKILL), 0, 0, 0]));
     let term = sigbit(SIGTERM);
     if let Some(ss) = table[INIT].signal_state.as_mut() { ss.blocked = term; }
     check("SIGTERM, blocked by process 1", &mut table, init, SIGTERM, from, (0, [term, 0, 0, 0]));
@@ -55004,7 +55242,7 @@ fn test_clone3_wake_vfork_on_execve() -> bool {
 /// the fix, a child created via `fork_process_share_vm` (vm_space=None,
 /// cr3==parent's cr3) routed through Branch A of `sys_exec` and synthesised
 /// a new unrelated process — never reaching `wake_vfork_parent()` and
-/// stranding the parent on its 500-tick safety timeout.
+/// stranding the parent in its wait.
 ///
 /// Per `execve(2)` and `posix_spawn(3)` semantics, when the child is in a
 /// shared-VM state with the parent, execve must:
@@ -55621,7 +55859,7 @@ fn test_vfork_parent_survives_stray_wakes() -> bool {
     const STRAYS: usize = 3;
     // Ticks for a woken parent to run and park again.  It normally takes one
     // or two; the rest absorbs a stalled host.  STRAYS of these still fit
-    // inside VFORK_PARENT_TIMEOUT_TICKS.
+    // inside VFORK_REPORT_TICKS, after which the parent's wake tick moves.
     const REPARK_TICKS: u64 = 100;
     test_header!(NAME);
 
@@ -56265,56 +56503,64 @@ fn test_process_creation_abi() -> bool {
     true
 }
 
-/// The vfork(2) parent's wait re-checks its condition after every wake-up, so
-/// it must have a way out when the child never finishes.  A kernel worker
-/// waits, through the function both clone paths use, for a child that never
-/// runs:
+/// The vfork(2) parent's wait lasts until the child is done, however long that
+/// takes, or the parent is killed.  A kernel worker waits, through the function
+/// both clone paths use, for a child that never runs:
 ///
-///   0. its time limit passes, with a stray wake-up on every tick: the wait
-///      ends at the limit (not extended) and the child's token is withdrawn;
+///   0. the time of its first log line passes, with a stray wake-up on every
+///      tick: it goes on waiting, and comes back when the child is done;
 ///   1. a sibling's group exit marks it Dead while the scheduler is disabled,
 ///      so `schedule()` keeps returning to it: the wait returns at once.
 ///      This is the case that checks the loop's exit for a Dead parent;
 ///   2. it is marked Dead while parked: it never runs again, not even when a
 ///      stray wake-up arrives or its deadline passes.  This checks the rule
 ///      the wait relies on (no waker revives a Dead thread), not the loop;
-///   3. its time limit passes while the scheduler is disabled and it is alive:
-///      the wait idles between checks, ends at the limit and returns with
-///      interrupts enabled;
+///   3. the same as 0 while the scheduler is disabled: the wait idles between
+///      checks, and returns with interrupts enabled once the child is done;
 ///   4. another thread marks the child Dead: the reaper reports the completion
-///      for it, and the wait ends long before its limit.
+///      for it, and the wait ends at once.
 ///
-/// Every wait is bounded by ticks; the result does not depend on the number
-/// of CPUs.  A worker is used instead of a real vfork caller because a parent
+/// How a signal ends the wait is checked by signal_wake_test.  Every wait is
+/// bounded by ticks; the result does not depend on the number of CPUs.  A worker is used instead of a real vfork caller because a parent
 /// process must not be torn down under a child that borrows its memory.
-fn test_vfork_parent_wait_is_bounded() -> bool {
+fn test_vfork_parent_waits_for_child_or_death() -> bool {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
     use crate::arch::x86_64::{apic::cpu_index, irq};
     use crate::proc::{ProcessState, ThreadState, VforkWait, PROCESS_TABLE, THREAD_TABLE};
-    const NAME: &str = "vfork parent's wait is bounded";
+    const NAME: &str = "vfork parent waits until the child is done or it is killed";
     test_header!(NAME);
 
-    const LIMIT: [u64; 5] = [15, 300, 15, 15, 300];
+    // Ticks until the parent reports that it still waits.
+    const REPORT: [u64; 5] = [15, 300, 15, 15, 300];
     const SCHED_OFF_TICKS: u64 = 100;
+    // Ticks after which the child of case 0 is done.
+    const CHILD_TICKS: u64 = 60;
     static CASE: AtomicU64 = AtomicU64::new(0);
     static CHILD: AtomicU64 = AtomicU64::new(0);
+    // The worker that has parked.
     static PARKED: AtomicU64 = AtomicU64::new(0);
-    // 0 = the wait has not returned; else 1 + ticks waited.
-    static RETURNED: AtomicU64 = AtomicU64::new(0);
-    // What the wait returned, and whether the child still held its token then.
-    static OUTCOME: spin::Mutex<Option<(VforkWait, bool)>> = spin::Mutex::new(None);
-    // Whether the wait idled on this CPU, and returned with interrupts on.
-    static IDLED: AtomicBool = AtomicBool::new(false);
-    static IRQS_ON: AtomicBool = AtomicBool::new(false);
+    #[derive(Clone, Copy)]
+    struct Returned {
+        /// What the wait returned, and whether the child still held its token.
+        outcome: (VforkWait, bool),
+        ticks: u64,
+        /// Whether the wait idled on this CPU, and returned with interrupts on.
+        idled: bool,
+        irqs_on: bool,
+    }
+    // The worker whose result counts, and that result.  A worker that was marked
+    // Dead while parked (case 2) can still be current on its CPU, and comes back
+    // from schedule() when a later case disables the scheduler.
+    static RESULT: spin::Mutex<(u64, Option<Returned>)> = spin::Mutex::new((0, None));
 
     fn worker() {
         crate::hal::enable_interrupts();
         let (me, child) = (crate::proc::current_tid(), CHILD.load(SeqCst));
         let case = CASE.load(SeqCst);
         let start = crate::arch::x86_64::irq::get_ticks();
-        let deadline = Some(start + LIMIT[case as usize]);
-        if crate::proc::vfork_wait_round(me, child, deadline) == VforkWait::Parked {
-            PARKED.store(1, SeqCst);
+        let report_at = start + REPORT[case as usize];
+        if crate::proc::vfork_wait_round(me, child, report_at) == VforkWait::Parked {
+            PARKED.store(me, SeqCst);
         }
         if case == 1 {
             crate::proc::test_mark_dead_by_other(me);
@@ -56325,13 +56571,19 @@ fn test_vfork_parent_wait_is_bounded() -> bool {
             // own wait can record an idle decision from here on.
             irq::test_clear_last_idle_decision(cpu_index() as usize);
         }
-        let outcome = crate::proc::wait_for_vfork_child(me, child, deadline);
-        IRQS_ON.store(crate::hal::interrupts_enabled(), SeqCst);
-        IDLED.store(irq::last_idle_decision(cpu_index() as usize) != 0, SeqCst);
+        let cpu = cpu_index() as usize;
+        let outcome = crate::proc::wait_for_vfork_child(me, child, report_at);
+        let irqs_on = crate::hal::interrupts_enabled();
+        let idled = irq::last_idle_decision(cpu) != 0;
         let token_held = THREAD_TABLE.lock().iter()
             .any(|t| t.tid == child && t.vfork_parent_tid.is_some());
-        *OUTCOME.lock() = Some((outcome, token_held));
-        RETURNED.store(1 + crate::arch::x86_64::irq::get_ticks() - start, SeqCst);
+        let ticks = crate::arch::x86_64::irq::get_ticks() - start;
+        {
+            let mut result = RESULT.lock();
+            if result.0 == me {
+                result.1 = Some(Returned { outcome: (outcome, token_held), ticks, idled, irqs_on });
+            }
+        }
         crate::proc::test_mark_dead_by_other(child);
         crate::proc::exit_thread(0);
     }
@@ -56339,7 +56591,7 @@ fn test_vfork_parent_wait_is_bounded() -> bool {
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
     let mut ok = true;
-    for case in 0..LIMIT.len() {
+    for case in 0..REPORT.len() {
         let pid = crate::proc::create_kernel_process_suspended("vfork_bound", worker as u64);
         let tid = PROCESS_TABLE.lock().iter()
             .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
@@ -56353,51 +56605,60 @@ fn test_vfork_parent_wait_is_bounded() -> bool {
         }
         CASE.store(case as u64, SeqCst);
         CHILD.store(child, SeqCst);
-        PARKED.store(0, SeqCst);
-        RETURNED.store(0, SeqCst);
-        *OUTCOME.lock() = None;
+        *RESULT.lock() = (tid, None);
         // Not `unblock_process(pid)`: that readies the first Blocked thread of
         // the process in table order, and a reap may have moved the child's
         // record in front of the worker's.
         crate::ipc::waitlist::wake_tids(&[tid]);
 
-        yield_until_ticks(500, || PARKED.load(SeqCst) != 0);
+        yield_until_ticks(500, || PARKED.load(SeqCst) == tid);
         if case == 2 {
             crate::proc::test_mark_dead_by_other(tid);
         }
         if case == 4 {
             crate::proc::test_mark_dead_by_other(child);
         }
-        let mut last_wake = 0;
-        yield_until_ticks(if case == 2 { 3 * LIMIT[2] } else { 3 * SCHED_OFF_TICKS }, || {
+        if case == 3 {
+            // This thread runs again when the scheduler does.
+            let off_until = irq::get_ticks() + SCHED_OFF_TICKS;
+            yield_until_ticks(3 * SCHED_OFF_TICKS,
+                || irq::get_ticks() > off_until && !crate::sched::test_reenable_pending());
+            crate::proc::test_mark_dead_by_other(child);
+        }
+        let (begin, mut last_wake) = (irq::get_ticks(), 0);
+        yield_until_ticks(if case == 2 { 3 * REPORT[2] } else { 3 * SCHED_OFF_TICKS }, || {
             let now = irq::get_ticks();
+            if case == 0 && now >= begin + CHILD_TICKS {
+                crate::proc::test_mark_dead_by_other(child);
+            }
             if (case == 0 || case == 2) && now != last_wake {
                 last_wake = now;
                 crate::ipc::waitlist::wake_tids(&[tid]);
             }
-            RETURNED.load(SeqCst) != 0
+            RESULT.lock().1.is_some()
         });
         let state = THREAD_TABLE.lock().iter().find(|t| t.tid == tid).map(|t| t.state);
         let child_reaped = !THREAD_TABLE.lock().iter().any(|t| t.tid == child);
         yield_until_ticks(2 * SCHED_OFF_TICKS, || !crate::sched::test_reenable_pending());
-        let outcome = *OUTCOME.lock();
-        let (idled, irqs_on) = (IDLED.load(SeqCst), IRQS_ON.load(SeqCst));
-        let ticks = RETURNED.load(SeqCst).saturating_sub(1);
-        test_println!("  case {}: (outcome, token held)={:?} after {} ticks (limit {}), state={:?} \
+        let result = RESULT.lock().1;
+        let outcome = result.map(|r| r.outcome);
+        let (ticks, idled, irqs_on) = result.map_or((0, false, false), |r| (r.ticks, r.idled, r.irqs_on));
+        let parked = PARKED.load(SeqCst) == tid;
+        test_println!("  case {}: (outcome, token held)={:?} after {} ticks (report after {}), state={:?} \
             idled={} irqs_on={} child reaped={}",
-            case, outcome, ticks, LIMIT[case], state, idled, irqs_on, child_reaped);
+            case, outcome, ticks, REPORT[case], state, idled, irqs_on, child_reaped);
         let good = match case {
-            0 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[0],
+            0 => outcome == Some((VforkWait::Completed, false)) && ticks >= CHILD_TICKS,
             1 => outcome == Some((VforkWait::Killed, true)) && ticks < SCHED_OFF_TICKS,
-            3 => outcome == Some((VforkWait::TimedOut, false)) && ticks >= LIMIT[3]
-                && ticks < SCHED_OFF_TICKS && idled && irqs_on,
-            4 => outcome == Some((VforkWait::Completed, false)) && ticks < LIMIT[4] / 2
+            3 => outcome == Some((VforkWait::Completed, false)) && ticks > REPORT[3]
+                && idled && irqs_on,
+            4 => outcome == Some((VforkWait::Completed, false)) && ticks < REPORT[4] / 2
                 && child_reaped,
             _ => outcome.is_none() && matches!(state, None | Some(ThreadState::Dead)),
         };
-        if PARKED.load(SeqCst) == 0 || !good {
+        if !parked || !good {
             test_fail!(NAME, "case {}: parked={} (outcome, token held)={:?} ticks={} state={:?}",
-                case, PARKED.load(SeqCst), outcome, ticks, state);
+                case, parked, outcome, ticks, state);
             ok = false;
         }
         // Retire what the case left: both threads, then the process record.
@@ -56420,13 +56681,13 @@ fn test_vfork_parent_wait_is_bounded() -> bool {
 /// Dead (a sibling's group exit) is neither made Ready by the "child already
 /// done" arm nor Blocked with a timeout that would make it runnable again.
 /// A live parent stays runnable with no deadline, or becomes Blocked until the
-/// deadline it was given.
+/// tick it was given.
 ///
 /// Exercised on a real, never-run thread record under one THREAD_TABLE hold,
 /// so no CPU can pick the thread mid-check.  Deterministic on any CPU count.
 fn test_vfork_parent_commit_keeps_dead() -> bool {
     use core::sync::atomic::{AtomicBool, Ordering};
-    use crate::proc::{ThreadState, VFORK_PARENT_TIMEOUT_TICKS};
+    use crate::proc::{ThreadState, VFORK_REPORT_TICKS};
     const NAME: &str = "vfork parent park commit never overwrites Dead";
     test_header!(NAME);
 
@@ -56441,7 +56702,7 @@ fn test_vfork_parent_commit_keeps_dead() -> bool {
     let pid = crate::proc::create_kernel_process_suspended("vfork_commit", never_runs as u64);
     let tid = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid).and_then(|p| p.threads.first().copied()).unwrap_or(0);
-    let deadline = 1_000 + VFORK_PARENT_TIMEOUT_TICKS;
+    let deadline = 1_000 + VFORK_REPORT_TICKS;
     let mut live = [(ThreadState::Dead, 0u64); 2];
     let mut dead = [ThreadState::Ready; 2];
     let found = {
@@ -62797,13 +63058,13 @@ fn test_502_waitpid_prepare_to_wait_race() -> bool {
 // observes `Some(parent_tid)` — clearing the token to `None` and flipping the
 // parent Blocked→Ready.  The race: the child runs and reaches its wake before
 // the parent registers the token, reads the initial `None`, and no-ops; the
-// parent then parks with no waker (masked only by the 5 s timeout).
+// parent then parks with no waker.
 //
 // The fix registers the token BEFORE unblocking the child, and checks it in the
 // same THREAD_TABLE hold that commits Blocked.  This test calls that check,
 // `vfork_wait_round`, the one both clone paths use, on two thread records that
 // never run: a child that has already completed must leave the parent runnable,
-// one that has not must leave it parked with the given deadline.
+// one that has not must leave it parked until the given tick.
 //
 // Per vfork(2): the parent is suspended only until the child performs a
 // successful execve() or _exit(); an already-completed child must not block it.
@@ -62821,15 +63082,14 @@ fn test_502b_vfork_prepare_to_wait_race() -> bool {
 
     let now = crate::arch::x86_64::irq::get_ticks();
     let (ahead, passed) = (now + 1_000_000, now);
-    // (child record exists, token held, deadline) → (outcome, state, wake_tick).
+    // (child record exists, token held, tick to look again) → (outcome, state, wake_tick).
     let cases = [
         (true, true, ahead, VforkWait::Parked, ThreadState::Blocked, ahead),
         (true, false, ahead, VforkWait::Completed, ThreadState::Running, u64::MAX),
         // Completion is honoured even when it is noticed late.
         (true, false, passed, VforkWait::Completed, ThreadState::Running, u64::MAX),
-        (true, true, passed, VforkWait::TimedOut, ThreadState::Running, u64::MAX),
         (false, false, ahead, VforkWait::Completed, ThreadState::Running, u64::MAX),
-        (false, false, passed, VforkWait::TimedOut, ThreadState::Running, u64::MAX),
+        (false, false, passed, VforkWait::Completed, ThreadState::Running, u64::MAX),
     ];
     let mut ok = parent_tid != 0 && child_tid != 0;
     if !ok { test_fail!(NAME, "fixture: parent tid {}, child tid {}", parent_tid, child_tid); }
@@ -62848,7 +63108,7 @@ fn test_502b_vfork_prepare_to_wait_race() -> bool {
         }
         // A thread id that no record has stands for a reaped child.
         let child = if exists { child_tid } else { u64::MAX };
-        let got = vfork_wait_round(parent_tid, child, Some(deadline));
+        let got = vfork_wait_round(parent_tid, child, deadline);
         let threads = THREAD_TABLE.lock();
         let parent = threads.iter().find(|t| t.tid == parent_tid).map(|t| (t.state, t.wake_tick));
         let token_after = threads.iter().find(|t| t.tid == child_tid)

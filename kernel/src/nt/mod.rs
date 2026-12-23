@@ -592,6 +592,7 @@ pub unsafe extern "C" fn dispatch_nt_int2e(gprs: *mut u64) {
         *gprs.add(INT2E_R8), *gprs.add(INT2E_R9), 0,
     );
     *gprs.add(INT2E_RAX) = status as u64;
+    crate::signal::finish_wait_without_frame();
     #[cfg(feature = "test-mode")]
     crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_INT2E_END);
     // This path returns to ring 3 without passing through syscall::dispatch():

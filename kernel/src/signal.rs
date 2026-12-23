@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::proc::INIT_PID;
+use crate::proc::{WaitClass, INIT_PID};
 
 // Signal numbers (Linux x86_64 compatible)
 pub const SIGHUP: u8 = 1;
@@ -320,6 +320,10 @@ struct ClaimedSignal {
     /// The blocked set the thread waited with.  Its handler starts with this
     /// set; the return from the handler goes back to the process's own.
     wait_mask: u64,
+    /// It ends the process.  Decided when it was claimed, because the thread left
+    /// its wait on that ground (a vfork parent must not run on beside its child):
+    /// an action set by another thread since then comes too late for it.
+    fatal: bool,
 }
 
 /// Per-process signal state.
@@ -534,12 +538,12 @@ impl SignalState {
         self.set_blocked_for_pid(mask | self.action_mask[sig as usize] | sigbit(sig), pid);
     }
 
-    /// Take the signal thread `tid` claimed, with the set it waited with.
-    fn take_claimed(&mut self, tid: u64, pid: u64) -> Option<(u8, u64)> {
+    /// Take the signal thread `tid` claimed.
+    fn take_claimed(&mut self, tid: u64, pid: u64) -> Option<ClaimedSignal> {
         let i = self.claimed.iter().position(|c| c.tid == tid)?;
         let c = self.claimed.swap_remove(i);
         self.publish_hint(pid);
-        Some((c.sig, c.wait_mask))
+        Some(c)
     }
 
     /// Take the lowest pending signal in `set`, blocked or not, without
@@ -556,21 +560,38 @@ impl SignalState {
         (self.pending & !self.blocked) != 0
     }
 
-    /// The lowest deliverable signal that will end the process: SIGKILL, or one
-    /// whose action is the default and whose default is to terminate.
+    /// Does `sig` end the process: SIGKILL, or a signal whose action is the
+    /// default and whose default is to terminate?
+    fn ends_process(&self, sig: u8) -> bool {
+        sig == SIGKILL
+            || matches!(self.actions[sig as usize], SigAction::Default)
+                && matches!(Self::default_action(sig), SigDefault::Terminate | SigDefault::CoreDump)
+    }
+
+    /// The lowest deliverable signal that will end the process.
     pub fn fatal_pending(&self) -> Option<u8> {
         let mut deliverable = self.pending & !self.blocked;
         while let Some(sig) = lowest_signal(deliverable) {
-            deliverable &= !sigbit(sig);
-            let default_ends = matches!(Self::default_action(sig),
-                SigDefault::Terminate | SigDefault::CoreDump);
-            if sig == SIGKILL
-                || (default_ends && matches!(self.actions[sig as usize], SigAction::Default))
-            {
+            if self.ends_process(sig) {
                 return Some(sig);
             }
+            deliverable &= !sigbit(sig);
         }
         None
+    }
+
+    /// Would a deliverable signal run a handler?
+    fn handler_pending(&self) -> bool {
+        (1..MAX_SIGNAL).any(|sig| self.pending & !self.blocked & sigbit(sig) != 0
+            && matches!(self.actions[sig as usize], SigAction::Handler { .. }))
+    }
+
+    /// Move the pending signal `sig` to thread `tid`, see [`ClaimedSignal`].
+    fn claim(&mut self, tid: u64, sig: u8, wait_mask: u64, pid: u64) {
+        self.pending &= !sigbit(sig);
+        self.claimed.retain(|c| c.tid != tid);
+        self.claimed.push(ClaimedSignal { tid, sig, wait_mask, fatal: self.ends_process(sig) });
+        self.publish_hint(pid);
     }
 
     /// Get the default action for a signal (signal(7), POSIX.1-2017
@@ -721,14 +742,16 @@ impl Sender {
     }
 }
 
-/// What is left to do for a process without signal state that a signal ended,
-/// once PROCESS_TABLE is released.
+/// What is left to do for a process that a signal ends, once PROCESS_TABLE is
+/// released.  The first two are for one without signal state.
 pub(crate) enum EndDue {
     /// It owns an address space, which the full group exit releases.
     GroupExit,
     /// It is a zombie already, made without passing through the exit paths,
     /// which normally wake a parent parked in wait4/waitid.
     WakeParent(u64),
+    /// The pending signal ends it once a thread of it runs ([`announce_posted`]).
+    WakeThread,
 }
 
 /// Does `p` run in the kernel only?  No program can signal such a process.
@@ -744,7 +767,7 @@ fn post(p: &mut crate::proc::Process, sig: u8) -> Option<EndDue> {
     }
     if let Some(ss) = p.signal_state.as_mut() {
         ss.send_for_pid(sig, p.pid);
-        return None;
+        return ss.fatal_pending().map(|_| EndDue::WakeThread);
     }
     let ends = matches!(SignalState::default_action(sig), SigDefault::Terminate | SigDefault::CoreDump);
     if !ends || p.state.is_terminating() {
@@ -826,16 +849,18 @@ fn send_signal(to: Addressee, sig: u8, from: Option<u64>) -> i64 {
     }
     let me = crate::proc::current_pid_lockless();
     let mut end_self = false;
+    let mut ending = alloc::vec::Vec::new();
     for (pid, end) in due {
         match end {
             EndDue::GroupExit if pid == me => end_self = true, // last: it does not return
             EndDue::GroupExit => { crate::proc::exit_group_pid_signaled(pid, sig, -(sig as i64)); }
             EndDue::WakeParent(parent) => { crate::proc::wake_child_waiters(parent); }
+            EndDue::WakeThread => ending.push(pid),
         }
     }
     // Wake any `epoll_pwait*`, `pselect6`, `ppoll` or signalfd-driven `read`
     // that the change of `pending` makes ready or interrupts.
-    ring_signal_bell();
+    announce_posted(&ending);
     if end_self {
         crate::proc::exit_group_signaled(sig, -(sig as i64));
     }
@@ -906,12 +931,16 @@ pub fn signal_group(pgid: u32, sig: u8) -> i64 {
     send_signal(Addressee::Group(pgid), sig, None)
 }
 
-/// Ring the poll bell for a signal-injection event, and wake the readers of the
-/// terminals, who are not on it and end with EINTR (read(2)).  Encapsulated so
-/// `kill()` and any future signal-source helper share a single
-/// attribution point under `PollBellSource::SignalInject`.
-#[inline]
-pub(crate) fn ring_signal_bell() {
+/// The second half of posting a signal, for every sender in thread context, once
+/// PROCESS_TABLE is released: wake a thread of each process in `ending`, which
+/// the signal ends (`SignalState::fatal_pending`), for one that sleeps notices
+/// it only if a thread of it runs; then ring the poll bell, attributed to
+/// `PollBellSource::SignalInject`, and wake the threads that read or write a
+/// terminal: a signal for a handler ends their call too (read(2), EINTR).
+pub fn announce_posted(ending: &[u64]) {
+    for &pid in ending {
+        crate::ipc::waitlist::wake_for_fatal_signal(pid);
+    }
     crate::ipc::waitlist::ring_poll_bell_for(
         crate::ipc::waitlist::PollBellSource::SignalInject);
     // signalfd readability is a direct function of `pending`, so the
@@ -987,12 +1016,86 @@ pub(crate) fn claim_from(proc: &mut crate::proc::Process, tid: u64, wait_mask: O
     let wait_mask = wait_mask.map_or(blocked, |m| m & !UNBLOCKABLE_SIGNALS);
     let Some(sig) = next_interrupting_signal(proc, wait_mask) else { return false };
     if let Some(ss) = proc.signal_state.as_mut() {
-        ss.pending &= !sigbit(sig);
-        ss.claimed.retain(|c| c.tid != tid);
-        ss.claimed.push(ClaimedSignal { tid, sig, wait_mask });
-        ss.publish_hint(pid);
+        ss.claim(tid, sig, wait_mask, pid);
     }
     true
+}
+
+/// Is a signal pending for process `pid` that ends a wait of class `class`, or
+/// has the calling thread already taken one?  Only looks; the answer is a hint
+/// for the caller to test its condition and then ask [`interrupted`].
+/// Takes PROCESS_TABLE, unless the lock-free hint says that nothing is pending.
+pub fn ends_wait(pid: u64, class: WaitClass) -> bool {
+    if class == WaitClass::Uninterruptible || crate::proc::signal_pending_hint_get(pid) == 0 {
+        return false;
+    }
+    let tid = crate::proc::current_tid();
+    crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .and_then(|p| p.signal_state.as_ref())
+        .is_some_and(|ss| ss.claimed.iter().any(|c| c.tid == tid)
+            || ss.fatal_pending().is_some()
+            || (class == WaitClass::Interruptible && ss.handler_pending()))
+}
+
+/// Does a signal end the calling thread's wait of class `class`?  If so the
+/// thread has taken it ([`claim_signal`]), and the system call returns EINTR, or
+/// what it has done so far; the signal acts on the way back to user mode.
+///
+/// Ask after the last test of the wait's condition, so that an event that has
+/// come wins over a signal, and with no wait-list lock held.
+pub fn interrupted(class: WaitClass) -> bool {
+    let pid = crate::proc::current_pid_lockless();
+    if !ends_wait(pid, class) {
+        return false;
+    }
+    let tid = crate::proc::current_tid();
+    {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let Some(ss) = procs.iter_mut().find(|p| p.pid == pid)
+            .and_then(|p| p.signal_state.as_mut()) else { return false };
+        if ss.claimed.iter().any(|c| c.tid == tid) {
+            return true;
+        }
+        // One that ends the process goes before one that only runs a handler.
+        if let Some(sig) = ss.fatal_pending() {
+            ss.claim(tid, sig, ss.blocked, pid);
+            return true;
+        }
+    }
+    class == WaitClass::Interruptible && claim_signal(pid, None)
+}
+
+/// For the ways out of a system call that deliver no signals, `int 0x80` and
+/// `int 0x2E`: end the process if a signal that does so is claimed or pending.
+/// Pending ones count because this thread may be the one that was woken for it,
+/// and its call may have ended by an event all the same.  A claimed signal for a
+/// handler becomes pending again.
+pub fn finish_wait_without_frame() {
+    let pid = crate::proc::current_pid_lockless();
+    if crate::proc::signal_pending_hint_get(pid) == 0 {
+        return;
+    }
+    let (fatal, put_back) = {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let Some(ss) = procs.iter_mut().find(|p| p.pid == pid)
+            .and_then(|p| p.signal_state.as_mut()) else { return };
+        match ss.take_claimed(crate::proc::current_tid(), pid) {
+            Some(c) if c.fatal => (Some(c.sig), false),
+            Some(c) => {
+                ss.send_for_pid(c.sig, pid);
+                (ss.fatal_pending(), true)
+            }
+            None => (ss.fatal_pending(), false),
+        }
+    };
+    if let Some(sig) = fatal {
+        crate::serial_println!("[SIGNAL] Process {} ended by signal {} (in a wait)", pid, sig);
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
+    }
+    if put_back {
+        // Another thread may have looked while it was claimed, and sleep again.
+        announce_posted(&[]);
+    }
 }
 
 /// One look of sigtimedwait(2): `Ok(sig)` takes a pending signal of `set`,
@@ -1303,17 +1406,18 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
     // A signal this thread's own wait ended with comes first, and is delivered
     // under the set it waited with.
     let blocked = sig_state.blocked;
-    let (sig, mask) = match sig_state.take_claimed(crate::proc::current_tid(), pid) {
-        Some(claimed) => claimed,
+    let (sig, mask, fatal) = match sig_state.take_claimed(crate::proc::current_tid(), pid) {
+        Some(c) => (c.sig, c.wait_mask, c.fatal),
         None => match sig_state.dequeue_for_pid(pid) {
-            Some(s) => (s, blocked),
+            Some(s) => (s, blocked, s == SIGKILL),
             None => return 0,
         },
     };
 
-    // SIGKILL — terminate immediately.
-    if sig == SIGKILL {
-        crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL (syscall return)", pid);
+    // SIGKILL, or a signal that this thread left its wait for because it ends the
+    // process (`ClaimedSignal::fatal`) — terminate immediately.
+    if fatal {
+        crate::serial_println!("[SIGNAL] Process {} killed by signal {} (syscall return)", pid, sig);
         drop(procs);
         // Mirror of the `check_signals()` SIGKILL branch.  Per `signal(7)`
         // a lethal signal kills the whole thread group; CLEARTID must

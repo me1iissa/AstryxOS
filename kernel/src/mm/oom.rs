@@ -286,20 +286,20 @@ pub fn invoke_oom_killer(needed_frames: usize) -> Option<Pid> {
 /// the held mark — but the anonymous arm now releases that mark to reach
 /// reclaim, so the kill step must be as IF=0-safe as the scoring step.
 ///
-/// This does two things and no more:
+/// This does three things and no more:
 ///
 /// 1. Acquires `PROCESS_TABLE` with the identical bounded, shootdown-draining
 ///    `try_lock` discipline as the scoring block, failing closed on the bound.
 /// 2. Sets the pending SIGKILL bit on the victim (the lock-free marking half of
 ///    `signal::kill`; `send_for_pid` only ORs a bitmask and stores a per-PID
-///    hint).  The victim ends itself on its next return to user mode: from a
+///    hint).  The victim ends itself when it next returns to user mode: from a
 ///    system call, a page fault or the timer tick.
+/// 3. Leaves a request, a few atomic operations, for the next timer tick to wake
+///    the victim if it sleeps: until it runs, none of its memory comes back.
 ///
-/// It deliberately does **not** ring the poll bell.  The bell's job is to wake
-/// pollers so they re-evaluate and return `EINTR`; it is a latency
-/// optimisation, not part of the kill's correctness, and it is the exact
-/// `THREAD_TABLE` acquire that is unsafe here.  Skipping it is sound because the
-/// effect is already deferred by construction: `pmm::alloc_page` does not depend
+/// It deliberately does **not** wake the victim or ring the poll bell itself:
+/// both take `THREAD_TABLE`, and that acquire is the one that is unsafe here.
+/// The delay of up to a tick is sound: `pmm::alloc_page` does not depend
 /// on a synchronous reap — it spins briefly and retries once, and treats a
 /// still-failing retry as an ordinary allocation failure (POSIX has no
 /// guarantee that memory pressure is resolved within any bounded time).
@@ -347,7 +347,10 @@ fn deliver_sigkill_oom(victim: Pid, needed_frames: usize) {
             // already gone, which is the outcome we wanted.
         }
     }
-    // Intentionally no `ring_poll_bell` / thread wake — see the fn doc.
+    drop(procs);
+    // A victim that sleeps has to run to end.  See the fn doc for why the wake is
+    // left to the timer tick.
+    crate::ipc::waitlist::request_fatal_wake(victim);
 }
 
 /// **The** OOM victim score: resident pages, in 4 KiB units.

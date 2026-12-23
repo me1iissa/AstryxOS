@@ -82,8 +82,8 @@ pub enum ProcessState {
     /// not see it yet.
     Exiting,
     /// Terminated and waiting for the parent to collect its status.  The
-    /// address space has been released (`vm_space` is `None`), unless another
-    /// process still ran on it (`live_borrower`).
+    /// address space has been released, or passed on to another process that
+    /// still runs on it (`pass_on_address_space`): `vm_space` is `None`.
     Zombie,
 }
 
@@ -123,8 +123,14 @@ pub enum ThreadState {
 ///
 /// Recorded by the park itself, in the THREAD_TABLE hold that makes the thread
 /// wait, so it always describes the current wait; in any other state it means
-/// nothing.  Nothing acts on it yet: every wait is `Uninterruptible`, and one
-/// that wants to be ended by a signal has to say so where it parks.
+/// nothing.  A thread that parks with another class than `Uninterruptible` then
+/// sleeps through [`sleep_killable`] or [`sleep_interruptible`], and leaves the
+/// wait if [`crate::signal::interrupted`] says so.
+///
+/// Only a signal that ends the process makes a waiting thread runnable (see
+/// `ipc::waitlist::wake_for_fatal_signal`).  One that runs a handler ends an
+/// `Interruptible` wait if it is pending when the wait begins; later ones are
+/// seen when something else ends the sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitClass {
     /// None: a signal takes effect when the wait is over.
@@ -2727,9 +2733,11 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
 /// Index in `procs` of the process whose `VmSpace` describes the address space
 /// `pid` runs on: its own, or, while it is a vfork(2)/CLONE_VM child
 /// (`vm_space == None` with a user `cr3`), that of the process that owns those
-/// page tables: its parent, or a more distant ancestor if the parent is such a
-/// child too.  Every lookup that serves a fault, a mapping call or fork(2) must
-/// use this rule, or they disagree about what is mapped.  Such a child never
+/// page tables: its parent, a more distant ancestor if the parent is such a
+/// child too, or, once the owner has ended, another such child.  The owner can
+/// change whenever PROCESS_TABLE is free, so look it up again in every hold
+/// (`address_space_at`).  Every lookup that serves a fault, a mapping call or
+/// fork(2) must use this rule, or they disagree about what is mapped.  Such a child never
 /// gets a `VmSpace` of its own over borrowed page tables: its mapping calls act
 /// on the owner's record, as clone(2) specifies for CLONE_VM, and only the
 /// owner releases them.  `None`: no such process, a kernel process with no address
@@ -2761,13 +2769,48 @@ fn space_with_cr3(procs: &[Process], cr3: u64) -> Option<usize> {
 /// only by a live process on the same page tables (`publish_borrower`).
 fn live_borrower(procs: &[Process], pid: Pid) -> Option<Pid> {
     let cr3 = procs.iter().find(|p| p.pid == pid)?.vm_space.as_ref()?.cr3;
+    borrower_of(procs, cr3).map(|i| procs[i].pid)
+}
+
+/// Index of a process that runs on the page tables `cr3` without owning them.
+fn borrower_of(procs: &[Process], cr3: u64) -> Option<usize> {
     if cr3 == 0 || cr3 == crate::mm::vmm::get_kernel_cr3() {
         return None;
     }
-    procs.iter()
-        .find(|p| p.pid != pid && p.state != ProcessState::Zombie
-            && p.vm_space.is_none() && p.cr3 == cr3)
-        .map(|p| p.pid)
+    procs.iter().position(|p|
+        p.state != ProcessState::Zombie && p.vm_space.is_none() && p.cr3 == cr3)
+}
+
+/// The owner of `space` has stopped using it, by its exit or by execve(2).  If
+/// another process still runs on it, that one becomes the owner: faults and
+/// mapping calls go on finding the record, and its own exit or execve(2) releases
+/// the memory.  Otherwise returns `space`, for the caller to free.
+///
+/// Call in the PROCESS_TABLE hold that took `space` from its owner, so that no
+/// lookup finds it without one.
+pub fn pass_on_address_space(
+    procs: &mut [Process], space: crate::mm::vma::VmSpace,
+) -> Option<crate::mm::vma::VmSpace> {
+    let Some(i) = borrower_of(procs, space.cr3) else { return Some(space) };
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::life(procs[i].pid, exit_test_hook::INHERITED);
+    procs[i].vm_space = Some(space);
+    None
+}
+
+/// The `VmSpace` that `pid` runs on, if its page tables are still `cr3`: for a
+/// caller that has let go of PROCESS_TABLE since it read them there.
+pub fn address_space_at(procs: &[Process], pid: Pid, cr3: u64) -> Option<&crate::mm::vma::VmSpace> {
+    procs[address_space_owner(procs, pid)?].vm_space.as_ref().filter(|vs| vs.cr3 == cr3)
+}
+
+/// Is a thread of `pid` on another CPU, with the page tables `cr3` loaded?  A
+/// killed one can be, until it leaves the system call it is in.
+fn runs_elsewhere_on(pid: Pid, cr3: u64) -> bool {
+    let me = crate::arch::x86_64::apic::cpu_index() as usize;
+    let mask = crate::mm::tlb::active_cpu_mask(cr3);
+    (0..crate::arch::x86_64::apic::MAX_CPUS)
+        .any(|cpu| cpu != me && mask >> cpu & 1 != 0 && current_pid_on_cpu(cpu) == pid)
 }
 
 /// The `VmSpace` that describes the address space `pid` runs on
@@ -3237,10 +3280,11 @@ pub mod exit_test_hook {
     // ── Life-cycle counts (userspace/exit_release_test.c) ──────────────────
     //
     // Per process: how often its end went through each step.  A process that
-    // owned its address space must show exactly one RELEASED, or one KEPT if
-    // another process still ran on it; one that ran on a borrowed one (or on
-    // the kernel's) exactly one NOTHING_OWNED.  Each must show one ZOMBIE and
-    // one SIGCHLD, and never REAPED_EARLY.
+    // owned its address space must show exactly one RELEASED, or one PASSED_ON
+    // if another process still ran on it, which then shows one INHERITED and
+    // counts as an owner; one that ran on a borrowed one (or on the kernel's)
+    // exactly one NOTHING_OWNED.  Each must show one ZOMBIE and one SIGCHLD, and
+    // never REAPED_EARLY.
 
     /// Set while the counts are kept and the side channel below is open.
     pub static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -3250,14 +3294,16 @@ pub mod exit_test_hook {
     pub const NOTHING_OWNED: u64 = 1 << 6;
     pub const ZOMBIE: u64 = 1 << 12;
     pub const SIGCHLD: u64 = 1 << 18;
-    /// Reaped while it still owned its address space (and had not KEPT it).
+    /// Reaped while it still owned its address space.
     pub const REAPED_EARLY: u64 = 1 << 24;
     /// Started on its parent's address space (vfork, CLONE_VM).
     pub const BORROWED: u64 = 1 << 30;
     /// Nobody could wait for it: its entry was removed instead of published.
     pub const DISCARDED: u64 = 1 << 31;
-    /// The address space was left alone: another process still ran on it.
-    pub const KEPT: u64 = 1 << 32;
+    /// The address space went to another process, which still ran on it.
+    pub const PASSED_ON: u64 = 1 << 32;
+    /// Became the owner of the address space it had borrowed.
+    pub const INHERITED: u64 = 1 << 35;
     /// Ended by a thread that found itself the last one only at the second look
     /// in `exit_thread`; and its descriptors were then released at a point where
     /// a sleep is harmless (`after_release`).  Always both or neither.
@@ -3501,7 +3547,7 @@ pub mod exit_test_hook {
 
     /// `pid`'s entry is about to be removed by its reaper.
     pub fn reaped(pid: super::Pid, has_space: bool) {
-        if has_space && LIFE[pid as usize % LIFE.len()].load(Ordering::SeqCst) & KEPT == 0 {
+        if has_space {
             life(pid, REAPED_EARLY);
         }
     }
@@ -3794,28 +3840,11 @@ pub fn enter_wait_unless_dead(
     true
 }
 
-/// Time limit of a CLONE_VFORK parent's wait for a child that was given a stack
-/// of its own: 500 ticks (~5 s at `TICK_HZ = 100`), measured once from the start
-/// of the wait.  clone(2) sets no limit; this is a last resort against a child
-/// that neither execs nor ends.  Reaching it is always logged, also when the
-/// child's record has been reaped by then.
-///
-/// A child without a stack of its own (vfork(2)) runs on its parent's, so its
-/// parent must not run user code before the child is done, however long that
-/// takes: that wait has no limit (`deadline` = `None` below), and only a fatal
-/// signal ends it early, by ending the parent.
-pub const VFORK_PARENT_TIMEOUT_TICKS: u64 = 500;
-
-/// How often a parent that waits without a limit looks for a fatal signal:
-/// posting a signal does not make a thread in this wait runnable.
-const VFORK_SIGNAL_CHECK_TICKS: u64 = 50;
-
-/// The `deadline` of a CLONE_VFORK parent's wait that starts now.
-/// `child_stack`: the stack the caller passed for the child, 0 for none.
-pub fn vfork_wait_deadline(child_stack: u64) -> Option<u64> {
-    (child_stack != 0).then(|| crate::arch::x86_64::irq::get_ticks()
-        .saturating_add(VFORK_PARENT_TIMEOUT_TICKS))
-}
+/// How often a vfork(2) parent that still waits for its child says so in the
+/// log: every 500 ticks (~5 s at `TICK_HZ = 100`).  The wait itself has no limit
+/// (vfork(2)): a parent that ran on would share its memory, and perhaps its
+/// stack, with a running child.  It can be killed.
+pub const VFORK_REPORT_TICKS: u64 = 500;
 
 /// What one look at a vfork(2) parent's wait condition decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3824,14 +3853,9 @@ pub enum VforkWait {
     Parked,
     /// The child has execed or exited, or its record is already reaped.
     Completed,
-    /// The deadline passed without a completion report from the child: it is
-    /// still running, or it was killed and its record is gone.
-    TimedOut,
-    /// Another thread marked the parent `Dead`; it must not wait or run on.
+    /// Another thread marked the parent `Dead`, or it has taken a signal that
+    /// ends its process; it must not wait or run on.
     Killed,
-    /// The parent shares its stack with the child and has this fatal signal
-    /// pending: it must end without returning to user mode.
-    Fatal(u8),
 }
 
 /// Per CPU: the last killed thread that found nothing else to run here.  It is
@@ -3863,8 +3887,8 @@ pub fn owes_vfork_wake(threads: &[Thread], t: &Thread) -> bool {
 
 /// Report the vfork child `child_tid` as done: take its completion token and
 /// make the parent runnable, in the caller's THREAD_TABLE hold.  Whoever takes
-/// the token wakes the parent, so it is woken once; a parent whose time limit
-/// passed has withdrawn the token and is not woken out of a later wait.
+/// the token wakes the parent, so it is woken once; a parent that was killed has
+/// withdrawn the token.
 /// Returns the parent's tid if there was a token to take.
 ///
 /// The parent may reuse the address space at once, so the child must be done
@@ -3912,10 +3936,10 @@ pub fn complete_killed_vfork(threads: &mut [Thread], tid: Tid) -> Option<Tid> {
 /// Commit the park decision of a vfork(2) parent `t` (the calling thread),
 /// under the THREAD_TABLE hold in which it checked the child's completion
 /// token.  `child_completed`: the parent does not park and stays runnable;
-/// otherwise it waits `Blocked` until `deadline`.  Either way a parent that a
-/// sibling's group exit has already marked `Dead` stays Dead (same rule as
-/// [`enter_wait_unless_dead`]).  THREAD_TABLE held.
-pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline: u64) {
+/// otherwise it waits `Blocked`, to look again at `report_at`.  Either way a
+/// parent that a sibling's group exit has already marked `Dead` stays Dead (same
+/// rule as [`enter_wait_unless_dead`]).  THREAD_TABLE held.
+pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, report_at: u64) {
     if child_completed {
         if t.state != ThreadState::Dead {
             // A parent that was switched back in is Running and stays so.
@@ -3925,73 +3949,46 @@ pub fn commit_vfork_parent_wait(t: &mut Thread, child_completed: bool, deadline:
             t.wake_tick = u64::MAX;
         }
     } else {
-        enter_wait_unless_dead(t, ThreadState::Blocked, deadline, WaitClass::Uninterruptible);
+        enter_wait_unless_dead(t, ThreadState::Blocked, report_at, WaitClass::Killable);
     }
 }
 
 /// Check whether the vfork child `child_tid` of the calling thread
-/// `parent_tid` is done, and park the parent (`Blocked` until `deadline`, an
-/// absolute tick; `None` = no limit, see [`VFORK_PARENT_TIMEOUT_TICKS`]) if it
-/// is not.  The completion token is the child's
+/// `parent_tid` is done, and park the parent (`Blocked`, to look again at the
+/// absolute tick `report_at`) if it is not.  The completion token is the child's
 /// `vfork_parent_tid`, which `complete_vfork` clears before it wakes the
 /// parent, under THREAD_TABLE: check and park are one critical section here,
 /// so a completion between them cannot be missed.  Takes PROCESS_TABLE (without a
 /// limit only) and then THREAD_TABLE, one after the other.
 ///
 /// A missing child record means the child is off every CPU, so resuming is
-/// safe.  Before the deadline that counts as `Completed`; from the deadline on
-/// it is `TimedOut`, so that a wait that took the whole limit is never silent.
-/// (A child that completed and was reaped just before the deadline can be
-/// logged this way too; the parent resumes in either case.)
-pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: Option<u64>) -> VforkWait {
+/// safe: that counts as `Completed`.
+pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, report_at: u64) -> VforkWait {
     #[cfg(feature = "test-mode")]
     exit_test_hook::group_exit_at(exit_test_hook::AT_VFORK_ROUND);
-    let now = crate::arch::x86_64::irq::get_ticks();
-    let fatal = if deadline.is_none() {
-        let pid = current_pid_lockless();
-        PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
-            .and_then(|p| p.signal_state.as_ref()?.fatal_pending())
-    } else {
-        None
-    };
     let mut threads = THREAD_TABLE.lock();
-    let late = deadline.map_or(false, |d| now >= d);
-    // (state, token still held) of the child, if its record still exists.
-    let child = threads.iter().find(|t| t.tid == child_tid)
-        .map(|t| (t.state, t.vfork_parent_tid.is_some()));
-    let completed = child.map_or(!late, |(_, token_held)| !token_held);
-    let expired = !completed && late;
+    let completed = !threads.iter()
+        .any(|t| t.tid == child_tid && t.vfork_parent_tid.is_some());
     match threads.iter_mut().find(|t| t.tid == parent_tid) {
         Some(p) if p.state != ThreadState::Dead => {
-            let runs_on = completed || expired || fatal.is_some();
-            if !runs_on {
+            if !completed {
                 // As in `sleep_ticks`: a peer CPU that sees a wake before our
                 // `schedule()` has saved this context must not use a stale RSP.
                 p.ctx_rsp_valid.store(false, Ordering::Release);
             }
-            commit_vfork_parent_wait(p, runs_on,
-                deadline.unwrap_or(now + VFORK_SIGNAL_CHECK_TICKS));
+            commit_vfork_parent_wait(p, completed, report_at);
         }
         _ => return VforkWait::Killed,
     }
-    if completed {
-        VforkWait::Completed
-    } else if let Some(sig) = fatal {
-        VforkWait::Fatal(sig)
-    } else if expired {
-        // The parent stops waiting, so take the token back: a later execve or
-        // exit of the child must not wake it out of some unrelated wait.
-        if let Some(c) = threads.iter_mut().find(|t| t.tid == child_tid) {
-            c.vfork_parent_tid = None;
-        }
-        drop(threads);
-        crate::serial_println!(
-            "[VFORK] parent tid={} resumed by its time limit: child tid={} (state={:?}) \
-             has not reported an execve or exit",
-            parent_tid, child_tid, child.map(|(state, _)| state));
-        VforkWait::TimedOut
-    } else {
-        VforkWait::Parked
+    if completed { VforkWait::Completed } else { VforkWait::Parked }
+}
+
+/// The parent stops waiting because its process is about to end: take the token
+/// back, so that nothing of the child refers to it any more.  The child goes on
+/// and becomes the owner of the memory (`pass_on_address_space`).
+fn withdraw_vfork_token(child_tid: Tid) {
+    if let Some(c) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == child_tid) {
+        c.vfork_parent_tid = None;
     }
 }
 
@@ -3999,31 +3996,38 @@ pub fn vfork_wait_round(parent_tid: Tid, child_tid: Tid, deadline: Option<u64>) 
 /// child execs or exits.  `schedule()` returning proves only that the thread
 /// was made runnable: a waker that took its thread id off a wait list earlier
 /// may deliver that wake-up late, into this wait.  So the condition is checked
-/// again after every return, with the same absolute `deadline`.  Never returns
-/// `Parked`.  Call with no lock held.
+/// again after every return.  From the absolute tick `report_at` on, a log line
+/// every [`VFORK_REPORT_TICKS`] names the child that has not reported yet.
+/// Never returns `Parked`.  Call with no lock held.
 ///
-/// A fatal signal that ends a wait without a limit ends the process here: on
-/// the way back to user mode a handler for another pending signal could run
-/// first, on the stack the child is using.  The child keeps the address space
-/// until it is done with it (`live_borrower`).
-pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, deadline: Option<u64>) -> VforkWait {
+/// A signal that ends the process ends the wait too.  The thread has then taken
+/// it (`signal::interrupted`), so on the way back to user mode it comes before
+/// every other, whatever its action has become since: no handler runs on a stack
+/// that the child may be using.
+pub fn wait_for_vfork_child(parent_tid: Tid, child_tid: Tid, mut report_at: u64) -> VforkWait {
     loop {
         #[cfg(feature = "test-mode")]
         let died = exit_test_hook::die_with_scheduler_off(exit_test_hook::AT_VFORK_SCHEDULE);
-        crate::sched::schedule();
+        let slept = sleep_killable();
         #[cfg(feature = "test-mode")]
         if died { exit_test_hook::killed_thread_must_not_get_here("returned from schedule()"); }
-        match vfork_wait_round(parent_tid, child_tid, deadline) {
+        if slept == Slept::Interrupted && crate::signal::interrupted(WaitClass::Killable) {
+            withdraw_vfork_token(child_tid);
+            return VforkWait::Killed;
+        }
+        let now = crate::arch::x86_64::irq::get_ticks();
+        let overdue = now >= report_at;
+        if overdue {
+            report_at = now.saturating_add(VFORK_REPORT_TICKS);
+        }
+        match vfork_wait_round(parent_tid, child_tid, report_at) {
             VforkWait::Parked => {}
-            VforkWait::Fatal(sig) => exit_group_signaled(sig, -(sig as i64)),
             done => return done,
         }
-        if !crate::sched::is_active() {
-            // `schedule()` returns at once while the scheduler is globally
-            // disabled; halt between checks instead of spinning on the table.
-            crate::arch::x86_64::irq::reset_watchdog_counter();
-            crate::arch::x86_64::irq::sched_wait_quantum();
-            crate::hal::enable_interrupts();
+        if overdue {
+            crate::serial_println!(
+                "[VFORK] parent tid={} still waits: child tid={} has not reported an execve or exit",
+                parent_tid, child_tid);
         }
     }
 }
@@ -4103,9 +4107,7 @@ pub fn test_kill_check_would_park(tid: Tid) -> bool {
 /// if it maps memory (`address_space_owner`).
 ///
 /// If such a child is still alive, its owner's address space is not freed but
-/// left in the dying process's entry, where the child's faults and mapping
-/// calls still find it.  Reaping the entry then drops the record and leaks the
-/// frames: nothing passes the ownership on.
+/// becomes the child's (`pass_on_address_space`).
 pub fn free_process_memory(pid: Pid) {
     use crate::mm::{refcount, pmm, vmm};
     use crate::mm::vma::VmBacking;
@@ -4151,22 +4153,27 @@ pub fn free_process_memory(pid: Pid) {
     // reschedule point) or is pathologically wedged — on expiry we log and
     // proceed to free, no worse than the pre-fix unconditional free.
     //
-    // Only wait when this process actually OWNS the address space it is about
-    // to free.  A `CLONE_VM`/vfork child that shares the parent's CR3 records
-    // that CR3 in `proc.cr3` but has `vm_space == None` (nothing to free); its
-    // CR3 is legitimately live on other CPUs for as long as the *parent* has
-    // running threads, so waiting on it would spin to the full bound on a
-    // routine (posix_spawn / failed-exec `_exit`) exit for no benefit.  Gate on
-    // `vm_space.is_some()`, and also exclude the kernel CR3 (a kernel-only
-    // process records it; it is loaded everywhere and, again, has nothing to
-    // free).
+    // Wait for every other CPU only if this process is about to FREE the
+    // address space.  If it shares it with another process (it is a
+    // `CLONE_VM`/vfork child, or has one that is still alive), the CR3 is
+    // legitimately live on other CPUs for as long as that process runs, so
+    // waiting for them would spin to the full bound on a routine (posix_spawn /
+    // failed-exec `_exit`) exit for no benefit.  Such a process waits for its
+    // OWN threads only: after its exit they would no longer find the record of
+    // the memory they are using.  Never wait for the kernel CR3 (a kernel-only
+    // process records it; it is loaded everywhere and there is nothing to free).
     const CR3_DRAIN_MAX_TICKS: u64 = 30; // ~300 ms at 100 Hz — a few ticks + slow-I/O margin
     let start_tick = crate::arch::x86_64::irq::get_ticks();
     // Returns whether the bound was reached; every round shares it.
-    let wait_for_drain = |drain_cr3: u64| -> bool {
+    let in_use = |cr3: u64, shared: bool| if shared {
+        runs_elsewhere_on(pid, cr3)
+    } else {
+        crate::mm::tlb::cr3_active_on_other_cpu(cr3)
+    };
+    let wait_for_drain = |drain_cr3: u64, shared: bool| -> bool {
         let mut timed_out = false;
         let mut i: u32 = 0;
-        while crate::mm::tlb::cr3_active_on_other_cpu(drain_cr3) {
+        while in_use(drain_cr3, shared) {
             core::hint::spin_loop();
             // Sample the (rdtsc-backed) clock only every ~1024 spins so the
             // inner wait stays a tight `PAUSE` loop.
@@ -4250,41 +4257,44 @@ pub fn free_process_memory(pid: Pid) {
         timed_out
     };
 
-    // Take the VmSpace out of the Process, in a hold in which no live process
-    // borrows it and no other CPU is recorded on it.  Setting cr3=0 in the same
-    // hold keeps every CPU from loading it afterwards
-    // (`enter_process_address_space`).
+    // Take the VmSpace out of the Process, in a hold in which no other CPU is
+    // recorded on it, or, if it is shared, none on behalf of this process.
+    // Setting cr3=0 in the same hold keeps every CPU from loading it afterwards
+    // for this process (`enter_process_address_space`).
     let mut give_up = false;
     let vm_space = loop {
-        let busy_cr3 = {
+        let (busy_cr3, shared) = {
             let mut procs = PROCESS_TABLE.lock();
-            // Before the wait: a borrower on another CPU would only run it out,
-            // and one that leaves during it may have siblings still on a CPU.
-            if let Some(borrower) = live_borrower(&procs, pid) {
-                drop(procs);
-                return address_space_kept(pid, borrower);
-            }
+            let borrower = live_borrower(&procs, pid);
             let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else { return };
-            if give_up || p.vm_space.is_none() || p.cr3 == vmm::get_kernel_cr3()
-                || !crate::mm::tlb::cr3_active_on_other_cpu(p.cr3)
-            {
+            let shared = borrower.is_some() || p.vm_space.is_none();
+            if give_up || p.cr3 == vmm::get_kernel_cr3() || !in_use(p.cr3, shared) {
                 // That was about the other CPUs.  The caller has usually left
                 // the page tables too, but schedule() loads them again whenever
                 // it resumes a thread that slept since.  From here to `cr3 = 0`
                 // nothing sleeps, and after it nothing loads them.  A caller
                 // from another process stays on its own page tables, also when
-                // `pid` only borrows those (clone(2), CLONE_VM).
-                if vmm::get_cr3() == p.cr3
-                    && (p.vm_space.is_some() || current_pid_lockless() == pid)
-                {
+                // `pid` only borrows those (clone(2), CLONE_VM) or shares them.
+                if vmm::get_cr3() == p.cr3 && (!shared || current_pid_lockless() == pid) {
                     leave_user_address_space();
                 }
                 p.cr3 = 0;
-                break p.vm_space.take();
+                let space = p.vm_space.take();
+                if let Some(borrower) = borrower {
+                    let left = space.and_then(|vs| pass_on_address_space(&mut procs, vs));
+                    debug_assert!(left.is_none());
+                    drop(procs);
+                    #[cfg(feature = "test-mode")]
+                    exit_test_hook::life(pid, exit_test_hook::PASSED_ON);
+                    crate::serial_println!(
+                        "[PROC] PID {} memory passed on to PID {}, which still runs on it", pid, borrower);
+                    return;
+                }
+                break space;
             }
-            p.cr3
+            (p.cr3, shared)
         };
-        give_up = wait_for_drain(busy_cr3);
+        give_up = wait_for_drain(busy_cr3, shared);
     };
     #[cfg(feature = "test-mode")]
     exit_test_hook::life(pid, if vm_space.is_some() {
@@ -4393,15 +4403,6 @@ pub fn free_process_memory(pid: Pid) {
     free_user_page_tables(cr3);
 
     crate::serial_println!("[PROC] PID {} memory freed", pid);
-}
-
-/// Record that `pid` ended without releasing its address space.
-fn address_space_kept(pid: Pid, borrower: Pid) {
-    #[cfg(feature = "test-mode")]
-    exit_test_hook::life(pid, exit_test_hook::KEPT);
-    crate::serial_println!(
-        "[PROC] PID {} memory kept: PID {} still runs on it (leaked once PID {} is reaped)",
-        pid, borrower, pid);
 }
 
 /// Free all physical pages and page table structures owned by a VmSpace.
@@ -4960,7 +4961,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // execve (e.g. a synchronous fatal CPU exception routed here from
     // arch/x86_64/idt.rs), the parent is parked in TASK_KILLABLE-style sleep
     // on `vfork_parent_tid` and only this wake will release it.  Without it,
-    // the parent stays Blocked until the 5-second vfork timeout fires.
+    // the parent stays Blocked until it is killed itself.
     // Per POSIX vfork(2): parent resumes only after child terminates or execs.
     //
     // Lock discipline: wake_vfork_parent() takes THREAD_TABLE.  We hold no
@@ -5038,10 +5039,56 @@ pub fn schedule_parked(tid: Tid) {
     crate::hal::enable_interrupts();
 }
 
+/// Why [`sleep_killable`] or [`sleep_interruptible`] came back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slept {
+    /// Look at the condition again.  This does not say that it came true.
+    Event,
+    /// The same, and a signal is pending that ends this wait.
+    Interrupted,
+}
+
+/// Sleep in a wait that only a signal that ends the process may cut short.
+///
+/// For a thread that has parked itself with [`WaitClass::Killable`]; call with
+/// no lock held.  The caller then
+///  1. takes itself off the list it waits on,
+///  2. tests its condition once more: an event that has come wins,
+///  3. after `Interrupted`, asks [`crate::signal::interrupted`], which takes the
+///     signal, and returns EINTR if that says yes.  If not, another thread was
+///     faster, and the wait goes on.
+pub fn sleep_killable() -> Slept {
+    sleep_parked(WaitClass::Killable)
+}
+
+/// [`sleep_killable`] for a thread parked with [`WaitClass::Interruptible`].
+pub fn sleep_interruptible() -> Slept {
+    sleep_parked(WaitClass::Interruptible)
+}
+
+/// The sender of a signal publishes it first and then, under THREAD_TABLE, looks
+/// for a waiting thread.  This thread has parked under THREAD_TABLE and looks for
+/// a signal afterwards.  So either the sender finds it waiting, or it finds the
+/// signal here and does not go to sleep.
+fn sleep_parked(class: WaitClass) -> Slept {
+    let (pid, tid) = (current_pid_lockless(), current_tid());
+    if crate::signal::ends_wait(pid, class) {
+        if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+            if matches!(t.state, ThreadState::Blocked | ThreadState::Sleeping) {
+                t.state = ThreadState::Ready; // `schedule()` comes back at once
+            }
+        }
+    }
+    schedule_parked(tid);
+    if crate::signal::ends_wait(pid, class) { Slept::Interrupted } else { Slept::Event }
+}
+
 /// Sleep until the tick counter has reached `deadline`, an absolute tick; do
 /// nothing if it already has.  Being made runnable earlier does not end the
-/// sleep.  Returns early only to a kernel thread that has been killed.
-pub fn sleep_until(deadline: u64) {
+/// sleep.  False if a signal that ends the process cut it short: the caller
+/// returns EINTR.  A kernel thread that has been killed also returns early.
+#[must_use]
+pub fn sleep_until(deadline: u64) -> bool {
     let tid = current_tid();
     while crate::arch::x86_64::irq::get_ticks() < deadline {
         let parked = {
@@ -5049,14 +5096,21 @@ pub fn sleep_until(deadline: u64) {
             threads.iter_mut().find(|t| t.tid == tid).is_some_and(|t| {
                 // As in `sleep_ticks`.
                 t.ctx_rsp_valid.store(false, Ordering::Release);
-                enter_wait_unless_dead(t, ThreadState::Sleeping, deadline, WaitClass::Uninterruptible)
+                enter_wait_unless_dead(t, ThreadState::Sleeping, deadline, WaitClass::Killable)
             })
         };
-        schedule_parked(tid);
+        let slept = sleep_killable();
         if !parked {
-            return;
+            return true;
+        }
+        if slept == Slept::Interrupted
+            && crate::arch::x86_64::irq::get_ticks() < deadline
+            && crate::signal::interrupted(WaitClass::Killable)
+        {
+            return false;
         }
     }
+    true
 }
 
 /// Put the current thread to sleep for `ticks` timer ticks: one park, for

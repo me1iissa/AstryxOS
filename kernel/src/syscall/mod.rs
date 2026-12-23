@@ -829,7 +829,7 @@ where
             } else {
                 t.state = crate::proc::ThreadState::Blocked;
                 t.wake_tick = wake_tick;
-                t.wait_class = crate::proc::WaitClass::Uninterruptible;
+                t.wait_class = crate::proc::WaitClass::Killable;
             }
         }
     }
@@ -844,6 +844,9 @@ pub(crate) enum FutexWaitEnd {
     Woken,
     /// The entry was still there at the deadline, and has been removed.
     TimedOut,
+    /// The entry was still there when the thread took a signal that ends the
+    /// process, and has been removed.
+    Interrupted,
 }
 
 /// Times a futex waiter was made runnable with its queue entry still there and
@@ -871,9 +874,15 @@ pub static FUTEX_STRAY_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic
 /// along; such a waiter looks for its entry in every queue before it takes the
 /// entry for gone.
 ///
+/// `interrupted`: the thread has taken a signal (`signal::interrupted`) that ends
+/// its wait.  A wake-up that was spent on it still counts, and the call returns 0.
+/// The caller asks before this look at the queue, not after it, because a waiter
+/// that has left the queue and then finds that another thread took the signal
+/// could not get its place back.
+///
 /// Lock order: FUTEX_WAITERS → FUTEX_REQUEUE_DEST, FUTEX_WAITERS → THREAD_TABLE.
 pub(crate) fn futex_wait_end_or_repark(
-    pid: u64, wait_key: FutexKey, tid: u64, wake_tick: u64,
+    pid: u64, wait_key: FutexKey, tid: u64, wake_tick: u64, interrupted: bool,
 ) -> Option<FutexWaitEnd> {
     use core::sync::atomic::Ordering;
     let mut waiters = FUTEX_WAITERS.lock();
@@ -888,14 +897,14 @@ pub(crate) fn futex_wait_end_or_repark(
         }
     }
     let timed_out = listed && crate::arch::x86_64::irq::get_ticks() >= wake_tick;
-    if listed && !timed_out {
+    if listed && !timed_out && !interrupted {
         let mut threads = crate::proc::THREAD_TABLE.lock();
         if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
             // As in `proc::sleep_ticks`: a peer CPU that sees a wake before our
             // `schedule()` has saved this context must not use a stale RSP.
             t.ctx_rsp_valid.store(false, Ordering::Release);
             if crate::proc::enter_wait_unless_dead(t, crate::proc::ThreadState::Blocked,
-                wake_tick, crate::proc::WaitClass::Uninterruptible)
+                wake_tick, crate::proc::WaitClass::Killable)
             {
                 FUTEX_STRAY_WAKES.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -918,7 +927,11 @@ pub(crate) fn futex_wait_end_or_repark(
             }
         }
     }
-    Some(if timed_out { FutexWaitEnd::TimedOut } else { FutexWaitEnd::Woken })
+    Some(match () {
+        _ if timed_out => FutexWaitEnd::TimedOut,
+        _ if listed && interrupted => FutexWaitEnd::Interrupted,
+        _ => FutexWaitEnd::Woken,
+    })
 }
 
 /// SCM_RIGHTS pending fd transfers.
@@ -1333,7 +1346,9 @@ pub extern "C" fn dispatch_int80(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4
     crate::arch::x86_64::idt::note_entry_direction_flag(
         crate::arch::x86_64::idt::INT80_SYSCALL_VECTOR);
     let _ = take_entry_state();
-    dispatch(num, arg1, arg2, arg3, arg4, arg5, 0)
+    let result = dispatch(num, arg1, arg2, arg3, arg4, arg5, 0);
+    crate::signal::finish_wait_without_frame();
+    result
 }
 
 /// Read the saved user RIP for the **current** CPU.
@@ -2247,8 +2262,7 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
     //
     // Per POSIX `posix_spawn(3)` and `vfork(2)`, the parent unblocks the
     // moment the child successfully installs a new image — case (C) calls
-    // `wake_vfork_parent()` once the new CR3 is loaded, closing the
-    // parent-unblock latency from the 500-tick safety timeout to a few µs.
+    // `wake_vfork_parent()` once the new CR3 is loaded.
     let kernel_cr3 = crate::mm::vmm::get_kernel_cr3();
     let (has_vm_space, proc_cr3) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
@@ -2288,10 +2302,12 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
     // ── User-mode exec: replace the current process image ──────────
     // Both (B) and (C) share most of the replace-image work.  The only
     // difference is the post-condition handling of the old address space:
-    //   (B): `old_vm_space = Some(_)` → must be freed.
+    //   (B): `old_vm_space = Some(_)` → must be freed, unless another process
+    //        still runs on it (`proc::pass_on_address_space`).
     //   (C): `old_vm_space = None`    → nothing to free; parent retains its
-    //        page tables.  We log the shared-VM exec so the timeline of a
-    //        posix_spawn cycle is greppable.
+    //        page tables.  If the parent ends meanwhile, (C) turns into (B): the
+    //        swap in step 2 decides, not the look above.  We log the shared-VM
+    //        exec so the timeline of a posix_spawn cycle is greppable.
     if is_shared_vm_child {
         crate::serial_println!(
             "[SYSCALL] exec: shared-VM child PID {} cr3={:#x} → installing fresh VmSpace",
@@ -2331,15 +2347,13 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
         pid, entry_rip, entry_rsp, new_cr3
     );
 
-    // 1a. Case (C): give back the ranges the kernel mapped for this vfork child
-    //     in the address space it borrows (`proc::alloc_vfork_child_stack`).
+    // 1a. Give back the ranges the kernel mapped for this thread if it is a
+    //     vfork child, in the address space it borrows (`proc::alloc_vfork_child_stack`).
     //     Nothing of the old image is read after this point, and the parent is
-    //     still blocked.  It must precede the swap: from then on this process no
+    //     still blocked, or has ended and left the address space to it.  It must precede the swap: from then on this process no
     //     longer counts as a user of those page tables, and their owner may free
     //     them.
-    if is_shared_vm_child {
-        crate::proc::release_vfork_ranges(crate::proc::current_tid());
-    }
+    crate::proc::release_vfork_ranges(crate::proc::current_tid());
 
     // 2. Update the process's address space, atomically swapping in the new
     //    VmSpace and extracting the old one so we can free it afterwards.
@@ -2375,7 +2389,7 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
             //   (C) `None`      — the shared-VM child case: there was nothing
             //                     here, and the parent still owns its own
             //                     `vm_space` + `cr3`.  We must NOT touch those.
-            extracted = p.vm_space.replace(new_vm_space);
+            let replaced = p.vm_space.replace(new_vm_space);
             // Select the syscall personality from the new image's EI_OSABI
             // marker (see `apply_exec_subsystem`).  Disk-loaded ELFs default
             // to the Linux personality; only an explicit AstryxOS native
@@ -2409,6 +2423,7 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
                     cloexec_fds.extend(fd_slot.take());
                 }
             }
+            extracted = replaced.and_then(|old| crate::proc::pass_on_address_space(&mut procs, old));
         } else {
             drop(procs);
             crate::mm::tlb::note_cr3_unload(new_cr3);
@@ -3572,6 +3587,7 @@ const SIGINFO_SIZE: usize = 128;
 const RUSAGE_SIZE: usize = 144;
 const ECHILD: i64 = -10;
 const EFAULT: i64 = -14;
+const EINTR: i64 = -4;
 const EINVAL: i64 = -22;
 const ESRCH: i64 = -3;
 
@@ -3623,7 +3639,7 @@ fn set_child_wait_park(tid: crate::proc::Tid, park: bool) {
     if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
         if park {
             crate::proc::enter_wait_unless_dead(
-                t, ThreadState::Blocked, WAIT_CHILD_SENTINEL, crate::proc::WaitClass::Uninterruptible);
+                t, ThreadState::Blocked, WAIT_CHILD_SENTINEL, crate::proc::WaitClass::Killable);
         } else if t.wake_tick == WAIT_CHILD_SENTINEL {
             if t.state == ThreadState::Blocked {
                 t.state = ThreadState::Ready;
@@ -3685,6 +3701,7 @@ fn decide_child_scan(scan: crate::proc::WaitScan) -> Option<ChildWaitResult> {
 /// * `Err(ECHILD)` — no child matches at all; decided by a scan, so it is
 ///   returned at once when the caller has no matching child, and otherwise
 ///   only once the last matching child is gone (never on a retry budget).
+/// * `Err(EINTR)` — a signal that ends the calling process came first.
 ///
 /// A blocking wait parks until a child changes state; there is no retry budget, so a
 /// long-running child can never produce a spurious ECHILD.  See
@@ -3705,7 +3722,16 @@ fn wait_for_child(
             return result;
         }
         // Woken by a child's state change (or spuriously): rescan from the top.
-        crate::sched::schedule();
+        if crate::proc::sleep_killable() == crate::proc::Slept::Interrupted {
+            set_child_wait_park(tid, false);
+            let last = decide_child_scan(crate::proc::wait_child(parent_pid, selector, mode));
+            if let Some(result) = last {
+                return result;
+            }
+            if crate::signal::interrupted(crate::proc::WaitClass::Killable) {
+                return Err(EINTR);
+            }
+        }
     }
 }
 
@@ -6140,8 +6166,11 @@ pub(crate) fn sys_nanosleep(milliseconds: u64) -> i64 {
 
     // Convert milliseconds to timer ticks (assuming ~1000 Hz PIT).
     let ticks = if milliseconds == 0 { 1 } else { milliseconds };
-    crate::proc::sleep_until(crate::arch::x86_64::irq::get_ticks().saturating_add(ticks));
-    0
+    if crate::proc::sleep_until(crate::arch::x86_64::irq::get_ticks().saturating_add(ticks)) {
+        0
+    } else {
+        EINTR
+    }
 }
 
 pub(crate) fn sys_sigaction(sig: u8, handler_addr: u64) -> i64 {

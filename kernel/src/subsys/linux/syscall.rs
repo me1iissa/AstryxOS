@@ -20,6 +20,8 @@ use crate::mm::uaccess::{
     copy_in_user, copy_out_user, copy_user_to_user, put_user_u32, put_user_u64, zero_user,
     UserAccessError,
 };
+use crate::proc::WaitClass::{Interruptible, Killable};
+use crate::signal::interrupted;
 
 // ── memfd sealing side-table ─────────────────────────────────────────────────
 //
@@ -1586,7 +1588,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     // side-effect-light readiness probe (it only writes the
                     // idempotent revents bits, recomputed after the wake).
                     let ready_in_window =
-                        crate::ipc::waitlist::wait_poll_event(
+                        crate::ipc::waitlist::wait_poll_event_or_signal(
                             deadline_tick, || do_check(false, false) > 0);
                     if !ready_in_window {
                         // We actually parked and woke — pump X11 so replies
@@ -1602,7 +1604,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         if pid >= 1 { crate::serial_println!("[POLL_RET] pid={} ret={} (woke)", pid, r); }
                         return r;
                     }
-                    if signal_pending(pid) { return -4; } // EINTR
+                    if interrupted(Interruptible) { return -4; } // EINTR
                     let now = crate::arch::x86_64::irq::get_ticks();
                     if now >= deadline_tick { break; }
                 }
@@ -1847,9 +1849,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         break if waited && r == -2 { -111 } else { r };
                     }
                     if nonblock { break -11; }
-                    if signal_pending(pid) { break -4; } // EINTR
+                    if interrupted(Interruptible) { break -4; } // EINTR
                     waited = true;
-                    crate::ipc::waitlist::wait_poll_event(
+                    crate::ipc::waitlist::wait_poll_event_or_signal(
                         u64::MAX,
                         || crate::net::unix::connect_would_not_block(path_bytes));
                 };
@@ -1921,6 +1923,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                     if crate::arch::x86_64::irq::get_ticks() >= deadline {
                                         return -110; // ETIMEDOUT
                                     }
+                                    if interrupted(Killable) { return -4; }
                                     crate::sched::yield_cpu();
                                 }
                             }
@@ -2060,7 +2063,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     break p;
                 }
                 if !blocking { return -11; } // EAGAIN
-                if signal_pending(pid)       { return -4;  } // EINTR
+                if interrupted(Interruptible) { return -4; } // EINTR
                 // Pump the NIC RX ring + TCP demux so a freshly-arrived
                 // ACK completing a child's handshake becomes visible,
                 // then park on the bell until InetRx rings (or the
@@ -2069,7 +2072,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 if crate::net::tcp::has_pending_accept(listener_port) {
                     continue;
                 }
-                crate::ipc::waitlist::wait_poll_event(
+                crate::ipc::waitlist::wait_poll_event_or_signal(
                     u64::MAX,
                     || crate::net::tcp::has_pending_accept(listener_port));
             };
@@ -2285,13 +2288,13 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     let deadline = crate::arch::x86_64::irq::get_ticks() + 3000;
                     loop {
                         if crate::net::socket::socket_read_ready(socket_id) { break; }
-                        if signal_pending(pid) { return -4; } // EINTR
+                        if interrupted(Interruptible) { return -4; } // EINTR
                         crate::net::poll();
                         if crate::net::socket::socket_read_ready(socket_id) { break; }
                         if crate::arch::x86_64::irq::get_ticks() >= deadline {
                             return -11; // EAGAIN — surfaces as "timed out"
                         }
-                        crate::ipc::waitlist::wait_poll_event(
+                        crate::ipc::waitlist::wait_poll_event_or_signal(
                             deadline,
                             || crate::net::socket::socket_read_ready(socket_id));
                     }
@@ -2823,7 +2826,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         {
                             break;
                         }
-                        if signal_pending(pid) { return -4; } // EINTR
+                        if interrupted(Interruptible) { return -4; } // EINTR
                         crate::net::poll();
                         if crate::arch::x86_64::irq::get_ticks() >= deadline {
                             return -11; // EAGAIN — bounded so a wedged peer
@@ -3799,8 +3802,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // so since it was unblocked above; the first round
                         // checks for that under the lock that parks.
                         if is_vfork {
-                            let deadline = crate::proc::vfork_wait_deadline(new_stack);
-                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
+                            let report_at = crate::arch::x86_64::irq::get_ticks()
+                                .saturating_add(crate::proc::VFORK_REPORT_TICKS);
+                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, report_at);
                             if wait == crate::proc::VforkWait::Killed {
                                 return -3; // as below
                             }
@@ -3870,7 +3874,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             // re-gate to glibc-only when we re-enable the
                             // glibc personality track.
                             let wait = crate::proc::wait_for_vfork_child(
-                                parent_tid, child_tid, deadline);
+                                parent_tid, child_tid, report_at);
                             #[cfg(feature = "vfork-canary-diag")]
                             {
                                 crate::subsys::linux::vfork_diag::disarm_master_canary_watch();
@@ -3879,7 +3883,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             if wait == crate::proc::VforkWait::Killed {
                                 // Its memory may be about to go: do not read it
                                 // below.  ESRCH, which the program never sees:
-                                // the thread is parked at the end of the call.
+                                // the thread ends at the end of the call.
                                 return -3;
                             }
                             // VFORK/CANARY post-wake snapshot.
@@ -4652,8 +4656,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         // Suspend the parent until the child execs or exits —
                         // see the clone(56) site above.
                         if is_vfork {
-                            let deadline = crate::proc::vfork_wait_deadline(sp);
-                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, deadline);
+                            let report_at = crate::arch::x86_64::irq::get_ticks()
+                                .saturating_add(crate::proc::VFORK_REPORT_TICKS);
+                            let wait = crate::proc::vfork_wait_round(parent_tid, child_tid, report_at);
                             if wait == crate::proc::VforkWait::Killed {
                                 return -3; // as below
                             }
@@ -4701,7 +4706,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             // ELF-WRITE-TRACE on 0x37e18 dropped — see
                             // clone(56) path above for the qa-verdict TODO.
                             let wait = crate::proc::wait_for_vfork_child(
-                                parent_tid, child_tid, deadline);
+                                parent_tid, child_tid, report_at);
                             #[cfg(feature = "vfork-canary-diag")]
                             {
                                 crate::subsys::linux::vfork_diag::disarm_master_canary_watch();
@@ -4710,7 +4715,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             if wait == crate::proc::VforkWait::Killed {
                                 // Its memory may be about to go: do not read it
                                 // below.  ESRCH, which the program never sees:
-                                // the thread is parked at the end of the call.
+                                // the thread ends at the end of the call.
                                 return -3;
                             }
                             // VFORK/CANARY post-wake snapshot.
@@ -5594,8 +5599,8 @@ fn sys_clock_nanosleep(clockid: u64, flags: u64, req_ptr: u64, _rem_ptr: u64) ->
         ns = ns.saturating_sub(epoch.saturating_mul(1_000_000_000).saturating_add(start));
     }
     if ns >= YIELD_BELOW_NS {
-        crate::proc::sleep_until(crate::arch::x86_64::irq::relative_ns_to_wake_tick(ns));
-        return 0;
+        let until = crate::arch::x86_64::irq::relative_ns_to_wake_tick(ns);
+        return if crate::proc::sleep_until(until) { 0 } else { -4 }; // EINTR
     }
     loop {
         // Also for a sleep of no length: let other threads run.
@@ -6294,7 +6299,7 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
                     if nonblock {
                         return -11; // EAGAIN
                     }
-                    if signal_pending(pid) {
+                    if interrupted(Interruptible) {
                         return -4; // EINTR
                     }
                     // Park the caller atomically against pipe_write's wake.
@@ -6303,7 +6308,7 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
                         crate::ipc::pipe::WaitOutcome::Ready => continue,
                         crate::ipc::pipe::WaitOutcome::Gone  => return -9, // EBADF
                         crate::ipc::pipe::WaitOutcome::Enqueued => {
-                            crate::sched::schedule();
+                            crate::proc::sleep_interruptible();
                             // Cleanup any stale entry (e.g. timeout path) so
                             // we never leak a dead waiter on the per-pipe
                             // wait list.
@@ -6380,13 +6385,13 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
                     // list.  Replaces the prior `sleep_ticks(1)` busy-poll
                     // (10 ms latency, full CPU budget) with a real block
                     // that wakes promptly when `eventfd::write` posts.
-                    if signal_pending(pid) { return -4; } // EINTR
+                    if interrupted(Interruptible) { return -4; } // EINTR
                     let tid = crate::proc::current_tid();
                     match crate::ipc::eventfd::wait_readable(efd_id, u64::MAX) {
                         crate::ipc::eventfd::WaitOutcome::Ready => continue,
                         crate::ipc::eventfd::WaitOutcome::Gone  => return -9, // EBADF
                         crate::ipc::eventfd::WaitOutcome::Enqueued => {
-                            crate::sched::schedule();
+                            crate::proc::sleep_interruptible();
                             crate::ipc::eventfd::waiter_cleanup(efd_id, tid);
                         }
                     }
@@ -6425,9 +6430,9 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
                 Err(-11) if !fd_is_nonblocking(pid, fd as usize) => {}
                 Err(e) => return e,
             }
-            if signal_pending(pid) { return -4; } // EINTR
-            crate::ipc::waitlist::wait_poll_event(u64::MAX,
-                || crate::ipc::inotify::is_readable(id) || signal_pending(pid));
+            if interrupted(Interruptible) { return -4; } // EINTR
+            crate::ipc::waitlist::wait_poll_event_or_signal(u64::MAX,
+                || crate::ipc::inotify::is_readable(id));
         }
         return -9; // EBADF
     }
@@ -6958,7 +6963,7 @@ fn pipe_write_blocking(pid: u64, fd: usize, pipe_id: u64, data: &[u8]) -> i64 {
 
         // A signal arriving before ANY data is written aborts with EINTR;
         // after partial progress on a large write, return the partial count.
-        if signal_pending(pid) {
+        if interrupted(Interruptible) {
             if total > 0 { return total as i64; }
             return -4; // EINTR
         }
@@ -7014,7 +7019,7 @@ fn pipe_write_blocking(pid: u64, fd: usize, pipe_id: u64, data: &[u8]) -> i64 {
         //     forward progress, so wake as soon as room appears.
         // The lock order PIPE_WRITE_WAITERS -> PIPE_TABLE is taken and released
         // entirely inside `wait_writable`; we hold no pipe lock across the
-        // `schedule()` below.
+        // sleep below.
         let need = if atomic { count } else { 1 };
         let tid = crate::proc::current_tid();
         match crate::ipc::pipe::wait_writable(pipe_id, need, u64::MAX) {
@@ -7028,7 +7033,7 @@ fn pipe_write_blocking(pid: u64, fd: usize, pipe_id: u64, data: &[u8]) -> i64 {
                 return -9; // EBADF
             }
             crate::ipc::pipe::WaitOutcome::Enqueued => {
-                crate::sched::schedule();
+                crate::proc::sleep_interruptible();
                 // Drop any stale entry so we never leak a dead waiter.
                 crate::ipc::pipe::waiter_cleanup_writer(pipe_id, tid);
             }
@@ -9625,15 +9630,19 @@ pub fn sys_futex_linux(
             #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
             crate::subsys::linux::futex_cluster::record_wait(pid, uaddr);
 
-            // Wait until a wake has taken this thread off the queue or the
-            // deadline has passed.  Neither is implied by running again, so a
-            // stray wake-up sends the thread back to the same wait.
+            // Wait until a wake has taken this thread off the queue, the
+            // deadline has passed, or a signal ends the process.  None is
+            // implied by running again, so a stray wake-up sends the thread
+            // back to the same wait.
             let end = loop {
-                crate::proc::schedule_parked(tid);
-                if let Some(end) = crate::syscall::futex_wait_end_or_repark(pid, wait_key, tid, wake_tick) {
+                let cut = crate::proc::sleep_killable() == crate::proc::Slept::Interrupted
+                    && interrupted(Killable);
+                if let Some(end) = crate::syscall::futex_wait_end_or_repark(
+                    pid, wait_key, tid, wake_tick, cut) {
                     break end;
                 }
             };
+            if end == crate::syscall::FutexWaitEnd::Interrupted { return -4; } // EINTR
             let timed_out = end == crate::syscall::FutexWaitEnd::TimedOut;
             // Op-trace wake-source annotation: FutexTimeout vs FutexWake so an
             // offline chain reconstruction can tell "gave up on a timeout"
@@ -10540,18 +10549,6 @@ pub(crate) fn epoll_poll_events(pid: u64, fd: usize) -> u32 {
     }
 }
 
-/// Returns true if a deliverable (pending && !blocked) signal is queued for `pid`.
-/// An ignored signal never is: see `SignalState::pending`.
-/// Used by blocking syscalls (epoll_wait, select) to honour the POSIX contract
-/// that they must abort with EINTR when a signal is delivered during the wait.
-pub(crate) fn signal_pending(pid: u64) -> bool {
-    let procs = crate::proc::PROCESS_TABLE.lock();
-    procs.iter().find(|p| p.pid == pid)
-        .and_then(|p| p.signal_state.as_ref())
-        .map(|s| s.has_pending())
-        .unwrap_or(false)
-}
-
 /// epoll_create / epoll_create1 — allocate a new epoll fd.
 fn sys_epoll_create1(_flags: u32) -> i64 {
     let pid = crate::proc::current_pid_lockless();
@@ -10875,7 +10872,7 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
                 // drains us).  The wake-side net/x11 pumps run only when we
                 // actually parked.
                 let ready_in_window =
-                    crate::ipc::waitlist::wait_poll_event(
+                    crate::ipc::waitlist::wait_poll_event_or_signal(
                         deadline_tick, &probe_ready);
                 if ready_in_window {
                     do_poll(&mut fired);
@@ -10903,7 +10900,7 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
                 do_poll(&mut fired);
                 if !fired.is_empty() { break; }
                 // Signal pending → return -EINTR per spec.
-                if signal_pending(pid) { return -4; } // EINTR
+                if interrupted(Interruptible) { return -4; } // EINTR
                 let now = crate::arch::x86_64::irq::get_ticks();
                 if now >= deadline_tick { break; }
             }
@@ -11175,6 +11172,7 @@ pub(crate) fn check_and_deliver_alarm(pid: u64) {
     }
     // Alarm has expired — queue SIGALRM and re-arm if interval is set.
     let mut queued = false;
+    let mut fatal = false;
     {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
@@ -11189,11 +11187,14 @@ pub(crate) fn check_and_deliver_alarm(pid: u64) {
             }
             if let Some(ref mut ss) = p.signal_state {
                 ss.send_for_pid(crate::signal::SIGALRM, pid);
+                fatal = ss.fatal_pending().is_some();
                 queued = true;
             }
         }
-    } // drop procs lock before bell-ring
-    if queued { crate::signal::ring_signal_bell(); }
+    } // drop procs lock before the wake and the bell-ring
+    if queued {
+        crate::signal::announce_posted(if fatal { core::slice::from_ref(&pid) } else { &[] });
+    }
 }
 
 /// alarm(seconds) — POSIX.1 one-shot SIGALRM timer.

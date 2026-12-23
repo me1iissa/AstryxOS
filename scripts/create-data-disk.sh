@@ -1184,6 +1184,7 @@ build_test_prog musl sigabi_test
 build_test_prog musl fd_wait_test
 build_test_prog musl signal_frame_test -pthread
 build_test_prog musl kill_target_test -pthread
+build_test_prog musl signal_wake_test -pthread
 build_test_prog musl uaccess_test
 build_test_prog musl timerfd_poll_test
 build_test_prog musl syscall_state_test -pthread
