@@ -355,6 +355,7 @@ impl FileSystemOps for SysFs {
                 _                     => 0o444,
             },
             created: 0, modified: 0, accessed: 0,
+            ..Default::default()
         })
     }
 

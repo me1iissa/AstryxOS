@@ -1240,6 +1240,7 @@ impl FileSystemOps for NtfsFs {
             created,
             modified,
             accessed,
+            ..Default::default()
         })
     }
 

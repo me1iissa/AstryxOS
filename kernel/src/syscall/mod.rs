@@ -5289,16 +5289,14 @@ pub(crate) fn sys_fstat(fd_num: usize, stat_buf: *mut u8) -> i64 {
             file_type: crate::vfs::FileType::CharDevice,
             size: 0,
             permissions: 0o666,
-            created: 0,
-            modified: 0,
-            accessed: 0,
+            ..Default::default()
         };
         drop(procs); // the page-fault handler needs it
         return put_stat_buf(&st, stat_buf);
     }
     if let Some(object) = fd.object_stat() {
         drop(procs);
-        return put_stat_buf(&object.stat, stat_buf);
+        return put_stat_buf(&object, stat_buf);
     }
 
     let mount_idx = fd.mount_idx;

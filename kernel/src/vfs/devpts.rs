@@ -15,7 +15,23 @@ pub const ROOT_INODE: u64 = 0x1000;
 /// Slave `n` is inode `n + 1`.
 pub fn pair_number(inode: u64) -> u64 { inode.wrapping_sub(1) }
 
+/// st_dev of the slaves, the same for a name and for a descriptor, which does not
+/// know the mount: ttyname(3) compares them.
+pub const DEV: u64 = 16;
+
 pub struct DevPts;
+
+/// The attributes that every node has.
+pub fn node(inode: u64) -> FileStat {
+    let rdev = if inode == ROOT_INODE { 0 } else { 136 << 8 | pair_number(inode) };
+    FileStat { inode, rdev, dev: DEV, ..Default::default() }
+}
+
+/// The slave of pair `n`, if its name exists.
+pub fn slave_stat(n: u64) -> Option<FileStat> {
+    let (permissions, (uid, gid)) = pty::attributes(n)?;
+    Some(FileStat { file_type: FileType::PtySlave, permissions, uid, gid, ..node(n + 1) })
+}
 
 impl FileSystemOps for DevPts {
     fn name(&self) -> &str { "devpts" }
@@ -27,7 +43,7 @@ impl FileSystemOps for DevPts {
     fn lookup(&self, _: u64, name: &str) -> VfsResult<u64> {
         // Only the decimal number as it is listed: not "+1" or "01".
         name.parse::<u64>().ok()
-            .filter(|&n| pty::mode(n).is_some() && n.to_string() == name)
+            .filter(|&n| pty::attributes(n).is_some() && n.to_string() == name)
             .map(|n| n + 1).ok_or(VfsError::NotFound)
     }
 
@@ -37,12 +53,10 @@ impl FileSystemOps for DevPts {
     fn truncate(&self, _: u64, _: u64) -> VfsResult<()> { Err(VfsError::InvalidArg) }
 
     fn stat(&self, inode: u64) -> VfsResult<FileStat> {
-        let (file_type, permissions) = if inode == ROOT_INODE {
-            (FileType::Directory, 0o755)
-        } else {
-            (FileType::PtySlave, pty::mode(pair_number(inode)).ok_or(VfsError::NotFound)?)
-        };
-        Ok(FileStat { inode, file_type, size: 0, permissions, created: 0, modified: 0, accessed: 0 })
+        if inode == ROOT_INODE {
+            return Ok(FileStat { file_type: FileType::Directory, permissions: 0o755, ..node(inode) });
+        }
+        slave_stat(pair_number(inode)).ok_or(VfsError::NotFound)
     }
 
     fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {
@@ -52,6 +66,13 @@ impl FileSystemOps for DevPts {
 
     fn chmod(&self, inode: u64, mode: u32) -> VfsResult<()> {
         if inode != ROOT_INODE { pty::set_mode(pair_number(inode), mode); }
+        Ok(())
+    }
+
+    /// A login gives the terminal to its user.
+    fn chown(&self, inode: u64, uid: u32, gid: u32) -> VfsResult<()> {
+        if inode == ROOT_INODE { return Err(VfsError::Unsupported); }
+        pty::set_owner(pair_number(inode), uid, gid);
         Ok(())
     }
 }

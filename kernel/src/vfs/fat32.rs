@@ -2069,6 +2069,7 @@ impl FileSystemOps for Fat32Fs {
             created: 0,
             modified: 0,
             accessed: 0,
+            ..Default::default()
         })
     }
 

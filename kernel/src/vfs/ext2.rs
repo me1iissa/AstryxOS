@@ -26,7 +26,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::drivers::block::BlockDevice;
@@ -59,13 +59,17 @@ const INDIRECT_LEVELS: usize = 3;
 
 const EXT2_MAGIC: u16 = 0xEF53;
 
-/// Read the wall clock as a Unix-epoch second count, clamped to `u32`
-/// because ext2 timestamps are 32-bit (`i_mtime` / `i_atime` / `i_ctime`
+/// The time that files are marked with, in seconds since the Epoch, clamped to
+/// `u32` because ext2 timestamps are 32-bit (`i_mtime` / `i_atime` / `i_ctime`
 /// are all `__u32`).  Per the spec the 32-bit overflow ("Y2038 problem")
 /// is the on-disk format's limit, not a driver bug.
 fn current_unix_time() -> u32 {
-    let t = crate::drivers::rtc::read_unix_time();
-    if t > u32::MAX as u64 { u32::MAX } else { t as u32 }
+    clamp_time(super::now_ns())
+}
+
+/// Whole seconds are all that an ext2 inode keeps.
+fn clamp_time(ns: u64) -> u32 {
+    (ns / 1_000_000_000).min(u32::MAX as u64) as u32
 }
 
 /// ext2 superblock (subset of fields we need).
@@ -145,6 +149,73 @@ const S_IFMT: u16 = 0xF000;
 const S_IFREG: u16 = 0x8000;
 const S_IFDIR: u16 = 0x4000;
 const S_IFLNK: u16 = 0xA000;
+const S_IFIFO: u16 = 0x1000;
+const S_IFCHR: u16 = 0x2000;
+const S_IFBLK: u16 = 0x6000;
+const S_IFSOCK: u16 = 0xC000;
+
+/// The most names a file can have (EXT2_LINK_MAX): `i_links_count` has 16 bits.
+const EXT2_LINK_MAX: u16 = 32000;
+
+/// The file types of an ext2 file system, with the type bits of `i_mode` and the
+/// `file_type` byte of a directory entry.
+const TYPES: [(FileType, u16, u8); 7] = [
+    (FileType::RegularFile, S_IFREG, EXT2_FT_REG_FILE),
+    (FileType::Directory, S_IFDIR, EXT2_FT_DIR),
+    (FileType::CharDevice, S_IFCHR, 3),
+    (FileType::BlockDevice, S_IFBLK, 4),
+    (FileType::Pipe, S_IFIFO, 5),
+    (FileType::Socket, S_IFSOCK, 6),
+    (FileType::SymLink, S_IFLNK, EXT2_FT_SYMLINK),
+];
+
+impl Ext2Inode {
+    fn file_type(&self) -> FileType {
+        TYPES.iter().find(|t| t.1 == self.mode & S_IFMT).map_or(FileType::RegularFile, |t| t.0)
+    }
+
+    /// Is `block` a list of blocks?  A fast symbolic link has the text of its
+    /// target there, and a device node the number of its device.
+    fn has_blocks(&self) -> bool {
+        match self.mode & S_IFMT {
+            S_IFLNK => self.blocks != 0,
+            S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => false,
+            _ => true,
+        }
+    }
+
+    /// The device of a device node: a number that fits in 16 bits (major and minor
+    /// below 256) is in the first word, any other in the second.
+    fn rdev(&self) -> u64 {
+        match self.mode & S_IFMT {
+            S_IFCHR | S_IFBLK if self.block[0] != 0 => self.block[0] as u64,
+            S_IFCHR | S_IFBLK => self.block[1] as u64,
+            _ => 0,
+        }
+    }
+
+    /// Owner and group: 32 bits each, the high halves in `osd2`
+    /// (<https://www.nongnu.org/ext2-doc/ext2.html#i-osd2>).
+    fn owner(&self) -> (u32, u32) {
+        let high = |i: usize| (u16::from_le_bytes([self.osd2[i], self.osd2[i + 1]]) as u32) << 16;
+        (self.uid as u32 | high(4), self.gid as u32 | high(6))
+    }
+
+    fn set_owner(&mut self, uid: u32, gid: u32) {
+        (self.uid, self.gid) = (uid as u16, gid as u16);
+        self.osd2[4..6].copy_from_slice(&((uid >> 16) as u16).to_le_bytes());
+        self.osd2[6..8].copy_from_slice(&((gid >> 16) as u16).to_le_bytes());
+    }
+}
+
+/// The right to change an [`Ext2Fs`]: see [`Ext2Fs::lock_changes`].
+struct Changes<'a>(&'a AtomicU64);
+
+impl Drop for Changes<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
 
 /// Directory entry `file_type` byte values for revision-1 ext2 images
 /// (`EXT2_FEATURE_INCOMPAT_FILETYPE`).  See the second-extended-filesystem
@@ -155,7 +226,6 @@ const S_IFLNK: u16 = 0xA000;
 /// `FileType::RegularFile`.
 const EXT2_FT_REG_FILE: u8 = 1;
 const EXT2_FT_DIR: u8 = 2;
-#[allow(dead_code)]
 const EXT2_FT_SYMLINK: u8 = 7;
 
 /// Directory-entry on-disk header size (`inode` + `rec_len` + `name_len`
@@ -176,11 +246,7 @@ const fn ext2_dir_rec_len(name_len: usize) -> usize {
 
 /// Map an inode `mode` to the dir-entry `file_type` byte.
 fn ext2_ft_from_mode(mode: u16) -> u8 {
-    match mode & S_IFMT {
-        S_IFDIR => EXT2_FT_DIR,
-        S_IFLNK => EXT2_FT_SYMLINK,
-        _ => EXT2_FT_REG_FILE,
-    }
+    TYPES.iter().find(|t| t.1 == mode & S_IFMT).map_or(EXT2_FT_REG_FILE, |t| t.2)
 }
 
 /// Serialise a single directory-entry record at byte offset `off` in
@@ -272,6 +338,8 @@ struct Ext2State {
     /// order.  When `dentry_map.len() == DENTRY_CACHE_CAP` we pop the
     /// front and remove the corresponding entry from `dentry_map`.
     dentry_fifo: VecDeque<(u64, String)>,
+    /// Counts the evictions: see [`Ext2Fs::dentry_cache_insert`].
+    dentry_gen: u64,
     /// Indirect-block cache, one slot per level of the indirect tree.
     /// Slot `L` holds the most recent block read at depth `L`; the tuple is
     /// `(block_num, block_data)`, `None` if empty.  Invalidated whenever
@@ -324,21 +392,9 @@ pub struct Ext2Fs {
     bgdt_block: u32,
     /// Mutable state — see [`Ext2State`].
     state: Mutex<Ext2State>,
-    /// Per-group allocation lock (PR-E SMP fix).
-    ///
-    /// Serialises concurrent block/inode allocations within the same
-    /// block group.  A CPU that wins the per-group lock reads the bitmap,
-    /// finds a free bit, sets it, and writes the bitmap back — all while
-    /// holding this lock.  A racing CPU queues behind the lock and then
-    /// re-reads the bitmap after acquiring it, so it sees the updated
-    /// state and cannot pick the same bit.
-    ///
-    /// Different block groups can allocate in parallel (different indices
-    /// in this vec), eliminating the bottleneck of a single global lock.
-    ///
-    /// Allocated lazily (empty `Vec` when num_groups is not yet known)
-    /// and then populated in [`Ext2Fs::new_with_reader`].
-    per_group_alloc: Vec<Mutex<()>>,
+    /// Held by whatever changes a file or a directory, from reading the inode to
+    /// writing it back: the thread's id + 1, or 0.  See [`Ext2Fs::lock_changes`].
+    changes: AtomicU64,
     /// Count of dentry-cache hits since mount.  Incremented atomically
     /// so it is visible to test assertions without taking the state lock.
     pub dentry_cache_hits: AtomicUsize,
@@ -485,12 +541,6 @@ impl Ext2Fs {
             }
         };
 
-        // Build per-group alloc locks.
-        let mut per_group_alloc = Vec::with_capacity(num_groups as usize);
-        for _ in 0..num_groups {
-            per_group_alloc.push(Mutex::new(()));
-        }
-
         Some(Ext2Fs {
             reader,
             superblock: sb,
@@ -503,11 +553,12 @@ impl Ext2Fs {
                 bgdt,
                 dentry_map: BTreeMap::new(),
                 dentry_fifo: VecDeque::new(),
+                dentry_gen: 0,
                 indirect_cache: [const { None }; INDIRECT_LEVELS],
                 inode_map: BTreeMap::new(),
                 inode_fifo: VecDeque::new(),
             }),
-            per_group_alloc,
+            changes: AtomicU64::new(0),
             dentry_cache_hits: AtomicUsize::new(0),
             inode_cache_hits: AtomicUsize::new(0),
         })
@@ -565,11 +616,6 @@ impl Ext2Fs {
         if sb.blocks_per_group > (block_size as u32) * 8 { return None; }
         let num_groups = (sb.blocks_count + sb.blocks_per_group - 1) / sb.blocks_per_group;
         let bgdt_block = if block_size == 1024 { 2 } else { 1 };
-        // Build per-group alloc locks (test path — same as production).
-        let mut per_group_alloc = Vec::with_capacity(num_groups as usize);
-        for _ in 0..num_groups {
-            per_group_alloc.push(Mutex::new(()));
-        }
         // The Fn-reader test path never exercises the allocator (the existing
         // EXT2-DIR-1 / EXT2-SB-1 / EXT2-LINK-1 tests are read-only validators)
         // so a dummy single-group BGDT is sufficient.  Real BGDT contents are
@@ -592,14 +638,22 @@ impl Ext2Fs {
                 bgdt,
                 dentry_map: BTreeMap::new(),
                 dentry_fifo: VecDeque::new(),
+                dentry_gen: 0,
                 indirect_cache: [const { None }; INDIRECT_LEVELS],
                 inode_map: BTreeMap::new(),
                 inode_fifo: VecDeque::new(),
             }),
-            per_group_alloc,
+            changes: AtomicU64::new(0),
             dentry_cache_hits: AtomicUsize::new(0),
             inode_cache_hits: AtomicUsize::new(0),
         })
+    }
+
+    /// Test-only: every block that a file has, indirect ones included.
+    #[cfg(feature = "test-mode")]
+    pub fn blocks_for_test(&self, inode_num: u64) -> Option<Vec<u32>> {
+        let mut inode = self.read_inode(inode_num)?;
+        Some(self.detach_blocks_from(&mut inode, 0)) // of this copy: writes nothing
     }
 
     /// Test-only: resolve a file's logical block index to its on-disk
@@ -1128,6 +1182,54 @@ impl Ext2Fs {
         self.write_sectors_inner(sector, 1, &buf)
     }
 
+    /// Wait until nothing else changes this file system, and keep it so.
+    ///
+    /// Every change reads an inode or a directory block, and writes it back after
+    /// other disk transfers, during which other threads run.  Without this, two
+    /// open(O_EXCL) could both make the same name, and a link(2) during a write(2)
+    /// could lose the new link count, so that removing one name frees the file.
+    ///
+    /// The CPU is given up while waiting, because the holder may need it to go on.
+    /// The holder can also be killed while it waits for the disk, by the exit of
+    /// its process, and then never lets go: once its thread is gone, whoever waits
+    /// takes over, and goes on from what is on the disk.
+    ///
+    /// For that, every change writes in an order in which it can stop after any
+    /// write.  What is left over may be a block or an inode that nothing uses, or a
+    /// file's link count that is too high, but never a block that is both free and
+    /// in use, or a name for an inode that can be freed.
+    fn lock_changes(&self) -> Changes<'_> {
+        let me = crate::proc::current_tid() + 1;
+        loop {
+            let holder = self.changes.load(Ordering::Relaxed);
+            let free = holder == 0 || crate::proc::thread_is_gone(holder - 1);
+            if free && self.changes
+                .compare_exchange(holder, me, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            {
+                if holder != 0 {
+                    self.forget_cached();
+                }
+                return Changes(&self.changes);
+            }
+            crate::sched::yield_cpu();
+        }
+    }
+
+    /// Read everything from the disk again: a killed thread may have written to it
+    /// and not brought the caches up to date.
+    fn forget_cached(&self) {
+        {
+            let mut state = self.state.lock();
+            state.dentry_map.clear();
+            state.dentry_fifo.clear();
+            state.dentry_gen += 1;
+            state.inode_map.clear();
+            state.inode_fifo.clear();
+            state.indirect_cache = [const { None }; INDIRECT_LEVELS];
+        }
+        super::path_cache::flush();
+    }
+
     /// Write an inode by number back to the inode table.
     ///
     /// Inverse of [`Self::read_inode`].  Computes the inode-table location
@@ -1194,32 +1296,11 @@ impl Ext2Fs {
     /// bitmap bits low-to-high (LSB of byte 0 is data block
     /// `first_data_block + group * blocks_per_group`).
     ///
-    /// # SMP correctness (PR-E)
-    ///
-    /// PR-B allocated with a drop-lock-across-I/O pattern that left a
-    /// window where two CPUs could independently read the same bitmap byte,
-    /// find the same free bit, and allocate the same block number.
-    ///
-    /// PR-E fixes this by holding the per-group lock (`self.per_group_alloc[group]`)
-    /// across the entire read–set–write sequence for the bitmap.  The global
-    /// state lock is still used for the BGDT free-count checks and updates;
-    /// it is dropped across the I/O to avoid holding it during disk access.
-    /// The protocol is:
-    ///
-    /// 1. Hold state lock: check global + group free count.  Release.
-    /// 2. Acquire per-group alloc lock.
-    /// 3. (Re)read the bitmap while holding the per-group lock.
-    /// 4. Find and set a free bit while holding the per-group lock.
-    /// 5. Write the bitmap back while holding the per-group lock.
-    /// 6. Release per-group lock.
-    /// 7. Acquire state lock: update BGDT + superblock counters.  Release.
-    /// 8. Flush BGDT + superblock to disk.
-    ///
-    /// Steps 3–5 are serialised per-group; different groups can run in
-    /// parallel.  The re-read in step 3 means a CPU that queued behind
-    /// another on the same group always sees the post-commit bitmap.
+    /// The caller holds `changes`, so nothing else touches a bitmap between the read
+    /// and the write.  There must be no second lock here that is held during a disk
+    /// transfer: a thread killed in it would never let go (see
+    /// [`Self::lock_changes`]).  The state lock is only held for the counters.
     fn alloc_block(&self) -> Option<u32> {
-        // Quick global check before taking any per-group lock.
         {
             let state = self.state.lock();
             if state.superblock.free_blocks_count == 0 { return None; }
@@ -1233,13 +1314,6 @@ impl Ext2Fs {
                 state.bgdt[group].block_bitmap
             };
 
-            // Acquire the per-group alloc lock.  This serialises the
-            // read-find-set-write bitmap sequence within this group.
-            let _group_guard = self.per_group_alloc[group].lock();
-
-            // Re-read the bitmap under the per-group lock so we see any
-            // writes committed by a racing allocator that held this lock
-            // before us.
             let mut bitmap = alloc::vec![0u8; self.block_size];
             if self.read_block(bitmap_block, &mut bitmap).is_err() {
                 continue;
@@ -1262,16 +1336,12 @@ impl Ext2Fs {
             }
             let Some(bit_idx) = chosen else { continue; };
 
-            // Set the bit and write the bitmap back — still under the
-            // per-group lock, so no other CPU can pick this bit.
             let byte_idx = bit_idx / 8;
             let bit_off = bit_idx % 8;
             bitmap[byte_idx] |= 1 << bit_off;
             if self.write_block(bitmap_block, &bitmap).is_err() {
                 continue;
             }
-            // Per-group lock can be released here; the bit is on disk.
-            drop(_group_guard);
 
             // Compute the absolute block number.
             let block_num = self.superblock.first_data_block
@@ -1286,9 +1356,6 @@ impl Ext2Fs {
             // Update BGDT + superblock counters (state lock).
             let (bgd_snap, sb_snap) = {
                 let mut state = self.state.lock();
-                // Re-check after the I/O: another CPU may have exhausted
-                // this group while we were writing.  Accept if it was > 0
-                // when we committed the bitmap.
                 state.bgdt[group].free_blocks_count =
                     state.bgdt[group].free_blocks_count.saturating_sub(1);
                 state.superblock.free_blocks_count =
@@ -1357,10 +1424,7 @@ impl Ext2Fs {
     /// spreading heuristic).  Reserved inodes (1..`first_ino` exclusive for
     /// rev ≥ 1) are never returned.
     ///
-    /// Uses the same per-group lock protocol as [`Self::alloc_block`]
-    /// (PR-E SMP fix): reads, finds, and sets the bitmap bit while holding
-    /// the per-group alloc lock, eliminating the concurrent-allocation race
-    /// window that existed in PR-B.
+    /// The caller holds `changes`: see [`Self::alloc_block`].
     #[allow(dead_code)]
     pub(crate) fn alloc_inode(&self, is_dir: bool) -> Option<u32> {
         let first_ino = if self.superblock.rev_level >= 1 {
@@ -1380,9 +1444,6 @@ impl Ext2Fs {
                 if state.bgdt[group].free_inodes_count == 0 { continue; }
                 state.bgdt[group].inode_bitmap
             };
-
-            // Per-group lock: serialises inode bitmap R-M-W within this group.
-            let _group_guard = self.per_group_alloc[group].lock();
 
             let mut bitmap = alloc::vec![0u8; self.block_size];
             if self.read_block(bitmap_block, &mut bitmap).is_err() { continue; }
@@ -1407,7 +1468,6 @@ impl Ext2Fs {
             if self.write_block(bitmap_block, &bitmap).is_err() { continue; }
             let inum = (group as u32 * self.superblock.inodes_per_group)
                 + bit_idx as u32 + 1;
-            drop(_group_guard);
 
             // Defensive: a freshly-allocated inode number must not carry any
             // cached metadata from a prior life.  `free_inode` already
@@ -1658,6 +1718,7 @@ impl Ext2Fs {
             inode.size = end.min(u32::MAX as u64) as u32;
         }
         inode.mtime = current_unix_time();
+        inode.ctime = inode.mtime;
         self.write_inode(inode_num, &inode)?;
         Ok(written)
     }
@@ -1681,14 +1742,13 @@ impl Ext2Fs {
                          new_size: u64) -> Result<(), &'static str>
     {
         let old_size = inode.size as u64;
-        if new_size == old_size {
-            return Ok(());
-        }
-
-        if new_size > old_size {
+        // The times change even if the size does not: O_TRUNC of an empty file
+        // marks it (POSIX open(), ftruncate()).
+        if new_size >= old_size {
             // Grow path: sparse.  Just update size + mtime.
             inode.size = new_size.min(u32::MAX as u64) as u32;
             inode.mtime = current_unix_time();
+            inode.ctime = inode.mtime;
             return self.write_inode(inode_num, &inode);
         }
 
@@ -1715,189 +1775,82 @@ impl Ext2Fs {
             }
         }
 
-        // Walk the indirect tree in reverse order, freeing any data blocks
-        // and intermediate-pointer blocks no longer needed.  This is a
-        // straightforward iteration over the inode's three branches.
-        self.free_blocks_from(&mut inode, first_free_idx);
-
+        // The blocks are free only when the inode on the disk has let go of them:
+        // the next file may get them (see `lock_changes`).
+        let unused = self.detach_blocks_from(&mut inode, first_free_idx);
         inode.size = new_size as u32;
         inode.mtime = current_unix_time();
-        self.write_inode(inode_num, &inode)
+        inode.ctime = inode.mtime;
+        self.write_inode(inode_num, &inode)?;
+        unused.into_iter().for_each(|block| self.free_block(block));
+        Ok(())
     }
 
-    /// Free all data blocks at logical index ≥ `first_free`.  Also frees
-    /// any indirect / double-indirect / triple-indirect index blocks that
-    /// become unreferenced.  Mutates `inode.block[]` to clear the freed
-    /// roots and `inode.blocks` to drop the released sector count.
-    fn free_blocks_from(&self, inode: &mut Ext2Inode, first_free: usize) {
+    /// Take the blocks at logical index `first_free` and after out of the file, with
+    /// the indirect blocks that only lead to them.  Clears the pointers in
+    /// `inode.block[]` and lowers `inode.blocks`.
+    ///
+    /// Returns the blocks.  The caller writes the inode, and then frees them.
+    fn detach_blocks_from(&self, inode: &mut Ext2Inode, first_free: usize) -> Vec<u32> {
+        let mut unused = Vec::new();
         // In a fast symlink i_block[] is the text of the target, not a list of
         // blocks: freeing "l2" would free block 0x326c of some other file.
-        if (inode.mode & S_IFMT) == S_IFLNK && inode.blocks == 0 {
-            return;
+        if !inode.has_blocks() {
+            return unused;
         }
-        let ptrs_per_block = self.block_size / 4;
-        let direct_capacity = 12usize;
-        let single_capacity = direct_capacity + ptrs_per_block;
-        let double_capacity = single_capacity + ptrs_per_block * ptrs_per_block;
-        // Triple capacity is `double + ptrs_per_block ** 3`.  No need to
-        // compute it explicitly — anything past `double_capacity` lives in
-        // the triple-indirect branch.
-
-        // ── Direct ────────────────────────────────────────────────────────
-        for idx in first_free.min(direct_capacity)..direct_capacity {
-            let b = inode.block[idx];
-            if b != 0 {
-                self.free_block(b);
-                inode.block[idx] = 0;
-                inode.blocks = inode.blocks.saturating_sub((self.block_size / 512) as u32);
-            }
+        for block in inode.block[..12].iter_mut().skip(first_free).filter(|b| **b != 0) {
+            unused.push(core::mem::take(block));
         }
-
-        // ── Single indirect ───────────────────────────────────────────────
-        if first_free < single_capacity && inode.block[12] != 0 {
-            let local_first = first_free.saturating_sub(direct_capacity);
-            self.free_indirect_branch(inode.block[12], local_first, ptrs_per_block, inode, 1);
-            if local_first == 0 {
-                self.free_block(inode.block[12]);
-                inode.block[12] = 0;
-                inode.blocks = inode.blocks.saturating_sub((self.block_size / 512) as u32);
-            }
-        }
-
-        // ── Double indirect ───────────────────────────────────────────────
-        if first_free < double_capacity && inode.block[13] != 0 {
-            let local_first = first_free.saturating_sub(single_capacity);
-            let count_per_branch = ptrs_per_block;
-            // Walk the top-level pointers in `inode.block[13]`.  Each slot
-            // refers to a single-indirect branch addressing
-            // `ptrs_per_block` data blocks.
-            let mut buf = alloc::vec![0u8; self.block_size];
-            if self.read_block(inode.block[13], &mut buf).is_ok() {
-                let mut top_changed = false;
-                for i in 0..ptrs_per_block {
-                    let branch_first_logical = i * count_per_branch;
-                    let branch_last_logical = branch_first_logical + count_per_branch;
-                    if branch_last_logical <= local_first { continue; }
-                    let byte_off = i * 4;
-                    let ind_ptr = u32::from_le_bytes(
-                        [buf[byte_off], buf[byte_off+1], buf[byte_off+2], buf[byte_off+3]]);
-                    if ind_ptr == 0 { continue; }
-                    let local_inner = local_first.saturating_sub(branch_first_logical);
-                    self.free_indirect_branch(ind_ptr, local_inner, ptrs_per_block, inode, 1);
-                    if local_inner == 0 {
-                        self.free_block(ind_ptr);
-                        buf[byte_off..byte_off+4].copy_from_slice(&0u32.to_le_bytes());
-                        top_changed = true;
-                        inode.blocks = inode.blocks
-                            .saturating_sub((self.block_size / 512) as u32);
-                    }
-                }
-                if top_changed {
-                    let _ = self.write_block(inode.block[13], &buf);
-                    self.invalidate_indirect_cache(inode.block[13]);
+        // The three trees: single, double and triple indirect.
+        let mut start = 12;
+        let mut span = 1;
+        for slot in 12..15 {
+            span *= self.block_size / 4;
+            let root = inode.block[slot];
+            if root != 0 && first_free < start + span {
+                let from = first_free.saturating_sub(start);
+                self.detach_branch(root, span, from, &mut unused);
+                if from == 0 {
+                    unused.push(root);
+                    inode.block[slot] = 0;
                 }
             }
-            if local_first == 0 {
-                self.free_block(inode.block[13]);
-                inode.block[13] = 0;
-                inode.blocks = inode.blocks.saturating_sub((self.block_size / 512) as u32);
-            }
+            start += span;
         }
-
-        // ── Triple indirect ───────────────────────────────────────────────
-        if inode.block[14] != 0 {
-            let local_first = first_free.saturating_sub(double_capacity);
-            let count_per_branch = ptrs_per_block * ptrs_per_block;
-            let mut buf = alloc::vec![0u8; self.block_size];
-            if self.read_block(inode.block[14], &mut buf).is_ok() {
-                let mut top_changed = false;
-                for i in 0..ptrs_per_block {
-                    let branch_first_logical = i * count_per_branch;
-                    let branch_last_logical = branch_first_logical + count_per_branch;
-                    if branch_last_logical <= local_first { continue; }
-                    let byte_off = i * 4;
-                    let ind_ptr = u32::from_le_bytes(
-                        [buf[byte_off], buf[byte_off+1], buf[byte_off+2], buf[byte_off+3]]);
-                    if ind_ptr == 0 { continue; }
-                    let local_inner = local_first.saturating_sub(branch_first_logical);
-                    self.free_double_indirect_branch(
-                        ind_ptr, local_inner, ptrs_per_block, inode);
-                    if local_inner == 0 {
-                        self.free_block(ind_ptr);
-                        buf[byte_off..byte_off+4].copy_from_slice(&0u32.to_le_bytes());
-                        top_changed = true;
-                        inode.blocks = inode.blocks
-                            .saturating_sub((self.block_size / 512) as u32);
-                    }
-                }
-                if top_changed {
-                    let _ = self.write_block(inode.block[14], &buf);
-                    self.invalidate_indirect_cache(inode.block[14]);
-                }
-            }
-            if local_first == 0 {
-                self.free_block(inode.block[14]);
-                inode.block[14] = 0;
-                inode.blocks = inode.blocks.saturating_sub((self.block_size / 512) as u32);
-            }
-        }
+        let sectors = unused.len() * (self.block_size / 512);
+        inode.blocks = inode.blocks.saturating_sub(sectors as u32);
+        unused
     }
 
-    /// Free leaf data blocks in the single-indirect branch rooted at
-    /// `ind_block`, starting at logical index `from` (in this branch's
-    /// local numbering), up to `count` entries.  Does NOT free the
-    /// `ind_block` itself — that is the caller's decision based on
-    /// whether the branch is now fully emptied.
-    fn free_indirect_branch(&self, ind_block: u32, from: usize,
-                            count: usize, inode: &mut Ext2Inode, _depth: u32)
-    {
+    /// Add to `unused` what the indirect block `root`, which leads to `span` data
+    /// blocks, holds from its data block number `from` on.  `root` itself is left to
+    /// the caller, and is only written if it stays in use.
+    fn detach_branch(&self, root: u32, span: usize, from: usize, unused: &mut Vec<u32>) {
+        let ptrs = self.block_size / 4;
+        let below = span / ptrs; // data blocks that one pointer leads to
         let mut buf = alloc::vec![0u8; self.block_size];
-        if self.read_block(ind_block, &mut buf).is_err() { return; }
+        if self.read_block(root, &mut buf).is_err() { return; }
+        let before = unused.len();
         let mut changed = false;
-        for i in from..count.min(self.block_size / 4) {
-            let off = i * 4;
-            let ptr = u32::from_le_bytes([buf[off], buf[off+1], buf[off+2], buf[off+3]]);
-            if ptr != 0 {
-                self.free_block(ptr);
-                buf[off..off+4].copy_from_slice(&0u32.to_le_bytes());
+        for i in from / below..ptrs {
+            let slot = &mut buf[i * 4..i * 4 + 4];
+            let block = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+            if block == 0 { continue; }
+            let from = from.saturating_sub(i * below);
+            if below > 1 {
+                self.detach_branch(block, below, from, unused);
+            }
+            if from == 0 {
+                unused.push(block);
+                slot.fill(0);
                 changed = true;
-                inode.blocks = inode.blocks
-                    .saturating_sub((self.block_size / 512) as u32);
             }
         }
-        if changed {
-            let _ = self.write_block(ind_block, &buf);
-            self.invalidate_indirect_cache(ind_block);
-        }
-    }
-
-    /// Free a double-indirect branch from logical index `from` onwards.
-    fn free_double_indirect_branch(&self, dind_block: u32, from: usize,
-                                   ptrs_per_block: usize, inode: &mut Ext2Inode)
-    {
-        let mut buf = alloc::vec![0u8; self.block_size];
-        if self.read_block(dind_block, &mut buf).is_err() { return; }
-        let mut changed = false;
-        for i in 0..ptrs_per_block {
-            let branch_first = i * ptrs_per_block;
-            let branch_last = branch_first + ptrs_per_block;
-            if branch_last <= from { continue; }
-            let off = i * 4;
-            let ind = u32::from_le_bytes([buf[off], buf[off+1], buf[off+2], buf[off+3]]);
-            if ind == 0 { continue; }
-            let local_inner = from.saturating_sub(branch_first);
-            self.free_indirect_branch(ind, local_inner, ptrs_per_block, inode, 1);
-            if local_inner == 0 {
-                self.free_block(ind);
-                buf[off..off+4].copy_from_slice(&0u32.to_le_bytes());
-                changed = true;
-                inode.blocks = inode.blocks
-                    .saturating_sub((self.block_size / 512) as u32);
+        if from > 0 && changed {
+            if self.write_block(root, &buf).is_err() {
+                unused.truncate(before); // still pointed to
             }
-        }
-        if changed {
-            let _ = self.write_block(dind_block, &buf);
-            self.invalidate_indirect_cache(dind_block);
+            self.invalidate_indirect_cache(root);
         }
     }
 
@@ -1990,7 +1943,9 @@ impl Ext2Fs {
         let num_blocks = dir_size / bs; // directory blocks are full-block records
         let mut block_buf = alloc::vec![0u8; bs];
 
-        // Pass 1 — walk existing blocks for a slot, and check for duplicate.
+        // Pass 1 — walk existing blocks for a slot, and check for duplicate.  The
+        // name may be in any block, so all are read before the slot is used.
+        let mut found: Option<(u32, usize, bool, usize)> = None; // (block, slot)
         for blk_idx in 0..num_blocks {
             let phys = self.resolve_block(parent_inode, blk_idx);
             if phys == 0 { continue; } // sparse — skip for insertion search
@@ -2041,34 +1996,41 @@ impl Ext2Fs {
                 offset += rec_len;
             }
 
-            if let Some((slot_off, is_dead, fitted)) = slot {
-                // Apply placement.
-                if is_dead {
-                    // Reuse: keep rec_len, overwrite header + name.
-                    let kept_reclen = u16::from_le_bytes(
-                        [block_buf[slot_off+4], block_buf[slot_off+5]]) as usize;
-                    write_dir_entry(&mut block_buf, slot_off,
-                        child_ino, kept_reclen,
-                        name_bytes, child_file_type);
-                } else {
-                    // Split: shrink existing entry's rec_len to its minimum,
-                    // place new entry in the released tail.
-                    let old_reclen = u16::from_le_bytes(
-                        [block_buf[slot_off+4], block_buf[slot_off+5]]) as usize;
-                    let new_off = slot_off + fitted;
-                    let new_reclen = old_reclen - fitted;
-                    // Patch the predecessor's rec_len.
-                    block_buf[slot_off+4..slot_off+6]
-                        .copy_from_slice(&(fitted as u16).to_le_bytes());
-                    write_dir_entry(&mut block_buf, new_off,
-                        child_ino, new_reclen,
-                        name_bytes, child_file_type);
-                }
-                if self.write_block(phys, &block_buf).is_err() {
-                    return Err(VfsError::Io);
-                }
-                return Ok(());
+            if let (None, Some((off, dead, fitted))) = (found, slot) {
+                found = Some((phys, off, dead, fitted));
             }
+        }
+
+        if let Some((phys, slot_off, is_dead, fitted)) = found {
+            // Apply placement.
+            if self.read_block(phys, &mut block_buf).is_err() {
+                return Err(VfsError::Io);
+            }
+            if is_dead {
+                // Reuse: keep rec_len, overwrite header + name.
+                let kept_reclen = u16::from_le_bytes(
+                    [block_buf[slot_off+4], block_buf[slot_off+5]]) as usize;
+                write_dir_entry(&mut block_buf, slot_off,
+                    child_ino, kept_reclen,
+                    name_bytes, child_file_type);
+            } else {
+                // Split: shrink existing entry's rec_len to its minimum,
+                // place new entry in the released tail.
+                let old_reclen = u16::from_le_bytes(
+                    [block_buf[slot_off+4], block_buf[slot_off+5]]) as usize;
+                let new_off = slot_off + fitted;
+                let new_reclen = old_reclen - fitted;
+                // Patch the predecessor's rec_len.
+                block_buf[slot_off+4..slot_off+6]
+                    .copy_from_slice(&(fitted as u16).to_le_bytes());
+                write_dir_entry(&mut block_buf, new_off,
+                    child_ino, new_reclen,
+                    name_bytes, child_file_type);
+            }
+            if self.write_block(phys, &block_buf).is_err() {
+                return Err(VfsError::Io);
+            }
+            return Ok(());
         }
 
         // Pass 2 — no existing block had room.  Allocate one new block,
@@ -2202,25 +2164,86 @@ impl Ext2Fs {
         -> Result<(), &'static str>
     {
         let was_dir = (inode.mode & S_IFMT) == S_IFDIR;
-        // Free all data blocks first.  For regular files this walks the
-        // direct + indirect tree; for symlinks we may have a slow-link
-        // tail (free_blocks_from leaves the text in a fast symlink
-        // alone).  For directories we free every block they own.
-        self.free_blocks_from(&mut inode, 0);
+        // All its blocks; none for a fast symlink.
+        let unused = self.detach_blocks_from(&mut inode, 0);
         // Mark dtime + clear mode so e2fsck recognises the slot as free.
         inode.dtime = current_unix_time();
         inode.size = 0;
         inode.links_count = 0;
         self.write_inode(inode_num, &inode)?;
+        unused.into_iter().for_each(|block| self.free_block(block));
         // Finally release the inode-bitmap bit.
         self.free_inode(inode_num as u32, was_dir);
         Ok(())
     }
 
-    /// Internal helper for create_file / create_dir: build a freshly-
-    /// initialised inode with the given mode bits.  Timestamps are set
-    /// from the live RTC; uid / gid default to 0 (root) — PR-C does not
-    /// thread per-process credentials through the create path.
+    /// The inode of a directory that is to get a new entry.  ENOENT for one that
+    /// was removed and is only open.
+    fn parent_for_new_name(&self, inode: u64) -> VfsResult<Ext2Inode> {
+        let parent = self.read_inode(inode).ok_or(VfsError::NotFound)?;
+        if (parent.mode & S_IFMT) != S_IFDIR {
+            return Err(VfsError::NotADirectory);
+        }
+        if parent.links_count == 0 {
+            return Err(VfsError::NotFound);
+        }
+        Ok(parent)
+    }
+
+    /// `unlink_entry` for a caller that holds `changes`.
+    fn unlink_entry_locked(&self, parent_inode: u64, name: &str, kind: Unlink) -> VfsResult<u64> {
+        // POSIX unlink(2) split form: remove the name→inode binding from
+        // the parent directory but leave the target inode in place; the
+        // VFS layer calls `remove_inode` once all open fds are closed.
+        // Decrements the target's `i_links_count`.  For directories the
+        // parent's `i_links_count` is also decremented (the child's `..`
+        // back-link is going away).
+        let parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
+        if (parent.mode & S_IFMT) != S_IFDIR {
+            return Err(VfsError::NotADirectory);
+        }
+        // rmdir(2) and unlink(2) each take one kind of file, and only an empty
+        // directory can go (ENOTEMPTY).
+        let target_ino = self.read_dir_entries(&parent).into_iter()
+            .find(|(_, n, _)| n == name)
+            .map(|(i, _, _)| i as u64)
+            .ok_or(VfsError::NotFound)?;
+        let target = self.read_inode(target_ino).ok_or(VfsError::NotFound)?;
+        let is_dir = (target.mode & S_IFMT) == S_IFDIR;
+        kind.check(is_dir)?;
+        if is_dir && !self.dir_is_empty(&target) {
+            return Err(VfsError::NotEmpty);
+        }
+        let dead_ino = self.remove_dir_entry(&parent, name)?;
+        // Evict dentry-cache entries for this parent (PR-E).
+        self.dentry_cache_evict_parent(parent_inode);
+        // Decrement target's links_count.
+        if let Some(mut target) = self.read_inode(dead_ino as u64) {
+            // An empty directory has no name left: its "." does not count.
+            target.links_count = if is_dir { 0 } else { target.links_count.saturating_sub(1) };
+            target.ctime = current_unix_time();
+            let _ = self.write_inode(dead_ino as u64, &target);
+            // Directory case: parent loses one ref from the child's `..`.
+            if (target.mode & S_IFMT) == S_IFDIR {
+                if let Some(mut p) = self.read_inode(parent_inode) {
+                    p.links_count = p.links_count.saturating_sub(1);
+                    p.mtime = current_unix_time();
+                    p.ctime = p.mtime;
+                    let _ = self.write_inode(parent_inode, &p);
+                }
+            } else {
+                if let Some(mut p) = self.read_inode(parent_inode) {
+                    p.mtime = current_unix_time();
+                    p.ctime = p.mtime;
+                    let _ = self.write_inode(parent_inode, &p);
+                }
+            }
+        }
+        Ok(dead_ino as u64)
+    }
+
+    /// Internal helper for `create` and `symlink`: a freshly initialised inode
+    /// with the given mode bits, marked with the present time and owned by root.
     fn make_new_inode(&self, mode: u16, links_count: u16) -> Ext2Inode {
         let t = current_unix_time();
         Ext2Inode {
@@ -2475,8 +2498,14 @@ impl Ext2Fs {
 
     /// Insert a (parent, name) → child mapping into the dentry cache.
     /// If the cache is at capacity, the oldest entry is evicted (FIFO).
-    fn dentry_cache_insert(&self, parent: u64, name: &str, child: u64) {
+    ///
+    /// `gen` is `dentry_gen` from before the directory was read.  If anything was
+    /// evicted since, the name may be gone already and is not kept.
+    fn dentry_cache_insert(&self, parent: u64, name: &str, child: u64, gen: u64) {
         let mut state = self.state.lock();
+        if state.dentry_gen != gen {
+            return;
+        }
         // Evict if at capacity.
         if state.dentry_map.len() >= DENTRY_CACHE_CAP {
             if let Some(oldest) = state.dentry_fifo.pop_front() {
@@ -2506,8 +2535,8 @@ impl Ext2Fs {
     /// so the cache cannot serve stale positive entries.
     fn dentry_cache_evict_parent(&self, parent: u64) {
         let mut state = self.state.lock();
-        let old_len = state.dentry_map.len();
-        if old_len == 0 { return; }
+        state.dentry_gen += 1;
+        if state.dentry_map.is_empty() { return; }
         // Collect keys to remove (can't mutate while iterating).
         let to_remove: Vec<_> = state.dentry_map.keys()
             .filter(|(p, _)| *p == parent)
@@ -2621,7 +2650,7 @@ impl Ext2Fs {
 }
 
 // Implement FileSystemOps trait
-use crate::vfs::{FileSystemOps, FileStat, FileType, Unlink, VfsResult};
+use crate::vfs::{FileSystemOps, FileStat, FileType, NewNode, Unlink, VfsResult};
 
 // Need Send + Sync. read_fn is a function pointer (Send+Sync), rest is plain data.
 unsafe impl Send for Ext2Fs {}
@@ -2642,19 +2671,20 @@ impl FileSystemOps for Ext2Fs {
 
     fn stat(&self, inode: u64) -> VfsResult<FileStat> {
         let ino = self.read_inode(inode).ok_or(VfsError::NotFound)?;
-        let file_type = match ino.mode & S_IFMT {
-            S_IFDIR => FileType::Directory,
-            S_IFLNK => FileType::SymLink,
-            _ => FileType::RegularFile,
-        };
+        let (uid, gid) = ino.owner();
         Ok(FileStat {
             inode,
-            file_type,
+            file_type: ino.file_type(),
             size: ino.size as u64,
             permissions: (ino.mode & 0o7777) as u32,
             created: ino.ctime as u64,
             modified: ino.mtime as u64,
             accessed: ino.atime as u64,
+            nlink: ino.links_count as u64,
+            uid,
+            gid,
+            rdev: ino.rdev(),
+            ..Default::default()
         })
     }
 
@@ -2664,14 +2694,28 @@ impl FileSystemOps for Ext2Fs {
         // (EIO) — NOT a silent short read.  Callers (page-cache prepopulate,
         // demand-fault) rely on this to avoid installing zero pages over real
         // file data; per POSIX read(2) an I/O error is distinct from EOF.
-        self.read_inode_data(&ino, offset, buf).map_err(|_| VfsError::Io)
+        let n = self.read_inode_data(&ino, offset, buf).map_err(|_| VfsError::Io)?;
+        // The access time changes in memory only.  It gets to the disk with the
+        // next change of the inode, and is lost if there is none: a disk write
+        // for every read would cost too much.
+        if n > 0 {
+            let now = current_unix_time();
+            if let Some(cached) = self.state.lock().inode_map.get_mut(&inode) {
+                cached.atime = now;
+            }
+        }
+        Ok(n)
     }
 
     fn write(&self, inode: u64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        let _changes = self.lock_changes();
         let ino = self.read_inode(inode).ok_or(VfsError::NotFound)?;
         // POSIX write(2): writing to a directory returns EISDIR.
         if (ino.mode & S_IFMT) == S_IFDIR {
             return Err(VfsError::IsADirectory);
+        }
+        if !ino.has_blocks() {
+            return Err(VfsError::InvalidArg);
         }
         self.write_inode_data(inode, ino, offset, data)
             .map_err(|e| {
@@ -2687,13 +2731,14 @@ impl FileSystemOps for Ext2Fs {
             return Ok(child);
         }
         // Cache miss: fall through to linear scan.
+        let gen = self.state.lock().dentry_gen;
         let ino = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
         let entries = self.read_dir_entries(&ino);
         for (entry_ino, entry_name, _) in entries {
             if entry_name == name {
                 let child = entry_ino as u64;
                 // Populate cache on successful lookup.
-                self.dentry_cache_insert(parent_inode, name, child);
+                self.dentry_cache_insert(parent_inode, name, child, gen);
                 return Ok(child);
             }
         }
@@ -2712,66 +2757,72 @@ impl FileSystemOps for Ext2Fs {
         let mut result = Vec::new();
         for (offset, entry_ino, name, ft) in entries {
             if name == "." || name == ".." { continue; }
-            let file_type = match ft {
-                2 => FileType::Directory,
-                7 => FileType::SymLink,
-                _ => FileType::RegularFile,
-            };
+            let file_type = TYPES.iter().find(|t| t.2 == ft).map_or(FileType::RegularFile, |t| t.0);
             result.push((offset, name, entry_ino as u64, file_type));
         }
         Ok(result)
     }
 
     fn create_file(&self, parent_inode: u64, name: &str) -> VfsResult<u64> {
-        // POSIX open(2) O_CREAT semantics: parent must be a directory; the
-        // resulting inode is a regular file with i_mode = S_IFREG | 0o644
-        // (the kernel applies umask at the syscall layer — we hand back
-        // raw 0644 here and let the personality layer mask later).
-        let mut parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
-        if (parent.mode & S_IFMT) != S_IFDIR {
-            return Err(VfsError::NotADirectory);
-        }
-        let new_ino = self.alloc_inode(false).ok_or(VfsError::NoSpace)?;
-        let inode = self.make_new_inode(S_IFREG | 0o644, 1);
-        self.write_inode(new_ino as u64, &inode)
-            .map_err(|_| VfsError::Io)?;
-        // Insert the dir-entry.  On failure we must roll back the inode
-        // allocation so we don't leak the bitmap bit.
-        match self.insert_dir_entry(&mut parent, parent_inode, name,
-            new_ino, EXT2_FT_REG_FILE)
-        {
-            Ok(()) => {
-                // insert_dir_entry persists `parent` only when it had to
-                // grow into a new block; for the in-place split / reuse
-                // paths we still need to bump parent's mtime/ctime.  Do
-                // a single defensive write — duplicate writes are
-                // idempotent (RMW touches the same 512-byte sector).
-                let t = current_unix_time();
-                parent.mtime = t;
-                parent.ctime = t;
-                let _ = self.write_inode(parent_inode, &parent);
-                // Evict stale dentry-cache entries for this parent (PR-E).
-                self.dentry_cache_evict_parent(parent_inode);
-                Ok(new_ino as u64)
-            }
-            Err(e) => {
-                self.free_inode(new_ino, false);
-                Err(e)
-            }
-        }
+        self.create(parent_inode, name, &NewNode::new(FileType::RegularFile, 0o644))
     }
 
     fn create_dir(&self, parent_inode: u64, name: &str) -> VfsResult<u64> {
+        self.create(parent_inode, name, &NewNode::new(FileType::Directory, 0o755))
+    }
+
+    fn create(&self, parent_inode: u64, name: &str, node: &NewNode) -> VfsResult<u64> {
+        let _changes = self.lock_changes();
+        let (_, type_bits, dir_type) = *TYPES.iter().find(|t| t.0 == node.file_type)
+            .ok_or(VfsError::NotPermitted)?;
+        let mode = type_bits | (node.permissions & 0o7777) as u16;
+        let mut parent = self.parent_for_new_name(parent_inode)?;
+        if node.file_type != FileType::Directory {
+            let new_ino = self.alloc_inode(false).ok_or(VfsError::NoSpace)?;
+            node.takes_number(new_ino as u64);
+            let mut inode = self.make_new_inode(mode, 1);
+            inode.set_owner(node.uid, node.gid);
+            if matches!(node.file_type, FileType::CharDevice | FileType::BlockDevice) {
+                inode.block[(node.rdev > 0xffff) as usize] = node.rdev as u32;
+            }
+            self.write_inode(new_ino as u64, &inode)
+                .map_err(|_| VfsError::Io)?;
+            // Insert the dir-entry.  On failure we must roll back the inode
+            // allocation so we don't leak the bitmap bit.
+            return match self.insert_dir_entry(&mut parent, parent_inode, name,
+                new_ino, dir_type)
+            {
+                Ok(()) => {
+                    // insert_dir_entry persists `parent` only when it had to
+                    // grow into a new block; for the in-place split / reuse
+                    // paths we still need to bump parent's mtime/ctime.  Do
+                    // a single defensive write — duplicate writes are
+                    // idempotent (RMW touches the same 512-byte sector).
+                    let t = current_unix_time();
+                    parent.mtime = t;
+                    parent.ctime = t;
+                    let _ = self.write_inode(parent_inode, &parent);
+                    // Evict stale dentry-cache entries for this parent (PR-E).
+                    self.dentry_cache_evict_parent(parent_inode);
+                    Ok(new_ino as u64)
+                }
+                Err(e) => {
+                    self.free_inode(new_ino, false);
+                    Err(e)
+                }
+            };
+        }
+
         // POSIX mkdir(2): allocate inode, allocate one data block for the
         // initial `.`/`..` entries, link into parent.  i_links_count starts
         // at 2 (the `.` self-link plus the parent's name→inode link) per
         // spec §3.1 "Linked directory entries".
-        let mut parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
-        if (parent.mode & S_IFMT) != S_IFDIR {
-            return Err(VfsError::NotADirectory);
+        if parent.links_count >= EXT2_LINK_MAX {
+            return Err(VfsError::TooManyLinks);
         }
         let new_ino = self.alloc_inode(true).ok_or(VfsError::NoSpace)?;
-        let mut inode = self.make_new_inode(S_IFDIR | 0o755, 2);
+        let mut inode = self.make_new_inode(mode, 2);
+        inode.set_owner(node.uid, node.gid);
         // Allocate the directory's first data block via ensure_block.
         // This populates inode.block[0] and i_blocks; size is updated by
         // hand to one full block.
@@ -2806,7 +2857,7 @@ impl FileSystemOps for Ext2Fs {
                 // Bump parent's links_count by 1 for the new child's `..`
                 // back-reference, plus mtime/ctime.
                 let t = current_unix_time();
-                parent.links_count = parent.links_count.saturating_add(1);
+                parent.links_count += 1;
                 parent.mtime = t;
                 parent.ctime = t;
                 let _ = self.write_inode(parent_inode, &parent);
@@ -2831,10 +2882,14 @@ impl FileSystemOps for Ext2Fs {
     }
 
     fn truncate(&self, inode: u64, size: u64) -> VfsResult<()> {
+        let _changes = self.lock_changes();
         let ino = self.read_inode(inode).ok_or(VfsError::NotFound)?;
         // POSIX ftruncate(2) / truncate(2): EISDIR on a directory.
         if (ino.mode & S_IFMT) == S_IFDIR {
             return Err(VfsError::IsADirectory);
+        }
+        if !ino.has_blocks() {
+            return Err(VfsError::InvalidArg);
         }
         // Cap at i_size's representable range — we do not support
         // EXT2_FEATURE_RO_COMPAT_LARGE_FILE (i_dir_acl as size_high) in
@@ -2858,56 +2913,12 @@ impl FileSystemOps for Ext2Fs {
     }
 
     fn unlink_entry(&self, parent_inode: u64, name: &str, kind: Unlink) -> VfsResult<u64> {
-        // POSIX unlink(2) split form: remove the name→inode binding from
-        // the parent directory but leave the target inode in place; the
-        // VFS layer calls `remove_inode` once all open fds are closed.
-        // Decrements the target's `i_links_count`.  For directories the
-        // parent's `i_links_count` is also decremented (the child's `..`
-        // back-link is going away).
-        let parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
-        if (parent.mode & S_IFMT) != S_IFDIR {
-            return Err(VfsError::NotADirectory);
-        }
-        // rmdir(2) and unlink(2) each take one kind of file, and only an empty
-        // directory can go (ENOTEMPTY).
-        let target_ino = self.read_dir_entries(&parent).into_iter()
-            .find(|(_, n, _)| n == name)
-            .map(|(i, _, _)| i as u64)
-            .ok_or(VfsError::NotFound)?;
-        let target = self.read_inode(target_ino).ok_or(VfsError::NotFound)?;
-        let is_dir = (target.mode & S_IFMT) == S_IFDIR;
-        kind.check(is_dir)?;
-        if is_dir && !self.dir_is_empty(&target) {
-            return Err(VfsError::NotEmpty);
-        }
-        let dead_ino = self.remove_dir_entry(&parent, name)?;
-        // Evict dentry-cache entries for this parent (PR-E).
-        self.dentry_cache_evict_parent(parent_inode);
-        // Decrement target's links_count.
-        if let Some(mut target) = self.read_inode(dead_ino as u64) {
-            target.links_count = target.links_count.saturating_sub(1);
-            target.ctime = current_unix_time();
-            let _ = self.write_inode(dead_ino as u64, &target);
-            // Directory case: parent loses one ref from the child's `..`.
-            if (target.mode & S_IFMT) == S_IFDIR {
-                if let Some(mut p) = self.read_inode(parent_inode) {
-                    p.links_count = p.links_count.saturating_sub(1);
-                    p.mtime = current_unix_time();
-                    p.ctime = p.mtime;
-                    let _ = self.write_inode(parent_inode, &p);
-                }
-            } else {
-                if let Some(mut p) = self.read_inode(parent_inode) {
-                    p.mtime = current_unix_time();
-                    p.ctime = p.mtime;
-                    let _ = self.write_inode(parent_inode, &p);
-                }
-            }
-        }
-        Ok(dead_ino as u64)
+        let _changes = self.lock_changes();
+        self.unlink_entry_locked(parent_inode, name, kind)
     }
 
     fn remove_inode(&self, inode: u64) -> VfsResult<()> {
+        let _changes = self.lock_changes();
         // Final teardown — called after the last open fd is closed.  If
         // `i_links_count` is still > 0 the inode is reachable from some
         // surviving directory entry and we must NOT free it (e.g. a hard-
@@ -2939,10 +2950,8 @@ impl FileSystemOps for Ext2Fs {
     /// Per POSIX `symlink(2)`, the parent must be a directory and the name
     /// must not already exist.
     fn symlink(&self, parent_inode: u64, name: &str, target: &str) -> VfsResult<u64> {
-        let mut parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
-        if (parent.mode & S_IFMT) != S_IFDIR {
-            return Err(VfsError::NotADirectory);
-        }
+        let _changes = self.lock_changes();
+        let mut parent = self.parent_for_new_name(parent_inode)?;
         let target_bytes = target.as_bytes();
         if target_bytes.is_empty() || target_bytes.len() > 4095 {
             return Err(VfsError::InvalidArg);
@@ -3006,19 +3015,21 @@ impl FileSystemOps for Ext2Fs {
     /// the dir-entry ensures the inode is not freed if a concurrent unlink on
     /// the old name fires between the two steps.
     fn link(&self, target_inode: u64, parent_inode: u64, name: &str) -> VfsResult<()> {
+        let _changes = self.lock_changes();
         let mut target = self.read_inode(target_inode).ok_or(VfsError::NotFound)?;
-        // POSIX link(2): hard-linking a directory returns EPERM (privilege
-        // required, not granted at the FS layer).
         if (target.mode & S_IFMT) == S_IFDIR {
-            return Err(VfsError::PermissionDenied);
+            return Err(VfsError::NotPermitted);
         }
-        let mut parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
-        if (parent.mode & S_IFMT) != S_IFDIR {
-            return Err(VfsError::NotADirectory);
+        if target.links_count == 0 {
+            return Err(VfsError::NotFound); // only open, without a name
         }
-        // Bump links_count before inserting the dir-entry so the inode is
-        // kept alive even if a concurrent remove fires between the two steps.
-        target.links_count = target.links_count.saturating_add(1);
+        if target.links_count >= EXT2_LINK_MAX {
+            return Err(VfsError::TooManyLinks);
+        }
+        let mut parent = self.parent_for_new_name(parent_inode)?;
+        // Bump links_count before inserting the dir-entry: after a crash between
+        // the two, a count that is too high is harmless.
+        target.links_count += 1;
         target.ctime = current_unix_time();
         self.write_inode(target_inode, &target).map_err(|_| VfsError::Io)?;
 
@@ -3068,6 +3079,7 @@ impl FileSystemOps for Ext2Fs {
     /// idempotent directory block write.
     fn rename(&self, old_parent: u64, old_name: &str,
               new_parent: u64, new_name: &str, noreplace: bool) -> VfsResult<Option<u64>> {
+        let _changes = self.lock_changes();
         // Locate the inode being moved.
         let old_p_inode = self.read_inode(old_parent).ok_or(VfsError::NotFound)?;
         if (old_p_inode.mode & S_IFMT) != S_IFDIR {
@@ -3084,10 +3096,7 @@ impl FileSystemOps for Ext2Fs {
         let victim_is_dir = (victim.mode & S_IFMT) == S_IFDIR;
 
         // Validate new_parent is a directory.
-        let mut new_p_inode = self.read_inode(new_parent).ok_or(VfsError::NotFound)?;
-        if (new_p_inode.mode & S_IFMT) != S_IFDIR {
-            return Err(VfsError::NotADirectory);
-        }
+        let mut new_p_inode = self.parent_for_new_name(new_parent)?;
 
         // If new_name already exists, unlink it (POSIX rename(2) §ERRORS).
         // Two names of one file: succeed and do nothing.  Only a directory
@@ -3117,7 +3126,7 @@ impl FileSystemOps for Ext2Fs {
                 }
                 // Unlink the existing entry.  The caller frees the inode, once
                 // it is not open any more.
-                replaced = Some(self.unlink_entry(new_parent, new_name, Unlink::Any)?);
+                replaced = Some(self.unlink_entry_locked(new_parent, new_name, Unlink::Any)?);
             }
         }
 
@@ -3126,9 +3135,17 @@ impl FileSystemOps for Ext2Fs {
 
         // Insert the new dir-entry in new_parent.  EEXIST if the name has come
         // into being since the check above.
+        // The file has two names until the old one is removed, and is counted so: if
+        // this thread is killed in between, removing one must not free the file.
         let ft = ext2_ft_from_mode(victim.mode);
-        self.insert_dir_entry(&mut new_p_inode, new_parent, new_name,
-            victim_ino as u32, ft)?;
+        let counted = Ext2Inode { links_count: victim.links_count + 1, ..victim };
+        self.write_inode(victim_ino, &counted).map_err(|_| VfsError::Io)?;
+        if let Err(e) = self.insert_dir_entry(&mut new_p_inode, new_parent, new_name,
+            victim_ino as u32, ft)
+        {
+            let _ = self.write_inode(victim_ino, &victim);
+            return Err(e);
+        }
 
         // Remove the old dir-entry.  We call remove_dir_entry directly to
         // avoid decrementing links_count a second time (the entry is being
@@ -3185,6 +3202,12 @@ impl FileSystemOps for Ext2Fs {
             }
         }
 
+        if let Some(mut moved) = self.read_inode(victim_ino) {
+            moved.links_count = moved.links_count.saturating_sub(1);
+            moved.ctime = current_unix_time();
+            let _ = self.write_inode(victim_ino, &moved);
+        }
+
         // Evict dentry-cache entries for both parents (PR-E): the old
         // name is gone from old_parent; new_parent may have a new entry
         // (or a replaced one) under new_name.
@@ -3204,6 +3227,7 @@ impl FileSystemOps for Ext2Fs {
     /// (permissions + setuid/setgid/sticky) are stored; the file-type bits
     /// are always preserved from the existing inode.
     fn chmod(&self, inode: u64, mode: u32) -> VfsResult<()> {
+        let _changes = self.lock_changes();
         let mut ino = self.read_inode(inode).ok_or(VfsError::NotFound)?;
         // Preserve file-type bits; replace permission bits only.
         ino.mode = (ino.mode & S_IFMT) | ((mode as u16) & 0o7777);
@@ -3218,15 +3242,16 @@ impl FileSystemOps for Ext2Fs {
     /// `i_ctime` is always updated to the current wall-clock time when any
     /// timestamp changes, per POSIX.1-2017 §2 "file times update rules".
     fn utimes(&self, inode: u64, atime: Option<u64>, mtime: Option<u64>) -> VfsResult<()> {
+        let _changes = self.lock_changes();
         let mut ino = self.read_inode(inode).ok_or(VfsError::NotFound)?;
         if atime.is_none() && mtime.is_none() {
             return Ok(());
         }
         if let Some(a) = atime {
-            ino.atime = a.min(u32::MAX as u64) as u32;
+            ino.atime = clamp_time(a);
         }
         if let Some(m) = mtime {
-            ino.mtime = m.min(u32::MAX as u64) as u32;
+            ino.mtime = clamp_time(m);
         }
         ino.ctime = current_unix_time();
         self.write_inode(inode, &ino).map_err(|_| VfsError::Io)
@@ -3239,9 +3264,9 @@ impl FileSystemOps for Ext2Fs {
     /// to an arbitrary value) is the personality layer's responsibility; the
     /// FS driver simply applies the values it is given.
     fn chown(&self, inode: u64, uid: u32, gid: u32) -> VfsResult<()> {
+        let _changes = self.lock_changes();
         let mut ino = self.read_inode(inode).ok_or(VfsError::NotFound)?;
-        ino.uid = (uid & 0xFFFF) as u16;
-        ino.gid = (gid & 0xFFFF) as u16;
+        ino.set_owner(uid, gid);
         ino.ctime = current_unix_time();
         self.write_inode(inode, &ino).map_err(|_| VfsError::Io)
     }
