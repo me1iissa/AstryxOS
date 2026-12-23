@@ -3632,13 +3632,16 @@ pub fn run() -> ! {
 
     // ── Test 236: kstack zero on dead-stack cache push (H5) ──────────────
     // Allocates a kernel-size stack, fills it with a sentinel, pushes it
-    // through `push_dead_stack`, pops it back, and asserts every byte is
+    // through `push_dead_stack`, takes it back, and asserts every byte is
     // zero.  Regression guard for finding H5 of the 2026-05-16 security
     // audit (CWE-244 information disclosure across thread boundaries).
     #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
     {
         total += 1;
         if test_236_dead_stack_zeroing() { passed += 1; }
+        // Test 236 handles cache entries itself, so check them right after it.
+        total += 1;
+        if test_held_kstacks_own_their_frames("after test 236") { passed += 1; }
     }
 
     // ── Test 294: dead-kstack per-CPU switch-generation quiescence gate ───
@@ -4436,6 +4439,10 @@ pub fn run() -> ! {
 
     total += 1;
     if test_no_page_tables_freed_while_loaded_here() { passed += 1; }
+
+    // Last of all: no test left a kernel stack both reusable and free.
+    total += 1;
+    if test_held_kstacks_own_their_frames("end of suite") { passed += 1; }
 
     let (at_bound, loaded) = crate::proc::exit_test_hook::drain_counts();
     test_println!("  whole suite: drain waits at their bound={} address spaces freed while loaded={}",
@@ -63528,8 +63535,10 @@ fn test_235_elf_loader_hardening() -> bool {
 //      from the prior thread.
 //   3. Call `push_dead_stack_pub` (the test-visible shim around the
 //      same internal function the reaper uses).
-//   4. Pop it back via `pop_dead_stack`.
+//   4. Take that same stack back out of the cache (`test_take_dead_stack`).
+//      The cache normally holds other stacks too, and they are not ours.
 //   5. Read every byte of the recycled region and assert it is zero.
+//   6. Free the stack, which only the test owns again, exactly once.
 //
 // CWE-244 (Improper Clean Up on Thrown Exception in the broader
 // "recycled-resource leak of residual data" class).
@@ -63550,6 +63559,12 @@ fn test_236_dead_stack_zeroing() -> bool {
         }
     };
     let base_virt = crate::proc::KERNEL_VIRT_OFFSET + phys;
+    // Only call this while the test owns the stack, i.e. not while it is cached.
+    let free_stack = || {
+        for p in 0..STACK_PAGES {
+            crate::mm::pmm::free_page(phys + (p as u64) * 0x1000);
+        }
+    };
 
     // Fill with the sentinel byte to mimic residual content.
     unsafe {
@@ -63559,94 +63574,47 @@ fn test_236_dead_stack_zeroing() -> bool {
     // Sanity: the sentinel is in place before the push.
     let pre = unsafe { core::ptr::read_volatile(base_virt as *const u8) };
     if pre != SENTINEL {
+        free_stack();
         test_fail!("test236", "sentinel write did not stick (read={:#x})", pre);
-        for p in 0..STACK_PAGES {
-            crate::mm::pmm::free_page(phys + (p as u64) * 0x1000);
-        }
         return false;
     }
 
-    // Push through the public shim — same code path the reaper uses.
-    let pushed = crate::sched::push_dead_stack_pub(base_virt);
-    if !pushed {
-        // The cache may already be full from prior tests.  Drop the stack
-        // back to PMM and report a soft pass (the zeroing has happened
-        // before the cache-full check returned false, so the stack is
-        // still zeroed — we can verify that).
-        test_println!("  cache full — verifying zeroing happened anyway");
-        let mut nonzero = 0u32;
-        for off in 0..STACK_BYTES {
-            let b = unsafe { core::ptr::read_volatile((base_virt + off as u64) as *const u8) };
-            if b != 0 { nonzero += 1; if nonzero <= 4 { test_println!("    nonzero at off={:#x} = {:#x}", off, b); } }
-        }
-        for p in 0..STACK_PAGES {
-            crate::mm::pmm::free_page(phys + (p as u64) * 0x1000);
-        }
-        if nonzero != 0 {
-            test_fail!("test236", "{} nonzero bytes after push (cache-full path)", nonzero);
-            return false;
-        }
-        test_pass!("kstack zeroed even when dead-stack cache was full");
-        return true;
-    }
-
-    // Pop it back to recover the same base.  Use the test-only force shim
-    // that bypasses the `DEAD_STACK_QUIESCE_TICKS` gate added in PR #348 —
-    // a same-frame push/pop pair would otherwise be withheld for ~20 ms
-    // (TICK_HZ=100 × 2 ticks) and the test would deterministically fail.
-    // Production callers continue to use the quiesced `pop_dead_stack`.
-    //
-    // The pop returns `(base, size)`; size is verified below to match
-    // the honest extent we pushed, closing the
-    // `push_dead_stack`/`CachedDeadStack` bounded-zero-fill contract
-    // (PR #399 STACK_CANARY_CORRUPT closure).
-    let popped = crate::sched::pop_dead_stack_force();
-    let popped_base = match popped {
-        Some((b, sz)) if b == base_virt => {
-            if sz != STACK_BYTES as u64 {
-                test_fail!(
-                    "test236",
-                    "pop returned size {} != pushed {} for base {:#x}",
-                    sz, STACK_BYTES, b,
-                );
-                for p in 0..STACK_PAGES {
-                    crate::mm::pmm::free_page(phys + (p as u64) * 0x1000);
-                }
+    // Push through the public shim — same code path the reaper uses.  A push
+    // that succeeds hands the stack to the cache.
+    if crate::sched::push_dead_stack_pub(base_virt) {
+        match crate::sched::test_take_dead_stack(base_virt) {
+            Some(size) if size == STACK_BYTES as u64 => {}
+            Some(size) => {
+                free_stack();
+                test_fail!("test236", "cache recorded size {} for {:#x}, pushed {}",
+                    size, base_virt, STACK_BYTES);
                 return false;
             }
-            b
+            None => {
+                // Someone else took it and will release it: not ours to free.
+                test_fail!("test236", "stack {:#x} is not in the cache after its push", base_virt);
+                return false;
+            }
         }
-        Some((other, _)) => {
-            // Another reaped stack was on top of the cache.  Push our
-            // base back first so we don't lose it, then re-pop until we
-            // hit our base.  In practice the test runs early and the
-            // cache is shallow; this branch is defensive.
-            test_println!("  popped {:#x} != {:#x}, scanning cache", other, base_virt);
-            // Best-effort: just measure the popped base's zero-state.
-            other
-        }
-        None => {
-            test_fail!("test236", "pop_dead_stack returned None after a successful push");
-            return false;
-        }
-    };
+    } else {
+        // Cache full: the stack was zeroed before it was refused, and it never
+        // left the test's hands.
+        test_println!("  cache full — verifying zeroing happened anyway");
+    }
 
     // Verify zero across the entire stack range.
     let mut nonzero = 0u32;
     let mut first_offset = usize::MAX;
     let mut first_byte = 0u8;
     for off in 0..STACK_BYTES {
-        let b = unsafe { core::ptr::read_volatile((popped_base + off as u64) as *const u8) };
+        let b = unsafe { core::ptr::read_volatile((base_virt + off as u64) as *const u8) };
         if b != 0 {
             if nonzero == 0 { first_offset = off; first_byte = b; }
             nonzero += 1;
         }
     }
 
-    // Return the page allocation to the PMM so we don't leak it.
-    for p in 0..STACK_PAGES {
-        crate::mm::pmm::free_page(phys + (p as u64) * 0x1000);
-    }
+    free_stack();
 
     if nonzero != 0 {
         test_fail!("test236",
@@ -63655,8 +63623,35 @@ fn test_236_dead_stack_zeroing() -> bool {
         return false;
     }
 
-    test_pass!("push_dead_stack → pop_dead_stack: full kstack zeroed (CWE-244)");
+    test_pass!("push_dead_stack → dead-stack cache: full kstack zeroed (CWE-244)");
     true
+}
+
+/// Every kernel stack that waits for re-use or for its release still owns all
+/// its page frames.  A test that frees a stack which is still listed there makes
+/// the same memory a kernel stack and an ordinary page at once, and whatever
+/// runs later in the boot is corrupted; this names the fault instead.
+fn test_held_kstacks_own_their_frames(when: &str) -> bool {
+    let name = alloc::format!("kernel stacks held for re-use own their frames ({})", when);
+    test_header!(name.as_str());
+    match crate::sched::test_check_held_kstack_frames() {
+        // The suite creates threads throughout, so an empty list means that
+        // the check looked at nothing.
+        Ok(0) => {
+            test_fail!(name.as_str(), "no stack in the dead-stack cache or the quarantine");
+            false
+        }
+        Ok(stacks) => {
+            test_println!("  {} stacks, every frame marked used", stacks);
+            test_pass!(name.as_str());
+            true
+        }
+        Err((base, clear)) => {
+            test_fail!(name.as_str(),
+                "stack {:#x} is listed for re-use but {} of its frames are free", base, clear);
+            false
+        }
+    }
 }
 
 // ── Test 294: dead-kstack per-CPU switch-generation quiescence gate ────────
