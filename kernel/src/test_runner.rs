@@ -33188,6 +33188,69 @@ fn test_x11_query_extension_event_bases() -> bool {
             }
         }
     }
+
+    // Every extension the server lists, with its event and error counts from the
+    // published protocol headers (shapeconst.h, shm.h, XIproto.h, XKB.h,
+    // xfixeswire.h, randr.h, damagewire.h, syncconst.h, render.h, glxproto.h, ...).
+    // A client library claims all the codes first..first+count, whether or not
+    // this server ever sends them, so every code must have exactly one owner:
+    // events in 64..=127, errors in 128..=255 (X11 protocol, Errors and Events).
+    let counts: &[(&[u8], usize, usize)] = &[
+        (b"SHAPE", 1, 0),      (b"MIT-SHM", 1, 1),   (b"XInputExtension", 17, 5),
+        (b"XKEYBOARD", 1, 1),  (b"XFIXES", 2, 2),    (b"RANDR", 2, 5),
+        (b"DAMAGE", 1, 1),     (b"SYNC", 2, 3),      (b"RENDER", 0, 5),
+        (b"GLX", 17, 14),      (b"XTEST", 0, 0),     (b"DPMS", 0, 0),
+        (b"COMPOSITE", 0, 0),  (b"BIG-REQUESTS", 0, 0),
+    ];
+    // Walk the server's own list, so that an extension added to it later fails
+    // here until its counts are added above.
+    crate::net::unix::write(client, &[99u8, 0, 1, 0]);   // OP_LIST_EXTENSIONS
+    crate::x11::poll();
+    let mut list = [0u8; 1024];
+    let n = crate::net::unix::read(client, &mut list);
+    let listed = list[1] as usize;
+    let mut bad = 0;
+    if n < 32 || list[0] != 1 || listed != counts.len() {
+        test_println!("  ListExtensions: n={} names={}, want {} names", n, listed, counts.len());
+        bad += 1;
+    }
+    let mut owner: [Option<&str>; 256] = [None; 256];
+    let mut p = 32;
+    for _ in 0..listed {
+        let name = list.get(p + 1..p + 1 + list[p.min(1023)] as usize).unwrap_or(b"");
+        p += 1 + name.len();
+        let text = core::str::from_utf8(name).unwrap_or("?");
+        let Some(&(_, events, errors)) = counts.iter().find(|c| c.0 == name) else {
+            test_println!("  {}: listed by the server but has no counts in this test", text);
+            bad += 1; continue;
+        };
+        let Some((1, _, fe, ferr)) = query(name) else {
+            test_println!("  {}: listed but QueryExtension does not report it present", text);
+            bad += 1; continue;
+        };
+        for (kind, first, count, lo, hi) in [("event", fe, events, 64, 128), ("error", ferr, errors, 128, 256)] {
+            let first = first as usize;
+            // Without events (errors) the reply must say 0.
+            if count == 0 && first != 0 {
+                test_println!("  {}: first_{}={} but it defines none", text, kind, first);
+                bad += 1;
+            }
+            let clash = (first..first + count)
+                .find(|&c| c < lo || c >= hi || owner[c].is_some());
+            if let Some(c) = clash {
+                test_println!("  {}: {} codes {}..={}: code {} is {}", text, kind, first,
+                    first + count - 1, c, if c < lo || c >= hi { "outside the extension range" }
+                    else { owner[c].unwrap_or("?") });
+                bad += 1; continue;
+            }
+            owner[first..first + count].fill(Some(text));
+        }
+    }
+    if bad != 0 {
+        test_fail!("x11_qe_bases", "{} extension code range(s) wrong, see above", bad);
+        crate::net::unix::close(client); return false;
+    }
+    test_println!("  {} listed extensions: every event and error code has one owner ✓", listed);
     test_println!("  XInput fe={}/ferr={}, SHAPE fe={}, all bases ≥64 or 0 ✓",
         crate::x11::proto::XINPUT_FIRST_EVENT, crate::x11::proto::XINPUT_FIRST_ERROR,
         crate::x11::proto::SHAPE_FIRST_EVENT);
