@@ -4055,6 +4055,11 @@ fn current_is_dead(tid: Tid) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether thread `tid` will not run again, or not for long: it is Dead or gone.
+pub fn thread_has_ended(tid: Tid) -> bool {
+    !THREAD_TABLE.lock().iter().any(|t| t.tid == tid && t.state != ThreadState::Dead)
+}
+
 /// Test-only: mark `tid` Dead exactly as a sibling's group exit does.
 #[cfg(feature = "test-mode")]
 pub fn test_mark_dead_by_other(tid: Tid) {
@@ -5444,6 +5449,14 @@ fn drop_shared_ref(fd: &crate::vfs::FileDescriptor) {
     free(fd.inode);
 }
 
+/// The descriptor table a child gets from `parent`.  The ends of
+/// pseudo-terminals in it are counted in the same `PROCESS_TABLE` hold, so that
+/// no close(2) in the parent can come first.
+fn copy_descriptors(parent: &Process) -> Vec<Option<crate::vfs::FileDescriptor>> {
+    parent.file_descriptors.iter().flatten().for_each(crate::drivers::pty::duplicated);
+    parent.file_descriptors.clone()
+}
+
 /// Drop the pipe-end refcount associated with a single `FileDescriptor`
 /// that is about to be cleared (e.g. by `close(2)`, by `execve(2)`'s
 /// `FD_CLOEXEC` purge, or by `dup2(2)` overwriting an existing slot).
@@ -5471,7 +5484,7 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
 /// Drop the open-file-description reference of a descriptor that execve(2)
 /// (close-on-exec), dup2(2) (replaced slot) or a process exit has taken out of
 /// a descriptor table: an anonymous pipe end, a socket, an eventfd, a timerfd, a
-/// signalfd or an inotify instance.
+/// signalfd, an inotify instance or an end of a pseudo-terminal.
 /// The object goes away only with its last reference (POSIX `close()`), so one
 /// still open in another process is unaffected.  Other types carry no count
 /// here.
@@ -5486,6 +5499,8 @@ pub fn release_detached_fd(fd: &crate::vfs::FileDescriptor) {
             crate::net::unix::close(fd.inode),
         crate::vfs::FileType::EventFd => crate::ipc::eventfd::close(fd.inode),
         crate::vfs::FileType::InotifyFd => crate::ipc::inotify::close(fd.inode),
+        crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave =>
+            crate::drivers::pty::closed(fd),
         _ => drop_shared_ref(fd),
     }
 }
@@ -5497,7 +5512,7 @@ fn take_if_counted(slot: &mut Option<crate::vfs::FileDescriptor>) -> Option<crat
     let counted = match f.file_type {
         // Anonymous pipe ends only, as in `close_pipe_fd`.
         FileType::Pipe => f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0,
-        FileType::EventFd | FileType::InotifyFd => true,
+        FileType::EventFd | FileType::InotifyFd | FileType::PtyMaster | FileType::PtySlave => true,
         FileType::Socket if f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 => true,
         _ => shared_object(f).is_some(),
     };
@@ -5531,6 +5546,9 @@ fn detach_counted_fds(pid: Pid) -> Vec<crate::vfs::FileDescriptor> {
 /// again, even if the caller had left them, unless `free_process_memory` has
 /// withdrawn them.
 fn release_descriptors(pid: Pid) {
+    // First, so that a session leader that has the last descriptor of its
+    // pseudo-terminal still has the terminal.
+    crate::drivers::pty::process_exited(pid);
     for fd in detach_counted_fds(pid) {
         release_detached_fd(&fd);
     }
@@ -5550,8 +5568,8 @@ pub fn process_for_open(procs: &mut [Process], pid: Pid) -> Option<&mut Process>
 
 /// Open `fds` in `pid` at the lowest free descriptor numbers, which are
 /// returned in order: all of them, or none.  On an error the caller still owns
-/// the objects behind them and releases them: EMFILE if there is no room, ESRCH
-/// if the process is gone or ending (`process_for_open`).  A thread that gets
+/// the objects behind them and releases them: EMFILE if there is no number below
+/// the RLIMIT_NOFILE soft limit (getrlimit(2)), ESRCH if the process is gone or ending (`process_for_open`).  A thread that gets
 /// ESRCH may still run in user mode for a moment, until the exit marks it Dead.
 pub fn install_fds<const N: usize>(
     pid: Pid, fds: [crate::vfs::FileDescriptor; N],
@@ -5559,9 +5577,11 @@ pub fn install_fds<const N: usize>(
     #[cfg(feature = "test-mode")]
     exit_test_hook::group_exit_at(exit_test_hook::AT_FD_INSTALL);
     let mut procs = PROCESS_TABLE.lock();
-    let table = &mut process_for_open(&mut procs, pid).ok_or(-3i64)?.file_descriptors; // ESRCH
+    let proc = process_for_open(&mut procs, pid).ok_or(-3i64)?; // ESRCH
+    let limit = proc.rlimits_soft[7].min(crate::vfs::MAX_FDS_PER_PROCESS as u64) as usize;
+    let table = &mut proc.file_descriptors;
     let mut nums = [0; N];
-    let mut free = (0..table.len().max(crate::vfs::MAX_FDS_PER_PROCESS))
+    let mut free = (0..limit)
         .filter(|&i| table.get(i).map_or(true, |f| f.is_none()));
     for n in &mut nums {
         *n = free.next().ok_or(-24i64)?; // EMFILE
@@ -5663,7 +5683,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
             return None;
         };
         (
-            parent.file_descriptors.clone(),
+            copy_descriptors(parent),
             parent.cwd.clone(),
             parent.name,
             parent.uid,
@@ -5949,7 +5969,7 @@ pub fn fork_process_share_vm(
             return None; // EAGAIN
         }
         (
-            parent.file_descriptors.clone(),
+            copy_descriptors(parent),
             parent.cwd.clone(),
             parent.name,
             parent.uid, parent.gid, parent.euid, parent.egid,
@@ -6738,7 +6758,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
          parent_linux_abi, parent_pgid, parent_sid, parent_exe_path) = {
         let procs = PROCESS_TABLE.lock();
         let parent = procs.iter().find(|p| p.pid == parent_pid)?;
-        let fds = parent.file_descriptors.clone();
+        let fds = copy_descriptors(parent);
         let cwd = parent.cwd.clone();
         let name = parent.name;
         (fds, cwd, name, parent.cr3, 0u64, parent.linux_abi, parent.pgid, parent.sid,

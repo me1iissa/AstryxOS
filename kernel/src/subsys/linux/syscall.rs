@@ -2587,6 +2587,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                             } else {
                                                 crate::proc::add_shared_ref(fdesc);
                                             }
+                                            crate::drivers::pty::duplicated(fdesc);
                                         }
                                         cloned
                                     } else { None }
@@ -6431,7 +6432,7 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
         return -9; // EBADF
     }
 
-    if let Some(r) = crate::syscall::console_rw(pid, fd as usize, buf, count, false) {
+    if let Some(r) = crate::syscall::terminal_rw(pid, fd as usize, buf, count, false) {
         return r;
     }
 
@@ -6798,7 +6799,7 @@ pub(crate) fn write_trusted(fd: u64, buf: u64, count: u64) -> i64 {
         };
     }
 
-    if let Some(r) = crate::syscall::console_rw(pid, fd as usize, buf, count, true) {
+    if let Some(r) = crate::syscall::terminal_rw(pid, fd as usize, buf, count, true) {
         return r;
     }
 
@@ -7167,47 +7168,6 @@ fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, _mode: u64) ->
         { return -19; } // ENODEV
     }
 
-    // ── PTY: /dev/ptmx → allocate pair, return master fd ─────────────────
-    if path == "/dev/ptmx" {
-        return match crate::drivers::pty::alloc() {
-            Some(pty_n) => {
-                let fd = crate::vfs::FileDescriptor::pty_master(pty_n);
-                #[cfg(feature = "test-mode")]
-                crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_FD_INSTALL);
-                let mut procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(p) = crate::proc::process_for_open(&mut procs, pid) {
-                    let slot = p.file_descriptors.iter().position(|s| s.is_none()).unwrap_or_else(|| {
-                        p.file_descriptors.push(None);
-                        p.file_descriptors.len() - 1
-                    });
-                    p.file_descriptors[slot] = Some(fd);
-                    slot as i64
-                } else {
-                    drop(procs);
-                    crate::drivers::pty::free(pty_n);
-                    -3 // ESRCH
-                }
-            }
-            None => -24, // EMFILE
-        };
-    }
-    // ── PTY: /dev/pts/N → return slave fd ────────────────────────────────
-    if path.starts_with("/dev/pts/") {
-        if let Ok(n) = path["/dev/pts/".len()..].parse::<u8>() {
-            let fd = crate::vfs::FileDescriptor::pty_slave(n);
-            let mut procs = crate::proc::PROCESS_TABLE.lock();
-            if let Some(p) = crate::proc::process_for_open(&mut procs, pid) {
-                let slot = p.file_descriptors.iter().position(|s| s.is_none()).unwrap_or_else(|| {
-                    p.file_descriptors.push(None);
-                    p.file_descriptors.len() - 1
-                });
-                p.file_descriptors[slot] = Some(fd);
-                return slot as i64;
-            }
-        }
-        return -2; // ENOENT
-    }
-
     match crate::vfs::open(pid, path, flags as u32) {
         Ok(fd_num) => {
             // Special character devices: tag the fd with a device kind flag so
@@ -7267,7 +7227,10 @@ fn stat_at(dirfd: u64, pathname: u64, flags: u64, buf: u64, put: PutStat) -> i64
         crate::vfs::stat(&full)
     };
     match found {
-        Ok(st) => put(buf, &st, 1, 0),
+        Ok(st) => {
+            let (dev, rdev) = device_numbers(&st);
+            put(buf, &st, dev, rdev)
+        }
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
@@ -7388,7 +7351,7 @@ fn linux_mode(st: &crate::vfs::FileStat) -> u32 {
         CharDevice => 0o020000 | st.permissions,
         BlockDevice => 0o060000 | st.permissions,
         Pipe | EventFd | TimerFd | SignalFd | InotifyFd => 0o010000 | st.permissions, // S_IFIFO
-        PtyMaster | PtySlave => 0o020000 | 0o666, // S_IFCHR
+        PtyMaster | PtySlave => 0o020000 | st.permissions, // S_IFCHR
         Socket => 0o140000 | st.permissions,
     }
 }
@@ -7402,6 +7365,17 @@ fn linux_mode(st: &crate::vfs::FileStat) -> u32 {
 ///   blocks:i64(64), atime_sec:u64(72), atime_nsec:u64(80), mtime_sec:u64(88),
 ///   mtime_nsec:u64(96), ctime_sec:u64(104), ctime_nsec:u64(112), unused[3]:i64
 const LINUX_STAT_SIZE: usize = 144;
+
+/// `st_dev` and `st_rdev` of a file found by its name.  The slave of a
+/// pseudo-terminal is the character device 136:N (pts(4)), in a file system of its
+/// own, as `FileDescriptor::object_stat` reports it; other files have no device
+/// numbers yet.
+fn device_numbers(st: &crate::vfs::FileStat) -> (u64, u64) {
+    match st.file_type {
+        crate::vfs::FileType::PtySlave => (16, 136 << 8 | crate::vfs::devpts::pair_number(st.inode)),
+        _ => (1, 0),
+    }
+}
 
 #[inline(never)] // keeps its buffer out of the frame the file-system call runs in
 fn put_linux_stat(buf: u64, st: &crate::vfs::FileStat, dev: u64, rdev: u64) -> i64 {
@@ -8053,6 +8027,16 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
+    // On a pseudo-terminal no other write comes between the segments.
+    let pair = crate::drivers::pty::lookup(crate::proc::current_pid_lockless(), fd as usize)
+        .filter(|(_, _, flags)| flags & 3 != crate::vfs::flags::O_RDONLY);
+    let _turn = match &pair {
+        Some((pty, end, flags)) => match pty.write_turn(*end, flags & 0x0800 != 0) {
+            Ok(turn) => Some(turn),
+            Err(e) => return e,
+        },
+        None => None,
+    };
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
@@ -8078,7 +8062,7 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     total
 }
 
-/// readv(2) on the console: one read, spread over the segments.  A read per
+/// readv(2) on a terminal: one read, spread over the segments.  A read per
 /// segment would wait for the next line after a line that ends exactly at the
 /// end of a segment.  The segments have been checked.
 fn readv_console(fd: u64, iovecs: &[[u64; 2]]) -> i64 {
@@ -8108,7 +8092,10 @@ fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if crate::syscall::fd_is_console(crate::proc::current_pid_lockless(), fd as usize) {
+    let pid = crate::proc::current_pid_lockless();
+    if crate::syscall::fd_is_console(pid, fd as usize)
+        || crate::drivers::pty::lookup(pid, fd as usize).is_some()
+    {
         return readv_console(fd, &iovecs_owned);
     }
     let mut total = 0i64;
@@ -8384,7 +8371,7 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: u64, count: usize) -> i
     // deadlock.  Per sendfile(2) / POSIX read(2): no kernel-internal lock may
     // be held across blocking I/O.
     let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; len];
-    let n = match crate::vfs::fs_at(in_mount) {
+    let mut n = match crate::vfs::fs_at(in_mount) {
         Some((fs, _)) => match fs.read_through((pid, in_fd), in_inode, read_offset, &mut buf) {
             Ok(n) => n,
             Err(_) => return -5,
@@ -8411,6 +8398,11 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: u64, count: usize) -> i
     if is_console {
         // `buf` holds kernel memory already.
         crate::drivers::tty::TTY0.write_bytes(&buf);
+    } else if let Some((pty, end, flags)) = crate::drivers::pty::lookup(pid, out_fd) {
+        if flags & 3 == crate::vfs::flags::O_RDONLY { return -9; } // EBADF
+        let (taken, e) = pty.write_end(end, &buf, flags & 0x0800 != 0);
+        if taken == 0 { return e; }
+        n = taken;
     } else if file_type == crate::vfs::FileType::Pipe {
         if pipe_flags & 1 != 0 {
             crate::ipc::pipe::pipe_write(out_inode, &buf);
@@ -10421,12 +10413,9 @@ pub(crate) fn epoll_poll_events(pid: u64, fd: usize) -> u32 {
         Some((inode, _flags, false, false, crate::vfs::FileType::InotifyFd, _)) => {
             if crate::ipc::inotify::is_readable(inode) { EPOLLIN } else { 0 }
         }
-        Some((inode, _flags, false, false, crate::vfs::FileType::PtyMaster, _)) => {
-            if crate::drivers::pty::master_readable(inode as u8) { EPOLLIN | EPOLLOUT } else { EPOLLOUT }
-        }
-        Some((inode, _flags, false, false, crate::vfs::FileType::PtySlave, _)) => {
-            if crate::drivers::pty::slave_readable(inode as u8) { EPOLLIN | EPOLLOUT } else { EPOLLOUT }
-        }
+        // The bits are those of poll(2).
+        Some((_, _, false, false, crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave, _)) =>
+            crate::drivers::pty::poll(pid, fd).map_or(EPOLLERR, u32::from),
         Some((inode, flags, false, false, _, mount_idx)) => {
             // Pipe — readable end signals EPOLLIN on data and EPOLLHUP on
             // writer-close EOF.  Per POSIX `poll(2)`, `POLLHUP` is set even
@@ -10691,9 +10680,10 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
     // level 0.  `evfd_slot` carries the eventfd slot id (FileDescriptor.inode)
     // when the watched fd is an eventfd, so the live generation can be read
     // lock-free below; `None` for every other fd type (level-diff governs).
-    // The console counts arrivals of input in the same way; it has the slot id
+    // Terminals count arrivals of input in the same way; they have the slot ids
     // below, which no eventfd uses.
     const CONSOLE_RISE_SLOT: u64 = u64::MAX;
+    const PTY_RISE_SLOT: u64 = u64::MAX - 1;
     // The epoll_id is also captured so the freshly-computed edge state can be
     // committed back to the instance after delivery.
     let epoll_id_for_commit;
@@ -10715,8 +10705,12 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
         inst.watches.iter().map(|w| {
             let evfd_slot = proc.file_descriptors.get(w.fd)
                 .and_then(|f| f.as_ref())
-                .filter(|f| f.is_console || matches!(f.file_type, crate::vfs::FileType::EventFd))
-                .map(|f| if f.is_console { CONSOLE_RISE_SLOT } else { f.inode });
+                .and_then(|f| match f.file_type {
+                    _ if f.is_console => Some(CONSOLE_RISE_SLOT),
+                    crate::vfs::FileType::EventFd => Some(f.inode),
+                    crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave => Some(PTY_RISE_SLOT),
+                    _ => None,
+                });
             (w.fd, w.events, w.data, w.last_ready, w.et_rise, evfd_slot)
         }).collect()
     }; // lock released here
@@ -10728,7 +10722,7 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
         return -14; // EFAULT — epoll_wait(2)
     }
 
-    use crate::ipc::epoll::{EPOLLET, EPOLLIN};
+    use crate::ipc::epoll::{EPOLLET, EPOLLIN, EPOLLOUT};
 
     // Compute the deliverable interest mask for one watched fd.
     //
@@ -10765,6 +10759,8 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
         let current_rise = evfd_slot
             .and_then(|slot| if slot == CONSOLE_RISE_SLOT {
                 Some(crate::drivers::tty::TTY0.arrivals())
+            } else if slot == PTY_RISE_SLOT {
+                crate::drivers::pty::lookup(pid, fd).map(|(tty, end, _)| tty.arrivals_at(end))
             } else {
                 crate::ipc::eventfd::rise_seq(slot)
             })
@@ -10783,6 +10779,11 @@ fn sys_epoll_wait(epfd: usize, events_ptr: u64, maxevents: usize, timeout_ms: i3
                 && (level & EPOLLIN) != 0
             {
                 d |= EPOLLIN;
+            }
+            // A terminal's writer that found it full waits for the same kind of
+            // rise.
+            if evfd_slot == Some(PTY_RISE_SLOT) && current_rise != et_rise {
+                d |= level & EPOLLOUT;
             }
             d
         } else {
@@ -11147,7 +11148,7 @@ const TICKS_PER_SEC: u64 = 100;
 
 /// Deliver SIGALRM if the alarm deadline has passed.  Called at the top of
 /// every Linux syscall dispatch so delivery is prompt without requiring the
-/// timer ISR to hold PROCESS_TABLE.
+/// timer ISR to hold PROCESS_TABLE, and by a thread that sleeps on a terminal.
 ///
 /// If the alarm was set with a non-zero interval (setitimer repeating), the
 /// timer is automatically re-armed.
@@ -11156,7 +11157,7 @@ const TICKS_PER_SEC: u64 = 100;
 /// without going through a full syscall dispatch.
 pub fn check_and_deliver_alarm_pub(pid: u64) { check_and_deliver_alarm(pid); }
 
-fn check_and_deliver_alarm(pid: u64) {
+pub(crate) fn check_and_deliver_alarm(pid: u64) {
     let now = crate::arch::x86_64::irq::get_ticks();
     // Fast path: check deadline without holding the process lock.
     // We read alarm_deadline_ticks without a lock; the field is only written
@@ -11192,15 +11193,7 @@ fn check_and_deliver_alarm(pid: u64) {
             }
         }
     } // drop procs lock before bell-ring
-    if queued {
-        crate::ipc::waitlist::ring_poll_bell_for(
-            crate::ipc::waitlist::PollBellSource::SignalInject);
-        // Mirror the dual-attribution from signal::kill — signalfd
-        // readability is a direct function of `pending`.
-        crate::ipc::waitlist::BELL_RINGS_BY_SOURCE
-            [crate::ipc::waitlist::PollBellSource::Signalfd as usize]
-            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    if queued { crate::signal::ring_signal_bell(); }
 }
 
 /// alarm(seconds) — POSIX.1 one-shot SIGALRM timer.

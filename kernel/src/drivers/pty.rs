@@ -1,359 +1,281 @@
-//! Pseudo-Terminal (PTY) driver — /dev/ptmx + /dev/pts/N
+//! Pseudo-terminal pairs (pty(7), pts(4)).
 //!
-//! Provides up to 16 PTY pairs.  Opening `/dev/ptmx` allocates a pair and
-//! returns the master fd; `ioctl(TIOCGPTN)` returns the slave number N;
-//! opening `/dev/pts/N` gives the slave fd.
+//! A pair is one [`Terminal`] whose slave end is what programs use as their
+//! terminal, and whose master end is held by a terminal emulator, a login server
+//! and the like.  This module has the table of pairs: their numbers, how many
+//! descriptors each end has, and the slave's lock.  `vfs::devpts` shows the
+//! table as `/dev/pts`.
 //!
-//! Data written to the master appears on the slave's read buffer and vice
-//! versa.  Each pair carries its own `Termios` so a TUI program flipping
-//! its slave into raw mode does not perturb the kernel-console `TTY0`
-//! state, and its own winsize so `TIOCGWINSZ` on the slave reports the
-//! pair's dimensions (not TTY0's).
+//! A pair is made by opening `/dev/ptmx`.  It ends, and its number can be used
+//! again, when no descriptor for either end is left.
 //!
-//! Surface follows POSIX `termios(3)`, `pty(7)`, `pts(4)` and the Linux
-//! ioctl numbering documented at
-//! <https://www.kernel.org/doc/Documentation/admin-guide/devices.txt>
-//! (major 5 minor 2 = /dev/ptmx, major 136..143 minor N = /dev/pts/N).
+//! # Locks
 //!
-//! `unlockpt` and `grantpt` are essentially no-ops here — there is no
-//! POSIX-group `tty` to chown to on a FAT32 backing store, and the lock
-//! flag is tracked but never enforced (matching the conventional Linux
-//! behaviour where userspace `unlockpt(3)` is required for cleanliness
-//! but the kernel does not reject opens on a locked pair).
+//! `PROCESS_TABLE`, then [`PAIRS`], then a terminal's state.  An end is looked
+//! up through a descriptor while `PROCESS_TABLE` is held ([`behind`]), so the
+//! pair with that number is the descriptor's.  Signals are sent, sleepers woken
+//! and the poll bell rung with none of them held.
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use crate::drivers::tty::{Termios, Winsize, NCCS,
-    ICRNL, OPOST, ONLCR, CS8, CREAD, CLOCAL,
-    ECHO, ECHOE, ICANON, ISIG, IEXTEN,
-    VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN,
-    VSTART, VSTOP, VSUSP, VEOL, VREPRINT, VDISCARD, VWERASE, VLNEXT};
+use super::tty::{Caller, End, Terminal};
+use crate::proc::{Pid, PROCESS_TABLE};
+use crate::vfs::{flags, FileDescriptor, FileType, VfsError, VfsResult};
 
-/// Maximum simultaneous PTY pairs.
-const MAX_PTYS: usize = 16;
-/// Ring buffer capacity per direction.
-const BUF_CAP: usize = 4096;
-
-pub struct PtyPair {
-    pub in_use:         bool,
-    pub slave_locked:   bool,
-    /// master→slave (written by master, read by slave)
-    pub m2s: Vec<u8>,
-    /// slave→master (written by slave, read by master)
-    pub s2m: Vec<u8>,
-    /// Per-pair termios state.  TUIs (vi, top, htop, tmux, nano) flip
-    /// this to raw / non-canonical mode at startup and restore it at
-    /// exit; keeping it per-pair (not on the global `TTY0`) ensures the
-    /// kernel console is unaffected.  See POSIX `termios(3)`.
-    pub termios: Termios,
-    /// Per-pair window size.  Initialised to 80×24 (the historical VT100
-    /// default) so a TUI that runs `TIOCGWINSZ` before the harness has
-    /// pushed dimensions still sees a sane row/col pair.  Stored as the
-    /// canonical Linux `struct winsize` layout (rows, cols, xpixel,
-    /// ypixel).  See POSIX `tty_ioctl(4)` and `Documentation/admin-guide/
-    /// devices.txt` section "PTY major/minor allocation".
-    pub winsize: Winsize,
-    /// Foreground process group.  Read by `tcgetpgrp(3)` and modified
-    /// by `tcsetpgrp(3)`; v1 returns 0 if never set (POSIX leaves the
-    /// return value implementation-defined for an un-associated TTY).
-    pub fg_pgid: u32,
-    /// Session of the process that set `fg_pgid`.
-    pub fg_sid: u32,
+struct Pair {
+    terminal: Arc<Terminal>,
+    /// Descriptors for each end, in every process and in messages under way.
+    masters: usize,
+    slaves: usize,
+    /// The slave cannot be opened until the master's owner allows it (TIOCSPTLCK).
+    locked: bool,
+    /// Permissions of the slave's name.
+    mode: u32,
 }
 
-impl PtyPair {
-    /// Const constructor used by callers that may want to pre-initialise
-    /// a `PtyPair` outside the `PAIRS` array (e.g. tests).  Not used by
-    /// the live allocation path — `alloc()` constructs entries directly
-    /// into the static array — but kept public for symmetry with other
-    /// driver-state types.
-    #[allow(dead_code)]
-    pub const fn empty() -> Self {
-        Self {
-            in_use:       false,
-            slave_locked: true,
-            m2s: Vec::new(),
-            s2m: Vec::new(),
-            termios: const_default_termios(),
-            winsize: Winsize {
-                ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0,
-            },
-            fg_pgid: 0,
-            fg_sid: 0,
+impl Pair {
+    fn open_slave(&mut self, n: u64, open_flags: u32) -> VfsResult<FileDescriptor> {
+        if self.masters == 0 { return Err(VfsError::NotFound); }
+        if self.locked { return Err(VfsError::Io); }
+        Ok(self.count_slave(n, open_flags))
+    }
+
+    fn count_slave(&mut self, n: u64, open_flags: u32) -> FileDescriptor {
+        self.slaves += 1;
+        self.terminal.slave_opened();
+        descriptor(n, End::Slave, open_flags)
+    }
+}
+
+/// Slaves are character devices with major number 136 and their own number as
+/// the minor number, which has 256 values: that is the limit on pairs.
+const MAX_PAIRS: usize = 256;
+
+/// Indexed by number.
+static PAIRS: Mutex<Vec<Option<Pair>>> = Mutex::new(Vec::new());
+
+const O_NONBLOCK: u32 = 0x0800;
+
+/// Do `f` to pair `n`, if there is one.
+fn with_pair<R>(n: u64, f: impl FnOnce(&mut Pair) -> R) -> Option<R> {
+    PAIRS.lock().get_mut(n as usize)?.as_mut().map(f)
+}
+
+/// Which end of which pair a descriptor is for.
+fn end_of(fd: &FileDescriptor) -> Option<(u64, End)> {
+    end_type(fd.file_type).map(|end| (fd.inode, end))
+}
+
+fn end_type(file_type: FileType) -> Option<End> {
+    match file_type {
+        FileType::PtyMaster => Some(End::Master),
+        FileType::PtySlave => Some(End::Slave),
+        _ => None,
+    }
+}
+
+pub fn is_end(fd: &FileDescriptor) -> bool { end_of(fd).is_some() }
+
+// ── Opening and closing ─────────────────────────────────────────────────────
+
+/// The descriptor for an end that has just been counted.
+fn descriptor(n: u64, end: End, open_flags: u32) -> FileDescriptor {
+    const O_CLOEXEC: u32 = 0x0008_0000;
+    let new = if end == End::Master { FileDescriptor::pty_master } else { FileDescriptor::pty_slave };
+    FileDescriptor {
+        // High bits of `flags` mark other kinds of descriptors.
+        flags: open_flags & (3 | flags::O_APPEND | O_NONBLOCK),
+        cloexec: open_flags & O_CLOEXEC != 0,
+        ..new(n as u8)
+    }
+}
+
+/// open(2) of `/dev/ptmx`: a new pair, with the lowest free number and its slave
+/// locked.  NoSpace if there are too many.
+pub fn open_master(open_flags: u32) -> VfsResult<FileDescriptor> {
+    let mut pairs = PAIRS.lock();
+    let n = pairs.iter().position(|p| p.is_none()).unwrap_or(pairs.len());
+    if n >= MAX_PAIRS { return Err(VfsError::NoSpace); }
+    if n == pairs.len() { pairs.push(None); }
+    pairs[n] = Some(Pair {
+        terminal: Arc::new(Terminal::pseudo(n as u8)),
+        masters: 1, slaves: 0, locked: true, mode: 0o666,
+    });
+    Ok(descriptor(n as u64, End::Master, open_flags))
+}
+
+/// open(2) of `/dev/pts/<n>`: Io if it is locked (pts(4)).  Its name is gone
+/// once the master is closed.
+pub fn open_slave(n: u64, open_flags: u32) -> VfsResult<FileDescriptor> {
+    with_pair(n, |p| p.open_slave(n, open_flags)).unwrap_or(Err(VfsError::NotFound))
+}
+
+/// open(2) of `/dev/tty`, for a caller whose controlling terminal is a slave.
+/// `None` if it is not.
+pub fn open_controlling(open_flags: u32) -> Option<FileDescriptor> {
+    let c = Caller::current()?;
+    PAIRS.lock().iter_mut().enumerate().find_map(|(n, p)| {
+        p.as_mut().filter(|p| p.terminal.controls(&c)).map(|p| p.count_slave(n as u64, open_flags))
+    })
+}
+
+/// Open the descriptor `fd`, which has been counted, in `pid`.  A slave may
+/// become the controlling terminal of the caller's session.
+pub fn install(pid: Pid, fd: FileDescriptor, open_flags: u32) -> VfsResult<usize> {
+    let slave = behind(&fd).filter(|(_, end)| *end == End::Slave);
+    match crate::proc::install_fds(pid, [fd.clone()]) {
+        Ok([num]) => {
+            if let Some((terminal, _)) = slave { terminal.opened(open_flags); }
+            Ok(num)
+        }
+        Err(errno) => {
+            closed(&fd);
+            Err(if errno == -24 { VfsError::TooManyOpenFiles } else { VfsError::InvalidArg })
         }
     }
 }
 
-/// `const` constructor for the default cooked-mode termios.  Mirrors
-/// `Termios::default_cooked()` in `drivers::tty` but is usable from a
-/// `const fn` context so `PtyPair::empty()` can be const-initialised.
-/// Field-for-field equivalent; if either diverges from POSIX defaults the
-/// other should follow.  See POSIX `termios(3)` for the c_iflag /
-/// c_oflag / c_cflag / c_lflag baseline.
-const fn const_default_termios() -> Termios {
-    let mut c_cc = [0u8; NCCS];
-    c_cc[VINTR]    = 3;     // ^C
-    c_cc[VQUIT]    = 28;    // ^\
-    c_cc[VERASE]   = 127;   // DEL
-    c_cc[VKILL]    = 21;    // ^U
-    c_cc[VEOF]     = 4;     // ^D
-    c_cc[VTIME]    = 0;
-    c_cc[VMIN]     = 1;
-    c_cc[VSTART]   = 17;    // ^Q
-    c_cc[VSTOP]    = 19;    // ^S
-    c_cc[VSUSP]    = 26;    // ^Z
-    c_cc[VEOL]     = 0;
-    c_cc[VREPRINT] = 18;    // ^R
-    c_cc[VDISCARD] = 15;    // ^O
-    c_cc[VWERASE]  = 23;    // ^W
-    c_cc[VLNEXT]   = 22;    // ^V
-    Termios {
-        c_iflag: ICRNL,
-        c_oflag: OPOST | ONLCR,
-        c_cflag: CS8 | CREAD | CLOCAL,
-        c_lflag: ECHO | ECHOE | ICANON | ISIG | IEXTEN,
-        c_line:  0,
-        c_cc,
-    }
+/// One more descriptor for the same end: fork(2), dup(2), or a copy in a
+/// message.  The caller holds the `PROCESS_TABLE` in which `fd` is open.
+pub fn duplicated(fd: &FileDescriptor) {
+    let Some((n, end)) = end_of(fd) else { return };
+    with_pair(n, |p| *if end == End::Master { &mut p.masters } else { &mut p.slaves } += 1);
 }
 
-// Static table — can't use Vec<PtyPair> in a static, so use Option array.
-static PAIRS: Mutex<[Option<PtyPair>; MAX_PTYS]> =
-    Mutex::new([const { None }; MAX_PTYS]);
+/// A descriptor is gone.  Call with no lock held.
+pub fn closed(fd: &FileDescriptor) { closed_end(fd.file_type, fd.inode) }
 
-// ── Lifecycle ─────────────────────────────────────────────────────────────────
-
-/// Allocate a new PTY pair.  Returns the PTY index (= slave number N) or
-/// `None` if all pairs are in use.
-pub fn alloc() -> Option<u8> {
-    let mut pairs = PAIRS.lock();
-    for (i, slot) in pairs.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(PtyPair {
-                in_use:       true,
-                slave_locked: true,
-                m2s: Vec::new(),
-                s2m: Vec::new(),
-                termios: const_default_termios(),
-                winsize: Winsize {
-                    ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0,
-                },
-                fg_pgid: 0,
-                fg_sid: 0,
-            });
-            crate::serial_println!("[PTY] Allocated pair {}", i);
-            return Some(i as u8);
+/// [`closed`] for a descriptor of type `file_type` for pair `n`.
+pub fn closed_end(file_type: FileType, n: u64) {
+    let Some(end) = end_type(file_type) else { return };
+    let last = {
+        let mut pairs = PAIRS.lock();
+        let Some(slot) = pairs.get_mut(n as usize) else { return };
+        let Some(p) = slot.as_mut() else { return };
+        let count = if end == End::Master { &mut p.masters } else { &mut p.slaves };
+        *count -= 1;
+        if *count > 0 { return; }
+        let session = p.terminal.close_end(end);
+        let terminal = p.terminal.clone();
+        if p.masters == 0 && p.slaves == 0 {
+            terminal.discard();
+            *slot = None;
         }
+        (terminal, session)
+    };
+    last.0.end_closed(last.1);
+}
+
+// ── Using an end ────────────────────────────────────────────────────────────
+
+/// The terminal and the end that `fd` is for, if it is for a pseudo-terminal.
+/// The caller holds the `PROCESS_TABLE` in which `fd` is open; the result can be
+/// used after that, also if another thread closes the descriptor meanwhile.
+pub fn behind(fd: &FileDescriptor) -> Option<(Arc<Terminal>, End)> {
+    let (n, end) = end_of(fd)?;
+    with_pair(n, |p| (p.terminal.clone(), end))
+}
+
+/// [`behind`] for descriptor `fd` of `pid`, with its open flags.
+pub fn lookup(pid: Pid, fd: usize) -> Option<(Arc<Terminal>, End, u32)> {
+    let procs = PROCESS_TABLE.lock();
+    let f = procs.iter().find(|p| p.pid == pid)?.file_descriptors.get(fd)?.as_ref()?;
+    behind(f).map(|(terminal, end)| (terminal, end, f.flags))
+}
+
+/// What poll(2) reports for descriptor `fd` of `pid`, whatever it asked for;
+/// `None` if it is not for a pseudo-terminal.
+pub fn poll(pid: Pid, fd: usize) -> Option<u16> {
+    lookup(pid, fd).map(|(terminal, end, _)| terminal.poll_end(end))
+}
+
+/// ioctl(2) on a descriptor for a pseudo-terminal, or `None`.
+pub fn ioctl(pid: Pid, fd: usize, request: u64, arg: u64) -> Option<i64> {
+    use crate::mm::uaccess::{get_user_u32, put_user_u32};
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    const TIOCGPTLCK: u64 = 0x8004_5439;
+    const TIOCGPTPEER: u64 = 0x5441;
+    // About the descriptor (ioctl(2) on any file): O_NONBLOCK and close-on-exec.
+    const FIONBIO: u64 = 0x5421;
+    const FIONCLEX: u64 = 0x5450;
+    const FIOCLEX: u64 = 0x5451;
+    let (terminal, end, open_flags) = lookup(pid, fd)?;
+    let may_read = open_flags & 3 != flags::O_WRONLY;
+    if let FIONBIO | FIONCLEX | FIOCLEX = request {
+        let on = match request {
+            FIONBIO => match get_user_u32(arg) { Ok(v) => v != 0, Err(e) => return Some(e.errno()) },
+            _ => request == FIOCLEX,
+        };
+        let mut procs = PROCESS_TABLE.lock();
+        let f = procs.iter_mut().find(|p| p.pid == pid)?.file_descriptors.get_mut(fd)?.as_mut()?;
+        if request != FIONBIO {
+            f.cloexec = on;
+        } else if on {
+            f.flags |= O_NONBLOCK;
+        } else {
+            f.flags &= !O_NONBLOCK;
+        }
+        return Some(0);
     }
-    None
+    if end == End::Slave { return Some(terminal.slave_ioctl(request, arg, may_read)); }
+    let store = |v: u32| put_user_u32(arg, v).map_or_else(|e| e.errno(), |_| 0);
+    let n = terminal.unit() as u64;
+    // Another thread may have closed the last descriptors meanwhile, and the
+    // number may be in use again.
+    let own = |p: &mut Pair| Arc::ptr_eq(&p.terminal, &terminal);
+    Some(match request {
+        TIOCGPTN => store(n as u32),
+        TIOCGPTLCK => store(with_pair(n, |p| own(p) && p.locked).unwrap_or(false) as u32),
+        TIOCSPTLCK => match get_user_u32(arg) {
+            Ok(v) => { with_pair(n, |p| if own(p) { p.locked = v != 0 }); 0 }
+            Err(e) => e.errno(),
+        },
+        // Open the slave without its name; `arg` has the flags for open(2).
+        TIOCGPTPEER => {
+            let slave = with_pair(n, |p| if own(p) { p.open_slave(n, arg as u32) } else { Err(VfsError::Io) });
+            match slave.unwrap_or(Err(VfsError::Io)).and_then(|s| install(pid, s, arg as u32)) {
+                Ok(num) => num as i64,
+                Err(e) => -(e as i64),
+            }
+        }
+        _ => terminal.master_ioctl(request, arg, may_read),
+    })
 }
 
-/// Unlock the slave side (called by `unlockpt`).
-pub fn unlock_slave(n: u8) {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        p.slave_locked = false;
-    }
+/// Terminals of all pairs.
+fn terminals() -> Vec<Arc<Terminal>> {
+    PAIRS.lock().iter().flatten().map(|p| p.terminal.clone()).collect()
 }
 
-/// Free a PTY pair (called when both ends are closed).
-pub fn free(n: u8) {
-    let mut pairs = PAIRS.lock();
-    if let Some(slot) = pairs.get_mut(n as usize) {
-        *slot = None;
-        crate::serial_println!("[PTY] Freed pair {}", n);
-    }
+/// Whether some slave is the controlling terminal of `c`.
+pub(super) fn control(c: &Caller) -> bool {
+    PAIRS.lock().iter().flatten().any(|p| p.terminal.controls(c))
 }
 
-// ── I/O ───────────────────────────────────────────────────────────────────────
-
-/// Write to the master side (data appears on slave's read buffer).
-pub fn master_write(n: u8, data: &[u8]) -> usize {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        let space = BUF_CAP.saturating_sub(p.m2s.len());
-        let to_copy = data.len().min(space);
-        p.m2s.extend_from_slice(&data[..to_copy]);
-        to_copy
-    } else {
-        0
-    }
+/// A signal is pending somewhere: end the read(2) or write(2) it interrupts.
+pub fn wake_sleepers() {
+    for terminal in terminals() { terminal.wake_sleepers(); }
 }
 
-/// Read from the master side (data written by slave).
-pub fn master_read(n: u8, buf: &mut [u8]) -> usize {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        let to_copy = buf.len().min(p.s2m.len());
-        buf[..to_copy].copy_from_slice(&p.s2m[..to_copy]);
-        p.s2m.drain(..to_copy);
-        to_copy
-    } else {
-        0
-    }
+/// Process `pid` is exiting; its descriptors are still counted.
+pub fn process_exited(pid: Pid) {
+    for terminal in terminals() { terminal.process_exited(pid); }
 }
 
-/// Returns true if the master read buffer (slave→master) has data.
-pub fn master_readable(n: u8) -> bool {
-    let pairs = PAIRS.lock();
-    pairs.get(n as usize)
-        .and_then(|s| s.as_ref())
-        .map(|p| !p.s2m.is_empty())
-        .unwrap_or(false)
-}
+// ── The names ───────────────────────────────────────────────────────────────
 
-/// Write to the slave side (data appears on master's read buffer).
-pub fn slave_write(n: u8, data: &[u8]) -> usize {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        let space = BUF_CAP.saturating_sub(p.s2m.len());
-        let to_copy = data.len().min(space);
-        p.s2m.extend_from_slice(&data[..to_copy]);
-        to_copy
-    } else {
-        0
-    }
-}
+/// Permissions of the name of slave `n`, if it has one.
+pub fn mode(n: u64) -> Option<u32> { with_pair(n, |p| (p.masters > 0).then_some(p.mode))? }
 
-/// Read from the slave side (data written by master).
-pub fn slave_read(n: u8, buf: &mut [u8]) -> usize {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        let to_copy = buf.len().min(p.m2s.len());
-        buf[..to_copy].copy_from_slice(&p.m2s[..to_copy]);
-        p.m2s.drain(..to_copy);
-        to_copy
-    } else {
-        0
-    }
-}
+pub fn set_mode(n: u64, mode: u32) { with_pair(n, |p| p.mode = mode & 0o7777); }
 
-/// Returns true if the slave read buffer (master→slave) has data.
-pub fn slave_readable(n: u8) -> bool {
-    let pairs = PAIRS.lock();
-    pairs.get(n as usize)
-        .and_then(|s| s.as_ref())
-        .map(|p| !p.m2s.is_empty())
-        .unwrap_or(false)
-}
-
-// ── Window size ───────────────────────────────────────────────────────────────
-
-/// Returns `(cols, rows)` for `n`.  Falls back to 80×24 (the historical
-/// VT100 default) on an unknown pair so a caller never sees a 0×0 winsize
-/// which several ncurses entry points treat as fatal.
-pub fn get_winsz(n: u8) -> (u16, u16) {
-    let pairs = PAIRS.lock();
-    pairs.get(n as usize)
-        .and_then(|s| s.as_ref())
-        .map(|p| (p.winsize.ws_col, p.winsize.ws_row))
-        .unwrap_or((80, 24))
-}
-
-/// Set `(cols, rows)` for `n`.  Pixel dimensions are zeroed because
-/// AstryxOS PTYs are character-only (no graphical backing) — matching the
-/// convention used by `xterm` for non-graphical PTYs documented in POSIX
-/// `tty_ioctl(4)`.  A future SIGWINCH delivery hook would fire here.
-pub fn set_winsz(n: u8, cols: u16, rows: u16) {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        p.winsize.ws_col = cols;
-        p.winsize.ws_row = rows;
-        p.winsize.ws_xpixel = 0;
-        p.winsize.ws_ypixel = 0;
-    }
-}
-
-/// Read the full `Winsize` struct for `n` (rows, cols, xpixel, ypixel).
-/// Falls back to a sane 80×24 default on an unknown pair (see `get_winsz`).
-pub fn get_winsize_full(n: u8) -> Winsize {
-    let pairs = PAIRS.lock();
-    pairs.get(n as usize)
-        .and_then(|s| s.as_ref())
-        .map(|p| p.winsize)
-        .unwrap_or(Winsize {
-            ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0,
-        })
-}
-
-/// Write the full `Winsize` struct (including pixel dimensions) for `n`.
-/// Used by `TIOCSWINSZ` ioctl handlers that may receive non-zero
-/// `ws_xpixel`/`ws_ypixel` (e.g. terminal emulators that honour DPI).
-pub fn set_winsize_full(n: u8, ws: Winsize) {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        p.winsize = ws;
-    }
-}
-
-// ── Per-pair termios ──────────────────────────────────────────────────────────
-
-/// Get a copy of the pair's current `Termios`.  Falls back to POSIX
-/// cooked-mode defaults on an unknown pair so `tcgetattr(3)` always
-/// returns a valid struct rather than failing with EBADF — matching the
-/// Linux ABI for an open PTY slave fd.
-pub fn get_termios(n: u8) -> Termios {
-    let pairs = PAIRS.lock();
-    pairs.get(n as usize)
-        .and_then(|s| s.as_ref())
-        .map(|p| p.termios)
-        .unwrap_or_else(|| const_default_termios())
-}
-
-/// Set the pair's `Termios`.  TUIs call this through `tcsetattr(3)` /
-/// `ioctl(TCSETS)` to switch the PTY into raw mode at startup and
-/// restore cooked mode at exit.  We do not validate flag combinations —
-/// userspace owns that — and we do not generate SIGWINCH or similar
-/// side effects.
-pub fn set_termios(n: u8, t: Termios) {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        p.termios = t;
-    }
-}
-
-/// Set `Termios` and flush both ring buffers (TCSETSF semantics).  POSIX
-/// `tcsetattr(3)` with `TCSAFLUSH` discards pending input + output before
-/// applying the new attributes.
-pub fn set_termios_flush(n: u8, t: Termios) {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        p.termios = t;
-        p.m2s.clear();
-        p.s2m.clear();
-    }
-}
-
-// ── Per-pair foreground pgrp ──────────────────────────────────────────────────
-
-/// Return the foreground process group for `n` (0 if never set).  Read
-/// by `tcgetpgrp(3)`.
-pub fn get_fg_pgid(n: u8) -> u32 {
-    let pairs = PAIRS.lock();
-    pairs.get(n as usize)
-        .and_then(|s| s.as_ref())
-        .map(|p| p.fg_pgid)
-        .unwrap_or(0)
-}
-
-/// The foreground process group of `n` if a process of session `sid` set it.
-/// A group that another session left behind means nothing to this one.
-pub fn fg_pgid_set_by_session(n: u8, sid: u32) -> Option<u32> {
-    PAIRS.lock().get(n as usize)?.as_ref()
-        .filter(|p| p.fg_pgid != 0 && p.fg_sid == sid)
-        .map(|p| p.fg_pgid)
-}
-
-/// Set the foreground process group, for a caller in session `sid`.  Modified
-/// by `tcsetpgrp(3)` / `ioctl(TIOCSPGRP)`.  v1 does not enforce
-/// session/process-group membership.
-pub fn set_fg_pgid(n: u8, pgid: u32, sid: u32) {
-    let mut pairs = PAIRS.lock();
-    if let Some(Some(p)) = pairs.get_mut(n as usize) {
-        p.fg_pgid = pgid;
-        p.fg_sid = sid;
-    }
+/// The numbers of the slaves that have a name.
+pub fn named() -> Vec<u64> {
+    PAIRS.lock().iter().enumerate()
+        .filter(|(_, p)| p.as_ref().is_some_and(|p| p.masters > 0)).map(|(n, _)| n as u64).collect()
 }

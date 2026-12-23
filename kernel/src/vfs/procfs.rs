@@ -784,7 +784,7 @@ fn generate_loadavg() -> Vec<u8> {
 /// `/proc/filesystems` (proc_filesystems(5)): the types that `/proc/mounts` can
 /// show, "nodev" for those that are not on a disk.
 fn generate_filesystems() -> Vec<u8> {
-    b"nodev\tramfs\nnodev\ttmpfs\nnodev\tprocfs\nnodev\tsysfs\n\text2\n\tfat32\n\tntfs\n".to_vec()
+    b"nodev\tramfs\nnodev\ttmpfs\nnodev\tprocfs\nnodev\tsysfs\nnodev\tdevpts\n\text2\n\tfat32\n\tntfs\n".to_vec()
 }
 
 /// Generate `/proc/version` content.
