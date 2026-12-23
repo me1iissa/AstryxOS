@@ -189,11 +189,80 @@ pub fn wake_tids(tids: &[u64]) {
     }
 }
 
+/// Process `pid` has a signal pending that ends it: let one of its waiting
+/// threads run, to take the signal ([`crate::signal::interrupted`]).  One is
+/// enough, because it ends all the others.  If none waits in a way that a signal
+/// may end, one is running, or will when its wait is over, and meets the signal
+/// on its way to user mode.
+///
+/// Threads on the poll bell are not looked for: they are woken by the ring that
+/// follows every signal, and some of them wait with a signal mask of their own,
+/// so that choosing one here could choose one that must not take this signal.
+///
+/// Waits for `THREAD_TABLE`: thread context only, and not with `PROCESS_TABLE`
+/// held.  The signal must have been published before (`proc::sleep_killable`).
+pub fn wake_for_fatal_signal(pid: u64) {
+    let mut threads = crate::proc::THREAD_TABLE.lock();
+    let kick = flip_killable_locked(&mut threads, pid);
+    drop(threads);
+    if kick {
+        crate::sched::request_reschedule();
+    }
+}
+
+/// The step of [`wake_for_fatal_signal`] under a `THREAD_TABLE` hold the caller
+/// owns; also called by the timer tick.
+pub fn flip_killable_locked(threads: &mut [crate::proc::Thread], pid: u64) -> bool {
+    use crate::proc::ThreadState::{Blocked, Sleeping};
+    let Some(tid) = threads.iter()
+        .find(|t| t.pid == pid && matches!(t.state, Blocked | Sleeping)
+            && t.wait_class != WaitClass::Uninterruptible)
+        .map(|t| t.tid) else { return false };
+    make_ready_locked(threads, &[tid], |t| matches!(t.state, Blocked | Sleeping))
+}
+
+/// Processes that [`request_fatal_wake`] was called for since the last tick; 0
+/// is a free slot.  More at a time than the OOM killer has victims; if all are
+/// taken, only the bell is rung, and a victim that sleeps elsewhere ends when its
+/// sleep does.
+static FATAL_WAKES_DUE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`wake_for_fatal_signal`] and the ring of the poll bell, both left to the next
+/// timer tick: a few atomic operations, for the OOM killer, whose caller may hold
+/// any lock.
+pub fn request_fatal_wake(pid: u64) {
+    for slot in &FATAL_WAKES_DUE {
+        match slot.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(due) if due == pid => break,
+            Err(_) => {}
+        }
+    }
+    BELL_RING_PENDING.store(true, Ordering::Release);
+}
+
+/// The tick's half of [`request_fatal_wake`].  `THREAD_TABLE` held.
+pub fn serve_fatal_wakes_locked(threads: &mut [crate::proc::Thread]) {
+    for slot in &FATAL_WAKES_DUE {
+        if slot.load(Ordering::Relaxed) != 0 {
+            flip_killable_locked(threads, slot.swap(0, Ordering::AcqRel));
+        }
+    }
+}
+
 /// Flip every `Blocked` thread in `tids` to `Ready` with the wake boost,
 /// under a `THREAD_TABLE` hold the caller owns.  Returns true when a woken
 /// thread now outranks the current one (the caller then requests a
 /// reschedule after releasing `THREAD_TABLE`).
 fn flip_ready_locked(threads: &mut [crate::proc::Thread], tids: &[u64]) -> bool {
+    make_ready_locked(threads, tids, |t| t.state == crate::proc::ThreadState::Blocked)
+}
+
+/// [`flip_ready_locked`] for the threads that `waits` picks.
+fn make_ready_locked(
+    threads: &mut [crate::proc::Thread], tids: &[u64],
+    waits: impl Fn(&crate::proc::Thread) -> bool,
+) -> bool {
     let cur_tid = crate::proc::current_tid();
     let cur_prio = threads
         .iter()
@@ -204,7 +273,7 @@ fn flip_ready_locked(threads: &mut [crate::proc::Thread], tids: &[u64]) -> bool 
     let mut any_woken = false;
     for &t in tids {
         if let Some(th) = threads.iter_mut().find(|th| th.tid == t) {
-            if th.state == crate::proc::ThreadState::Blocked {
+            if waits(th) {
                 th.state = crate::proc::ThreadState::Ready;
                 th.wake_tick = 0;
                 crate::proc::apply_wake_boost(th);
@@ -699,6 +768,22 @@ pub fn wait_poll_event(caller_deadline: u64, mut ready_now: impl FnMut() -> bool
         crate::syscall::ring::note_wake_reason(r);
     }
     false
+}
+
+/// [`wait_poll_event`] for a call that returns EINTR when a signal is pending:
+/// also returns true, without parking, if one is.  The test under the bell's lock
+/// matters, because a signal rings the bell only once: one that came between the
+/// caller's own look and the park would otherwise be noticed at the next resync.
+/// The caller tests its condition again and then asks `signal::interrupted`.
+///
+/// Not for a call that waits with a signal mask of its own; that one looks for
+/// signals in its `ready_now`.
+pub fn wait_poll_event_or_signal(
+    caller_deadline: u64, mut ready_now: impl FnMut() -> bool,
+) -> bool {
+    let pid = crate::proc::current_pid_lockless();
+    wait_poll_event(caller_deadline,
+        || ready_now() || crate::signal::ends_wait(pid, WaitClass::Interruptible))
 }
 
 /// Ring the poll bell — wake every thread parked in `wait_poll_event`.

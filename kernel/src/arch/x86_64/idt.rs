@@ -1567,7 +1567,8 @@ pub(crate) fn file_vma_identity_matches(
 }
 
 fn revalidate_file_vma_generation(
-    target_pid: u64,
+    pid: u64,
+    cr3: u64,
     faulting_addr: u64,
     mount_idx: usize,
     inode: u64,
@@ -1577,9 +1578,7 @@ fn revalidate_file_vma_generation(
 ) -> Option<u64> {
     let _pt_mark = crate::proc::mark_process_table_held();
     let procs = crate::proc::PROCESS_TABLE.lock();
-    let vs = procs.iter()
-        .find(|p| p.pid == target_pid)
-        .and_then(|p| p.vm_space.as_ref())?;
+    let vs = crate::proc::address_space_at(&procs, pid, cr3)?;
     let gen = vs.generation.load(core::sync::atomic::Ordering::Acquire);
     let still_ours = vs.find_vma(faulting_addr)
         .map(|v| file_vma_identity_matches(
@@ -1751,7 +1750,7 @@ fn orphan_leaf_ok(cr3: u64, page_addr: u64) -> bool {
 }
 
 fn revalidate_anon_vma_generation(
-    target_pid: u64,
+    pid: u64,
     faulting_addr: u64,
     cr3: u64,
     vma_prot: crate::mm::vma::VmProt,
@@ -1760,18 +1759,13 @@ fn revalidate_anon_vma_generation(
 ) -> Option<u64> {
     let _pt_mark = crate::proc::mark_process_table_held();
     let procs = crate::proc::lock_process_table_draining();
-    let vs = procs.iter()
-        .find(|p| p.pid == target_pid)
-        .and_then(|p| p.vm_space.as_ref())?;
     // Re-confirm the address space itself has not been swapped out from under
     // the captured `cr3` (a concurrent `execve` on a sibling thread replaces the
     // whole `VmSpace`).  Installing into the pre-release `cr3` after such a swap
     // would publish a PTE into a page table no thread of this process still
     // runs on.  `page_addr` and `cr3` were captured together before the release,
     // so they must still describe the same live space here.
-    if vs.cr3 != cr3 {
-        return None;
-    }
+    let vs = crate::proc::address_space_at(&procs, pid, cr3)?;
     let gen = vs.generation.load(core::sync::atomic::Ordering::Acquire);
     let still_ours = vs.find_vma(faulting_addr)
         .map(|v| anon_vma_identity_matches(v, vma_prot, vma_base, vma_end))
@@ -1875,7 +1869,8 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
     // by the rule the mapping calls use (`proc::address_space_owner`): its own,
     // or, for a vfork(2)/CLONE_VM child, the one of whichever process owns the
     // page tables.  That need not be the direct parent, which may itself be
-    // such a child.  `target_pid` names the owner in the re-checks below.
+    // such a child.  The re-checks below look it up again, because the owner can
+    // change meanwhile (`proc::address_space_at`).
     //
     // IF=0 fault-entry acquire: drain incoming shootdowns while spinning so
     // a peer `clone_for_fork` holding PROCESS_TABLE across its CoW shootdown
@@ -1886,7 +1881,6 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
         Some(i) => &mut procs[i],
         None => return false,
     };
-    let target_pid = proc.pid;
     let vm_space = match proc.vm_space.as_mut() {
         Some(vs) => vs,
         None => return false,
@@ -2401,9 +2395,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 let still_valid = {
                     let _pt_mark = crate::proc::mark_process_table_held();
                     let procs = crate::proc::PROCESS_TABLE.lock();
-                    let vs_opt = procs.iter()
-                        .find(|p| p.pid == target_pid)
-                        .and_then(|p| p.vm_space.as_ref());
+                    let vs_opt = crate::proc::address_space_at(&procs, pid, cr3);
                     if let Some(vs) = vs_opt {
                         ch_vm_generation = Some(vs.generation.clone());
                         ch_gen_at_revalidate =
@@ -2483,7 +2475,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // immediately before install — see arm-level closure.
                         if !gen_unchanged()
                             && revalidate_file_vma_generation(
-                                target_pid, faulting_addr, mount_idx, inode,
+                                pid, cr3, faulting_addr, mount_idx, inode,
                                 file_base_offset, vma_base, vma_end).is_none()
                         {
                             // Generation moved AND the faulting VMA was genuinely
@@ -2612,7 +2604,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     // holder of `cached_phys`.
                     if !gen_unchanged()
                         && revalidate_file_vma_generation(
-                            target_pid, faulting_addr, mount_idx, inode,
+                            pid, cr3, faulting_addr, mount_idx, inode,
                             file_base_offset, vma_base, vma_end).is_none()
                     {
                         // See the CACHE-PRIVATE arm: abort only when THIS VMA
@@ -3056,9 +3048,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 let still_valid = {
                     let _pt_mark = crate::proc::mark_process_table_held();
                     let procs = crate::proc::PROCESS_TABLE.lock();
-                    let vs_opt = procs.iter()
-                        .find(|p| p.pid == target_pid)
-                        .and_then(|p| p.vm_space.as_ref());
+                    let vs_opt = crate::proc::address_space_at(&procs, pid, cr3);
                     if let Some(vs) = vs_opt {
                         vm_generation = Some(vs.generation.clone());
                         gen_at_revalidate =
@@ -3160,7 +3150,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // MAP_PRIVATE anti-aliasing guarantee — see
                         // `revalidate_file_vma_generation`).
                         match revalidate_file_vma_generation(
-                            target_pid, faulting_addr, mount_idx, inode,
+                            pid, cr3, faulting_addr, mount_idx, inode,
                             file_base_offset, vma_base, vma_end)
                         {
                             Some(new_gen) => {
@@ -3605,9 +3595,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     let still_valid = {
                         let _pt_mark = crate::proc::mark_process_table_held();
                         let procs = crate::proc::PROCESS_TABLE.lock();
-                        let vs_opt = procs.iter()
-                            .find(|p| p.pid == target_pid)
-                            .and_then(|p| p.vm_space.as_ref());
+                        let vs_opt = crate::proc::address_space_at(&procs, pid, cr3);
                         if let Some(vs) = vs_opt {
                             sp_vm_generation = Some(vs.generation.clone());
                             sp_gen_at_revalidate =
@@ -3646,7 +3634,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // false → fatal SIGSEGV, with no re-fault path).  Only
                         // a genuine teardown/replace of THIS VMA must abort.
                         match revalidate_file_vma_generation(
-                            target_pid, faulting_addr, mount_idx, inode,
+                            pid, cr3, faulting_addr, mount_idx, inode,
                             file_base_offset, vma_base, vma_end)
                         {
                             Some(new_gen) => { sp_gen_at_revalidate = new_gen; }
@@ -4025,7 +4013,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 // unrelated sibling mmap bumped the generation (proceed either
                 // way), or this VMA was itself removed/replaced (abort).
                 if revalidate_anon_vma_generation(
-                    target_pid, page_addr, cr3, anon_vma_prot,
+                    pid, page_addr, cr3, anon_vma_prot,
                     anon_vma_base, anon_vma_end).is_none()
                 {
                     #[cfg(feature = "firefox-test-core")]

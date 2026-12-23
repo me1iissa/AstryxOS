@@ -319,7 +319,7 @@ pub fn wait_readable(efd_id: u64, wake_tick: u64) -> WaitOutcome {
     }
 
     let entry = waiters.entry(efd_id).or_insert_with(WaitList::new);
-    entry.enqueue_self_blocked(tid, wake_tick, crate::proc::WaitClass::Uninterruptible);
+    entry.enqueue_self_blocked(tid, wake_tick, crate::proc::WaitClass::Interruptible);
     drop(waiters);
     WaitOutcome::Enqueued
 }

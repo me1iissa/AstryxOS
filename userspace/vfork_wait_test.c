@@ -57,8 +57,8 @@
 #define PROMPT_TRIES   5
 #define PROMPT_EXIT_NS 250000000LL  /* 250 ms */
 #define PROMPT_EXEC_NS 500000000LL  /* 500 ms */
-/* No single resume may take this long: it means the parent was woken by the
- * kernel's own time limit (about 5 s) and not by the child. */
+/* No single resume may take this long: it means the parent was woken by
+ * something else than the child. */
 #define TIME_LIMIT_NS  3000000000LL
 
 struct child_arg {
@@ -180,7 +180,7 @@ static int run_case(int use_clone3, int do_exec, int hold, int last) {
 #define KILL_RD   12 /* end it once it is blocked, reading this pipe */
 #define KILL_SPIN 13 /* end it now, it loops in user mode */
 #define BLOCK_RD  14
-#define KILLED_NS 2000000000LL /* 2 s: the kernel's time limit is about 5 s */
+#define KILLED_NS 2000000000LL /* 2 s */
 #define CTL_MAGIC 0x45584954524c53UL /* test-mode getpid(CTL_MAGIC, op, arg) */
 #define OP_GROUP_EXIT_AT 3
 #define AT_EXEC          1

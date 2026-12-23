@@ -586,7 +586,7 @@ pub fn wait_readable(pipe_id: u64, wake_tick: u64) -> WaitOutcome {
 
     // Park the caller while still holding PIPE_READ_WAITERS.
     let entry = waiters.entry(pipe_id).or_insert_with(WaitList::new);
-    entry.enqueue_self_blocked(tid, wake_tick, crate::proc::WaitClass::Uninterruptible);
+    entry.enqueue_self_blocked(tid, wake_tick, crate::proc::WaitClass::Interruptible);
     drop(waiters);
     WaitOutcome::Enqueued
 }
@@ -627,7 +627,7 @@ pub fn wait_writable(pipe_id: u64, need: usize, wake_tick: u64) -> WaitOutcome {
     }
 
     let entry = waiters.entry(pipe_id).or_insert_with(WaitList::new);
-    entry.enqueue_self_blocked(tid, wake_tick, crate::proc::WaitClass::Uninterruptible);
+    entry.enqueue_self_blocked(tid, wake_tick, crate::proc::WaitClass::Interruptible);
     drop(waiters);
     WaitOutcome::Enqueued
 }

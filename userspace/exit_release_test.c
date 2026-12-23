@@ -360,12 +360,10 @@ static void body_killed_in_clone_vm(void) {
  * the child, which reports on `result`. */
 static int cmd[2], go[2], result[2];
 static unsigned char *resident, *untouched;
-static int owner_reaped_first;
 
-/* Twice: say hello, then again once the owner is dead.  All the code and data
- * the second pass needs is in memory after the first (one page of code), except
- * `untouched`: it takes a fault that only the owner's records can resolve, so
- * it is left out if they are gone. */
+/* Twice: say hello, then again once the owner is dead, and perhaps reaped.
+ * `untouched` then takes faults that only the record of the address space can
+ * resolve, so the child must have become its owner. */
 static __attribute__((noinline, aligned(4096))) int outliving_child(void *arg) {
     char c;
     (void)arg;
@@ -376,7 +374,7 @@ static __attribute__((noinline, aligned(4096))) int outliving_child(void *arg) {
             if (resident[k] != 0x77 + pass) me = -1;
             resident[k] = 0x78 + pass;
         }
-        if (pass && !owner_reaped_first) {
+        if (pass) {
             for (long k = 0; k < 16 * PAGE; k += 511) if (untouched[k]) me = -1;
             memset(untouched, 1, 16 * PAGE);
         }
@@ -421,7 +419,6 @@ static void case_outlived(const char *name, int by_signal, int reap_first) {
     siginfo_t si;
     int st = -1;
     if (make_pipe(cmd) || make_pipe(go) || make_pipe(result)) { report(name, 0, "pipe"); return; }
-    owner_reaped_first = reap_first;
     pid_t p = fork(), r = -1;
     if (p == 0) outlived_owner(by_signal);
     close(result[1]);
