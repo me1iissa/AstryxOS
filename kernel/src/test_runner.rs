@@ -1001,6 +1001,12 @@ pub fn run() -> ! {
     total += 1;
     if test_ext2_utimes() { passed += 1; }
     total += 1;
+    if test_ext2_change_after_killed_writer() { passed += 1; }
+    total += 1;
+    if test_ext2_change_stops_anywhere() { passed += 1; }
+    total += 1;
+    if test_ext2_lookup_during_unlink() { passed += 1; }
+    total += 1;
     if test_ext2_chown() { passed += 1; }
 
     // ── Test 16e: EXT2 perf + SMP correctness (PR-E) ────────────────────
@@ -1378,6 +1384,8 @@ pub fn run() -> ! {
 
     total += 1;
     if test_path_names_userspace() { passed += 1; }
+    total += 1;
+    if test_file_creation_userspace() { passed += 1; }
 
     // ── Test 47: socket-as-fd (Phase 4 Linux socket unification) ─────────
 
@@ -1925,6 +1933,8 @@ pub fn run() -> ! {
 
     total += 1;
     if test_vfs_unlink_last_close() { passed += 1; }
+    total += 1;
+    if test_vfs_unlinked_path_descriptor() { passed += 1; }
 
     // ── Test 87: VFS C1 — POSIX file locking (F_SETLK / F_GETLK) ───────────
 
@@ -10490,7 +10500,7 @@ fn test_ext2_utimes() -> bool {
     // Set specific atime=1_000_000, mtime=2_000_000.
     let want_atime: u64 = 1_000_000;
     let want_mtime: u64 = 2_000_000;
-    if let Err(e) = fs.utimes(ino, Some(want_atime), Some(want_mtime)) {
+    if let Err(e) = fs.utimes(ino, Some(want_atime * 1_000_000_000), Some(want_mtime * 1_000_000_000)) {
         test_fail!("EXT2-UTIMES", "utimes() failed: {:?}", e);
         return false;
     }
@@ -10514,7 +10524,7 @@ fn test_ext2_utimes() -> bool {
     }
 
     // Verify that passing None leaves the field unchanged.
-    if let Err(e) = fs.utimes(ino, None, Some(3_000_000)) {
+    if let Err(e) = fs.utimes(ino, None, Some(3_000_000 * 1_000_000_000)) {
         test_fail!("EXT2-UTIMES", "utimes(None, Some) failed: {:?}", e);
         return false;
     }
@@ -10537,6 +10547,228 @@ fn test_ext2_utimes() -> bool {
     }
 
     test_pass!("EXT2-UTIMES");
+    true
+}
+
+/// The test image on a disk that calls `after(disk, is_write, lba)` when a transfer
+/// is done, to act in the middle of a change.
+fn mount_ext2_watched(
+    after: impl Fn(&crate::drivers::block::MutableMemoryBlockDevice, bool, u64) + Send + Sync + 'static,
+) -> alloc::sync::Arc<crate::vfs::ext2::Ext2Fs> {
+    use crate::drivers::block::{BlockDevice, BlockError, MutableMemoryBlockDevice};
+    struct Watched<F>(MutableMemoryBlockDevice, F);
+    impl<F: Fn(&MutableMemoryBlockDevice, bool, u64) + Send + Sync> BlockDevice for Watched<F> {
+        fn sector_count(&self) -> u64 { self.0.sector_count() }
+        fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
+            self.0.read_sectors(lba, count, buf)?;
+            (self.1)(&self.0, false, lba);
+            Ok(())
+        }
+        fn write_sectors(&self, lba: u64, count: u32, data: &[u8]) -> Result<(), BlockError> {
+            self.0.write_sectors(lba, count, data)?;
+            (self.1)(&self.0, true, lba);
+            Ok(())
+        }
+    }
+    let disk = Watched(MutableMemoryBlockDevice::new(build_ext2_test_image()), after);
+    let fs = crate::vfs::ext2::Ext2Fs::new(alloc::boxed::Box::new(disk));
+    alloc::sync::Arc::new(fs.expect("test image must mount"))
+}
+
+// ── EXT2: a thread killed while it changes the file system does not block others ─
+//
+// A kernel thread is stopped when it has read a bitmap to allocate from it, and is
+// marked Dead there, as the exit of its process does to a thread that waits for the
+// disk.  If a lock were kept, the change that follows would hang.
+fn test_ext2_change_after_killed_writer() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use crate::vfs::{ext2::Ext2Fs, FileSystemOps};
+    const NAME: &str = "EXT2: change after a writer was killed";
+    test_header!(NAME);
+    static FS: spin::Mutex<Option<alloc::sync::Arc<Ext2Fs>>> = spin::Mutex::new(None);
+    static STOP_AT: AtomicU64 = AtomicU64::new(0); // sector whose reader is stopped
+    static STOPPED: AtomicU64 = AtomicU64::new(0); // its thread id
+
+    fn writer() {
+        crate::hal::enable_interrupts();
+        let fs = FS.lock().clone().expect("set by the test");
+        let _ = fs.create_file(2, "killed");
+        let _ = fs.write(12, 0, b"killed");
+        crate::proc::exit_thread(0); // only if it was not stopped
+    }
+    let fs = mount_ext2_watched(|_, is_write, lba| {
+        if !is_write && STOP_AT.compare_exchange(lba, 0, SeqCst, SeqCst).is_ok() {
+            STOPPED.store(crate::proc::current_tid(), SeqCst);
+            loop { crate::sched::yield_cpu(); }
+        }
+    });
+    *FS.lock() = Some(fs.clone());
+
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut bad = None;
+    for (what, bitmap) in [("inode", ext2_test_image::G0_INODE_BITMAP),
+                           ("block", ext2_test_image::G0_BLOCK_BITMAP)] {
+        STOPPED.store(0, SeqCst);
+        STOP_AT.store(bitmap as u64 * 2, SeqCst); // blocks of 1 KiB
+        let pid = crate::proc::create_kernel_process("ext2_killed", writer as u64);
+        let start = crate::arch::x86_64::irq::get_ticks();
+        while STOPPED.load(SeqCst) == 0
+            && crate::arch::x86_64::irq::get_ticks().wrapping_sub(start) < 1000
+        {
+            crate::sched::yield_cpu();
+            crate::hal::enable_interrupts();
+        }
+        let tid = STOPPED.load(SeqCst);
+        if tid == 0 {
+            bad = Some(alloc::format!("no thread came to the {} bitmap", what));
+        } else {
+            crate::proc::test_mark_dead_by_other(tid);
+            let made = fs.create_file(2, &alloc::format!("after_{}", what));
+            let written = fs.write(11, 0, b"after");
+            if made.is_err() || written != Ok(5) {
+                bad = Some(alloc::format!("after a kill at the {} bitmap: create {:?}, write {:?}",
+                    what, made, written));
+            }
+        }
+        // It never got to exit_thread: retire its process as that would have.
+        if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+            p.state = crate::proc::ProcessState::Zombie;
+        }
+        let _ = crate::proc::waitpid(0, pid as i64);
+        if bad.is_some() { break; }
+    }
+    if !was_active { crate::sched::disable(); }
+    *FS.lock() = None;
+    if let Some(why) = bad {
+        test_fail!(NAME, "{}", why);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── EXT2: a change can stop after any of its disk writes ─────────────────
+//
+// What is on the disk after each write is what the next change finds if the thread
+// is killed there.  In every such state the blocks of a file must be marked as used
+// and belong to it alone, and an inode must have at least as many links as names.
+fn test_ext2_change_stops_anywhere() -> bool {
+    use alloc::{collections::BTreeSet, string::String, sync::Arc, vec::Vec};
+    use crate::vfs::{ext2::Ext2Fs, FileSystemOps, Unlink};
+    use ext2_test_image::*;
+    const NAME: &str = "EXT2: a change can stop after any disk write";
+    test_header!(NAME);
+
+    fn flaw(img: Vec<u8>, files: [u64; 2]) -> Option<String> {
+        let bitmap = img[G0_BLOCK_BITMAP as usize * BLOCK_SIZE..][..4].to_vec();
+        let disk = crate::drivers::block::MutableMemoryBlockDevice::new(img);
+        let Some(fs) = Ext2Fs::new(alloc::boxed::Box::new(disk)) else {
+            return Some("does not mount".into());
+        };
+        let mut seen = BTreeSet::new();
+        for inode in [2, files[0], files[1]] {
+            for block in fs.blocks_for_test(inode).unwrap_or_default() {
+                let bit = (block - 1) as usize; // block 1 is the first; all are in group 0
+                if bit >= 32 || bitmap[bit / 8] & 1 << (bit % 8) == 0 || !seen.insert(block) {
+                    return Some(alloc::format!("block {} of inode {} is free or shared", block, inode));
+                }
+            }
+        }
+        let names = fs.readdir(2).unwrap_or_default();
+        for inode in files {
+            let named = names.iter().filter(|n| n.1 == inode).count() as u64;
+            let links = fs.stat(inode).map_or(0, |st| st.nlink);
+            if named > links {
+                return Some(alloc::format!("inode {} has {} names and {} links", inode, named, links));
+            }
+        }
+        None
+    }
+
+    let states: Arc<spin::Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let log = states.clone();
+    let fs = mount_ext2_watched(move |disk, is_write, _| if is_write { log.lock().push(disk.snapshot()) });
+    // Blocks at every depth for one of two files: 14 direct and single indirect,
+    // then two under different blocks of the double indirect tree.
+    let kib = |n: u64| n * BLOCK_SIZE as u64;
+    let (Ok(a), Ok(b)) = (fs.create_file(2, "a"), fs.create_file(2, "b")) else {
+        test_fail!(NAME, "create_file failed");
+        return false;
+    };
+    let wrote = fs.write(a, 0, &alloc::vec![7u8; 14 * BLOCK_SIZE]) == Ok(14 * BLOCK_SIZE)
+        && [270, 270 + 256].iter().all(|&n| fs.write(a, kib(n), b"far") == Ok(3));
+    let had = fs.blocks_for_test(a).map_or(0, |b| b.len());
+    if !wrote || had != 14 + 1 + 2 + 3 {
+        test_fail!(NAME, "set-up failed: {} blocks", had);
+        return false;
+    }
+
+    let steps: [(&str, &dyn Fn(&Ext2Fs) -> bool); 8] = [
+        ("cut the double indirect tree", &|fs| fs.truncate(a, kib(300)).is_ok()),
+        ("cut the single indirect block", &|fs| fs.truncate(a, kib(13)).is_ok()),
+        ("write", &|fs| fs.write(b, 0, &[1u8; 3000]) == Ok(3000)),
+        ("rename", &|fs| fs.rename(2, "a", 2, "d", false) == Ok(None)),
+        ("rename onto a file", &|fs| fs.rename(2, "d", 2, "b", false) == Ok(Some(b))),
+        ("free a file", &|fs| fs.remove_inode(b).is_ok()),
+        ("link", &|fs| fs.link(a, 2, "e").is_ok()),
+        ("empty", &|fs| fs.truncate(a, 0).is_ok()),
+    ];
+    for (what, step) in steps {
+        states.lock().clear();
+        if !step(&fs) {
+            test_fail!(NAME, "{}: the call failed", what);
+            return false;
+        }
+        let states = core::mem::take(&mut *states.lock());
+        let count = states.len();
+        if count == 0 {
+            test_fail!(NAME, "{}: nothing was written", what);
+            return false;
+        }
+        for (i, img) in states.into_iter().enumerate() {
+            if let Some(why) = flaw(img, [a, b]) {
+                test_fail!(NAME, "{}: after write {} of {}, {}", what, i + 1, count, why);
+                return false;
+            }
+        }
+        test_println!("  {}: {} writes", what, count);
+    }
+    let links = fs.stat(a).map(|st| st.nlink);
+    let left = fs.blocks_for_test(a).map(|b| b.len());
+    if links != Ok(2) || left != Some(0) {
+        test_fail!(NAME, "at the end: links {:?}, blocks {:?}", links, left);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── EXT2: a lookup does not bring back a name removed meanwhile ──────────
+fn test_ext2_lookup_during_unlink() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use crate::vfs::{ext2::Ext2Fs, FileSystemOps, Unlink, VfsError};
+    const NAME: &str = "EXT2: lookup while the name is removed";
+    test_header!(NAME);
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static FS: spin::Mutex<Option<alloc::sync::Arc<Ext2Fs>>> = spin::Mutex::new(None);
+    // The lookup has read the directory: now the name goes.
+    let fs = mount_ext2_watched(|_, _, _| if ARMED.swap(false, SeqCst) {
+        let fs = FS.lock().clone();
+        let _ = fs.map(|fs| fs.unlink_entry(2, "gone", Unlink::File));
+    });
+    *FS.lock() = Some(fs.clone());
+    let made = fs.create_file(2, "gone").is_ok();
+    ARMED.store(true, SeqCst);
+    let during = fs.lookup(2, "gone");
+    let fired = !ARMED.swap(false, SeqCst);
+    let after = fs.lookup(2, "gone");
+    *FS.lock() = None;
+    if !made || !fired || during.is_err() || after != Err(VfsError::NotFound) {
+        test_fail!(NAME, "made {}, removed {}, lookup during {:?}, after {:?}", made, fired, during, after);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 
@@ -10732,22 +10964,9 @@ fn test_ext2_perf_indirect_cache() -> bool {
 // duplicate block numbers.
 // ============================================================================
 //
-// PR-B left a window where two logical "threads" (in the single-threaded
-// kernel test context, two sequential calls that both observe a free bit
-// before the other commits) could allocate the same block.  PR-E adds a
-// per-group lock that serialises the read-find-set-write sequence.
-//
-// Under the single-threaded test runner we cannot easily spawn parallel
-// Rust threads without an executor, so we exercise the lock path
-// deterministically: allocate ALL free blocks in the test image (3 groups ×
-// ~24-28 blocks) in a tight loop and assert that every returned block
-// number is unique.  A duplicate would indicate the per-group lock is not
-// holding the bitmap state consistent.
-//
-// This is the "serial exhaustion" variant of the race test: if the per-group
-// lock allows two allocations of the same bit (which can happen when the
-// bitmap is re-read outside the lock), some block number would appear twice
-// before ENOSPC.
+// The lock that every change of the file system holds serialises the
+// read-find-set-write sequence on a bitmap.  This is the serial variant: it
+// creates files in a tight loop and checks that every inode number is new.
 fn test_ext2_smp_alloc_race() -> bool {
     test_header!("EXT2-SMP-ALLOC-RACE: serial block exhaustion — no duplicate block numbers");
     use crate::vfs::FileSystemOps;
@@ -19543,29 +19762,40 @@ fn test_syscall_state_per_thread() -> bool {
 // per check; its exit status is the number of failed checks.
 
 fn test_path_names_userspace() -> bool {
-    const NAME: &str = "path names (userspace)";
-    const PATH: &str = "/disk/bin/path_test";
-    test_header!(NAME);
-    let elf_data = match crate::vfs::read_file(PATH) {
+    run_two_file_systems("path names (userspace)", "/disk/bin/path_test")
+}
+
+// ── Creating, opening, linking, describing and listing files (userspace) ────
+//
+// Runs /disk/bin/create_test (userspace/create_test.c) in the same two places;
+// its lines start with "[CREATE]".
+
+fn test_file_creation_userspace() -> bool {
+    run_two_file_systems("file creation and attributes (userspace)", "/disk/bin/create_test")
+}
+
+fn run_two_file_systems(name: &str, path: &str) -> bool {
+    test_header!(name);
+    let elf_data = match crate::vfs::read_file(path) {
         Ok(d) => d,
         Err(e) => {
-            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            test_fail!(name, "Cannot read {}: {:?} — rebuild data.img", path, e);
             return false;
         }
     };
     let pid = match crate::proc::usermode::create_user_process_with_args_blocked(
-        PATH, &elf_data, &[PATH, "/tmp", "/disk"], &[],
+        path, &elf_data, &[path, "/tmp", "/disk"], &[],
     ) {
         Ok(pid) => pid,
         Err(e) => {
-            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            test_fail!(name, "create_user_process_with_args_blocked failed: {:?}", e);
             return false;
         }
     };
     let parent = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else {
-            test_fail!(NAME, "process {} is gone", pid);
+            test_fail!(name, "process {} is gone", pid);
             return false;
         };
         p.linux_abi = true;
@@ -19596,17 +19826,17 @@ fn test_path_names_userspace() -> bool {
     crate::ipc::pipe::pipe_close_reader(pipe_id);
     let _ = crate::proc::waitpid(parent, pid as i64);
     match ended {
-        Some((0, 0)) => { test_pass!(NAME); true }
+        Some((0, 0)) => { test_pass!(name); true }
         Some((failed, 0)) => {
-            test_fail!(NAME, "{} failed check(s); see the [PATH] FAIL lines", failed);
+            test_fail!(name, "{} failed check(s); see the FAIL lines", failed);
             false
         }
         Some((_, sig)) => {
-            test_fail!(NAME, "ended by signal {}; the last [PATH] line is the check before", sig);
+            test_fail!(name, "ended by signal {}; the last PASS or FAIL line is the check before", sig);
             false
         }
         None => {
-            test_fail!(NAME, "not finished within 300 s; the last [PATH] line is the check before");
+            test_fail!(name, "not finished within 300 s; the last PASS or FAIL line is the check before");
             false
         }
     }
@@ -23699,19 +23929,18 @@ fn test_phase1_linux_syscalls() -> bool {
     }
 
     // ─── chmod (90) / fchmod (91) / chown (92) / fchown (93) ────────────────
-    // chmod(path) must succeed; fchmod on the kernel process (no real fds)
-    // correctly returns EBADF (-9) since fd 0 doesn't exist in this context.
+    // chmod(path) must succeed; fchmod and fchown on the kernel process (no real
+    // fds) correctly return EBADF (-9) since fd 0 doesn't exist in this context.
     {
         let dummy_cstr = b"/tmp\0" as *const u8 as u64;
-        let r90 = dispatch(90, dummy_cstr, 0o755, 0, 0, 0, 0);
+        let r90 = dispatch(90, dummy_cstr, 0o1777, 0, 0, 0, 0);
         let r91 = dispatch(91, 0, 0o644, 0, 0, 0, 0);
         let r92 = dispatch(92, dummy_cstr, 0, 0, 0, 0, 0);
         let r93 = dispatch(93, 0, 0, 0, 0, 0, 0);
         // r90: chmod on /tmp must return 0
-        // r91: fchmod fd=0 — kernel process has no fds → EBADF(-9) is correct
-        // r92/r93: chown stubs still return 0
-        if r90 == 0 && (r91 == 0 || r91 == -9) && r92 == 0 && r93 == 0 {
-            test_println!("  chmod=0 fchmod={} chown=0 fchown=0 ✓", r91);
+        // r91/r93: fd=0 — kernel process has no fds → EBADF(-9) is correct
+        if r90 == 0 && (r91 == 0 || r91 == -9) && r92 == 0 && r93 == r91 {
+            test_println!("  chmod=0 fchmod={} chown=0 fchown={} ✓", r91, r93);
         } else {
             test_fail!("chmod stubs", "r90={} r91={} r92={} r93={}", r90, r91, r92, r93);
             ok = false;
@@ -31542,7 +31771,7 @@ fn test_pty() -> bool {
     // The number is free again once the last descriptor is closed.
     pty::closed(&master);
     let hung_up = terminal.write_end(End::Slave, b"x", true);
-    let gone = pty::behind(&master).is_none() && pty::mode(n).is_none();
+    let gone = pty::behind(&master).is_none() && pty::attributes(n).is_none();
     if !(locked && typed == (6, 0) && line_ok && echo_ok && empty == -11 && hung_up == (0, -5) && gone) {
         test_fail!(NAME, "locked={} typed={:?} line={} ok={} echo={} ok={} empty={} hung_up={:?} gone={}",
             locked, typed, line, line_ok, echo, echo_ok, empty, hung_up, gone);
@@ -33249,26 +33478,19 @@ fn test_vfs_atime() -> bool {
     let _ = crate::vfs::create_file(path);
     let _ = crate::vfs::write_file(path, b"hello atime");
 
-    // Capture atime before read.
-    let atime_before = crate::vfs::stat(path)
-        .map(|s| s.accessed).unwrap_or(0);
-
-    // Spin the tick counter forward so now_secs() will return a different value.
-    // now_secs() = TICK_COUNT / 100; we need to advance by at least 100 ticks.
-    let tick_start = crate::arch::x86_64::irq::TICK_COUNT
-        .load(core::sync::atomic::Ordering::Relaxed);
-    crate::arch::x86_64::irq::TICK_COUNT
-        .store(tick_start + 200, core::sync::atomic::Ordering::Relaxed);
+    // Give the file an old atime, so that any present one is later.
+    let aged = crate::vfs::FileRef::at(path, true).and_then(|f| f.set_times(Some(0), None));
+    let atime_before = crate::vfs::stat(path).map(|s| s.accessed).unwrap_or(u64::MAX);
+    if aged.is_err() || atime_before != 0 {
+        test_fail!("VFS C2", "cannot set atime: {:?}, atime={}", aged, atime_before);
+        ok = false;
+    }
 
     // Read the file via the VFS directly (bypasses fd table).
     let _ = crate::vfs::read_file(path);
 
     let atime_after = crate::vfs::stat(path)
         .map(|s| s.accessed).unwrap_or(0);
-
-    // Restore tick count.
-    crate::arch::x86_64::irq::TICK_COUNT
-        .store(tick_start, core::sync::atomic::Ordering::Relaxed);
 
     if atime_after > atime_before {
         test_println!("  atime advanced from {} → {} ✓", atime_before, atime_after);
@@ -33279,6 +33501,39 @@ fn test_vfs_atime() -> bool {
 
     let _ = crate::vfs::remove(path);
     if ok { test_pass!("VFS C2: atime updated on read"); }
+    ok
+}
+
+// ── A file of any type that is open with O_PATH is freed when it is closed ───
+fn test_vfs_unlinked_path_descriptor() -> bool {
+    use crate::vfs::{flags, make_node, FileRef, FileType, NewNode};
+    const NAME: &str = "unlinked file open with O_PATH is freed on close";
+    test_header!(NAME);
+    let pid = crate::proc::create_kernel_process_suspended("opath_unlink", 0u64);
+    let path = "/tmp/opath_unlink";
+    let mut ok = true;
+    for ft in [FileType::RegularFile, FileType::Pipe, FileType::Socket,
+               FileType::CharDevice, FileType::BlockDevice] {
+        let made = make_node(path, &NewNode::new(ft, 0o600));
+        let file = FileRef::at(path, false);
+        let fd = crate::vfs::open(pid, path, flags::O_PATH);
+        let removed = crate::vfs::remove(path);
+        let (Ok(()), Ok(file), Ok(fd), Ok(())) = (made, file, fd, removed) else {
+            test_fail!(NAME, "{:?}: set-up: {:?} {:?} {:?} {:?}", ft, made, file, fd, removed);
+            ok = false;
+            continue;
+        };
+        let open = file.stat().map(|st| st.nlink);
+        let closed = crate::vfs::close(pid, fd);
+        let after = file.stat().map(|st| st.nlink);
+        if open != Ok(0) || closed.is_err() || after.is_ok() {
+            test_fail!(NAME, "{:?}: links while open {:?}, after close {:?}", ft, open, after);
+            ok = false;
+        }
+    }
+    crate::proc::PROCESS_TABLE.lock().retain(|p| p.pid != pid);
+    crate::proc::THREAD_TABLE.lock().retain(|t| t.pid != pid);
+    if ok { test_pass!(NAME); }
     ok
 }
 
@@ -36140,6 +36395,15 @@ fn test_procfs_mountinfo_cgroup_oom() -> bool {
             }
             // mount_point is the 5th token (index 4 after mount_id parent_id maj:min root)
             if toks[4] == "/" { saw_root = true; }
+            // major:minor is the st_dev of the files there (proc_pid_mountinfo(5)).
+            if toks[4] == "/" || toks[4] == "/dev/pts" {
+                let dev = crate::vfs::stat(toks[4]).map_or(0, |st| st.dev);
+                let (major, minor) = crate::vfs::major_minor(dev);
+                if dev == 0 || toks[2] != alloc::format!("{}:{}", major, minor) {
+                    test_fail!("procfs_mountinfo", "{}: {}, but st_dev is {:#x}", toks[4], toks[2], dev);
+                    return false;
+                }
+            }
         }
     }
     if line_count == 0 {
@@ -41155,18 +41419,22 @@ fn test_syscall_getdents() -> bool {
 
     // Parse the first entry.
     let bytes = r as usize;
-    if bytes < 12 {
+    if bytes < 24 {
         test_fail!("getdents", "too few bytes returned: {}", bytes);
         return false;
     }
-    // struct linux_dirent: d_ino(u32@0), d_off(u32@4), d_reclen(u16@8), d_name(@10)
-    let d_ino    = u32::from_le_bytes(buf[0..4].try_into().unwrap_or([0;4]));
-    let d_reclen = u16::from_le_bytes(buf[8..10].try_into().unwrap_or([0;2]));
-    // Extract name (null-terminated, starts at offset 10).
-    let name_end = buf[10..].iter().position(|&b| b == 0).unwrap_or(0);
-    let name = core::str::from_utf8(&buf[10..10+name_end]).unwrap_or("?");
+    // struct linux_dirent: d_ino(u64@0), d_off(u64@8), d_reclen(u16@16), d_name(@18)
+    let d_ino    = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0;8]));
+    let d_reclen = u16::from_le_bytes(buf[16..18].try_into().unwrap_or([0;2]));
+    // Extract name (null-terminated, starts at offset 18).
+    let name_end = buf[18..].iter().position(|&b| b == 0).unwrap_or(0);
+    let name = core::str::from_utf8(&buf[18..18+name_end]).unwrap_or("?");
     test_println!("  first entry: ino={} reclen={} name={:?}", d_ino, d_reclen, name);
 
+    if name != "." {
+        test_fail!("getdents", "first entry is {:?}, not \".\"", name);
+        return false;
+    }
     if d_reclen == 0 || d_reclen as usize > bytes {
         test_fail!("getdents", "first entry reclen={} out of range", d_reclen);
         return false;
@@ -48896,9 +49164,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
                     file_type: FileType::RegularFile,
                     size: self.size,
                     permissions: 0o644,
-                    created: 0,
-                    modified: 0,
-                    accessed: 0,
+                    ..Default::default()
                 })
             } else {
                 Err(VfsError::NotFound)
@@ -48918,11 +49184,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
     // resolve_path — we only need the mount index for the cache key.
     let mount_idx = {
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.push(crate::vfs::Mount {
-            path: "/__failingread__".to_string(),
-            fs: fs.clone(),
-            root_inode: 1,
-        });
+        mounts.push(crate::vfs::Mount::new("/__failingread__", fs.clone(), 1));
         mounts.len() - 1
     };
     test_println!("  Mounted FailingReadFs at idx={} ✓", mount_idx);

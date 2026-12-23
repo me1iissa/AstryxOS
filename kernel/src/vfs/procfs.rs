@@ -341,7 +341,7 @@ impl FileSystemOps for ProcFs {
         if proc_pid::owns(inode) {
             let (file_type, permissions) = proc_pid::stat(inode)?;
             return Ok(FileStat {
-                inode, file_type, size: 0, permissions, created: 0, modified: 0, accessed: 0,
+                inode, file_type, permissions, ..Default::default()
             });
         }
         let file_type = Self::file_type_for(inode)
@@ -358,11 +358,8 @@ impl FileSystemOps for ProcFs {
         Ok(FileStat {
             inode,
             file_type,
-            size: 0,
             permissions: perms,
-            created: 0,
-            modified: 0,
-            accessed: 0,
+            ..Default::default()
         })
     }
 
@@ -902,10 +899,10 @@ pub fn generate_mounts() -> Vec<u8> {
 /// LOCKING: takes `MOUNTS`, as `generate_mounts` does.
 pub fn generate_mountinfo() -> Vec<u8> {
     // Snapshot under the MOUNTS lock, then release before formatting.
-    let snapshot: alloc::vec::Vec<(alloc::string::String, alloc::string::String)> = {
+    let snapshot: alloc::vec::Vec<(alloc::string::String, alloc::string::String, u64)> = {
         let mounts = crate::vfs::MOUNTS.lock();
         mounts.iter()
-            .map(|m| (m.path.clone(), alloc::string::String::from(m.fs.name())))
+            .map(|m| (m.path.clone(), alloc::string::String::from(m.fs.name()), m.dev))
             .collect()
     };
 
@@ -913,16 +910,13 @@ pub fn generate_mountinfo() -> Vec<u8> {
     // The root mount is special: its parent_id is itself, by convention.
     // Subsequent mounts list mount #1 (the root "/") as parent — correct for a
     // single-level mount tree, which is all AstryxOS exposes.
-    for (idx, (path, fstype)) in snapshot.iter().enumerate() {
+    for (idx, (path, fstype, dev)) in snapshot.iter().enumerate() {
         let mount_id = (idx as u32) + 1;
         // First mount is the root ("/") if present; otherwise treat all as
         // siblings of mount #1.
         let parent_id = if mount_id == 1 { 1 } else { 1 };
-        // Synthetic device id — 0:N where N matches mount_id.  Real block
-        // devices would carry their (major, minor) but the AstryxOS VFS does
-        // not propagate that today; what matters for parsers is uniqueness.
-        let major = 0u32;
-        let minor = mount_id;
+        // The st_dev of the files on it (proc_pid_mountinfo(5)).
+        let (major, minor) = super::major_minor(*dev);
 
         // Options derived from (path, fstype) — same policy as /proc/mounts.
         let opts = mount_opts_for(path, fstype);

@@ -496,6 +496,13 @@ static int slave_name(void) {
     WANT(!chmod(name, 0620) && !chown(name, getuid(), getgid()));
     WANT(!fstat(s, &l) && !stat(name, &st) && l.st_ino == st.st_ino && l.st_dev == st.st_dev
          && l.st_rdev == st.st_rdev && l.st_mode == st.st_mode);
+    if (geteuid() == 0) /* as a login does for its user */
+        WANT(!chown(name, 1000, 5) && !stat(name, &st) && st.st_uid == 1000 && st.st_gid == 5
+             && !fstat(s, &l) && l.st_uid == 1000 && l.st_gid == 5);
+    /* A descriptor that only names the slave is not an end of the pair. */
+    int p = open(name, O_PATH);
+    WANT(p >= 0 && !fstat(p, &l) && l.st_ino == st.st_ino && l.st_rdev == st.st_rdev && !close(p));
+    WANT(put(s, "up\n") && gives(m, "up\r\n"));
     WANT(ttyname(s) && !strcmp(ttyname(s), name));
     WANT(ioctl(s, TIOCGPTN, &peer_nr) == -1 && errno == ENOTTY);
     WANT(stat("/dev/pts/9999", &st) == -1 && errno == ENOENT);

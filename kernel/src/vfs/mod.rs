@@ -40,6 +40,10 @@ pub const MAX_FDS_PER_PROCESS: usize = 1024;
 /// Error codes for VFS operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfsError {
+    /// The file system cannot do this to such a file: a hard link to a directory,
+    /// a device node on FAT.
+    NotPermitted = 1,   // EPERM
+    NoDevice = 6,       // ENXIO
     NotFound = 2,       // ENOENT
     /// The process that a file of /proc describes has ended.
     NoProcess = 3,      // ESRCH
@@ -54,7 +58,6 @@ pub enum VfsError {
     InvalidArg = 22,    // EINVAL
     TooManyOpenFiles = 24, // EMFILE
     NoSpace = 28,       // ENOSPC
-    NoDevice = 6,       // ENXIO
     BadFd = 9,          // EBADF
     /// Destination buffer is not accessible — the caller's memory could not be
     /// resolved for writing.  Per the `read(2)` man page EFAULT is returned
@@ -63,6 +66,7 @@ pub enum VfsError {
     /// the conventional (and universally implemented) mapping rather than a
     /// standard-mandated one.
     Fault = 14,         // EFAULT
+    TooManyLinks = 31,  // EMLINK
     NotEmpty = 39,      // ENOTEMPTY
     /// Too many symbolic links in the resolution of one pathname.
     Loop = 40,          // ELOOP
@@ -86,7 +90,8 @@ impl From<VfsError> for astryx_shared::NtStatus {
         use astryx_shared::ntstatus::*;
         match e {
             VfsError::NotFound | VfsError::NoProcess => STATUS_NO_SUCH_FILE,
-            VfsError::PermissionDenied => STATUS_ACCESS_DENIED,
+            VfsError::PermissionDenied | VfsError::NotPermitted => STATUS_ACCESS_DENIED,
+            VfsError::TooManyLinks => STATUS_NOT_SUPPORTED,
             VfsError::FileExists => STATUS_OBJECT_NAME_COLLISION,
             VfsError::CrossDevice => STATUS_NOT_SAME_DEVICE,
             VfsError::Loop => STATUS_REPARSE_POINT_NOT_RESOLVED,
@@ -143,9 +148,14 @@ pub mod flags {
     pub const O_WRONLY: u32 = 1;
     pub const O_RDWR: u32 = 2;
     pub const O_CREAT: u32 = 0x40;
+    pub const O_EXCL: u32 = 0x80;
     pub const O_NOCTTY: u32 = 0x100;
     pub const O_TRUNC: u32 = 0x200;
     pub const O_APPEND: u32 = 0x400;
+    pub const O_DIRECTORY: u32 = 0x1_0000;
+    pub const O_NOFOLLOW: u32 = 0x2_0000;
+    pub const O_CLOEXEC: u32 = 0x8_0000;
+    pub const O_PATH: u32 = 0x20_0000;
 }
 
 /// File metadata.
@@ -155,12 +165,114 @@ pub struct FileStat {
     pub file_type: FileType,
     pub size: u64,
     pub permissions: u32,
-    /// Created timestamp (Unix epoch seconds, 0 = unavailable).
+    /// Time of last status change, st_ctime (Unix epoch seconds, 0 = unavailable).
     pub created: u64,
     /// Last-modified timestamp (Unix epoch seconds, 0 = unavailable).
     pub modified: u64,
     /// Last-accessed timestamp (Unix epoch seconds, 0 = unavailable).
     pub accessed: u64,
+    /// The nanoseconds that belong to `accessed`, `modified` and `created`.
+    pub nanos: [u32; 3],
+    /// Number of names.  1 for a directory means that it is not known.
+    pub nlink: u64,
+    pub uid: u32,
+    pub gid: u32,
+    /// The device that a device node stands for, else 0.
+    pub rdev: u64,
+    /// The file system it is on.  Filled in by [`FileRef::stat`]: only the mount
+    /// table knows.
+    pub dev: u64,
+}
+
+impl Default for FileStat {
+    /// A file about which nothing is known: owned by root, with one name.
+    fn default() -> Self {
+        FileStat {
+            inode: 0, file_type: FileType::RegularFile, size: 0, permissions: 0,
+            created: 0, modified: 0, accessed: 0, nanos: [0; 3],
+            nlink: 1, uid: 0, gid: 0, rdev: 0, dev: 0,
+        }
+    }
+}
+
+const NS_PER_SEC: u64 = 1_000_000_000;
+
+impl FileStat {
+    /// With these times, in nanoseconds since the Epoch.
+    fn with_times(mut self, accessed: u64, modified: u64, changed: u64) -> Self {
+        (self.accessed, self.modified, self.created) =
+            (accessed / NS_PER_SEC, modified / NS_PER_SEC, changed / NS_PER_SEC);
+        self.nanos = [accessed, modified, changed].map(|t| (t % NS_PER_SEC) as u32);
+        self
+    }
+}
+
+/// The time that files are marked with: what clock_gettime(CLOCK_REALTIME) gives,
+/// in nanoseconds since the Epoch.
+pub fn now_ns() -> u64 {
+    #[cfg(feature = "record-replay")]
+    {
+        let (secs, ns) = crate::record_replay::virtual_clock();
+        (1_700_000_000 + secs) * NS_PER_SEC + ns
+    }
+    #[cfg(not(feature = "record-replay"))]
+    {
+        let boot = match crate::proc::vdso::wall_secs_at_boot() {
+            // Before that clock is set up, when the kernel makes its own files.
+            0 => return crate::drivers::rtc::read_unix_time() * NS_PER_SEC,
+            secs => secs * NS_PER_SEC,
+        };
+        boot + match crate::proc::vdso::monotonic_ns() {
+            0 => crate::arch::x86_64::irq::get_ticks() * (NS_PER_SEC / 100),
+            ns => ns,
+        }
+    }
+}
+
+/// A file to make: what [`FileSystemOps::create`] is given.
+#[derive(Debug, Clone, Copy)]
+pub struct NewNode {
+    pub file_type: FileType,
+    pub permissions: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// The device, for a device node.
+    pub rdev: u64,
+    /// The mount it is made on, or `usize::MAX` if the file system is used without
+    /// one: see [`Self::takes_number`].
+    pub mount: usize,
+}
+
+impl NewNode {
+    /// One that belongs to root.
+    pub fn new(file_type: FileType, permissions: u32) -> Self {
+        NewNode { file_type, permissions, uid: 0, gid: 0, rdev: 0, mount: usize::MAX }
+    }
+
+    /// The node gets the inode number `inode`, which a removed file may have had.
+    /// Drop the pages that are cached under that number: they would show the
+    /// removed file's bytes in a mapping of the new one, whose bytes are zero
+    /// until they are written (POSIX open(), ftruncate(), mmap()).
+    ///
+    /// A file system that uses numbers again calls this before the new name can be
+    /// seen.  Later, another process could have the file mapped already, and what
+    /// it stored there would be lost.
+    pub fn takes_number(&self, inode: u64) {
+        if self.mount != usize::MAX {
+            crate::mm::cache::truncate_range(self.mount, inode, 0, 0);
+        }
+    }
+
+    /// A directory with S_ISGID gives its group to what is made in it, and
+    /// S_ISGID itself to directories (inode(7)).
+    fn made_in(mut self, dir: &FileStat) -> Self {
+        const S_ISGID: u32 = 0o2000;
+        if dir.permissions & S_ISGID != 0 {
+            self.gid = dir.gid;
+            if self.file_type == FileType::Directory { self.permissions |= S_ISGID; }
+        }
+        self
+    }
 }
 
 /// Next inode number.
@@ -511,12 +623,17 @@ impl Unlink {
 pub trait FileSystemOps: Send + Sync {
     fn name(&self) -> &str;
     fn create_file(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
-    /// Create a character-device node.  It has no contents; opening it is up to
-    /// the caller of `stat`.
-    fn create_char_device(&self, _parent_inode: u64, _name: &str) -> VfsResult<u64> {
-        Err(VfsError::Unsupported)
-    }
     fn create_dir(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
+    /// Make a file of any type but a symbolic link, with these attributes.
+    /// EPERM for a type that the file system does not have.  The default is for
+    /// file systems that keep no attributes.
+    fn create(&self, parent_inode: u64, name: &str, node: &NewNode) -> VfsResult<u64> {
+        match node.file_type {
+            FileType::RegularFile => self.create_file(parent_inode, name),
+            FileType::Directory => self.create_dir(parent_inode, name),
+            _ => Err(VfsError::NotPermitted),
+        }
+    }
     fn remove(&self, parent_inode: u64, name: &str) -> VfsResult<()>;
     fn lookup(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
     fn read(&self, inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize>;
@@ -606,26 +723,24 @@ pub trait FileSystemOps: Send + Sync {
     }
 
     /// Create a hard link: insert `name` in `parent_inode` pointing at
-    /// `target_inode`, incrementing `i_links_count`.  Per POSIX `link(2)`,
-    /// linking a directory is not permitted (`EPERM`); that check is the
-    /// caller's responsibility.  Returns `Err(Unsupported)` on filesystems
-    /// (FAT32, procfs, …) that do not support hard links.
+    /// `target_inode`, incrementing `i_links_count`.  Per POSIX `link()`:
+    /// NotPermitted for a directory, FileExists if there is such a name,
+    /// TooManyLinks if the count is at its limit; NotFound for a file that has
+    /// lost its last name and is only open.  Unsupported on filesystems
+    /// (FAT32, procfs, …) that do not have hard links.
     fn link(&self, _target_inode: u64, _parent_inode: u64, _name: &str) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }
 
-    /// Update access and modification timestamps.  `atime` / `mtime` are
-    /// Unix-epoch seconds; pass `None` to leave the field unchanged.
-    /// Per POSIX `utimes(2)` / `utimensat(2)`, also updates `i_ctime` to
-    /// the current wall-clock time whenever either timestamp is changed.
+    /// Set the times of last access and modification, in nanoseconds since the
+    /// Epoch; `None` leaves one unchanged.  The time of last status change becomes
+    /// the present (POSIX `futimens()`).  A file system keeps what precision it has.
     fn utimes(&self, _inode: u64, _atime: Option<u64>, _mtime: Option<u64>) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }
 
-    /// Change owner and group.  Per POSIX `chown(2)`, also clears the
-    /// set-user-ID and set-group-ID bits unless the caller is privileged
-    /// (the kernel personality layer enforces privilege; here we simply
-    /// update `i_uid` / `i_gid` and write the inode back).
+    /// Change owner and group.  What else chown(2) asks for is done by
+    /// [`FileRef::chown`].
     fn chown(&self, _inode: u64, _uid: u32, _gid: u32) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }
@@ -635,17 +750,11 @@ pub trait FileSystemOps: Send + Sync {
     ///
     /// Opt-in, default `false`.  `true` is only safe when ALL hold:
     ///
-    /// 1. Every directory mutation (create / unlink / rmdir / rename /
+    /// 1. Every directory mutation (create / link / unlink / rmdir / rename /
     ///    symlink) flows through the VFS helpers in this module, which
     ///    bracket-invalidate the affected cache keys (before AND after the
     ///    FS mutation).  A filesystem whose namespace changes through any
     ///    other channel must stay `false`.
-    ///    NOTE: `link` / `linkat` are NOT CURRENTLY WIRED (ENOSYS; no
-    ///    `vfs::link` helper exists) — `FileSystemOps::link` is reachable
-    ///    only from an in-kernel unit test, never from a resolvable
-    ///    namespace path, so it stales no cache entry today.  A future
-    ///    `vfs::link` + syscall wiring MUST bracket-invalidate
-    ///    `(mount, new_parent, new_name)` exactly as `symlink` does.
     /// 2. Name lookup is case-sensitive byte-string comparison.  On a
     ///    case-insensitive filesystem (FAT32, NTFS) differently-cased
     ///    queries alias one directory entry, and exact-string invalidation
@@ -679,6 +788,25 @@ pub struct Mount {
     pub path: String,
     pub fs: Arc<dyn FileSystemOps>,
     pub root_inode: u64,
+    /// st_dev of the files on it.
+    pub dev: u64,
+}
+
+impl Mount {
+    pub fn new(path: &str, fs: Arc<dyn FileSystemOps>, root_inode: u64) -> Self {
+        // Major number 0, for file systems that are not on a device of that number;
+        // the first minor numbers are left to objects without a file system.
+        static NEXT_DEV: AtomicU64 = AtomicU64::new(0x20);
+        // A minor number above 0xff has its high bits above the major (makedev(3)).
+        let n = NEXT_DEV.fetch_add(1, Ordering::Relaxed);
+        let dev = if fs.name() == "devpts" { devpts::DEV } else { n & 0xff | (n & 0xfff00) << 12 };
+        Mount { path: String::from(path), fs, root_inode, dev }
+    }
+}
+
+/// The parts of a device number, as major(3) and minor(3) give them.
+pub fn major_minor(dev: u64) -> (u32, u32) {
+    ((dev >> 8 & 0xfff) as u32, (dev & 0xff | dev >> 12 & 0xfff00) as u32)
 }
 
 /// Mount table.
@@ -809,13 +937,12 @@ impl FileDescriptor {
     /// What fstat(2) reports for a descriptor whose object has no inode in a
     /// mounted file system; `None` for every other descriptor.
     ///
-    /// Each kind has a device number of its own (files all report 1), so that
+    /// Each kind has a device number of its own, below those of the mounts, so that
     /// (`dev`, `inode`) names one object, as POSIX requires of `st_dev` and
     /// `st_ino`.  The two ends of a pipe are one object; the two ends of a
     /// pseudo-terminal are two devices, and a slave's inode follows from its
     /// number alone.
-    pub fn object_stat(&self) -> Option<ObjectStat> {
-        const fn makedev(major: u64, minor: u64) -> u64 { major << 8 | minor }
+    pub fn object_stat(&self) -> Option<FileStat> {
         // An AF_INET descriptor has file type CharDevice; the flag tells.
         let file_type = if self.mount_idx == usize::MAX && self.flags & crate::syscall::SOCKET_FLAG != 0 {
             FileType::Socket
@@ -834,28 +961,14 @@ impl FileDescriptor {
             FileType::SignalFd => (14, self.inode + 1, 0, 0o600),
             FileType::InotifyFd => (15, self.inode + 1, 0, 0o600),
             // Device numbers: see `drivers::pty`.
-            FileType::PtyMaster => (16, 0x100 + self.inode, makedev(5, 2), 0o666),
-            FileType::PtySlave => (16, 1 + self.inode, makedev(136, self.inode),
-                                   crate::drivers::pty::mode(self.inode).unwrap_or(0o666)),
+            FileType::PtyMaster => (devpts::DEV, 0x100 + self.inode, DEV_PTMX, 0o666),
+            // What stat(2) of its name reports, which is gone if the master is.
+            FileType::PtySlave => return Some(devpts::slave_stat(self.inode)
+                .unwrap_or(FileStat { file_type, permissions: 0o666, ..devpts::node(self.inode + 1) })),
             _ => return None,
         };
-        Some(ObjectStat {
-            stat: FileStat {
-                inode, file_type, size: 0, permissions,
-                created: 0, modified: 0, accessed: 0,
-            },
-            dev, rdev,
-        })
+        Some(FileStat { inode, file_type, permissions, dev, rdev, ..Default::default() })
     }
-}
-
-/// See [`FileDescriptor::object_stat`].
-pub struct ObjectStat {
-    pub stat: FileStat,
-    /// `st_dev`.
-    pub dev: u64,
-    /// `st_rdev`: the device a character special file stands for, else 0.
-    pub rdev: u64,
 }
 
 /// Initialize the VFS with a root ramfs.
@@ -863,15 +976,11 @@ pub fn init() {
     let root_fs = ramfs::RamFs::new();
     let root_inode = root_fs.root_inode();
 
-    MOUNTS.lock().push(Mount {
-        path: String::from("/"),
-        fs: Arc::new(root_fs),
-        root_inode,
-    });
+    MOUNTS.lock().push(Mount::new("/", Arc::new(root_fs), root_inode));
 
     // Create standard directories.
     let _ = mkdir("/dev");
-    let _ = mkdir("/tmp");
+    let _ = make_node("/tmp", &NewNode::new(FileType::Directory, 0o1777));
     let _ = mkdir("/home");
     let _ = mkdir("/etc");
 
@@ -934,7 +1043,7 @@ pub fn init() {
     // /dev/shm — POSIX shared memory (tmpfs on Linux).
     // Firefox IPC falls back to shm_open() when memfd_create fails.
     // shm_open("/name") maps to open("/dev/shm/name", O_RDWR|O_CREAT).
-    let _ = mkdir("/dev/shm");
+    let _ = make_node("/dev/shm", &NewNode::new(FileType::Directory, 0o1777));
 
     // Framebuffer device.
     let _ = create_file("/dev/fb0");
@@ -1143,11 +1252,7 @@ pub fn mount(path: &str, fs: Box<dyn FileSystemOps>, root_inode: u64) {
     // bumps the generation so a stale re-insert is dropped; the post-flush
     // sweeps anything a mid-window resolver re-inserted.
     path_cache::flush();
-    MOUNTS.lock().push(Mount {
-        path: String::from(path),
-        fs: Arc::from(fs),
-        root_inode,
-    });
+    MOUNTS.lock().push(Mount::new(path, Arc::from(fs), root_inode));
     // Mount-table change: the new mount may shadow cached lookups under its
     // path — flush the path cache (see the path_cache invalidation contract).
     path_cache::flush();
@@ -2145,86 +2250,106 @@ fn split_parent_name(path: &str) -> (&str, &str) {
 
 /// Create a file at the given absolute path.
 pub fn create_file(path: &str) -> VfsResult<()> {
-    let LastName { dir: parent, name, slash } = resolve_parent(path, VfsError::FileExists)?;
-    if slash {
-        return Err(VfsError::IsADirectory);
+    make_node(path, &NewNode::new(FileType::RegularFile, 0o644))
+}
+
+/// Create a directory.
+pub fn mkdir(path: &str) -> VfsResult<()> {
+    make_node(path, &NewNode::new(FileType::Directory, 0o755))
+}
+
+/// Make a file of any type but a symbolic link: mkdir(2), mknod(2).
+pub fn make_node(path: &str, node: &NewNode) -> VfsResult<()> {
+    let LastName { dir, name, slash } = resolve_parent(path, VfsError::FileExists)?;
+    let is_dir = node.file_type == FileType::Directory;
+    if slash && !is_dir {
+        return Err(not_a_directory_name(&dir, name));
     }
-    let (mount_idx, parent_inode) = (parent.mount, parent.inode);
-    let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
+    add_node(&dir, name, node)?;
+    // Fire IN_CREATE on the parent directory.
+    let (parent_dir, filename) = split_parent_name(path);
+    let isdir = if is_dir { crate::ipc::inotify::IN_ISDIR } else { 0 };
+    crate::ipc::inotify::notify_event(
+        parent_dir, filename, crate::ipc::inotify::IN_CREATE | isdir, 0);
+    Ok(())
+}
+
+/// Why a file that is not a directory cannot be made under `name` followed by a
+/// slash: EEXIST if there is something, else ENOENT.
+fn not_a_directory_name(dir: &Resolved, name: &str) -> VfsError {
+    match fs_at(dir.mount) {
+        Some((fs, _)) => fs.lookup(dir.inode, name).map_or_else(|e| e, |_| VfsError::FileExists),
+        None => VfsError::NotFound,
+    }
+}
+
+/// Make `node` under `name` in `dir`, and return its inode number.
+fn add_node(dir: &Resolved, name: &str, node: &NewNode) -> VfsResult<u64> {
+    let fs = fs_at(dir.mount).ok_or(VfsError::NotFound)?.0;
+    let node = NewNode { mount: dir.mount, ..node.made_in(&fs.stat(dir.inode)?) };
     // Bracket the FS mutation (pre + post invalidate); see the "bracketed
     // invalidation" contract in path_cache. The pre-invalidate removes any
     // warm entry so a concurrent reader cannot short-circuit on the stale
     // binding (the hit path consults no generation) and bumps the generation
     // so a reader that snapshotted earlier has its stale re-insert dropped.
-    path_cache::invalidate(mount_idx, parent_inode, name);
-    let inode = fs.create_file(parent_inode, name)?;
-    forget_file_contents(mount_idx, inode);
+    path_cache::invalidate(dir.mount, dir.inode, name);
+    let inode = fs.create(dir.inode, name, &node)?;
+    forget_file_contents(dir.mount, inode);
     // The name now exists: post-invalidate sweeps any entry a mid-window
     // reader re-derived from pre-mutation FS state, so once this call returns
     // no stale entry for the key survives (path_cache invalidation contract).
-    path_cache::invalidate(mount_idx, parent_inode, name);
-    // Fire IN_CREATE on the parent directory.
-    let (parent_dir, filename) = split_parent_name(path);
-    crate::ipc::inotify::notify_event(parent_dir, filename, crate::ipc::inotify::IN_CREATE, 0);
-    Ok(())
+    path_cache::invalidate(dir.mount, dir.inode, name);
+    Ok(inode)
 }
 
-/// `(mount, inode)` of `/dev/console`, `/dev/tty` and `/dev/ptmx`.
-static CONSOLE_NODES: Mutex<[Option<(usize, u64)>; 3]> = Mutex::new([None; 3]);
-
-/// Create the device nodes of terminals.
+/// Create the device nodes of terminals (ioctl_tty(2), tty(4), console(4), pts(4)).
 fn create_console_nodes() {
-    for (i, path) in ["/dev/console", "/dev/tty", "/dev/ptmx"].into_iter().enumerate() {
-        let node = resolve_parent(path, VfsError::FileExists).ok().and_then(|LastName { dir, name, .. }| {
-            let inode = fs_at(dir.mount)?.0.create_char_device(dir.inode, name).ok()?;
-            path_cache::invalidate(dir.mount, dir.inode, name);
-            Some((dir.mount, inode))
-        });
-        CONSOLE_NODES.lock()[i] = node;
+    for (path, rdev) in [("/dev/console", DEV_CONSOLE), ("/dev/tty", DEV_TTY), ("/dev/ptmx", DEV_PTMX)] {
+        let _ = make_node(path, &NewNode { rdev, ..NewNode::new(FileType::CharDevice, 0o666) });
     }
 }
 
-/// What a device node opens.
-enum Device { Console, Pty(FileDescriptor), Other }
+const DEV_TTY: u64 = 0x500;
+const DEV_CONSOLE: u64 = 0x501;
+pub const DEV_PTMX: u64 = 0x502;
 
-/// open(2) of the device node `(mount, inode)`.  `/dev/tty` is the caller's
+/// What the open of a node opens.
+enum Opened {
+    Console,
+    Pty(FileDescriptor),
+    /// The file itself, with these bits in `FileDescriptor::flags`, so that reads
+    /// and writes go to the device it stands for: the bits that the same devices
+    /// have under their names in /dev.
+    File(u32),
+}
+
+/// open(2) of the node that `st` describes.  `/dev/tty` is the caller's
 /// controlling terminal; without one the open fails with ENXIO.  Opening
 /// `/dev/console` can give a session leader its controlling terminal.
-fn open_device_node(mount: usize, inode: u64, open_flags: u32) -> VfsResult<Device> {
-    let [console, tty, ptmx] = *CONSOLE_NODES.lock();
-    let terminal = &crate::drivers::tty::TTY0;
-    if tty == Some((mount, inode)) {
-        if terminal.controls_caller() { return Ok(Device::Console); }
-        return crate::drivers::pty::open_controlling(open_flags).map(Device::Pty).ok_or(VfsError::NoDevice);
+///
+/// ENXIO if there is no such device, and for a socket, which connect(2) opens.
+/// FIFOs can be made but not opened yet: EOPNOTSUPP.
+fn open_node(st: &FileStat, open_flags: u32) -> VfsResult<Opened> {
+    use crate::drivers::{pty, tty::TTY0};
+    match (st.file_type, st.rdev) {
+        (FileType::PtySlave, _) =>
+            pty::open_slave(devpts::pair_number(st.inode), open_flags).map(Opened::Pty),
+        (FileType::CharDevice, DEV_TTY) if TTY0.controls_caller() => Ok(Opened::Console),
+        (FileType::CharDevice, DEV_TTY) =>
+            pty::open_controlling(open_flags).map(Opened::Pty).ok_or(VfsError::NoDevice),
+        (FileType::CharDevice, DEV_CONSOLE) => {
+            TTY0.opened(open_flags);
+            Ok(Opened::Console)
+        }
+        (FileType::CharDevice, DEV_PTMX) => pty::open_master(open_flags).map(Opened::Pty),
+        // Major 1: null, zero, random and urandom (null(4), random(4)).
+        (FileType::CharDevice, 0x103) => Ok(Opened::File(0x0400_0000)),
+        (FileType::CharDevice, 0x105) => Ok(Opened::File(0x0200_0000)),
+        (FileType::CharDevice, 0x108 | 0x109) => Ok(Opened::File(0x0100_0000)),
+        (FileType::CharDevice | FileType::BlockDevice | FileType::Socket, _) => Err(VfsError::NoDevice),
+        (FileType::Pipe, _) => Err(VfsError::Unsupported),
+        _ => Ok(Opened::File(0)),
     }
-    if ptmx == Some((mount, inode)) {
-        return crate::drivers::pty::open_master(open_flags).map(Device::Pty);
-    }
-    if console != Some((mount, inode)) { return Ok(Device::Other); }
-    terminal.opened(open_flags);
-    Ok(Device::Console)
-}
-
-/// Create a directory.
-pub fn mkdir(path: &str) -> VfsResult<()> {
-    let LastName { dir: parent, name, .. } = resolve_parent(path, VfsError::FileExists)?;
-    let (mount_idx, parent_inode) = (parent.mount, parent.inode);
-    // Pre-invalidate (bracket the mutation — see the create_file bracket note).
-    path_cache::invalidate(mount_idx, parent_inode, name);
-    {
-        let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-        fs.create_dir(parent_inode, name)?;
-    }
-    // Post-invalidate: no stale entry for the key survives once this returns.
-    path_cache::invalidate(mount_idx, parent_inode, name);
-    // Fire IN_CREATE|IN_ISDIR on the parent directory.
-    let (parent_dir, filename) = split_parent_name(path);
-    crate::ipc::inotify::notify_event(
-        parent_dir, filename,
-        crate::ipc::inotify::IN_CREATE | crate::ipc::inotify::IN_ISDIR,
-        0,
-    );
-    Ok(())
 }
 
 /// Remove a file or empty directory (remove(3)).
@@ -2250,7 +2375,7 @@ pub fn unlink(path: &str, kind: Unlink) -> VfsResult<()> {
         return Err(VfsError::Busy);
     }
 
-    // Pre-invalidate (bracket the mutation — see the create_file bracket note).
+    // Pre-invalidate (bracket the mutation — see the add_node bracket note).
     // Critical here: a stale positive surviving an unlink could resolve under
     // inode-number reuse to a *different* file's data, so the warm entry must
     // be gone before the directory entry is unlinked, not only after.
@@ -2279,18 +2404,130 @@ pub fn unlink(path: &str, kind: Unlink) -> VfsResult<()> {
     Ok(())
 }
 
+/// A file, however it was named: what stat(2), chmod(2), chown(2), utimensat(2)
+/// and link(2) and their variants work on.
+#[derive(Debug, Clone, Copy)]
+pub struct FileRef {
+    mount: usize,
+    inode: u64,
+}
+
+impl FileRef {
+    pub fn new(mount: usize, inode: u64) -> Self {
+        FileRef { mount, inode }
+    }
+
+    /// The file that `path` leads to; if that is a symbolic link, the link itself
+    /// unless `follow`.
+    pub fn at(path: &str, follow: bool) -> VfsResult<Self> {
+        resolve(path, follow).map(|r| FileRef { mount: r.mount, inode: r.inode })
+    }
+
+    /// The file behind a descriptor; `None` if that is an object without an inode,
+    /// such as a pipe or the console.
+    fn of(fd: &FileDescriptor) -> Option<Self> {
+        let has_inode = !fd.is_console && fd.mount_idx != usize::MAX && fd.open_path != "[epoll]";
+        has_inode.then_some(FileRef { mount: fd.mount_idx, inode: fd.inode })
+    }
+
+    /// The file open as descriptor `fd_num`: see [`Self::of`].  EBADF for one made
+    /// with O_PATH, which only names a file, unless `path_ok` (open(2)).
+    pub fn open(pid: crate::proc::Pid, fd_num: usize, path_ok: bool) -> VfsResult<Option<Self>> {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        let proc = procs.iter().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
+        let fd = proc.file_descriptors.get(fd_num).and_then(|f| f.as_ref()).ok_or(VfsError::BadFd)?;
+        if fd.flags & flags::O_PATH != 0 && !path_ok {
+            return Err(VfsError::BadFd);
+        }
+        Ok(Self::of(fd))
+    }
+
+    fn fs(&self) -> VfsResult<Arc<dyn FileSystemOps>> {
+        fs_at(self.mount).map(|(fs, _)| fs).ok_or(VfsError::BadFd)
+    }
+
+    pub fn stat(&self) -> VfsResult<FileStat> {
+        // The lock is not held across the call: see `fs_at`.
+        let (fs, dev) = MOUNTS.lock().get(self.mount).map(|m| (m.fs.clone(), m.dev))
+            .ok_or(VfsError::BadFd)?;
+        Ok(FileStat { dev, ..fs.stat(self.inode)? })
+    }
+
+    pub fn chmod(&self, mode: u32) -> VfsResult<()> {
+        let mode = mode & 0o7777;
+        match self.fs()?.chmod(self.inode, mode) {
+            Err(VfsError::Unsupported) => Self::kept(self.stat()?.permissions == mode),
+            r => r,
+        }
+    }
+
+    /// Set the owner and the group, or leave the one that is `None`.  A file that
+    /// is not a directory loses S_ISUID, and S_ISGID if its group can execute it
+    /// (chown(2)): a program must not start to run as its new owner by accident.
+    pub fn chown(&self, uid: Option<u32>, gid: Option<u32>) -> VfsResult<()> {
+        let fs = self.fs()?;
+        let st = fs.stat(self.inode)?;
+        let (uid, gid) = (uid.unwrap_or(st.uid), gid.unwrap_or(st.gid));
+        match fs.chown(self.inode, uid, gid) {
+            Err(VfsError::Unsupported) => return Self::kept((uid, gid) == (st.uid, st.gid)),
+            r => r?,
+        }
+        let group_runs_it = st.permissions & 0o2010 == 0o2010;
+        let drop = if group_runs_it { 0o6000 } else { 0o4000 };
+        if st.file_type != FileType::Directory && st.permissions & drop != 0 {
+            fs.chmod(self.inode, st.permissions & !drop)?;
+        }
+        Ok(())
+    }
+
+    /// Set the times of last access and modification: see [`FileSystemOps::utimes`].
+    pub fn set_times(&self, atime: Option<u64>, mtime: Option<u64>) -> VfsResult<()> {
+        match self.fs()?.utimes(self.inode, atime, mtime) {
+            Err(VfsError::Unsupported) => Err(VfsError::NotPermitted),
+            r => r,
+        }
+    }
+
+    /// For a file system that cannot store an attribute: to set it to what it is
+    /// succeeds, anything else is EPERM.
+    fn kept(same: bool) -> VfsResult<()> {
+        if same { Ok(()) } else { Err(VfsError::NotPermitted) }
+    }
+}
+
 /// Stat a file (follows symlinks — like Linux `stat`).
 pub fn stat(path: &str) -> VfsResult<FileStat> {
-    let (mount_idx, inode) = resolve_path(path)?;
-    let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-    fs.stat(inode)
+    FileRef::at(path, true)?.stat()
 }
 
 /// Stat a file without following the final symlink (like Linux `lstat`).
 pub fn lstat(path: &str) -> VfsResult<FileStat> {
-    let (mount_idx, inode) = resolve_path_no_follow(path)?;
-    let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-    fs.stat(inode)
+    FileRef::at(path, false)?.stat()
+}
+
+/// Give `file` the additional name `path`: link(2).
+///
+/// EEXIST if there is something by that name; EXDEV if it is on another file
+/// system; EPERM if `file` is a directory or its file system has no hard links.
+pub fn link(file: FileRef, path: &str) -> VfsResult<()> {
+    let LastName { dir, name, slash } = resolve_parent(path, VfsError::FileExists)?;
+    let fs = fs_at(dir.mount).ok_or(VfsError::NotFound)?.0;
+    if slash || fs.lookup(dir.inode, name).is_ok() {
+        return Err(not_a_directory_name(&dir, name));
+    }
+    if file.mount != dir.mount {
+        return Err(VfsError::CrossDevice);
+    }
+    // Bracket the mutation: see `add_node`.
+    path_cache::invalidate(dir.mount, dir.inode, name);
+    fs.link(file.inode, dir.inode, name).map_err(|e| match e {
+        VfsError::Unsupported => VfsError::NotPermitted,
+        e => e,
+    })?;
+    path_cache::invalidate(dir.mount, dir.inode, name);
+    let (parent_dir, filename) = split_parent_name(path);
+    crate::ipc::inotify::notify_event(parent_dir, filename, crate::ipc::inotify::IN_CREATE, 0);
+    Ok(())
 }
 
 /// Read directory contents. Returns (name, file_type) pairs.
@@ -2495,7 +2732,7 @@ pub fn rename_opts(old_path: &str, new_path: &str, noreplace: bool) -> VfsResult
     if is_dir && (is_mount_point(&old_full) || is_mount_point(&new_full)) {
         return Err(VfsError::Busy);
     }
-    // Pre-invalidate BOTH names (bracket the mutation — see the create_file
+    // Pre-invalidate BOTH names (bracket the mutation — see the add_node
     // bracket note); rename changes both bindings, so both warm entries must
     // be gone before the FS rename, not only after.
     path_cache::invalidate(old_mount, old_parent, old_name);
@@ -2529,16 +2766,26 @@ pub fn rename_opts(old_path: &str, new_path: &str, noreplace: bool) -> VfsResult
 
 /// Create a symbolic link at `link_path` pointing to `target`.
 pub fn symlink(link_path: &str, target: &str) -> VfsResult<()> {
+    symlink_owned(link_path, target, (0, 0))
+}
+
+/// Create a symbolic link that belongs to the user and group `owner`.
+pub fn symlink_owned(link_path: &str, target: &str, owner: (u32, u32)) -> VfsResult<()> {
     let LastName { dir: parent, name, slash } = resolve_parent(link_path, VfsError::FileExists)?;
     let (mount_idx, parent_inode) = (parent.mount, parent.inode);
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
     if slash {
         // A link is not a directory, so it cannot be made under such a name.
-        return Err(fs.lookup(parent_inode, name).map_or_else(|e| e, |_| VfsError::FileExists));
+        return Err(not_a_directory_name(&parent, name));
     }
-    // Pre-invalidate (bracket the mutation — see the create_file bracket note).
+    let node = NewNode { uid: owner.0, gid: owner.1, ..NewNode::new(FileType::SymLink, 0o777) }
+        .made_in(&fs.stat(parent_inode)?);
+    // Pre-invalidate (bracket the mutation — see the add_node bracket note).
     path_cache::invalidate(mount_idx, parent_inode, name);
-    fs.symlink(parent_inode, name, target)?;
+    let inode = fs.symlink(parent_inode, name, target)?;
+    if (node.uid, node.gid) != (0, 0) {
+        fs.chown(inode, node.uid, node.gid)?;
+    }
     // The link name now exists: post-invalidate so no stale negative survives.
     path_cache::invalidate(mount_idx, parent_inode, name);
     Ok(())
@@ -2557,29 +2804,7 @@ pub fn readlink(path: &str) -> VfsResult<String> {
 
 /// Change permission bits on a file/directory.
 pub fn chmod(path: &str, mode: u32) -> VfsResult<()> {
-    let (mount_idx, inode) = resolve_path(path)?;
-    let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-    fs.chmod(inode, mode)
-}
-
-/// Change permission bits on an open file descriptor.
-/// Returns `Err(VfsError::BadFd)` for console or pipe fds (caller may treat as success).
-pub fn fchmod(pid: crate::proc::Pid, fd_num: usize, mode: u32) -> VfsResult<()> {
-    let (mount_idx, inode, is_console) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs.iter().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
-        let fd = proc.file_descriptors.get(fd_num)
-            .and_then(|f| f.as_ref())
-            .ok_or(VfsError::BadFd)?;
-        (fd.mount_idx, fd.inode, fd.is_console)
-    };
-    // Console / pipe / special fds have no backing inode — treat as success
-    // (caller is always root in AstryxOS; no privilege check needed here).
-    if is_console || mount_idx == usize::MAX {
-        return Ok(());
-    }
-    let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-    fs.chmod(inode, mode)
+    FileRef::at(path, true)?.chmod(mode)
 }
 
 /// Truncate a file to `size` bytes by path.
@@ -2762,6 +2987,29 @@ fn reopen_proc_fd(
 
 /// Open a file for a process, returning the fd number.
 pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usize> {
+    open_mode(pid, path, open_flags, 0o644)
+}
+
+/// Open a file for a process, returning the fd number.  A file that O_CREAT makes
+/// gets the permission bits `mode`, from which the caller has taken the umask, and
+/// belongs to the process's effective user and group.
+///
+/// O_PATH, O_EXCL, O_DIRECTORY and O_NOFOLLOW are as in open(2).
+pub fn open_mode(pid: crate::proc::Pid, path: &str, open_flags: u32, mode: u32) -> VfsResult<usize> {
+    // With O_PATH the file is not opened, and most flags mean nothing.
+    let path_only = open_flags & flags::O_PATH != 0;
+    let open_flags = if path_only {
+        open_flags & (flags::O_PATH | flags::O_DIRECTORY | flags::O_NOFOLLOW | flags::O_CLOEXEC)
+    } else {
+        open_flags
+    };
+    let has = |flag| open_flags & flag != 0;
+    let (create, exclusive) = (has(flags::O_CREAT), has(flags::O_CREAT) && has(flags::O_EXCL));
+    let writes = open_flags & 3 != flags::O_RDONLY || has(flags::O_TRUNC);
+    if create && has(flags::O_DIRECTORY) {
+        return Err(VfsError::InvalidArg); // no call makes and opens a directory
+    }
+
     // procfs magic-symlink open: `/proc/{self|<pid>}/fd/<N>` must DUP the
     // underlying open file by its backing inode, NOT re-resolve the link
     // target's pathname (per proc(5)).  Intercept BEFORE path resolution so an
@@ -2786,52 +3034,65 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
     // to the descriptor start, and what fchdir(2) makes the working directory.
     // So is a file of /proc, whose name would else depend on who reads it (self).
     let mut open_path = String::from(path);
-    if open_flags & flags::O_CREAT != 0 && path.ends_with('/') {
+    if create && path.ends_with('/') {
         return Err(resolve_new_file(path).err().unwrap_or(VfsError::IsADirectory));
     }
-    let (mount_idx, inode, newly_created) = match resolve(path, true) {
-        Ok(r) => {
-            if r.ftype == FileType::Directory || path.starts_with("/proc/") {
-                open_path = r.path;
+    // O_EXCL fails if the name exists, even as a link to nothing; O_NOFOLLOW must
+    // see the link as well.
+    let follow = !exclusive && !has(flags::O_NOFOLLOW);
+    let mut tries = 0;
+    let (mount_idx, inode, newly_created) = loop {
+        match resolve(path, follow) {
+            Ok(_) if exclusive => return Err(VfsError::FileExists),
+            Ok(r) => {
+                if r.ftype == FileType::Directory || path.starts_with("/proc/") {
+                    open_path = r.path;
+                }
+                break (r.mount, r.inode, false);
             }
-            (r.mount, r.inode, false)
+            Err(VfsError::NotFound) if create => {}
+            Err(e) => return Err(e),
         }
-        Err(VfsError::NotFound) if open_flags & flags::O_CREAT != 0 => {
+        // Create the file.
+        let owner = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .map_or((0, 0), |p| (p.euid, p.egid));
+        let node = NewNode { uid: owner.0, gid: owner.1, ..NewNode::new(FileType::RegularFile, mode) };
+        let made = if follow {
             let (dir, name) = &resolve_new_file(path)?;
-            let (m, parent) = (dir.mount, dir.inode);
-            let fs = fs_at(m).ok_or(VfsError::NotFound)?.0;
-            // Pre-invalidate (bracket the mutation — see the create_file bracket
-            // note): the failed resolve above cached a negative entry for this
-            // name; drop it before the create so a concurrent reader cannot
-            // short-circuit on the stale ENOENT during the create window.
-            path_cache::invalidate(m, parent, name);
-            let ino = fs.create_file(parent, name)?;
-            forget_file_contents(m, ino);
-            // The create materialized the name — post-invalidate so the next
-            // resolve (the stat-ENOENT → open(O_CREAT) → stat lifecycle) sees
-            // the file, not a stale ENOENT, and no stale entry survives return.
-            path_cache::invalidate(m, parent, name);
-            (m, ino, true)
+            add_node(dir, name, &node).map(|inode| (dir.mount, inode, true))
+        } else {
+            let last = resolve_parent(path, VfsError::FileExists)?;
+            add_node(&last.dir, last.name, &node).map(|inode| (last.dir.mount, inode, true))
+        };
+        match made {
+            // The file system decides who makes a file.  If another thread did,
+            // that is the file to open, unless O_EXCL says otherwise.
+            Err(VfsError::FileExists) if !exclusive && tries < 100 => tries += 1,
+            made => break made?,
         }
-        Err(e) => return Err(e),
     };
 
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
     let file_stat = fs.stat(inode)?;
+    let file_type = file_stat.file_type;
 
-    let device = match file_stat.file_type {
-        FileType::CharDevice => open_device_node(mount_idx, inode, open_flags)?,
-        FileType::PtySlave =>
-            Device::Pty(crate::drivers::pty::open_slave(devpts::pair_number(inode), open_flags)?),
-        _ => Device::Other,
-    };
-    let is_console = match device {
-        Device::Pty(fd) => return crate::drivers::pty::install(pid, fd, open_flags),
-        Device::Console => true,
-        Device::Other => false,
-    };
+    if file_type != FileType::Directory && has(flags::O_DIRECTORY) {
+        return Err(VfsError::NotADirectory); // a symbolic link too, with O_NOFOLLOW
+    }
+    if file_type == FileType::SymLink && !path_only {
+        return Err(VfsError::Loop); // O_NOFOLLOW
+    }
+    if file_type == FileType::Directory && (create || writes) {
+        return Err(VfsError::IsADirectory);
+    }
+    let (is_console, dev_flags) =
+        match if path_only { Opened::File(0) } else { open_node(&file_stat, open_flags)? } {
+            Opened::Pty(fd) => return crate::drivers::pty::install(pid, fd, open_flags),
+            Opened::Console => (true, 0),
+            Opened::File(bits) => (false, bits),
+        };
 
-    if open_flags & flags::O_TRUNC != 0 && file_stat.file_type == FileType::RegularFile {
+    if has(flags::O_TRUNC) && !newly_created && file_type == FileType::RegularFile {
         fs.truncate(inode, 0)?;
         // Page-cache coherence (POSIX open(2) O_TRUNC + ftruncate(2)):
         // discard every cached page of the now-empty file so a subsequent
@@ -2844,8 +3105,10 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
         inode,
         mount_idx,
         offset: 0,
-        flags: open_flags,
-        file_type: file_stat.file_type,
+        flags: open_flags | dev_flags,
+        // PtySlave is a descriptor that counts as an end of the pair.  One made
+        // with O_PATH only names the node.
+        file_type: if file_type == FileType::PtySlave { FileType::CharDevice } else { file_type },
         is_console,
         cloexec,
         open_path,
@@ -2908,11 +3171,12 @@ pub fn close(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<()> {
         let fd_opt = &mut proc.file_descriptors[fd_num];
         if fd_opt.is_none() { return Err(VfsError::BadFd); }
         fd_opt.take().map(|fd| {
-            (fd.mount_idx, fd.inode, fd.is_console, fd.file_type, fd.flags, fd.open_path.clone(), fd.offset)
+            (fd.mount_idx, fd.inode, fd.is_console, fd.file_type, fd.flags, fd.open_path.clone(), fd.offset,
+             FileRef::of(&fd))
         })
     };
 
-    if let Some((mount_idx, inode, is_console, file_type, open_flags, open_path, write_off)) = closed {
+    if let Some((mount_idx, inode, is_console, file_type, open_flags, open_path, write_off, file)) = closed {
         // Release POSIX locks held by this pid on the closed inode (C1).
         if !is_console && mount_idx != usize::MAX {
             FILE_LOCKS.lock().retain(|l| !(l.mount_idx == mount_idx && l.inode == inode && l.pid == pid));
@@ -2941,10 +3205,8 @@ pub fn close(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<()> {
         crate::drivers::pty::closed_end(file_type, inode);
 
         // C5: unlink-on-last-close — check if this inode was deferred-deleted.
-        if !is_console && mount_idx != usize::MAX
-            && matches!(file_type, FileType::RegularFile | FileType::Directory)
-        {
-            try_free_orphan_inode(mount_idx, inode);
+        if let Some(file) = file {
+            try_free_orphan_inode(file.mount, file.inode);
         }
 
         // Fire inotify IN_CLOSE_WRITE or IN_CLOSE_NOWRITE for regular files.
@@ -3510,20 +3772,12 @@ pub fn sys_mount(
                     tmpfs::TmpFs::new()
                 };
                 let ri = concrete.root_inode();
-                MOUNTS.lock().push(Mount {
-                    path: String::from(target),
-                    fs: Arc::new(concrete),
-                    root_inode: ri,
-                });
+                MOUNTS.lock().push(Mount::new(target, Arc::new(concrete), ri));
             } else {
                 // "ramfs"
                 let concrete = ramfs::RamFs::new();
                 let ri = concrete.root_inode();
-                MOUNTS.lock().push(Mount {
-                    path: String::from(target),
-                    fs: Arc::new(concrete),
-                    root_inode: ri,
-                });
+                MOUNTS.lock().push(Mount::new(target, Arc::new(concrete), ri));
             }
             // Mount-table change: the new mount shadows cached lookups under
             // its path — flush the path cache.
@@ -3539,11 +3793,7 @@ pub fn sys_mount(
             // Pre-flush: bracket the mount-table mutation (see the mount()
             // bracket note).
             path_cache::flush();
-            MOUNTS.lock().push(Mount {
-                path: String::from(target),
-                fs: Arc::new(proc_fs),
-                root_inode: proc_root,
-            });
+            MOUNTS.lock().push(Mount::new(target, Arc::new(proc_fs), proc_root));
             // Mount-table change: flush the path cache.
             path_cache::flush();
             crate::serial_println!("[VFS] mount: procfs mounted at '{}'", target);

@@ -33,8 +33,9 @@ struct Pair {
     slaves: usize,
     /// The slave cannot be opened until the master's owner allows it (TIOCSPTLCK).
     locked: bool,
-    /// Permissions of the slave's name.
+    /// Permissions of the slave's name, and its user and group.
     mode: u32,
+    owner: (u32, u32),
 }
 
 impl Pair {
@@ -103,7 +104,7 @@ pub fn open_master(open_flags: u32) -> VfsResult<FileDescriptor> {
     if n == pairs.len() { pairs.push(None); }
     pairs[n] = Some(Pair {
         terminal: Arc::new(Terminal::pseudo(n as u8)),
-        masters: 1, slaves: 0, locked: true, mode: 0o666,
+        masters: 1, slaves: 0, locked: true, mode: 0o666, owner: (0, 0),
     });
     Ok(descriptor(n as u64, End::Master, open_flags))
 }
@@ -270,9 +271,12 @@ pub fn process_exited(pid: Pid) {
 // ── The names ───────────────────────────────────────────────────────────────
 
 /// Permissions of the name of slave `n`, if it has one.
-pub fn mode(n: u64) -> Option<u32> { with_pair(n, |p| (p.masters > 0).then_some(p.mode))? }
+pub fn attributes(n: u64) -> Option<(u32, (u32, u32))> {
+    with_pair(n, |p| (p.masters > 0).then_some((p.mode, p.owner)))?
+}
 
 pub fn set_mode(n: u64, mode: u32) { with_pair(n, |p| p.mode = mode & 0o7777); }
+pub fn set_owner(n: u64, uid: u32, gid: u32) { with_pair(n, |p| p.owner = (uid, gid)); }
 
 /// The numbers of the slaves that have a name.
 pub fn named() -> Vec<u64> {

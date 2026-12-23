@@ -3879,6 +3879,14 @@ fn killed_thread_still_runs(threads: &[Thread], pid: Pid) -> bool {
         && !LEFT_USER_SPACE_TID.iter().any(|left| left.load(Ordering::Acquire) == t.tid))
 }
 
+/// Whether thread `tid` runs no more kernel code: its record is gone, or it was
+/// killed and found nothing else to run on its CPU, whose current thread it then
+/// stays, unreaped, until another thread becomes ready there.
+pub fn thread_is_gone(tid: Tid) -> bool {
+    !THREAD_TABLE.lock().iter().any(|t| t.tid == tid && !(t.state == ThreadState::Dead
+        && LEFT_USER_SPACE_TID.iter().any(|left| left.load(Ordering::Acquire) == tid)))
+}
+
 /// Whether the reaper must keep the Dead thread `t`: its vfork parent still has
 /// to be woken, and another thread of its process may run in the parent's memory.
 pub fn owes_vfork_wake(threads: &[Thread], t: &Thread) -> bool {

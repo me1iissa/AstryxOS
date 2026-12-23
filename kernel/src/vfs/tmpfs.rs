@@ -21,7 +21,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{FileSystemOps, FileStat, FileType, VfsError, VfsResult};
+use super::{FileSystemOps, FileStat, FileType, NewNode, VfsError, VfsResult};
 use super::ramfs::RamFs;
 
 /// Mount flag: read-only mount.
@@ -82,6 +82,11 @@ impl FileSystemOps for TmpFs {
         self.inner.create_dir(parent_inode, name)
     }
 
+    fn create(&self, parent_inode: u64, name: &str, node: &NewNode) -> VfsResult<u64> {
+        self.check_writable()?;
+        self.inner.create(parent_inode, name, node)
+    }
+
     fn remove(&self, parent_inode: u64, name: &str) -> VfsResult<()> {
         self.check_writable()?;
         self.inner.remove(parent_inode, name)
@@ -135,6 +140,21 @@ impl FileSystemOps for TmpFs {
     fn chmod(&self, inode: u64, mode: u32) -> VfsResult<()> {
         self.check_writable()?;
         self.inner.chmod(inode, mode)
+    }
+
+    fn chown(&self, inode: u64, uid: u32, gid: u32) -> VfsResult<()> {
+        self.check_writable()?;
+        self.inner.chown(inode, uid, gid)
+    }
+
+    fn utimes(&self, inode: u64, atime: Option<u64>, mtime: Option<u64>) -> VfsResult<()> {
+        self.check_writable()?;
+        self.inner.utimes(inode, atime, mtime)
+    }
+
+    fn link(&self, target_inode: u64, parent_inode: u64, name: &str) -> VfsResult<()> {
+        self.check_writable()?;
+        self.inner.link(target_inode, parent_inode, name)
     }
 
     fn unlink_entry(&self, parent_inode: u64, name: &str, kind: super::Unlink) -> VfsResult<u64> {

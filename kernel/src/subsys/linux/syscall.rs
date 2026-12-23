@@ -4225,6 +4225,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         83 => sys_mkdirat(AT_FDCWD, arg1, arg2),
         // 84: rmdir(pathname) — C string
         84 => sys_unlinkat(AT_FDCWD, arg1, AT_REMOVEDIR),
+        // 86: link(oldpath, newpath)
+        86 => sys_linkat(AT_FDCWD, arg1, AT_FDCWD, arg2, 0),
         // 87: unlink(pathname) — C string
         87 => sys_unlinkat(AT_FDCWD, arg1, 0),
         // 88: symlink(target, linkpath)
@@ -4461,8 +4463,14 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         266 => sys_symlinkat(arg1, arg2, arg3),
         // 269: faccessat(dirfd, pathname, mode, flags) — access + dirfd
         269 => sys_faccessat(arg1, arg2, arg3),
-        // 280: utimensat(dirfd, pathname, times, flags) — stub success
-        280 => 0,
+        // 280: utimensat(dirfd, pathname, times, flags)
+        280 => sys_utimensat(arg1, arg2, arg3, arg4),
+        // 132: utime(pathname, times)
+        132 => sys_utime(arg1, arg2),
+        // 235: utimes(pathname, times)
+        235 => sys_futimesat(AT_FDCWD, arg1, arg2),
+        // 261: futimesat(dirfd, pathname, times)
+        261 => sys_futimesat(arg1, arg2, arg3),
         // 284: eventfd(initval) — legacy form, no flags argument
         284 => sys_eventfd_linux(arg1 as u64, 0),
         // 290: eventfd2(initval, flags) — takes EFD_NONBLOCK / EFD_CLOEXEC / EFD_SEMAPHORE
@@ -5060,24 +5068,15 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             Err(e) => e,
         },
         // 90: chmod(pathname, mode)
-        90 => match resolve_at_path(AT_FDCWD, arg1) {
-            Ok(path) => vfs_result(crate::vfs::chmod(&path, arg2 as u32)),
-            Err(e) => e,
-        },
-        // 91: fchmod(fd, mode) — set permission bits on an open fd
-        91 => {
-            let pid = crate::proc::current_pid_lockless();
-            match crate::vfs::fchmod(pid, arg1 as usize, arg2 as u32) {
-                Ok(()) => 0,
-                Err(e) => crate::subsys::linux::errno::vfs_err(e),
-            }
-        }
-        // 92: chown(path, uid, gid) — stub (no uid/gid yet)
-        92 => 0,
-        // 93: fchown(fd, uid, gid) — stub
-        93 => 0,
-        // 94: lchown(path, uid, gid) — stub (no symlink uid/gid yet)
-        94 => 0,
+        90 => sys_fchmodat(AT_FDCWD, arg1, arg2, 0),
+        // 91: fchmod(fd, mode)
+        91 => on_open_file(arg1, |file| file.chmod(arg2 as u32)),
+        // 92: chown(pathname, uid, gid)
+        92 => sys_fchownat(AT_FDCWD, arg1, arg2, arg3, 0),
+        // 93: fchown(fd, uid, gid)
+        93 => on_open_file(arg1, |file| file.chown(id_arg(arg2), id_arg(arg3))),
+        // 94: lchown(pathname, uid, gid)
+        94 => sys_fchownat(AT_FDCWD, arg1, arg2, arg3, AT_SYMLINK_NOFOLLOW),
         // 97: getrlimit(resource, rlim)
         97 => sys_getrlimit(arg1, arg2),
         // 109: setpgid(pid, pgid)
@@ -5487,8 +5486,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // Linux flags: O_CREAT=0x40, O_WRONLY=1, O_TRUNC=0x200 → combined = 0x241
             sys_open_linux(arg1, 0x241, arg2)
         }
-        // 78: getdents(fd, buf, count) — 32-bit inode/offset variant of getdents64
-        78 => sys_getdents(arg1, arg2, arg3),
+        // 78: getdents(fd, buf, count) — the older record layout
+        78 => list_directory(arg1, arg2, arg3, DirentBuf::push_old),
         // 37: alarm(seconds) — schedule SIGALRM after `seconds` wall-clock seconds.
         // Returns previous alarm remaining seconds (0 if none).
         37 => sys_alarm(arg1),
@@ -5498,6 +5497,18 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         36 => sys_getitimer(arg1, arg2),
         // 258: mkdirat(dirfd, pathname, mode)
         258 => sys_mkdirat(arg1, arg2, arg3),
+        // 133: mknod(pathname, mode, dev)
+        133 => sys_mknodat(AT_FDCWD, arg1, arg2, arg3),
+        // 259: mknodat(dirfd, pathname, mode, dev)
+        259 => sys_mknodat(arg1, arg2, arg3, arg4),
+        // 260: fchownat(dirfd, pathname, uid, gid, flags)
+        260 => sys_fchownat(arg1, arg2, arg3, arg4, arg5),
+        // 265: linkat(olddirfd, oldpath, newdirfd, newpath, flags)
+        265 => sys_linkat(arg1, arg2, arg3, arg4, arg5),
+        // 268: fchmodat(dirfd, pathname, mode)
+        268 => sys_fchmodat(arg1, arg2, arg3, 0),
+        // 452: fchmodat2(dirfd, pathname, mode, flags)
+        452 => sys_fchmodat(arg1, arg2, arg3, arg4),
         // 263: unlinkat(dirfd, pathname, flags)
         263 => sys_unlinkat(arg1, arg2, arg3),
         // 264: renameat(olddirfd, oldpath, newdirfd, newpath)
@@ -7042,20 +7053,20 @@ fn pipe_write_blocking(pid: u64, fd: usize, pipe_id: u64, data: &[u8]) -> i64 {
 }
 
 /// Linux open(pathname, flags, mode) — pathname is a C string.
-pub fn sys_open_linux(pathname: u64, flags: u64, _mode: u64) -> i64 {
+pub fn sys_open_linux(pathname: u64, flags: u64, mode: u64) -> i64 {
     // NOTE on pointer validation: the user-mode dispatch path applies
     // `user_path_ptr_ok(pathname)` in `dispatch_body` BEFORE this handler
     // is invoked (per CWE-823).  `UserCStr::copy_in` applies the same
     // range rule again; in-kernel test callers that pass a kernel-resident
     // string (`sys_open_test`) hold a `KernelDispatchGuard`, which lifts it.
-    sys_openat(AT_FDCWD, pathname, flags, _mode)
+    sys_openat(AT_FDCWD, pathname, flags, mode)
 }
 
 /// open(2) on a pathname already copied in: the one copy `open` and `openat`
 /// make of the caller's string, so the call acts on a single snapshot of it.
 /// A relative one starts at `dirfd`.
-fn sys_open_path(dirfd: u64, path: &[u8], flags: u64, _mode: u64) -> i64 {
-    let ret = sys_open_path_inner(dirfd, path, flags, _mode);
+fn sys_open_path(dirfd: u64, path: &[u8], flags: u64, mode: u64) -> i64 {
+    let ret = sys_open_path_inner(dirfd, path, flags, mode);
     // Per-open(2) diagnostic mirror — high-frequency; gated to the trace
     // features so the perf core boot does not pay a serial line per open.
     #[cfg(any(feature = "firefox-test-trace", feature = "test-mode-trace"))]
@@ -7071,7 +7082,7 @@ fn sys_open_path(dirfd: u64, path: &[u8], flags: u64, _mode: u64) -> i64 {
     ret
 }
 
-fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, _mode: u64) -> i64 {
+fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, mode: u64) -> i64 {
     // O_TMPFILE (per open(2)) is encoded as 0x410000 (0x400000 | O_DIRECTORY).
     // The detection bit is 0x400000.  The flag asks the kernel to create an
     // unnamed inode under the given directory; we have no anonymous-inode
@@ -7081,6 +7092,10 @@ fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, _mode: u64) ->
     if flags & O_TMPFILE_BIT != 0 {
         return -95; // EOPNOTSUPP
     }
+    // Bits that are no open(2) flag are ignored, as they always were: the VFS keeps
+    // marks of its own among them.
+    const O_ALL: u64 = 0x3f_ffc3;
+    let flags = flags & O_ALL;
 
     let path_raw = match core::str::from_utf8(path_bytes) {
         Ok(s) => s,
@@ -7173,7 +7188,8 @@ fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, _mode: u64) ->
         { return -19; } // ENODEV
     }
 
-    match crate::vfs::open(pid, path, flags as u32) {
+    let mode = new_file_mode(mode);
+    match crate::vfs::open_mode(pid, path, flags as u32, mode) {
         Ok(fd_num) => {
             // Special character devices: tag the fd with a device kind flag so
             // fd_read/fd_write can give them proper behaviour.
@@ -7208,9 +7224,24 @@ fn vfs_result(r: crate::vfs::VfsResult<()>) -> i64 {
     }
 }
 
-/// Stores a file's attributes, with its `st_dev` and `st_rdev`, in the caller's
-/// structure: 0, or `-EFAULT`.
-type PutStat = fn(u64, &crate::vfs::FileStat, u64, u64) -> i64;
+/// The permission bits of a new file: what the call asks for, less the umask of the
+/// process (umask(2)).
+fn new_file_mode(mode: u64) -> u32 {
+    let pid = crate::proc::current_pid_lockless();
+    let umask = crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .map_or(0, |p| p.umask);
+    mode as u32 & 0o7777 & !umask
+}
+
+/// The user and group that a new file belongs to: the effective ones of the process.
+fn new_file_owner() -> (u32, u32) {
+    let pid = crate::proc::current_pid_lockless();
+    crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .map_or((0, 0), |p| (p.euid, p.egid))
+}
+
+/// Stores a file's attributes in the caller's structure: 0, or `-EFAULT`.
+type PutStat = fn(u64, &crate::vfs::FileStat) -> i64;
 
 /// The common part of newfstatat(2) and statx(2): find the file and hand its
 /// attributes to `put`.  An empty name with AT_EMPTY_PATH is `dirfd` itself.
@@ -7232,10 +7263,7 @@ fn stat_at(dirfd: u64, pathname: u64, flags: u64, buf: u64, put: PutStat) -> i64
         crate::vfs::stat(&full)
     };
     match found {
-        Ok(st) => {
-            let (dev, rdev) = device_numbers(&st);
-            put(buf, &st, dev, rdev)
-        }
+        Ok(st) => put(buf, &st),
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
@@ -7287,36 +7315,22 @@ fn fstat_with(fd_num: usize, stat_buf: u64, put: PutStat) -> i64 {
             file_type: crate::vfs::FileType::CharDevice,
             size: 0,
             permissions: 0o666,
-            created: 0,
-            modified: 0,
-            accessed: 0,
+            ..Default::default()
         };
         drop(procs); // the page-fault handler needs it
-        return put(stat_buf, &st, 1, 0);
+        return put(stat_buf, &st);
     }
     if let Some(object) = fd.object_stat() {
         drop(procs);
-        return put(stat_buf, &object.stat, object.dev, object.rdev);
+        return put(stat_buf, &object);
     }
 
-    let mount_idx = fd.mount_idx;
-    let inode = fd.inode;
+    let file = crate::vfs::FileRef::new(fd.mount_idx, fd.inode);
     drop(procs);
 
-    // Snapshot the Arc<FS> under the MOUNTS lock and drop the lock before
-    // dispatching stat().  The ext2/fat32/ntfs stat paths reach virtio block
-    // I/O which calls schedule(); holding the non-yielding MOUNTS spinlock
-    // across that yields a cross-thread deadlock on SMP (confirmed GDB
-    // autopsy: vfork parent spins on MOUNTS at resolve_path while the holder
-    // is blocked in virtio wait_completion with MOUNTS still held).
-    // Per POSIX fstat(2): the call must not hold any non-reentrant kernel
-    // lock across a potential blocking I/O operation.
-    match crate::vfs::fs_at(mount_idx) {
-        Some((fs, _)) => match fs.stat(inode) {
-            Ok(st) => put(stat_buf, &st, 1, 0),
-            Err(e) => crate::subsys::linux::errno::vfs_err(e),
-        },
-        None => -9,
+    match file.stat() {
+        Ok(st) => put(stat_buf, &st),
+        Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
 
@@ -7362,7 +7376,7 @@ fn linux_mode(st: &crate::vfs::FileStat) -> u32 {
 }
 
 /// Store a Linux x86_64 `struct stat` (144 bytes) at user address `buf`: 0, or
-/// `-EFAULT`.  Files report device number 1; see `FileDescriptor::object_stat`.
+/// `-EFAULT`.
 ///
 /// Layout:
 ///   dev:u64(0), ino:u64(8), nlink:u64(16), mode:u32(24), uid:u32(28),
@@ -7371,32 +7385,23 @@ fn linux_mode(st: &crate::vfs::FileStat) -> u32 {
 ///   mtime_nsec:u64(96), ctime_sec:u64(104), ctime_nsec:u64(112), unused[3]:i64
 const LINUX_STAT_SIZE: usize = 144;
 
-/// `st_dev` and `st_rdev` of a file found by its name.  The slave of a
-/// pseudo-terminal is the character device 136:N (pts(4)), in a file system of its
-/// own, as `FileDescriptor::object_stat` reports it; other files have no device
-/// numbers yet.
-fn device_numbers(st: &crate::vfs::FileStat) -> (u64, u64) {
-    match st.file_type {
-        crate::vfs::FileType::PtySlave => (16, 136 << 8 | crate::vfs::devpts::pair_number(st.inode)),
-        _ => (1, 0),
-    }
-}
-
 #[inline(never)] // keeps its buffer out of the frame the file-system call runs in
-fn put_linux_stat(buf: u64, st: &crate::vfs::FileStat, dev: u64, rdev: u64) -> i64 {
+fn put_linux_stat(buf: u64, st: &crate::vfs::FileStat) -> i64 {
     let mut out = [0u8; LINUX_STAT_SIZE];
     // dev (offset 0)
-    out[0..8].copy_from_slice(&dev.to_le_bytes());
+    out[0..8].copy_from_slice(&st.dev.to_le_bytes());
     // ino (offset 8)
     out[8..16].copy_from_slice(&st.inode.to_le_bytes());
     // nlink (offset 16)
-    out[16..24].copy_from_slice(&1u64.to_le_bytes());
+    out[16..24].copy_from_slice(&st.nlink.to_le_bytes());
     // mode (offset 24): Linux file type + permissions
     let mode = linux_mode(st);
     out[24..28].copy_from_slice(&mode.to_le_bytes());
-    // uid (offset 28), gid (offset 32): 0
+    // uid (offset 28), gid (offset 32)
+    out[28..32].copy_from_slice(&st.uid.to_le_bytes());
+    out[32..36].copy_from_slice(&st.gid.to_le_bytes());
     // rdev (offset 40)
-    out[40..48].copy_from_slice(&rdev.to_le_bytes());
+    out[40..48].copy_from_slice(&st.rdev.to_le_bytes());
     // size (offset 48)
     out[48..56].copy_from_slice(&(st.size as i64).to_le_bytes());
     // blksize (offset 56)
@@ -7404,22 +7409,19 @@ fn put_linux_stat(buf: u64, st: &crate::vfs::FileStat, dev: u64, rdev: u64) -> i
     // blocks (offset 64): ceil(size / 512)
     let blocks = (st.size + 511) / 512;
     out[64..72].copy_from_slice(&(blocks as i64).to_le_bytes());
-    // st_atim (offset 72): accessed time (seconds + nanoseconds)
-    out[72..80].copy_from_slice(&(st.accessed as i64).to_le_bytes());
-    // st_atim.tv_nsec (offset 80): 0
-    // st_mtim (offset 88): modified time
-    out[88..96].copy_from_slice(&(st.modified as i64).to_le_bytes());
-    // st_mtim.tv_nsec (offset 96): 0
-    // st_ctim (offset 104): created time (use as ctime)
-    out[104..112].copy_from_slice(&(st.created as i64).to_le_bytes());
-    // st_ctim.tv_nsec (offset 112): 0
+    // st_atim (offset 72), st_mtim (88), st_ctim (104): seconds, nanoseconds
+    for (i, secs) in [st.accessed, st.modified, st.created].into_iter().enumerate() {
+        let at = 72 + 16 * i;
+        out[at..at + 8].copy_from_slice(&secs.to_le_bytes());
+        out[at + 8..at + 16].copy_from_slice(&(st.nanos[i] as u64).to_le_bytes());
+    }
     user_result(copy_out_user(buf, &out))
 }
 
 /// Store a `struct statx` (256 bytes, statx(2)) at user address `buf`: 0, or
 /// `-EFAULT`.
 #[inline(never)] // keeps its buffer out of the frame the file-system call runs in
-fn put_statx(buf: u64, st: &crate::vfs::FileStat, dev: u64, rdev: u64) -> i64 {
+fn put_statx(buf: u64, st: &crate::vfs::FileStat) -> i64 {
     #[cfg(feature = "firefox-test-core")]
     if crate::syscall::validate_user_ptr(buf, 256) {
         crate::mm::w215_diag::probe(crate::mm::w215_diag::Writer::Statx, buf as *const u8, 256);
@@ -7427,18 +7429,25 @@ fn put_statx(buf: u64, st: &crate::vfs::FileStat, dev: u64, rdev: u64) -> i64 {
     let mut stx = [0u8; 256];
     stx[0..4].copy_from_slice(&0x7ff_u32.to_le_bytes()); // stx_mask: STATX_BASIC_STATS
     stx[4..8].copy_from_slice(&4096_u32.to_le_bytes()); // stx_blksize
-    stx[16..20].copy_from_slice(&1_u32.to_le_bytes()); // stx_nlink
+    stx[16..20].copy_from_slice(&(st.nlink as u32).to_le_bytes()); // stx_nlink
+    stx[20..24].copy_from_slice(&st.uid.to_le_bytes()); // stx_uid
+    stx[24..28].copy_from_slice(&st.gid.to_le_bytes()); // stx_gid
     stx[28..30].copy_from_slice(&(linux_mode(st) as u16).to_le_bytes()); // stx_mode
     stx[32..40].copy_from_slice(&st.inode.to_le_bytes()); // stx_ino
     stx[40..48].copy_from_slice(&st.size.to_le_bytes()); // stx_size
     stx[48..56].copy_from_slice(&((st.size + 511) / 512).to_le_bytes()); // stx_blocks
-    // struct statx_timestamp: i64 tv_sec, u32 tv_nsec (0 here), padding.
-    stx[64..72].copy_from_slice(&st.accessed.to_le_bytes()); // stx_atime
-    stx[96..104].copy_from_slice(&st.created.to_le_bytes()); // stx_ctime
-    stx[112..120].copy_from_slice(&st.modified.to_le_bytes()); // stx_mtime
-    stx[128..132].copy_from_slice(&((rdev >> 8) as u32).to_le_bytes()); // stx_rdev_major
-    stx[132..136].copy_from_slice(&((rdev & 0xff) as u32).to_le_bytes()); // stx_rdev_minor
-    stx[140..144].copy_from_slice(&(dev as u32).to_le_bytes()); // stx_dev_minor
+    // struct statx_timestamp: i64 tv_sec, u32 tv_nsec, padding.
+    let times = [(64, st.accessed), (112, st.modified), (96, st.created)]; // atime, mtime, ctime
+    for ((at, secs), nanos) in times.into_iter().zip(st.nanos) {
+        stx[at..at + 8].copy_from_slice(&secs.to_le_bytes());
+        stx[at + 8..at + 12].copy_from_slice(&nanos.to_le_bytes());
+    }
+    // stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor (makedev(3)).
+    for (at, dev) in [(128, st.rdev), (136, st.dev)] {
+        let (major, minor) = crate::vfs::major_minor(dev);
+        stx[at..at + 4].copy_from_slice(&major.to_le_bytes());
+        stx[at + 4..at + 8].copy_from_slice(&minor.to_le_bytes());
+    }
     user_result(copy_out_user(buf, &stx))
 }
 
@@ -8226,7 +8235,8 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             let procs = crate::proc::PROCESS_TABLE.lock();
             if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
                 if let Some(Some(f)) = proc.file_descriptors.get(fd as usize) {
-                    return (f.flags & 0x0FFF) as i64; // return access mode + status flags
+                    // The access mode, the status flags and O_PATH.
+                    return (f.flags & (0x0FFF | crate::vfs::flags::O_PATH)) as i64;
                 }
             }
             -9 // EBADF
@@ -8640,14 +8650,41 @@ impl DirentBuf {
     /// Append a `struct linux_dirent64`: d_ino (8), d_off (8), d_reclen (2),
     /// d_type (1), d_name with its NUL, zeroes up to a multiple of 8.
     fn push64(&mut self, ino: u64, next: u64, d_type: u8, name: &[u8]) -> bool {
-        let reclen = (19 + name.len() + 1 + 7) & !7;
+        self.push_dirent((19 + name.len() + 1 + 7) & !7, 19, ino, next, name, |_| 18, d_type)
+    }
+
+    /// Append a `struct linux_dirent`: d_ino (8), d_off (8), d_reclen (2), d_name
+    /// with its NUL, zeroes, and d_type in the last byte (getdents(2)).
+    fn push_old(&mut self, ino: u64, next: u64, d_type: u8, name: &[u8]) -> bool {
+        self.push_dirent((18 + name.len() + 2 + 7) & !7, 18, ino, next, name, |len| len - 1, d_type)
+    }
+
+    fn push_dirent(&mut self, reclen: usize, name_at: usize, ino: u64, next: u64, name: &[u8],
+                   type_at: fn(usize) -> usize, d_type: u8) -> bool {
         self.push(reclen, |rec| {
             rec[0..8].copy_from_slice(&ino.to_le_bytes());
             rec[8..16].copy_from_slice(&next.to_le_bytes());
             rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            rec[18] = d_type;
-            rec[19..19 + name.len()].copy_from_slice(name);
+            rec[name_at..name_at + name.len()].copy_from_slice(name);
+            rec[type_at(reclen)] = d_type;
         })
+    }
+}
+
+/// How a record is appended: `push64` or `push_old`.
+type PushDirent = fn(&mut DirentBuf, u64, u64, u8, &[u8]) -> bool;
+
+/// d_type of a directory entry.
+fn dirent_type(ft: crate::vfs::FileType) -> u8 {
+    use crate::vfs::FileType::*;
+    match ft {
+        RegularFile => 8, // DT_REG
+        Directory => 4, // DT_DIR
+        SymLink => 10, // DT_LNK
+        CharDevice | PtyMaster | PtySlave => 2, // DT_CHR
+        BlockDevice => 6, // DT_BLK
+        Pipe | EventFd | TimerFd | SignalFd | InotifyFd => 1, // DT_FIFO
+        Socket => 12, // DT_SOCK
     }
 }
 
@@ -8662,11 +8699,17 @@ fn set_dir_position(pid: u64, fd: usize, pos: u64) {
 }
 
 /// getdents64(fd, dirp, count) — Read directory entries.
-///
-/// Each entry: { d_ino: u64, d_off: u64, d_reclen: u16, d_type: u8, d_name: [u8] }
 fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
+    list_directory(fd, buf, count, DirentBuf::push64)
+}
+
+/// getdents64(2) and getdents(2), which differ in the layout of a record.
+///
+/// "." is at position 0 and ".." at position 1 of every directory; the entry with
+/// the key k (`FileSystemOps::readdir_keyed`) is at position k + 2.
+fn list_directory(fd: u64, buf: u64, count: u64, push: PushDirent) -> i64 {
     let pid = crate::proc::current_pid_lockless();
-    let (mount_idx, inode, offset) = {
+    let (mount_idx, inode, offset, open_path, file_type) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
         let proc_entry = match procs.iter().find(|p| p.pid == pid) {
             Some(p) => p,
@@ -8676,8 +8719,14 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
             Some(f) => f,
             None => return -9,
         };
-        (fd_entry.mount_idx, fd_entry.inode, fd_entry.offset)
+        if fd_entry.flags & crate::vfs::flags::O_PATH != 0 {
+            return -9; // EBADF: open(2)
+        }
+        (fd_entry.mount_idx, fd_entry.inode, fd_entry.offset, fd_entry.open_path.clone(), fd_entry.file_type)
     };
+    if file_type != crate::vfs::FileType::Directory {
+        return -20; // ENOTDIR
+    }
 
     // Snapshot Arc<FS> under MOUNTS, drop the lock, then dispatch readdir().
     // ext2::readdir issues block I/O (read_block → virtio wait_completion →
@@ -8694,22 +8743,19 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
 
     let mut out = DirentBuf::new(buf, count);
     let mut pos = offset;
-    for &(key, ref name, ino, ft) in entries.iter().filter(|e| e.0 >= offset) {
-        let d_type = match ft {
-            crate::vfs::FileType::RegularFile => 8,  // DT_REG
-            crate::vfs::FileType::Directory   => 4,  // DT_DIR
-            crate::vfs::FileType::SymLink     => 10, // DT_LNK
-            crate::vfs::FileType::CharDevice  => 2,  // DT_CHR
-            crate::vfs::FileType::BlockDevice => 6,  // DT_BLK
-            crate::vfs::FileType::Pipe        => 1,  // DT_FIFO
-            crate::vfs::FileType::EventFd     => 1,  // DT_FIFO
-            crate::vfs::FileType::TimerFd | crate::vfs::FileType::SignalFd |
-            crate::vfs::FileType::InotifyFd  => 1,  // DT_FIFO
-            crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave => 2, // DT_CHR
-            crate::vfs::FileType::Socket      => 12, // DT_SOCK
-        };
-        if !out.push64(ino, key + 1, d_type, name.as_bytes()) { break; }
-        pos = key + 1;
+    // The parent directory is found by name: it may be in another file system.
+    let parent = if offset < 2 {
+        crate::vfs::stat(&alloc::format!("{}/..", open_path)).map_or(inode, |st| st.inode)
+    } else {
+        0
+    };
+    let dots = [(0, ".", inode), (1, "..", parent)].into_iter()
+        .map(|(at, name, ino)| (at, name, ino, crate::vfs::FileType::Directory));
+    let others = entries.iter().filter(|e| e.1 != "." && e.1 != "..")
+        .map(|(key, name, ino, ft)| (key + 2, name.as_str(), *ino, *ft));
+    for (at, name, ino, ft) in dots.chain(others).filter(|e| e.0 >= offset) {
+        if !push(&mut out, ino, at + 1, dirent_type(ft), name.as_bytes()) { break; }
+        pos = at + 1;
     }
     set_dir_position(pid, fd as usize, pos);
     out.result()
@@ -11324,6 +11370,7 @@ fn sys_getitimer(which: u64, val_ptr: u64) -> i64 {
 pub(crate) const AT_FDCWD: u64 = -100i64 as u64;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
+const AT_SYMLINK_FOLLOW: u64 = 0x400;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
 const AT_EMPTY_PATH: u64 = 0x1000;
 
@@ -11380,11 +11427,208 @@ fn unix_socket_name(sun_path: alloc::vec::Vec<u8>) -> Result<alloc::vec::Vec<u8>
 }
 
 /// mkdirat(dirfd, pathname, mode) — create directory relative to dirfd.
-fn sys_mkdirat(dirfd: u64, pathname: u64, _mode: u64) -> i64 {
+fn sys_mkdirat(dirfd: u64, pathname: u64, mode: u64) -> i64 {
+    // S_ISUID and S_ISGID cannot be asked for here (mkdir(2)).
+    make_node_at(dirfd, pathname, crate::vfs::FileType::Directory, mode & 0o1777, 0)
+}
+
+/// mknodat(dirfd, pathname, mode, dev); mknod(2) is the same with AT_FDCWD.
+fn sys_mknodat(dirfd: u64, pathname: u64, mode: u64, dev: u64) -> i64 {
+    use crate::vfs::FileType::*;
+    let file_type = match mode as u32 & 0o170000 {
+        0 | 0o100000 => RegularFile,
+        0o010000 => Pipe,
+        0o020000 => CharDevice,
+        0o060000 => BlockDevice,
+        0o140000 => Socket,
+        0o040000 => return -1, // EPERM: that is mkdir's
+        _ => return -22,       // EINVAL
+    };
+    let rdev = if matches!(file_type, CharDevice | BlockDevice) { dev as u32 as u64 } else { 0 };
+    make_node_at(dirfd, pathname, file_type, mode, rdev)
+}
+
+fn make_node_at(dirfd: u64, pathname: u64, file_type: crate::vfs::FileType, mode: u64, rdev: u64) -> i64 {
+    let (uid, gid) = new_file_owner();
+    let node = crate::vfs::NewNode {
+        uid, gid, rdev, ..crate::vfs::NewNode::new(file_type, new_file_mode(mode))
+    };
     match resolve_at_path(dirfd, pathname) {
-        Ok(path) => vfs_result(crate::vfs::mkdir(&path)),
+        Ok(path) => vfs_result(crate::vfs::make_node(&path, &node)),
         Err(e) => e,
     }
+}
+
+/// The file that `pathname` leads to from `dirfd`, or `dirfd` itself for an empty
+/// name with AT_EMPTY_PATH.  If the last component is a symbolic link, the link
+/// itself unless `follow`.  `None` is an open object without an inode.
+#[inline(never)] // keeps the pathname buffer out of the frame of dispatch_body
+fn file_at(dirfd: u64, pathname: u64, flags: u64, follow: bool)
+    -> Result<Option<crate::vfs::FileRef>, i64>
+{
+    use crate::subsys::linux::errno::vfs_err;
+    let mut raw = UserCStr::new();
+    raw.copy_in(pathname)?;
+    let mut name = core::str::from_utf8(&raw).map_err(|_| -22i64)?;
+    if name.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        if dirfd as i32 != AT_FDCWD as i32 {
+            let pid = crate::proc::current_pid_lockless();
+            return crate::vfs::FileRef::open(pid, dirfd as u32 as usize, true).map_err(vfs_err);
+        }
+        name = ".";
+    }
+    let path = resolve_at_str(dirfd, name)?;
+    crate::vfs::FileRef::at(&path, follow).map(Some).map_err(vfs_err)
+}
+
+/// Change the attributes of `file`.  An object without an inode (a pipe, a socket,
+/// the console) keeps none, and the call succeeds.
+fn change_file(
+    file: Result<Option<crate::vfs::FileRef>, i64>,
+    change: impl FnOnce(crate::vfs::FileRef) -> crate::vfs::VfsResult<()>,
+) -> i64 {
+    match file {
+        Ok(Some(file)) => vfs_result(change(file)),
+        Ok(None) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `change_file` for the file open as `fd`; EBADF if that was opened with O_PATH.
+fn on_open_file(
+    fd: u64, change: impl FnOnce(crate::vfs::FileRef) -> crate::vfs::VfsResult<()>,
+) -> i64 {
+    let pid = crate::proc::current_pid_lockless();
+    let file = crate::vfs::FileRef::open(pid, fd as u32 as usize, false);
+    change_file(file.map_err(crate::subsys::linux::errno::vfs_err), change)
+}
+
+/// fchmodat2(dirfd, pathname, mode, flags); chmod(2) and fchmodat(2) are the same
+/// without flags.  The mode of a symbolic link cannot be changed (EOPNOTSUPP).
+fn sys_fchmodat(dirfd: u64, pathname: u64, mode: u64, flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -22; // EINVAL
+    }
+    let file = file_at(dirfd, pathname, flags, flags & AT_SYMLINK_NOFOLLOW == 0);
+    change_file(file, |file| {
+        if file.stat()?.file_type == crate::vfs::FileType::SymLink {
+            return Err(crate::vfs::VfsError::Unsupported);
+        }
+        file.chmod(mode as u32)
+    })
+}
+
+/// A user or group of the chown family: -1 leaves it as it is.
+fn id_arg(id: u64) -> Option<u32> {
+    (id as u32 != u32::MAX).then_some(id as u32)
+}
+
+/// fchownat(dirfd, pathname, uid, gid, flags); chown(2) and lchown(2) are the same
+/// with AT_FDCWD.
+fn sys_fchownat(dirfd: u64, pathname: u64, uid: u64, gid: u64, flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -22; // EINVAL
+    }
+    let file = file_at(dirfd, pathname, flags, flags & AT_SYMLINK_NOFOLLOW == 0);
+    change_file(file, |file| file.chown(id_arg(uid), id_arg(gid)))
+}
+
+/// linkat(olddirfd, oldpath, newdirfd, newpath, flags); link(2) is the same with
+/// AT_FDCWD and no flags.  If `oldpath` is a symbolic link, the new name is one
+/// more for the link itself, unless AT_SYMLINK_FOLLOW.
+fn sys_linkat(olddirfd: u64, oldpath: u64, newdirfd: u64, newpath: u64, flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return -22; // EINVAL
+    }
+    let file = match file_at(olddirfd, oldpath, flags, flags & AT_SYMLINK_FOLLOW != 0) {
+        Ok(Some(file)) => file,
+        Ok(None) => return -18, // EXDEV: it is in no file system
+        Err(e) => return e,
+    };
+    match resolve_at_path(newdirfd, newpath) {
+        Ok(path) => vfs_result(crate::vfs::link(file, &path)),
+        Err(e) => e,
+    }
+}
+
+/// Seconds and nanoseconds as nanoseconds since the Epoch.  A time before that is
+/// kept as the Epoch: no file system here can store it.
+fn file_time(secs: i64, nanos: i64) -> u64 {
+    (secs.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(nanos as u64)
+}
+
+/// utimensat(dirfd, pathname, times, flags): `times` holds the access and the
+/// modification time, and NULL stands for the present.  With a NULL `pathname` it
+/// is futimens(3): `dirfd` is the file.
+fn sys_utimensat(dirfd: u64, pathname: u64, times: u64, flags: u64) -> i64 {
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    let now = crate::vfs::now_ns();
+    let mut new = [Some(now); 2];
+    if times != 0 {
+        let [a_sec, a_nsec, m_sec, m_nsec] = match get_longs(times) {
+            Ok(t) => t,
+            Err(e) => return e.errno(),
+        };
+        for (new, (secs, nanos)) in new.iter_mut().zip([(a_sec, a_nsec), (m_sec, m_nsec)]) {
+            *new = match nanos {
+                UTIME_NOW => Some(now),
+                UTIME_OMIT => None,
+                0..=999_999_999 => Some(file_time(secs, nanos)),
+                _ => return -22, // EINVAL
+            };
+        }
+        if new == [None, None] {
+            return 0; // not even the name is looked at (utimensat(2))
+        }
+    }
+    set_file_times(dirfd, pathname, new, flags)
+}
+
+fn set_file_times(dirfd: u64, pathname: u64, [atime, mtime]: [Option<u64>; 2], flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -22; // EINVAL
+    }
+    if pathname != 0 {
+        let file = file_at(dirfd, pathname, flags, flags & AT_SYMLINK_NOFOLLOW == 0);
+        change_file(file, |file| file.set_times(atime, mtime))
+    } else if dirfd as i32 == AT_FDCWD as i32 {
+        -14 // EFAULT
+    } else if flags != 0 {
+        -22 // EINVAL
+    } else {
+        on_open_file(dirfd, |file| file.set_times(atime, mtime))
+    }
+}
+
+/// futimesat(dirfd, pathname, times), with microseconds; utimes(2) is the same with
+/// AT_FDCWD.
+fn sys_futimesat(dirfd: u64, pathname: u64, times: u64) -> i64 {
+    let mut new = [Some(crate::vfs::now_ns()); 2];
+    if times != 0 {
+        let [a_sec, a_usec, m_sec, m_usec] = match get_longs(times) {
+            Ok(t) => t,
+            Err(e) => return e.errno(),
+        };
+        if !(0..1_000_000).contains(&a_usec) || !(0..1_000_000).contains(&m_usec) {
+            return -22; // EINVAL
+        }
+        new = [Some(file_time(a_sec, a_usec * 1000)), Some(file_time(m_sec, m_usec * 1000))];
+    }
+    set_file_times(dirfd, pathname, new, 0)
+}
+
+/// utime(pathname, times), with whole seconds.
+fn sys_utime(pathname: u64, times: u64) -> i64 {
+    let mut new = [Some(crate::vfs::now_ns()); 2];
+    if times != 0 {
+        let [actime, modtime] = match get_longs(times) {
+            Ok(t) => t,
+            Err(e) => return e.errno(),
+        };
+        new = [Some(file_time(actime, 0)), Some(file_time(modtime, 0))];
+    }
+    set_file_times(AT_FDCWD, pathname, new, 0)
 }
 
 /// unlinkat(dirfd, pathname, flags) — remove file or directory relative to dirfd.
@@ -11434,7 +11678,7 @@ fn sys_symlinkat(target: u64, newdirfd: u64, linkpath: u64) -> i64 {
         Err(_) => return -22,
     };
     match resolve_at_path(newdirfd, linkpath) {
-        Ok(link) => vfs_result(crate::vfs::symlink(&link, target)),
+        Ok(link) => vfs_result(crate::vfs::symlink_owned(&link, target, new_file_owner())),
         Err(e) => e,
     }
 }
@@ -11450,72 +11694,6 @@ fn sys_readlinkat(dirfd: u64, pathname: u64, buf: u64, bufsiz: u64) -> i64 {
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
-/// getdents(fd, buf, count) — 32-bit inode/offset variant of getdents64.
-///
-/// struct linux_dirent layout (NOT linux_dirent64):
-///   d_ino:    u32  @0   — inode number (truncated to 32 bits)
-///   d_off:    u32  @4   — offset to next entry (truncated to 32 bits)
-///   d_reclen: u16  @8   — total record length including name and padding
-///   d_name:   char @10  — null-terminated filename
-///   (d_type is stored as the byte just before the null terminator, after the name)
-///
-/// Per man 2 getdents: d_type is at offset d_reclen-1 (last byte of the record).
-fn sys_getdents(fd: u64, buf: u64, count: u64) -> i64 {
-    let pid = crate::proc::current_pid_lockless();
-    let (mount_idx, inode, offset) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc_entry = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return -3,
-        };
-        let fd_entry = match proc_entry.file_descriptors.get(fd as usize).and_then(|f| f.as_ref()) {
-            Some(f) => f,
-            None => return -9,
-        };
-        (fd_entry.mount_idx, fd_entry.inode, fd_entry.offset)
-    };
-
-    // Snapshot Arc<FS> under MOUNTS, drop the lock, then dispatch readdir().
-    // Same reasoning as the getdents64 path above: block I/O in readdir may
-    // call schedule(), so MOUNTS must not be held across the dispatch.
-    let entries = match crate::vfs::fs_at(mount_idx) {
-        Some((fs, _)) => match fs.readdir_keyed(inode) {
-            Ok(e) => e,
-            Err(e) => return crate::subsys::linux::errno::vfs_err(e),
-        },
-        None => return -9,
-    };
-
-    let mut out = DirentBuf::new(buf, count);
-    let mut pos = offset;
-    for &(key, ref name, ino, ft) in entries.iter().filter(|e| e.0 >= offset) {
-        let name = name.as_bytes();
-        let d_type: u8 = match ft {
-            crate::vfs::FileType::RegularFile => 8,  // DT_REG
-            crate::vfs::FileType::Directory   => 4,  // DT_DIR
-            crate::vfs::FileType::SymLink     => 10, // DT_LNK
-            crate::vfs::FileType::CharDevice  => 2,  // DT_CHR
-            crate::vfs::FileType::BlockDevice => 6,  // DT_BLK
-            _                                 => 0,  // DT_UNKNOWN
-        };
-        // d_ino (4), d_off (4), d_reclen (2), d_name with its NUL, zeroes up to a
-        // multiple of 4, and d_type in the last byte.
-        let reclen = (12 + name.len() + 1 + 3) & !3;
-        let next = (key + 1) as u32;
-        let stored = out.push(reclen, |rec| {
-            rec[0..4].copy_from_slice(&(ino as u32).to_le_bytes());
-            rec[4..8].copy_from_slice(&next.to_le_bytes());
-            rec[8..10].copy_from_slice(&(reclen as u16).to_le_bytes());
-            rec[10..10 + name.len()].copy_from_slice(name);
-            rec[reclen - 1] = d_type;
-        });
-        if !stored { break; }
-        pos = key + 1;
-    }
-    set_dir_position(pid, fd as usize, pos);
-    out.result()
-}
-
 /// preadv(fd, iov, iovcnt, offset) — scatter-gather positioned read.
 ///
 /// Reads from position `offset` (does not advance the fd offset) into the
@@ -11726,6 +11904,11 @@ fn trace_fileop(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, ret: i64) {
         267 => ("readlinkat",  Some(a2)),
         83  => ("mkdir",       Some(a1)),
         258 => ("mkdirat",     Some(a2)),
+        86  => ("link",        Some(a1)),
+        265 => ("linkat",      Some(a2)),
+        268 => ("fchmodat",    Some(a2)),
+        260 => ("fchownat",    Some(a2)),
+        280 => ("utimensat",   Some(a2)),
         217 => ("getdents64",  None),
         78  => ("getdents",    None),
         332 => ("statx",       Some(a2)),
