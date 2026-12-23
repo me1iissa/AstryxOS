@@ -26,10 +26,10 @@
 //! plus one `Acquire` load of the registration `AtomicBool`.
 //!
 //! PIDs are never re-used, so a process created after `METRICS_TABLE_SIZE`
-//! others is not measured.  The kernel test suite creates several hundred and
-//! waits on these counters in some of its tests, so the bound must stay above
-//! that.  So must the signal-pending hint table, `SIGNAL_HINT_TABLE_SIZE`,
-//! whose contents some tests check: bump the two together.
+//! others is not measured.  The kernel test suite creates a few thousand and
+//! waits on these counters in some of its tests, so the bound of a test build
+//! must stay above that.  So must that of the signal-pending hint table, whose
+//! contents some tests check: `SIGNAL_HINT_TABLE_SIZE` is therefore the same.
 //!
 //! ## Hot-path discipline
 //!
@@ -62,8 +62,9 @@ use crate::proc::Pid;
 /// Upper bound on PIDs covered by the metrics table.
 ///
 /// The table is indexed by PID without hashing.  Out-of-range PIDs silently
-/// no-op.  About 140 bytes of `.bss` per entry.
-pub const METRICS_TABLE_SIZE: usize = 1024;
+/// no-op.  About 140 bytes of static memory per entry, and none of the stack:
+/// the report walks the table on whatever kernel stack the timer interrupted.
+pub const METRICS_TABLE_SIZE: usize = if cfg!(feature = "test-mode") { 4096 } else { 1024 };
 
 /// One per-process activity record.  All fields are `AtomicU64` so any CPU
 /// can update them with a single `fetch_add(Relaxed)` in hot paths.
@@ -456,6 +457,10 @@ const STUCK_TICKS: u64 = 300;
 /// `EMIT_INTERVAL_TICKS` regardless of how many CPUs deliver the tick.
 static LAST_EMIT_TICK: AtomicU64 = AtomicU64::new(0);
 
+/// Set while a report runs, or while a test keeps the timer's reports away.
+/// Its owner alone may call [`run_report`], which works in [`REPORT_CLASS`].
+static REPORTING: AtomicBool = AtomicBool::new(false);
+
 /// Per-process lines one report normally stops at.  A report runs in interrupt
 /// context and every byte is a port write (a VM exit under a hypervisor), so
 /// its length is time during which this CPU runs nothing else: 110 lines were
@@ -487,6 +492,12 @@ pub const MAX_REPORT_LINES: usize =
 /// Per class, the slot at which the next report resumes its selection.
 static REPORT_CURSOR: [AtomicUsize; CLASSES] = [const { AtomicUsize::new(0) }; CLASSES];
 
+/// Working memory of [`run_report`]: the class of each slot.  Static because a
+/// report runs on an interrupted kernel stack, which can be a small one without
+/// a guard page.  Guarded by [`REPORTING`].
+static REPORT_CLASS: [AtomicU8; METRICS_TABLE_SIZE] =
+    [const { AtomicU8::new(SILENT) }; METRICS_TABLE_SIZE];
+
 /// One line of a report, handed to the sink of [`run_report`].
 struct ReportLine {
     snap: MetricsSnap,
@@ -499,17 +510,19 @@ struct ReportLine {
 /// `[PROC-METRICS]` block.  Safe to call from any context (timer ISR or
 /// scheduler tail).  Wait-free in the common case (one atomic load); takes
 /// no locks on the fast path.  When the boundary is crossed it CAS-claims
-/// the publish slot so only one CPU emits per interval.
+/// the publish slot so only one CPU emits per interval, and it skips the
+/// interval if the previous report is still being printed.
 pub fn maybe_emit_periodic(tick: u64) {
     let last = LAST_EMIT_TICK.load(Ordering::Relaxed);
     if tick.saturating_sub(last) < EMIT_INTERVAL_TICKS { return; }
+    if REPORTING.swap(true, Ordering::Acquire) { return; }
     // Try to claim this interval.  If another CPU beat us, bail.
     if LAST_EMIT_TICK.compare_exchange(
         last, tick, Ordering::AcqRel, Ordering::Relaxed
-    ).is_err() {
-        return;
+    ).is_ok() {
+        emit_periodic(tick);
     }
-    emit_periodic(tick);
+    REPORTING.store(false, Ordering::Release);
 }
 
 /// Classify one slot for the report at `tick`.
@@ -534,14 +547,17 @@ fn classify(idx: usize, tick: u64) -> u8 {
 /// selecting a class after the last slot it took from it, so the processes of
 /// one class take turns.
 ///
-/// Lock-free and allocation-free (see [`emit_periodic`]).
+/// Lock-free and allocation-free (see [`emit_periodic`]).  The caller owns
+/// [`REPORTING`].  Not inlined, so that the test of its stack use measures it.
+#[inline(never)]
 fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES + 1] {
     // PID 0 (idle) is never reported.
-    let mut class = [SILENT; METRICS_TABLE_SIZE];
+    let class = &REPORT_CLASS;
     let mut left = [0usize; CLASSES + 1];
     for idx in 1..METRICS_TABLE_SIZE {
-        class[idx] = classify(idx, tick);
-        if let Some(n) = left.get_mut(class[idx] as usize) { *n += 1; }
+        let c = classify(idx, tick);
+        class[idx].store(c, Ordering::Relaxed);
+        if let Some(n) = left.get_mut(c as usize) { *n += 1; }
     }
 
     let mut room = REPORT_LINES;
@@ -551,8 +567,8 @@ fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES +
         for k in 0..METRICS_TABLE_SIZE {
             if room == 0 || left[c] == 0 { break; }
             let idx = (start + k) % METRICS_TABLE_SIZE;
-            if class[idx] as usize == c {
-                class[idx] = PICKED;
+            if class[idx].load(Ordering::Relaxed) as usize == c {
+                class[idx].store(PICKED, Ordering::Relaxed);
                 left[c] -= 1;
                 room -= 1;
                 REPORT_CURSOR[c].store((idx + 1) % METRICS_TABLE_SIZE, Ordering::Relaxed);
@@ -561,7 +577,7 @@ fn run_report(tick: u64, mut line: impl FnMut(&ReportLine)) -> [usize; CLASSES +
     }
 
     for idx in 1..METRICS_TABLE_SIZE {
-        if class[idx] != PICKED { continue; }
+        if class[idx].load(Ordering::Relaxed) != PICKED { continue; }
         let Some(m) = lookup(idx as Pid) else { continue };
         // Read before the counters: Acquire pairs with `mark_exited`, so the
         // final line carries everything the exiting thread counted.
@@ -720,11 +736,8 @@ pub struct HoldReports(());
 #[cfg(feature = "test-mode")]
 impl HoldReports {
     pub fn new() -> Self {
-        // `tick - u64::MAX` saturates to 0, which is never a full interval.
-        LAST_EMIT_TICK.store(u64::MAX, Ordering::SeqCst);
-        // A report claimed on another CPU just before picks its processes in
-        // its first microseconds; let it, before the test registers its own.
-        for _ in 0..1_000_000 { core::hint::spin_loop(); }
+        // A report under way on another CPU finishes first.
+        while REPORTING.swap(true, Ordering::Acquire) { core::hint::spin_loop(); }
         HoldReports(())
     }
 
@@ -745,8 +758,23 @@ impl HoldReports {
 impl Drop for HoldReports {
     fn drop(&mut self) {
         LAST_EMIT_TICK.store(crate::arch::x86_64::irq::get_ticks(), Ordering::SeqCst);
+        REPORTING.store(false, Ordering::Release);
     }
 }
+
+#[cfg(feature = "test-mode")]
+#[inline(always)]
+fn stack_pointer() -> u64 {
+    let sp: u64;
+    // SAFETY: reads a register.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    sp
+}
+
+/// Most stack [`run_report`] may use itself.  It needs a few saved registers,
+/// two short arrays and one snapshot, whatever the size of the table.
+#[cfg(feature = "test-mode")]
+const REPORT_STACK_LIMIT: u64 = 768;
 
 /// Scratch slots for the tests below: the end of the table, which no process in
 /// the suite reaches.
@@ -826,6 +854,7 @@ pub fn report_only_news_selftest() -> Result<(), alloc::string::String> {
 /// Test-only: a report never exceeds the cap, counts what it left out, leaves
 /// out exited processes first and stuck ones last, and gets round to everyone,
 /// also to those in the other classes while more processes are stuck than fit.
+/// Nor does it put anything the size of the table on the interrupted stack.
 #[cfg(feature = "test-mode")]
 pub fn report_cap_selftest() -> Result<(), alloc::string::String> {
     use alloc::format;
@@ -842,7 +871,12 @@ pub fn report_cap_selftest() -> Result<(), alloc::string::String> {
     enter_syscall(stuck, 202, 5);
 
     let mut said = alloc::vec::Vec::new();
-    let left = run_report(tick, |l| said.push((l.snap.pid, l.in_call, l.exited)));
+    let (sp, mut sp_inside) = (stack_pointer(), 0);
+    let left = run_report(tick, |l| {
+        sp_inside = stack_pointer();
+        said.push((l.snap.pid, l.in_call, l.exited));
+    });
+    let stack_used = sp.saturating_sub(sp_inside);
     let lines = said.len();
     let omitted: usize = left.iter().sum();
     let saw_stuck = said.contains(&(stuck, Some(STUCK_TICKS), false));
@@ -875,6 +909,10 @@ pub fn report_cap_selftest() -> Result<(), alloc::string::String> {
     }
     for p in SCRATCH { unregister(p); }
 
+    if stack_used == 0 || stack_used > REPORT_STACK_LIMIT {
+        return Err(format!("a report takes {} bytes of the interrupted stack, limit {}",
+            stack_used, REPORT_STACK_LIMIT));
+    }
     if lines > MAX_REPORT_LINES || longest > MAX_REPORT_LINES || lines + omitted < all.len() {
         return Err(format!("{} lines + {} omitted, later {} lines (cap {}, {} due)",
             lines, omitted, longest, MAX_REPORT_LINES, all.len()));

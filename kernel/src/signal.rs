@@ -8,8 +8,6 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::x86_64::smap::UserGuard;
-
 // Signal numbers (Linux x86_64 compatible)
 pub const SIGHUP: u8 = 1;
 pub const SIGINT: u8 = 2;
@@ -227,117 +225,68 @@ const _SIGNAL_FRAME_SIZE_CHECK: () = {
     assert!(core::mem::size_of::<SignalFrame>() == 176);
 };
 
-/// Verify every 4 KiB page in `[base, base+len)` is mapped as a
-/// **user, writable, present** leaf in the address space identified by
-/// `cr3`.  This is the pre-flight check that signal-frame delivery uses
-/// before issuing supervisor stores to the user stack.
-///
-/// Returning `false` means at least one page in the range is unmapped,
-/// non-user, or read-only.  Returning `true` is a single-point-in-time
-/// snapshot; once SMAP is lifted (`stac`) and the writes begin, another
-/// CPU can still flip the PTE (e.g. mprotect, ptrace, ksm).  That race
-/// is small (the entire frame is ≤ 712 bytes / one page touched) and
-/// the worst case is the same kernel-mode #PF this function was added
-/// to prevent — so the caller MUST still treat a faulting store as
-/// fatal-to-the-process (not fatal-to-the-kernel).  Achieving the
-/// stronger guarantee (no oops even under concurrent mprotect) is the
-/// `extable`/`fixup` mechanism, which is out of scope for this patch.
-///
-/// Huge-page (2 MiB / 1 GiB) leafs are treated as **acceptable** when
-/// the corresponding `virt_to_phys_in` resolves: `lookup_pte_in`
-/// returns `None` for huge mappings, so we fall back to the presence
-/// check.  User stacks are conventionally 4 KiB-paged so this fallback
-/// is essentially never taken in practice (glibc / musl pthread stacks
-/// use anonymous 4 KiB pages per the NPTL design).
-///
-/// Per Intel SDM Vol. 3A §4.6.1: with `CR0.WP = 1` a supervisor write to a
-/// present, not-writable page raises #PF with error code `P | W` (bits 0+1
-/// set); with `CR0.WP = 0` the write would succeed silently.  Every CPU runs
-/// with `CR0.WP = 1` (`arch::x86_64::cpu_ctrl::init_this_cpu`, verified at
-/// bring-up), which is what a kernel that maps user pages read-only on CoW
-/// and ELF-RO segments needs.
-///
-/// Threat model — CWE-754 (Improper Check for Unusual or Exceptional
-/// Conditions), cross-referenced with CWE-20 (Improper Input Validation
-/// on user-controlled RSP) and CWE-617 (Reachable Assertion: the kernel
-/// bugcheck is reachable from unprivileged userspace).  Without this
-/// guard, malicious userspace can induce a kernel oops by arranging RSP
-/// to point into a PROT_READ mapping immediately before raising a
-/// synchronous SIGSEGV (e.g. dereferencing a NULL pointer), since the
-/// kernel's signal-frame delivery would then write to a read-only page
-/// in supervisor mode.
-///
-/// TOCTOU note: this is a check-then-store helper, and the window it leaves
-/// open is NOT currently closed by anything.  Between the page-table walk here
-/// and the kernel's subsequent supervisor write in the caller, a concurrent
-/// thread sharing the same address space can unmap the range or remap it
-/// non-writable; the store then takes a supervisor #PF that this kernel has no
-/// way to recover from, because **there is no exception-table / fault-fixup
-/// mechanism in this tree** — no fixup section is emitted by the linker script
-/// and the fault handler has no faulting-RIP allowlist to consult, so a ring-0
-/// fault the demand-paging path cannot resolve is fatal to the machine rather
-/// than to the process.
-///
-/// (An earlier version of this comment asserted that "the supervisor write is
-/// bracketed by the existing `extable`/fault-fixup machinery".  That machinery
-/// does not exist and never did; the claim is removed rather than softened,
-/// because a reader auditing this path deserves the real guarantee.)
-///
-/// What this check therefore buys is narrower than "cannot oops", but it is
-/// still the property the threat model needs: it removes the *deterministic*,
-/// unprivileged path to a kernel fault (CWE-754 / CWE-20 / CWE-617) — user code
-/// deliberately pointing RSP at a PROT_READ mapping before raising a
-/// synchronous SIGSEGV — and leaves only a genuine concurrent-remap race that
-/// user code cannot aim.  Closing that residue requires the fault-fixup
-/// mechanism described above; per-page atomic guard primitives (PTE-locked
-/// "begin-store" tokens) are the alternative and are deferred for the same
-/// reason as before: they would have to touch every user-VA store path, not
-/// just signal delivery.
-pub(crate) fn is_user_writable_range(cr3: u64, base: u64, len: u64) -> bool {
-    use crate::mm::vmm::{lookup_pte_in, virt_to_phys_in,
-                          PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER};
-    // A frame is only ever built below the user limit.  The page walk alone
-    // cannot decide this: it accepts a large-page leaf without its U/S bit, and
-    // the kernel half, mapped in every address space, contains such leaves.
-    if !crate::syscall::validate_user_ptr(base, len as usize) {
-        return false;
+/// Bytes directly below the interrupted stack pointer that belong to the
+/// interrupted function (System V AMD64 psABI §3.2.2, the red zone).
+const RED_ZONE: u64 = 128;
+
+/// What a handler finds at its stack pointer.  Built in kernel memory and
+/// copied out as one piece by [`store_frame`].
+#[repr(C)]
+struct FrameImage {
+    frame: SignalFrame,
+    uc: UContext,
+    info: [u8; 128],
+}
+
+const FRAME_IMAGE_SIZE: u64 = core::mem::size_of::<FrameImage>() as u64;
+const FRAME_UC_OFFSET: u64 = core::mem::offset_of!(FrameImage, uc) as u64;
+const FRAME_INFO_OFFSET: u64 = core::mem::offset_of!(FrameImage, info) as u64;
+
+impl FrameImage {
+    fn zeroed() -> Self {
+        // SAFETY: integers and integer arrays only, without padding.
+        unsafe { core::mem::zeroed() }
     }
-    // Iterate every page covered by [base, base+len).  Loop bound is
-    // ceil((base & 0xfff) + len, 4096) — at most 2 pages for the 712-
-    // byte SA_SIGINFO frame, but we keep the loop general so the same
-    // helper can be reused (e.g. by sigaltstack-aware paths later).
-    let end = match base.checked_add(len) {
-        Some(e) => e,
-        None => return false, // u64 wrap is never legitimate user VA
+}
+
+/// Choose the addresses of a frame below `user_rsp`: `(fpstate, new_rsp)`.
+/// The red zone is skipped; `fpstate` is 64-byte aligned (Intel SDM Vol. 1
+/// §13.7); `new_rsp % 16 == 8`, as after a CALL (psABI §3.2.2).  The arithmetic
+/// wraps: [`store_frame`] refuses whatever is not user memory.
+fn place_frame(user_rsp: u64, len: u64) -> (u64, u64) {
+    let area = crate::arch::x86_64::XSAVE_AREA_SIZE as u64;
+    let fpstate = user_rsp.wrapping_sub(RED_ZONE + area) & !0x3F;
+    (fpstate, (fpstate.wrapping_sub(len) & !0xF).wrapping_sub(8))
+}
+
+/// Store the floating-point registers at user address `fpstate` and the first
+/// `len` bytes of `image` at `new_rsp`.  Returns `false` if the program itself
+/// could not have written there: no mapping, no write permission, or below the
+/// stack limit.  A page not present yet, or still shared after fork(2), is
+/// faulted in or copied like for any other store by the program.
+///
+/// Call with no lock held: the store can fault, and the fault can read a file
+/// or wait for memory (see [`crate::mm::uaccess`]).
+fn store_frame(fpstate: u64, new_rsp: u64, image: &FrameImage, len: u64) -> bool {
+    // SAFETY: `len` is at most the size of `image`, which has no padding.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(image as *const FrameImage as *const u8,
+                                    len.min(FRAME_IMAGE_SIZE) as usize)
     };
-    let mut va = base & !0xFFFu64;
-    while va < end {
-        match lookup_pte_in(cr3, va) {
-            Some(pte) => {
-                let want = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
-                if pte & want != want {
-                    return false;
-                }
-            }
-            None => {
-                // Either non-present at some level, or terminated in a
-                // huge-page leaf.  Distinguish via virt_to_phys_in:
-                // a translation exists iff the leaf is huge+present.
-                // For huge pages we cannot inspect the W/U bits via
-                // this helper; accept the page rather than spuriously
-                // SIGKILL'ing processes with huge-page stacks.  See the
-                // doc comment for rationale.
-                if virt_to_phys_in(cr3, va).is_none() {
-                    return false;
-                }
-            }
-        }
-        va = match va.checked_add(0x1000) {
-            Some(n) => n,
-            None => return false,
-        };
-    }
-    true
+    store_fpstate(fpstate) && crate::mm::uaccess::copy_out_user(new_rsp, bytes).is_ok()
+}
+
+/// The registers still hold the interrupted thread's values: the kernel does not
+/// use them, and a context switch saves and restores them.  The buffer starts
+/// zeroed because XSAVE leaves the reserved header bytes as they were, and
+/// sigreturn refuses an image in which they are not 0 (Intel SDM Vol. 1 §13.7,
+/// §13.8).  Not inlined, to keep the buffer off the caller's stack frame.
+#[inline(never)]
+fn store_fpstate(fpstate: u64) -> bool {
+    let mut area = crate::proc::FpuState::new_zeroed();
+    // SAFETY: an aligned kernel buffer of XSAVE_AREA_SIZE bytes.
+    unsafe { crate::arch::x86_64::fpu_save(area.data.as_mut_ptr()) };
+    crate::mm::uaccess::copy_out_user(fpstate, &area.data).is_ok()
 }
 
 /// Default action for a signal.
@@ -1045,8 +994,8 @@ pub fn is_installable_handler(handler: u64) -> bool {
 //   REG_RSP=15  REG_RIP=16  REG_EFL=17  REG_CSGSFS=18  REG_ERR=19  REG_TRAPNO=20
 //   REG_OLDMASK=21  REG_CR2=22
 //
-// This struct is written directly to user memory via raw pointer; #[repr(C)]
-// guarantees the layout matches the ABI.
+// The struct is part of the [`FrameImage`] that is built in kernel memory and
+// copied out; #[repr(C)] guarantees the layout matches the ABI.
 
 #[repr(C)]
 pub(crate) struct UContext {
@@ -1246,40 +1195,23 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 TRAMPOLINE_VADDR
             };
 
+            // The choice is made: `sig` is taken and blocked together with what
+            // its handler asked for, in this hold, so no other thread sees the
+            // one without the other.  The frame is written without the lock.
+            sig_state.block_for_handler(mask, sig);
+            drop(procs);
+
             // ── User stack layout (growing downward) ─────────────────────
-            // For SA_SIGINFO handlers:
-            //   new_rsp + 0   .. +160  : SignalFrame  (restorer at [new_rsp])
-            //   new_rsp + 160 .. +584  : ucontext_t (424 bytes)
-            //   new_rsp + 584 .. +712  : siginfo_t (128 bytes)
-            //
-            // For classic handlers (no SA_SIGINFO):
-            //   new_rsp + 0 .. +160 : SignalFrame only (as before)
-            let sigframe_size = core::mem::size_of::<SignalFrame>() as u64; // 160
-            let payload = if want_siginfo {
-                sigframe_size + UCONTEXT_SIZE + 128u64  // 160 + 424 + 128 = 712
-            } else {
-                sigframe_size
-            };
-
-            // Reserve a 64-byte-aligned FPU (XSAVE/FXSAVE) save area at the top
-            // of the frame (just below the interrupted RSP); the signal payload
-            // sits below it.  XSAVE requires 64-byte operand alignment (Intel
-            // SDM Vol. 1 §13.7).  `fpu_save` writes ≤ XSAVE_AREA_SIZE bytes here.
-            let fpstate_size = crate::arch::x86_64::XSAVE_AREA_SIZE as u64;
-            let fpstate_va   = saved_rsp.wrapping_sub(fpstate_size) & !0x3Fu64;
-
-            // 16-align the payload base below the FPU area, then subtract 8 for
-            // the "just-called" ABI (handler sees RSP % 16 == 8).
-            let base    = fpstate_va.wrapping_sub(payload) & !0xFu64;
-            let new_rsp = base.wrapping_sub(8);
-            // Whole reservation spans [new_rsp, saved_rsp): payload + alignment
-            // slack + the FPU area — the pre-flight writable check + probe below
-            // must cover all of it.
+            //   red zone, floating-point state (`fpstate_va`), then at new_rsp
+            //   the FrameImage: SignalFrame, and for SA_SIGINFO handlers also
+            //   ucontext_t and siginfo_t.
+            let payload = if want_siginfo { FRAME_IMAGE_SIZE } else { FRAME_UC_OFFSET };
+            let (fpstate_va, new_rsp) = place_frame(saved_rsp, payload);
             let total = saved_rsp.wrapping_sub(new_rsp);
-
-            let sig_frame_ptr  = new_rsp as *mut SignalFrame;
-            let ucontext_ptr   = (new_rsp + sigframe_size) as *mut UContext;
-            let siginfo_ptr    = (new_rsp + sigframe_size + UCONTEXT_SIZE) as *mut u8;
+            let ucontext_va = new_rsp.wrapping_add(FRAME_UC_OFFSET);
+            let siginfo_va = new_rsp.wrapping_add(FRAME_INFO_OFFSET);
+            let mut image = FrameImage::zeroed();
+            let sig_frame_ptr = &mut image.frame as *mut SignalFrame;
 
             // W215 axis-B probe: signal-frame delivery into a user stack
             // that happens to back onto a cache-resident frame (e.g. a
@@ -1291,37 +1223,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 total as usize,
             );
 
-            // Pre-flight: every page in [new_rsp, new_rsp+total) must be
-            // present + user + writable.  See `is_user_writable_range` and
-            // the matching guard in `deliver_sigsegv_from_isr` for the full
-            // rationale (Intel SDM Vol. 3A §4.6.1; CWE-754 / CWE-20 /
-            // CWE-617).  When the user stack is read-only / unmapped we
-            // fall through to default-action terminate so the kernel does
-            // not oops.
-            let cr3: u64;
-            unsafe {
-                core::arch::asm!("mov {}, cr3", out(reg) cr3,
-                                 options(nomem, nostack, preserves_flags));
-            }
-            if !is_user_writable_range(cr3, new_rsp, total) {
-                crate::serial_println!(
-                    "[SIGNAL] Process {} signal {} delivery aborted: user stack \
-                     {:#x}+{} not writable; terminating (POSIX.1-2017 sigaction(2) \
-                     default-action fallback)",
-                    pid, sig, new_rsp, total
-                );
-                drop(procs);
-                crate::proc::exit_group_signaled(sig, -(sig as i64));
-            }
-
-            // Write the signal frame to user memory.
-            // Per Intel SDM Vol. 3A §4.6.1: with CR4.SMAP=1 a supervisor
-            // store to a user-mapped page raises #PF unless EFLAGS.AC=1.
-            // The syscall-entry path runs with AC=0, so this bracket is
-            // required for every store via `sig_frame_ptr` / `ucontext_ptr`
-            // / `siginfo_ptr` below.  Pointer math is bounded by `total`
-            // (≤ 712) starting at the user-supplied `saved_rsp`.
-            let _smap_g = unsafe { UserGuard::new() };
             unsafe {
                 (*sig_frame_ptr).restorer   = restorer_addr;
                 (*sig_frame_ptr).sig_num    = sig as u64;
@@ -1343,16 +1244,13 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 (*sig_frame_ptr).saved_r8   = saved_r8;
                 (*sig_frame_ptr).saved_r9   = saved_r9;
                 (*sig_frame_ptr).saved_r10  = saved_r10;
-                // Save the interrupted FPU/SSE/AVX register file into the
-                // reserved 64-aligned area and record its VA; sys_sigreturn
-                // XRSTORs it.  Runs under the active SMAP UserGuard (AC=1) so
-                // the supervisor XSAVE store to the user page is permitted.
+                // Where `store_frame` puts the interrupted FPU/SSE/AVX
+                // registers; sys_sigreturn restores them from there.
                 (*sig_frame_ptr).fpstate    = fpstate_va;
                 // Interrupted RIP/RFLAGS, carried separately from RCX/R11 so
                 // that sigreturn restores all four (psABI §3.2.3).
                 (*sig_frame_ptr).saved_rip    = saved_rip;
                 (*sig_frame_ptr).saved_rflags = saved_rflags;
-                crate::arch::x86_64::fpu_save(fpstate_va as *mut u8);
             }
 
             if want_siginfo {
@@ -1360,9 +1258,8 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 // Per x86_64 System V psABI §3.4 and POSIX.1-2017 sigaction(2):
                 // the third argument to an SA_SIGINFO handler is a pointer to a
                 // ucontext_t populated with the interrupted register state.
-                unsafe {
-                    core::ptr::write_bytes(ucontext_ptr, 0, 1);
-                    let uc = &mut *ucontext_ptr;
+                {
+                    let uc = &mut image.uc;
                     // uc_flags, uc_link, uc_stack — all zero (no alt-stack)
                     // Populate gregs[]; indices per <sys/ucontext.h> x86_64:
                     //   0=R8 1=R9 2=R10 3=R11 4=R12 5=R13 6=R14 7=R15
@@ -1400,17 +1297,25 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 // ── Write minimal siginfo_t ───────────────────────────────
                 // POSIX.1-2017 §2.4.3: si_signo, si_errno, si_code.
                 // For software-posted signals (kill/tgkill/sigqueue), si_code = SI_USER (0).
-                unsafe {
-                    core::ptr::write_bytes(siginfo_ptr, 0, 128);
-                    core::ptr::write(siginfo_ptr.add(0)  as *mut i32, sig as i32);
-                    // si_errno = 0, si_code = 0 (SI_USER)
-                }
+                image.info[0..4].copy_from_slice(&(sig as i32).to_ne_bytes());
+                // si_errno = 0, si_code = 0 (SI_USER)
 
                 // Patch RSI and RDX in the kernel frame for the 3-arg ABI.
                 unsafe {
-                    *frame.add(2) = siginfo_ptr as u64;   // RSI → &siginfo_t
-                    *frame.add(3) = ucontext_ptr as u64;  // RDX → &ucontext_t
+                    *frame.add(2) = siginfo_va;   // RSI → &siginfo_t
+                    *frame.add(3) = ucontext_va;  // RDX → &ucontext_t
                 }
+            }
+
+            if !store_frame(fpstate_va, new_rsp, &image, payload) {
+                // signal(7): a frame that cannot be set up ends the process
+                // with SIGSEGV, whatever its action for SIGSEGV is.
+                crate::serial_println!(
+                    "[SIGNAL] Process {} signal {}: no writable stack for the handler \
+                     frame at {:#x}+{}; terminating with SIGSEGV",
+                    pid, sig, new_rsp, total
+                );
+                crate::proc::exit_group_signaled(SIGSEGV, -(SIGSEGV as i64));
             }
 
             // Rewrite the kernel stack frame so the epilogue enters the handler.
@@ -1431,8 +1336,6 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
                 *frame.add(17) = entry_rflags; // RFLAGS → handler RFLAGS
             }
 
-            sig_state.block_for_handler(mask, sig);
-
             crate::serial_println!(
                 "[SIGNAL] Delivering signal {} to PID {} handler={:#x} frame={:#x} siginfo={}",
                 sig, pid, handler_addr, new_rsp,
@@ -1444,6 +1347,10 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             // normal canary-fail flow.  Best-effort lossy cache; see
             // [`record_signal_delivered`] for semantics.
             record_signal_delivered(crate::proc::current_tid());
+
+            // The store may have slept: do not enter the handler in a thread
+            // that a sibling's group exit killed meanwhile.
+            crate::proc::park_if_killed();
 
             sig as u64
         }
@@ -1468,7 +1375,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 ///    receives `(signo=11, siginfo_ptr, 0)` per the Linux SA_SIGINFO ABI.
 ///
 /// Returns `true` if delivery was set up; `false` if the process has no
-/// handler (caller should call `exit_thread(-11)`).
+/// handler, or its frame cannot be stored: the caller ends the process.
 ///
 /// # Safety
 /// * `frame` must be the `InterruptFrame` produced by the `isr_with_error`
@@ -1479,8 +1386,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 ///     frame[-5]=rsi,  frame[-6]=rdi,  frame[-7]=r8,   frame[-8]=r9,
 ///     frame[-9]=r10,  frame[-10]=r11, frame[-11]=rbx, frame[-12]=rbp,
 ///     frame[-13]=r12, frame[-14]=r13, frame[-15]=r14, frame[-16]=r15.
-/// * `frame.rsp` must be a mapped, writable user stack page.  A write fault
-///   here would cause a nested kernel-mode page fault (CPU halts anyway).
+/// * No lock may be held: storing the frame can fault (see [`store_frame`]).
 pub unsafe fn deliver_sigsegv_from_isr(
     cr2: u64,
     error_code: u64,
@@ -1509,8 +1415,9 @@ pub unsafe fn deliver_sigsegv_from_isr(
 /// Deliver a synchronous fault signal (SIGSEGV or SIGBUS) to the faulting
 /// Ring-3 thread from the page-fault ISR by synthesising a signal frame on the
 /// user stack and redirecting IRET to the installed handler.  Returns `false`
-/// (and makes no change) if the process has no user handler installed for
-/// `signo` (Default/Ignore) — the caller then kills the process.
+/// if the process has no user handler installed for `signo` (Default/Ignore), or
+/// if the frame cannot be stored (see [`store_frame`]) — the caller then kills
+/// the process.
 ///
 /// `signo` is the signal number (`SIGSEGV` for an unmapped/protection fault,
 /// `SIGBUS` per POSIX `mmap(2)` for a reference to a portion of a file mapping
@@ -1527,6 +1434,13 @@ pub unsafe fn deliver_fault_signal_from_isr(
     deliver_trap_signal_from_isr(signo, si_code, cr2, error_code, 14, frame)
 }
 
+/// Test-only: waits for the process table in fault delivery during which a TLB
+/// shootdown ran out of time.  With two CPUs only the waiting one can have
+/// failed to answer it.
+#[cfg(feature = "test-mode")]
+pub static DELIVERY_WAITS_UNANSWERED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// [`deliver_fault_signal_from_isr`] for a trap other than #PF: `trapno` is
 /// the IDT vector reported in `uc_mcontext.gregs[REG_TRAPNO]` (Intel SDM
 /// Vol. 3A §6.15).  The ISR frame below `frame` must have the 16-slot layout
@@ -1540,7 +1454,15 @@ pub unsafe fn deliver_trap_signal_from_isr(
     frame: *mut crate::arch::x86_64::idt::InterruptFrame,
 ) -> bool {
     let pid = crate::proc::current_pid();
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    // Interrupts can be off here (the #PF gate): a sibling in fork(2) may hold
+    // the table while it waits for this CPU to acknowledge a TLB shootdown.
+    #[cfg(feature = "test-mode")]
+    let timeouts = crate::mm::tlb::stats().ack_timeouts;
+    let mut procs = crate::proc::lock_process_table_draining();
+    #[cfg(feature = "test-mode")]
+    if crate::mm::tlb::stats().ack_timeouts != timeouts {
+        DELIVERY_WAITS_UNANSWERED.fetch_add(1, Ordering::Relaxed);
+    }
     let proc_entry = match procs.iter_mut().find(|p| p.pid == pid) {
         Some(p) => p,
         None => return false,
@@ -1585,73 +1507,21 @@ pub unsafe fn deliver_trap_signal_from_isr(
     let action_flags = sig_state.action_flags[signo as usize];
     let want_siginfo = (action_flags & SA_SIGINFO) != 0;
 
+    // As on the system-call path: block for the handler in the hold that chose
+    // it, then let the lock go before the frame is written.
+    sig_state.block_for_handler(saved_mask, signo);
+    drop(procs);
+
     // ── User stack layout (growing downward) ─────────────────────────────────
-    // For SA_SIGINFO handlers (standard Linux x86_64 signal ABI):
-    //   new_rsp + 0   .. +160  : SignalFrame  (restorer at [new_rsp] = return addr)
-    //   new_rsp + 160 .. +584  : ucontext_t (424 bytes)  ← RDX points here
-    //   new_rsp + 584 .. +712  : siginfo_t  (128 bytes)  ← RSI points here
-    //
-    // For classic (non-SA_SIGINFO) handlers:
-    //   new_rsp + 0   .. +160  : SignalFrame only
-    //   new_rsp + 160 .. +288  : siginfo_t (128 bytes)  ← RSI points here
-    //
-    // Per POSIX.1-2017 sigaction(2): SA_SIGINFO handlers receive
-    // (int signo, siginfo_t *info, ucontext_t *uctx) in (RDI, RSI, RDX).
-    let sigframe_size = core::mem::size_of::<SignalFrame>() as u64; // 160
-    let payload = if want_siginfo {
-        sigframe_size + UCONTEXT_SIZE + 128u64  // 160 + 424 + 128 = 712
-    } else {
-        sigframe_size + 128u64                  // 160 + 128 = 288 (legacy)
-    };
-
-    // Reserve a 64-byte-aligned FPU (XSAVE/FXSAVE) save area at the top of the
-    // frame (just below the interrupted RSP); the signal payload sits below it.
-    // XSAVE requires 64-byte operand alignment (Intel SDM Vol. 1 §13.7).
-    let fpstate_size = crate::arch::x86_64::XSAVE_AREA_SIZE as u64;
-    let fpstate_va   = user_rsp.wrapping_sub(fpstate_size) & !0x3Fu64;
-
-    // 16-align the payload base below the FPU area, then subtract 8 for the
-    // "just-called" ABI.
-    let base    = fpstate_va.wrapping_sub(payload) & !0xFu64;
-    let new_rsp = base.wrapping_sub(8);
-    // Whole reservation spans [new_rsp, user_rsp): payload + slack + FPU area.
+    // Red zone, floating-point state, then the whole FrameImage at new_rsp.  Per
+    // POSIX.1-2017 sigaction(2), SA_SIGINFO handlers receive (int signo,
+    // siginfo_t *info, ucontext_t *uctx) in (RDI, RSI, RDX).
+    let (fpstate_va, new_rsp) = place_frame(user_rsp, FRAME_IMAGE_SIZE);
     let total = user_rsp.wrapping_sub(new_rsp);
-
-    let sig_frame_ptr = new_rsp as *mut SignalFrame;
-    let ucontext_ptr  = (new_rsp + sigframe_size) as *mut UContext;
-    // For SA_SIGINFO: siginfo follows ucontext. For classic: siginfo follows sigframe.
-    let siginfo_ptr   = if want_siginfo {
-        (new_rsp + sigframe_size + UCONTEXT_SIZE) as *mut u8
-    } else {
-        (new_rsp + sigframe_size) as *mut u8
-    };
-
-    // ── Guard: verify user stack is mapped USER+WRITABLE before storing ─────
-    // If the user stack is unmapped, OR present-but-read-only, OR present-but-
-    // not-USER, writing the signal frame would fault in kernel mode (nested
-    // #PF → BUGCHECK_KERNEL_PAGE_FAULT, on SMP a double fault is also possible
-    // since the ISR stack is the only guaranteed valid kernel memory).  Per
-    // Intel SDM Vol. 3A §4.6.1 a supervisor store to a present, not-writable
-    // page raises #PF with error_code `P|W` (= 0x3) — exactly the kernel oops
-    // class this guard exists to prevent.  Return false so the caller kills
-    // the process via exit_thread instead.
-    //
-    // We walk every page in [new_rsp, new_rsp + total) (≤ 2 pages for the
-    // 712-byte SA_SIGINFO frame), not just `new_rsp`, because the frame can
-    // straddle a page boundary when the user stack ends near one and the
-    // tail page is mapped but read-only / non-user.
-    //
-    // CWE-754 / CWE-20 / CWE-617 hardening: malicious userspace can
-    // otherwise arrange RSP into a PROT_READ mapping immediately before
-    // raising a synchronous SIGSEGV to oops the kernel.
-    {
-        let cr3: u64;
-        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-        if !is_user_writable_range(cr3, new_rsp, total) {
-            drop(procs); // release PROCESS_TABLE lock before returning
-            return false;
-        }
-    }
+    let ucontext_va = new_rsp.wrapping_add(FRAME_UC_OFFSET);
+    let siginfo_va = new_rsp.wrapping_add(FRAME_INFO_OFFSET);
+    let mut image = FrameImage::zeroed();
+    let sig_frame_ptr = &mut image.frame as *mut SignalFrame;
 
     // ── Read all saved GPRs from the ISR kernel stack ────────────────────────
     // Layout documented in arch/x86_64/idt.rs (from InterruptFrame* base):
@@ -1688,13 +1558,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
         total as usize,
     );
 
-    // ── Write SignalFrame ─────────────────────────────────────────────────────
-    // Per Intel SDM Vol. 3A §4.6.1: CR4.SMAP=1 raises #PF on any supervisor
-    // access to a user-mapped page unless EFLAGS.AC=1.  This ISR path runs
-    // with AC=0 (interrupts/exceptions clear AC per §6.8.3), so the user-VA
-    // stores below would fault without the bracket.  Pointer was already
-    // range-validated via `virt_to_phys_in(cr3, new_rsp)` above.
-    let _smap_g = UserGuard::new();
+    // ── Fill in SignalFrame ───────────────────────────────────────────────────
     (*sig_frame_ptr).restorer    = restorer_addr;
     (*sig_frame_ptr).sig_num     = signo as u64;
     (*sig_frame_ptr).saved_mask  = saved_mask;
@@ -1720,21 +1584,18 @@ pub unsafe fn deliver_trap_signal_from_isr(
     (*sig_frame_ptr).saved_r8    = isr_r8;
     (*sig_frame_ptr).saved_r9    = isr_r9;
     (*sig_frame_ptr).saved_r10   = isr_r10;
-    // Save the interrupted FPU/SSE/AVX register file into the reserved
-    // 64-aligned area (under the active SMAP UserGuard) and record its VA;
-    // sys_sigreturn XRSTORs it — the FPU analogue of the GPR save above.
+    // Where `store_frame` puts the interrupted FPU/SSE/AVX registers;
+    // sys_sigreturn restores them from there.
     (*sig_frame_ptr).fpstate     = fpstate_va;
     (*sig_frame_ptr).saved_rip    = user_rip;
     (*sig_frame_ptr).saved_rflags = user_rflags;
-    crate::arch::x86_64::fpu_save(fpstate_va as *mut u8);
 
     // ── Write ucontext_t (SA_SIGINFO handlers only) ───────────────────────────
     // Per x86_64 System V psABI §3.4 and POSIX.1-2017 sigaction(2):
     // an SA_SIGINFO handler is called as handler(signo, siginfo_t*, ucontext_t*).
     // RDX must point to a valid ucontext_t with the interrupted machine state.
     if want_siginfo {
-        core::ptr::write_bytes(ucontext_ptr, 0, 1);
-        let uc = &mut *ucontext_ptr;
+        let uc = &mut image.uc;
         // uc_flags, uc_link, uc_stack — all zero (no alternate signal stack)
         // gregs[]: indices per <sys/ucontext.h> x86_64:
         //   0=R8 1=R9 2=R10 3=R11 4=R12 5=R13 6=R14 7=R15
@@ -1774,11 +1635,30 @@ pub unsafe fn deliver_trap_signal_from_isr(
     // offset  4: si_errno (i32) = 0
     // offset  8: si_code  (i32) = SEGV_MAPERR/ACCERR (SIGSEGV) or BUS_ADRERR (SIGBUS)
     // offset 16: si_addr  (u64) = cr2 (faulting virtual address)
-    core::ptr::write_bytes(siginfo_ptr, 0, 128);
-    core::ptr::write(siginfo_ptr.add(0)  as *mut i32, signo as i32);
-    core::ptr::write(siginfo_ptr.add(4)  as *mut i32, 0i32);
-    core::ptr::write(siginfo_ptr.add(8)  as *mut i32, si_code);
-    core::ptr::write(siginfo_ptr.add(16) as *mut u64, cr2);
+    image.info[0..4].copy_from_slice(&(signo as i32).to_ne_bytes());
+    image.info[8..12].copy_from_slice(&si_code.to_ne_bytes());
+    image.info[16..24].copy_from_slice(&cr2.to_ne_bytes());
+
+    if !store_frame(fpstate_va, new_rsp, &image, FRAME_IMAGE_SIZE) {
+        // Every caller ends the process with interrupts on.  They come on before
+        // the lock and the print below: with them off, waiting for either could
+        // block an owner that needs this CPU.
+        crate::hal::enable_interrupts();
+        // signal(7): the process is terminated by SIGSEGV even if it catches or
+        // blocks it.  With the default action back in place the caller, which
+        // ends the process when there is no handler, reports exactly that.
+        if let Some(ss) = crate::proc::PROCESS_TABLE.lock().iter_mut()
+            .find(|p| p.pid == pid).and_then(|p| p.signal_state.as_mut())
+        {
+            ss.set_action_for_pid(SIGSEGV, SigAction::Default, pid);
+        }
+        crate::serial_println!(
+            "[SIGNAL] Process {} signal {}: no writable stack for the handler frame \
+             at {:#x}+{}; terminating with SIGSEGV",
+            pid, signo, new_rsp, total
+        );
+        return false;
+    }
 
     // ── Redirect IRET ─────────────────────────────────────────────────────────
     (*frame).rip = handler_addr;
@@ -1795,17 +1675,12 @@ pub unsafe fn deliver_trap_signal_from_isr(
     let p_rdi = (frame_u64 - 48) as *mut u64;
     let p_rsi = (frame_u64 - 40) as *mut u64;
     *p_rdi = signo as u64;              // RDI = signo (arg1, always set)
-    *p_rsi = siginfo_ptr as u64;        // RSI = &siginfo_t (arg2, always set)
+    *p_rsi = siginfo_va;                // RSI = &siginfo_t (arg2, always set)
     if want_siginfo {
         let p_rdx = (frame_u64 - 32) as *mut u64;
-        *p_rdx = ucontext_ptr as u64;   // RDX = &ucontext_t (arg3, SA_SIGINFO only)
+        *p_rdx = ucontext_va;           // RDX = &ucontext_t (arg3, SA_SIGINFO only)
     }
 
-    sig_state.block_for_handler(saved_mask, signo);
-
-    // Drop PROCESS_TABLE before the serial writes — COM1 is slow and should
-    // never block other CPUs from looking up their own process entry.
-    drop(procs);
     crate::serial_println!(
         "[SIGNAL] sig={} ISR delivery: PID={} CR2={:#x} user_rip={:#x} handler={:#x} new_rsp={:#x} siginfo={} r14={:#x} rbp={:#x} rbx={:#x} rsi={:#x}",
         signo, pid, cr2, user_rip, handler_addr, new_rsp,
@@ -1844,6 +1719,9 @@ pub unsafe fn deliver_trap_signal_from_isr(
     // Bump the per-tid delivery counter (SSP-diag discriminator).  See
     // [`record_signal_delivered`].
     record_signal_delivered(crate::proc::current_tid());
+
+    // As on the system-call path: the store may have slept.
+    crate::proc::park_if_killed();
 
     true
 }

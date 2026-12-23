@@ -1030,6 +1030,11 @@ pub fn run() -> ! {
     total += 1;
     if test_signal_waits_userspace() { passed += 1; }
 
+    // ── Signal frame on an untouched or shared stack page ───────────────
+
+    total += 1;
+    if test_signal_frame_stack_pages() { passed += 1; }
+
     // ── Test 18g: bad user pointers return EFAULT ───────────────────────
 
     total += 1;
@@ -1235,6 +1240,14 @@ pub fn run() -> ! {
     if test_cpus_leave_dying_address_space() { passed += 1; }
     total += 1;
     if test_killed_vfork_parent_stops() { passed += 1; }
+    // ── Idle threads by role, not TID range; threads with IDs >= 4096 run ──
+    // Advances the TID allocator to 4095, so every later test also runs with
+    // thread IDs above the old 0x1000 idle boundary.  Must come before the
+    // tests below, which use up thousands of IDs.
+    total += 1;
+    if test_idle_role_classification() { passed += 1; }
+    total += 1;
+    if test_large_tid_threads_run() { passed += 1; }
     total += 1;
     if test_exit_release_before_wait() { passed += 1; }
 
@@ -1711,11 +1724,6 @@ pub fn run() -> ! {
 
     total += 1;
     if test_sigsegv_handler() { passed += 1; }
-
-    // ── Test 76b: signal-frame user-stack writability pre-flight (task #229) ─
-
-    total += 1;
-    if test_signal_user_writable_range() { passed += 1; }
 
     // ── Test 77: PTY /dev/ptmx — alloc, TIOCGPTN, read/write, slave ──────────
 
@@ -3736,14 +3744,6 @@ pub fn run() -> ! {
     // threads (`IdleRole::Ap`) do not starve them on either CPU.
     total += 1;
     if test_242_sched_picker_non_idle_precedence() { passed += 1; }
-
-    // ── Idle threads by role, not TID range; threads with IDs >= 4096 run ──
-    // Advances the TID allocator to 4095, so every later test also runs with
-    // thread IDs above the old 0x1000 idle boundary.
-    total += 1;
-    if test_idle_role_classification() { passed += 1; }
-    total += 1;
-    if test_large_tid_threads_run() { passed += 1; }
 
     // ── Test 243: alloc_vfork_child_stack rejects non-user-VA new_stack ──
     // Regression test for the Phase 0 guard in `proc::alloc_vfork_child_stack`:
@@ -11872,6 +11872,96 @@ fn linux_calls_refuse_bad_pointers(name: &str) -> bool {
         test_fail!(name, "exit_code={} term_signal={} — see the [UACCESS] FAIL lines", exit_code, term_signal);
         return false;
     }
+    true
+}
+
+// ── Signal frame on an untouched or shared stack page (userspace) ───────────
+//
+// Runs /disk/bin/signal_frame_test (userspace/signal_frame_test.c) once per
+// case.  A handler must run whenever the program itself could have written its
+// frame: on a stack page never touched, and on one still shared after fork(2)
+// (POSIX.1-2017 XSH 2.4.3).  If the frame cannot be stored or read back, the
+// process dies of SIGSEGV (signal(7), sigreturn(2)).
+
+fn test_signal_frame_stack_pages() -> bool {
+    use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
+    use crate::proc::{ProcessState, PROCESS_TABLE};
+    use core::sync::atomic::Ordering::Relaxed;
+    const NAME: &str = "signal frame on an untouched or shared stack page";
+    const PATH: &str = "/disk/bin/signal_frame_test";
+    test_header!(NAME);
+
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut bad = 0;
+    for case in [
+        "untouched", "untouched-siginfo", "untouched-nested", "untouched-fault",
+        "shared-child", "shared-parent", "children", "threads",
+        "fault-and-fork", "registers", "unwritable", "unreadable",
+    ] {
+        let Some(pid) = blocked_user_process("signal_frame_test", &elf_data, &["signal_frame_test", case]) else {
+            test_println!("  {}: cannot start the program", case);
+            bad += 1;
+            continue;
+        };
+        let pipe_id = crate::ipc::pipe::create_pipe();
+        crate::proc::attach_stdout_pipe(pid, pipe_id);
+        let unanswered = &crate::signal::DELIVERY_WAITS_UNANSWERED;
+        let unanswered_before = unanswered.load(Relaxed);
+        crate::proc::unblock_process(pid);
+
+        // The output is a few short lines, well inside the pipe's capacity.  The
+        // limit is for "children", which is slow where the serial log is slow.
+        let start = get_ticks();
+        let mut outcome = None;
+        while get_ticks() < start + 480 * TICK_HZ {
+            crate::sched::yield_cpu();
+            outcome = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal));
+            if !matches!(outcome, Some((s, ..)) if s != ProcessState::Zombie) { break; }
+            crate::hal::enable_interrupts();
+            for _ in 0..5000 { core::hint::spin_loop(); }
+        }
+        let mut buf = [0u8; 1024];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            if n == 0 { break; }
+            for l in core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>").lines() {
+                test_println!("  {}", l);
+            }
+        }
+        if matches!(outcome, Some((ProcessState::Zombie, ..))) {
+            let _ = crate::proc::waitpid(0, pid as i64);
+        } else {
+            // Never leave a stuck program running into the rest of the suite.
+            let _ = crate::signal::kill(pid, crate::signal::SIGKILL);
+            for _ in 0..20 { crate::sched::yield_cpu(); }
+        }
+        crate::ipc::pipe::pipe_close_reader(pipe_id);
+        // On two CPUs a delivery that waits for the process table with interrupts
+        // off, and does not answer TLB shootdowns meanwhile, shows up here.
+        let unanswered = unanswered.load(Relaxed) - unanswered_before;
+        if unanswered != 0 {
+            test_println!("  {}: {} TLB shootdown(s) timed out on a signal delivery", case, unanswered);
+        }
+        let ok = matches!(outcome, Some((ProcessState::Zombie, 0, 0))) && unanswered == 0;
+        test_println!("  {}: {} after {} ticks (state, exit code, signal: {:?})",
+            case, if ok { "ok" } else { "FAILED" }, get_ticks() - start, outcome);
+        if !ok { bad += 1; }
+    }
+    if !was_active { crate::sched::disable(); }
+
+    if bad != 0 {
+        test_fail!(NAME, "{} failed case(s)", bad);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 
@@ -30786,129 +30876,6 @@ fn test_sigsegv_handler() -> bool {
     }
 
     if ok { test_pass!("SIGSEGV signal handler infrastructure"); }
-    ok
-}
-
-// ── Test 76b: signal-frame user-stack writability pre-flight ─────────────────
-//
-// Regression test for task #229 / sc=4576: `deliver_sigsegv_from_isr` (and
-// the syscall-return signal delivery path) used to verify only that the
-// user-stack page was present, not that it was writable.  A user thread
-// whose RSP pointed into a PROT_READ mapping at the moment of a synchronous
-// SIGSEGV therefore induced a kernel-mode #PF (error code = P|W = 0x3)
-// during signal-frame construction, which the IDT routed to
-// `BUGCHECK_KERNEL_PAGE_FAULT` — i.e. userspace could oops the kernel
-// (CWE-754 Improper Check, CWE-20 Improper Input Validation on RSP,
-// CWE-617 Reachable Assertion).
-//
-// This test exercises `signal::is_user_writable_range` against the three
-// PTE states that arise in practice:
-//   1. PRESENT + USER + WRITABLE  → true   (the normal case)
-//   2. PRESENT + USER, no WRITABLE → false (the bug-triggering case)
-//   3. not present                → false  (already handled by old code)
-//
-// Cited specs: Intel SDM Vol. 3A §4.6 (page-fault error code encoding);
-// POSIX.1-2017 sigaction(2) (default-action fallback when delivery fails).
-fn test_signal_user_writable_range() -> bool {
-    test_header!("signal-frame user-stack writability pre-flight (task #229)");
-
-    use crate::mm::vmm::{
-        map_page_in, unmap_page_in, write_pte, invlpg,
-        PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER,
-    };
-
-    let cr3: u64;
-    unsafe {
-        core::arch::asm!("mov {}, cr3", out(reg) cr3,
-                         options(nomem, nostack, preserves_flags));
-    }
-
-    // Pick a user-VA window that the live kernel/init process does not use.
-    // 0x0000_0000_2000_0000 sits well below libxul / glibc / vDSO ranges
-    // and well above the NULL guard page.  Two pages so we exercise the
-    // multi-page loop in `is_user_writable_range`.
-    let va: u64 = 0x0000_0000_2000_0000;
-    let len: u64 = 0x2000; // 2 × 4 KiB
-
-    // Allocate two physical frames; remember to free on every exit path.
-    let p0 = match crate::mm::pmm::alloc_page() {
-        Some(p) => p,
-        None => { test_fail!("sigwritable", "alloc_page #0 failed"); return false; }
-    };
-    let p1 = match crate::mm::pmm::alloc_page() {
-        Some(p) => p,
-        None => {
-            crate::mm::pmm::free_page(p0);
-            test_fail!("sigwritable", "alloc_page #1 failed"); return false;
-        }
-    };
-
-    let mut ok = true;
-
-    // ── Case 1: both pages PRESENT + USER + WRITABLE → true ──────────────────
-    if !map_page_in(cr3, va,          p0, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
-        || !map_page_in(cr3, va+0x1000, p1, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER) {
-        test_fail!("sigwritable", "map_page_in failed for RW setup");
-        ok = false;
-    } else if !crate::signal::is_user_writable_range(cr3, va + 0x100, len - 0x200) {
-        test_fail!("sigwritable", "case 1: RW range reported NOT writable");
-        ok = false;
-    } else {
-        test_println!("  case 1 (RW+USER, 2 pages, straddling): writable ✓");
-    }
-
-    // ── Case 2: first page RO, second page RW → false (the bug) ──────────────
-    if ok {
-        // Clear PAGE_WRITABLE on first leaf.
-        let written = write_pte(cr3, va, p0 | PAGE_PRESENT | PAGE_USER);
-        invlpg(va);
-        if !written {
-            test_fail!("sigwritable", "case 2: write_pte refused a user address");
-            ok = false;
-        } else if crate::signal::is_user_writable_range(cr3, va + 0x100, len - 0x200) {
-            test_fail!("sigwritable", "case 2: RO-then-RW range reported writable");
-            ok = false;
-        } else {
-            test_println!("  case 2 (RO+RW straddle, would oops pre-fix): NOT writable ✓");
-        }
-    }
-
-    // ── Case 3: first page UNMAPPED, second page RW → false ──────────────────
-    if ok {
-        unmap_page_in(cr3, va);
-        if crate::signal::is_user_writable_range(cr3, va + 0x100, len - 0x200) {
-            test_fail!("sigwritable", "case 3: unmapped range reported writable");
-            ok = false;
-        } else {
-            test_println!("  case 3 (unmapped+RW straddle): NOT writable ✓");
-        }
-    }
-
-    // ── Case 4: PRESENT + WRITABLE but missing PAGE_USER (kernel page) ──────
-    // Models a kernel page that somehow ended up at a user VA; must reject.
-    if ok {
-        let written = write_pte(cr3, va, p0 | PAGE_PRESENT | PAGE_WRITABLE);
-        invlpg(va);
-        if !written {
-            test_fail!("sigwritable", "case 4: write_pte refused a user address");
-            ok = false;
-        } else if crate::signal::is_user_writable_range(cr3, va + 0x100, 0x10) {
-            test_fail!("sigwritable", "case 4: non-USER page reported writable");
-            ok = false;
-        } else {
-            test_println!("  case 4 (PRESENT+W, no USER bit): NOT writable ✓");
-        }
-    }
-
-    // ── Cleanup ──────────────────────────────────────────────────────────────
-    unmap_page_in(cr3, va);
-    unmap_page_in(cr3, va + 0x1000);
-    crate::mm::pmm::free_page(p0);
-    crate::mm::pmm::free_page(p1);
-
-    if ok {
-        test_pass!("signal-frame user-stack writability pre-flight (task #229)");
-    }
     ok
 }
 
@@ -57901,10 +57868,6 @@ fn test_user_range_clone_native_signal() -> bool {
     p.check(e > 0, "native recvfrom with an oversized length", e);
     socket::socket_close(id);
 
-    // A signal frame below a kernel-half stack pointer: the direct map uses
-    // large pages, which the page walk alone took for user-writable.
-    let writable = crate::signal::is_user_writable_range(p.cr3, 0xFFFF_8000_0000_0000 + p.frame, 64);
-    p.check(!writable, "signal frame in the kernel half", writable as i64);
     p.finish(NAME)
 }
 
