@@ -1913,6 +1913,10 @@ pub fn run() -> ! {
     total += 1;
     if test_linux_cwd_relative_path() { passed += 1; }
 
+    // ── /proc describes the running processes (userspace) ──────────────────
+    total += 1;
+    if test_proc_describes_processes_userspace() { passed += 1; }
+
     // ── Test 88: VFS C4 — /proc/<PID>/ dynamic per-process directory ────────
 
     total += 1;
@@ -6584,6 +6588,7 @@ fn test_cleartid_cow_refcount_balance() -> bool {
             epoll_sets: alloc::vec::Vec::new(),
             auxv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
+            info: crate::proc::ProcInfo::starting_now(),
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
@@ -21199,6 +21204,7 @@ fn test_futex_shared_crossmm_wake() -> bool {
             wake_tick: u64::MAX - 2,
             wait_class: crate::proc::WaitClass::Uninterruptible,
             name: [0u8; 32],
+            cpu_time: crate::proc::cputime::ThreadTime::starting_now(),
             exit_code: 0,
             fpu_state: None,
             user_entry_rip: 0,
@@ -21361,6 +21367,7 @@ fn test_futex_shared_dead_skip_and_drain() -> bool {
         wake_tick: u64::MAX - 2,
         wait_class: crate::proc::WaitClass::Uninterruptible,
         name: [0u8; 32],
+        cpu_time: crate::proc::cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: 0,
@@ -24221,19 +24228,19 @@ fn test_epoll_and_proc_fd() -> bool {
         }
     }
 
-    // ─── 9. readlink("/proc/self/fd/1") → non-empty path ────────────────────
+    // ─── 9. readlink("/proc/self/fd/<n>") → the name of the open file ────────
     {
-        let path = b"/proc/self/fd/1\0";
+        let fd = dispatch(2, b"/proc/version\0".as_ptr() as u64, 0, 0, 0, 0, 0);
+        let path = alloc::format!("/proc/self/fd/{}\0", fd);
         let mut buf = [0u8; 256];
         let r = dispatch(89, path.as_ptr() as u64, buf.as_mut_ptr() as u64, 255, 0, 0, 0);
-        if r > 0 {
-            let len = r as usize;
-            let s = core::str::from_utf8(&buf[..len]).unwrap_or("?");
-            test_println!("  readlink(/proc/self/fd/1) = {:?} ok", s);
+        if fd >= 0 && r > 0 && &buf[..r as usize] == b"/proc/version" {
+            test_println!("  readlink(/proc/self/fd/{}) = \"/proc/version\" ok", fd);
         } else {
-            test_fail!("readlink /proc/self/fd/1", "expected >0 got {}", r);
+            test_fail!("readlink /proc/self/fd/<n>", "fd {} result {}", fd, r);
             ok = false;
         }
+        let _ = dispatch(3, fd as u64, 0, 0, 0, 0, 0);
     }
 
     // ─── 9b. getdents64("/proc/self/fd") → lists open fds ───────────────────
@@ -30037,6 +30044,7 @@ fn test_crash_recovery_supervisor() -> bool {
                 epoll_sets: alloc::vec::Vec::new(),
                 auxv: alloc::vec::Vec::new(),
                 envp: alloc::vec::Vec::new(),
+                info: crate::proc::ProcInfo::starting_now(),
                 alarm_deadline_ticks: 0,
                 alarm_interval_ticks: 0,
                 pdeath_signal: 0,
@@ -33473,6 +33481,56 @@ fn test_linux_cwd_relative_path() -> bool {
 
     if ok { test_pass!("Linux open/readlink/truncate/chmod/symlink: relative-path CWD resolution"); }
     ok
+}
+
+// ── /proc describes the running processes (userspace) ────────────────────────
+//
+// Runs /disk/bin/proc_test (userspace/proc_test.c), which starts children whose
+// state it knows and reads what /proc says of them.  It prints one "[PROC]"
+// line per check; its exit status is the number of failed checks.
+fn test_proc_describes_processes_userspace() -> bool {
+    const NAME: &str = "/proc describes the running processes (userspace)";
+    const PATH: &str = "/disk/bin/proc_test";
+    test_header!(NAME);
+    let pid = match crate::vfs::read_file(PATH) {
+        Ok(elf) => crate::proc::usermode::create_user_process_with_args_blocked(
+            PATH, &elf, &[PATH], &["PATH=/disk/bin"]),
+        Err(e) => {
+            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let Ok(pid) = pid else {
+        test_fail!(NAME, "cannot start {}: {:?}", PATH, pid);
+        return false;
+    };
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe_id);
+    let mut out = alloc::vec::Vec::new();
+    let mut drain = || {
+        let mut buf = [0u8; 512];
+        while let Some(n @ 1..) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            out.extend_from_slice(&buf[..n]);
+        }
+        while let Some(end) = out.iter().position(|&b| b == b'\n') {
+            test_println!("  {}", alloc::string::String::from_utf8_lossy(&out[..end]));
+            out.drain(..=end);
+        }
+    };
+    let ended = run_until_ended_with(pid, 300, &mut drain);
+    if ended.is_none() {
+        crate::proc::exit_group_pid(pid, 0);
+    }
+    drain();
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if ended != Some((0, 0)) {
+        test_fail!(NAME, "(failed checks, signal) = {:?}, None: not finished within 300 s; \
+            see the [PROC] lines", ended);
+        return false;
+    }
+    test_pass!(NAME);
+    true
 }
 
 // ── Test 88: VFS C4 — /proc/<PID>/ dynamic per-process directory ─────────────
@@ -38370,23 +38428,9 @@ fn test_procfs_fd_symlinks() -> bool {
     test_println!("  opened {} as fd {}, {} as fd {}", path_a, fd_a, path_b, fd_b);
 
     // ── readdir of /proc/self/fd — must list fd_a and fd_b ───────────────────
-    // We use the procfs readdir API directly (the inode for fd/ dir is 2020).
-    // This exercises the new live-listing code path in procfs.rs.
-    let fd_dir_inode: u64 = 2020;
-    let entries = {
-        // Acquire the procfs mount index by resolving the path.
-        let mounts = crate::vfs::MOUNTS.lock();
-        let mut found: Option<alloc::vec::Vec<(alloc::string::String, u64, crate::vfs::FileType)>> = None;
-        for m in mounts.iter() {
-            if m.path == "/proc" {
-                if let Ok(e) = m.fs.readdir(fd_dir_inode) {
-                    found = Some(e);
-                    break;
-                }
-            }
-        }
-        found
-    };
+    // We use the procfs readdir API directly.
+    let entries = crate::vfs::resolve_path("/proc/self/fd").ok()
+        .and_then(|(mount, inode)| crate::vfs::fs_at(mount)?.0.readdir(inode).ok());
 
     let entries = match entries {
         Some(e) => e,
@@ -38425,10 +38469,32 @@ fn test_procfs_fd_symlinks() -> bool {
             .map(|f| f.open_path.clone())
     };
 
-    let ok = has_a && has_b;
+    let mut ok = has_a && has_b;
 
     let _ = crate::vfs::close(pid, fd_a);
     let _ = crate::vfs::close(pid, fd_b);
+
+    // ── Descriptors without a name — made here, not installed ─────────────────
+    // An internet and an AF_UNIX socket that both have number 7 in their family
+    // are two sockets; a kind that has no form of its own still has a target.
+    {
+        use crate::vfs::{proc_pid::descriptor_target, FileDescriptor, FileType};
+        let unix = crate::syscall::unix_socket_fd(7, false, false);
+        let inet = FileDescriptor {
+            flags: 0x4000_0001, file_type: FileType::CharDevice, ..unix.clone()
+        };
+        let unknown = FileDescriptor {
+            flags: 0, file_type: FileType::CharDevice, ..unix.clone()
+        };
+        let targets = [&unix, &inet, &unknown].map(descriptor_target);
+        test_println!("  targets without a name: {:?}", targets);
+        if !targets[0].starts_with("socket:[") || !targets[1].starts_with("socket:[")
+            || targets[0] == targets[1] || !targets[2].starts_with("anon_inode:")
+        {
+            test_fail!("procfs_fd_symlinks", "targets without a name: {:?}", targets);
+            ok = false;
+        }
+    }
 
     match open_path_a {
         Some(ref target) if target == path_a || target.ends_with(path_a) => {
@@ -40897,6 +40963,7 @@ fn test_syscall_alarm_delivers_sigalrm() -> bool {
             epoll_sets: alloc::vec::Vec::new(),
             auxv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
+            info: crate::proc::ProcInfo::starting_now(),
             alarm_deadline_ticks: now.saturating_sub(1), // already expired
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
@@ -40973,6 +41040,7 @@ fn test_syscall_setitimer_itimer_real() -> bool {
             epoll_sets: alloc::vec::Vec::new(),
             auxv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
+            info: crate::proc::ProcInfo::starting_now(),
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
@@ -42409,6 +42477,7 @@ fn test_cleartid_write_demand_faults() -> bool {
             epoll_sets: alloc::vec::Vec::new(),
             auxv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
+            info: crate::proc::ProcInfo::starting_now(),
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
@@ -43231,6 +43300,7 @@ fn test_preflight_user_write_range() -> bool {
             epoll_sets: alloc::vec::Vec::new(),
             auxv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
+            info: crate::proc::ProcInfo::starting_now(),
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,
@@ -71107,6 +71177,7 @@ fn test_268_exit_group_clears_sibling_cleartid() -> bool {
             wake_tick: u64::MAX - 2,
             wait_class: crate::proc::WaitClass::Uninterruptible,
             name: [0u8; 32],
+            cpu_time: crate::proc::cputime::ThreadTime::starting_now(),
             exit_code: 0,
             fpu_state: None,
             user_entry_rip: 0,
@@ -71402,6 +71473,7 @@ fn test_269_sigkill_clears_sibling_cleartid() -> bool {
             wake_tick: u64::MAX - 2,
             wait_class: crate::proc::WaitClass::Uninterruptible,
             name: [0u8; 32],
+            cpu_time: crate::proc::cputime::ThreadTime::starting_now(),
             exit_code: 0,
             fpu_state: None,
             user_entry_rip: 0,
@@ -71744,10 +71816,19 @@ fn test_271_tokio_syscall_backfills() -> bool {
             test_println!("  271-D PR_GET_NAME(NULL) → -EFAULT ✓");
         }
 
+        // The name to read back; the thread gets its own again below.
+        let own_name = crate::proc::current_comm(&crate::proc::THREAD_TABLE.lock());
+        let r_set = dispatch(157, 15 /*PR_SET_NAME*/, b"astryx\0".as_ptr() as u64, 0, 0, 0, 0);
+        if r_set != 0 {
+            test_fail!("271-D PR_SET_NAME", "returned {} (expected 0)", r_set);
+            ok = false;
+        }
+
         // Valid 16-byte buffer.  Initialise with 0xAA so we can verify the
         // arm overwrites the trailing pad bytes too (not just the prefix).
         let mut buf = [0xAAu8; 16];
         let r_ok = dispatch(157, 16, buf.as_mut_ptr() as u64, 0, 0, 0, 0);
+        crate::proc::set_comm(crate::proc::current_tid(), &own_name);
         if r_ok != 0 {
             test_fail!("271-D PR_GET_NAME ok",
                 "PR_GET_NAME(buf) returned {} (expected 0)", r_ok);
@@ -74143,6 +74224,7 @@ fn test_mprotect_split_inode_pin_balance() -> bool {
             epoll_sets: alloc::vec::Vec::new(),
             auxv: alloc::vec::Vec::new(),
             envp: alloc::vec::Vec::new(),
+            info: crate::proc::ProcInfo::starting_now(),
             alarm_deadline_ticks: 0,
             alarm_interval_ticks: 0,
             pdeath_signal: 0,

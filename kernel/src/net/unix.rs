@@ -49,7 +49,7 @@ pub fn high_water() -> usize { UNIX_HIGH_WATER.load(Ordering::Relaxed) }
 /// A slot is ~0.5 KiB of static state; the 32 KiB receive ring is allocated
 /// from the kernel heap only while the slot is a connected endpoint (see
 /// `recv_buf`), so the table size costs static memory only.
-const MAX_UNIX_SOCKETS: usize = 512;
+pub const MAX_UNIX_SOCKETS: usize = 512;
 /// Maximum path length for AF_UNIX addresses (Linux: 108 bytes).
 const UNIX_PATH_MAX: usize = 108;
 /// Receive buffer per socket (bytes — ring buffer).

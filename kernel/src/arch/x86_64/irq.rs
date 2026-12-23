@@ -859,6 +859,7 @@ pub(crate) fn sched_wait_decision() -> IdleAction {
 #[inline]
 pub fn sched_wait_quantum() {
     let cpu = super::apic::cpu_index();
+    let _idle = crate::proc::cputime::IdleMark::enter();
     match sched_wait_decision() {
         IdleAction::Halt => {
             if cpu < MAX_CPUS {
@@ -1142,6 +1143,8 @@ extern "C" fn sample_tick_trampoline(
     _frame_ptr: *const super::idt::InterruptFrame,
     _saved_rbp: u64,
 ) {
+    // SAFETY: see the function-level doc comment.
+    crate::proc::cputime::tick(unsafe { (*_frame_ptr).cs } & 3 != 0);
     // SAFETY: see the function-level doc comment.
     #[cfg(feature = "test-mode")]
     super::idt::note_interrupted_direction_flag(

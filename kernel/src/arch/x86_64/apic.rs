@@ -1633,6 +1633,7 @@ pub extern "C" fn ap_rust_entry() -> ! {
         let ap_thread = Thread {
             tid: ap_idle_tid,
             pid: 0, // Part of the idle process
+            cpu_time: crate::proc::cputime::ThreadTime::starting_now(),
             state: ThreadState::Running,
             context: alloc::boxed::Box::new(CpuContext {
                 // Store the kernel CR3 so schedule() switches back to kernel

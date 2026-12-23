@@ -20,6 +20,7 @@ pub mod ntfs;
 pub mod path_cache;
 pub mod ramfs;
 pub mod tmpfs;
+pub mod proc_pid;
 pub mod procfs;
 pub mod sysfs;
 
@@ -39,6 +40,8 @@ pub const MAX_FDS_PER_PROCESS: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfsError {
     NotFound = 2,       // ENOENT
+    /// The process that a file of /proc describes has ended.
+    NoProcess = 3,      // ESRCH
     PermissionDenied = 13, // EACCES
     /// The directory to remove or rename is a mount point.
     Busy = 16,          // EBUSY
@@ -81,7 +84,7 @@ impl From<VfsError> for astryx_shared::NtStatus {
     fn from(e: VfsError) -> Self {
         use astryx_shared::ntstatus::*;
         match e {
-            VfsError::NotFound => STATUS_NO_SUCH_FILE,
+            VfsError::NotFound | VfsError::NoProcess => STATUS_NO_SUCH_FILE,
             VfsError::PermissionDenied => STATUS_ACCESS_DENIED,
             VfsError::FileExists => STATUS_OBJECT_NAME_COLLISION,
             VfsError::CrossDevice => STATUS_NOT_SAME_DEVICE,
@@ -516,6 +519,11 @@ pub trait FileSystemOps: Send + Sync {
     fn remove(&self, parent_inode: u64, name: &str) -> VfsResult<()>;
     fn lookup(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
     fn read(&self, inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize>;
+    /// [`read`](Self::read) through a descriptor, given as (process, number).  It
+    /// matters where the text is made by the read, and a reader that takes it in
+    /// pieces must go on in the same text.
+    fn read_through(&self, _fd: (crate::proc::Pid, usize), inode: u64, offset: u64, buf: &mut [u8])
+        -> VfsResult<usize> { self.read(inode, offset, buf) }
     fn write(&self, inode: u64, offset: u64, data: &[u8]) -> VfsResult<usize>;
     fn stat(&self, inode: u64) -> VfsResult<FileStat>;
     fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>>;
@@ -2351,6 +2359,15 @@ pub fn read_file(path: &str) -> VfsResult<Vec<u8>> {
     let mut buf = alloc::vec![0u8; stat.size as usize];
     let n = fs.read(inode, 0, &mut buf)?;
     buf.truncate(n);
+    if fs.name() == "procfs" {
+        // A file made up when it is read has no size (proc(5)): read to its end.
+        let mut part = [0u8; 512];
+        loop {
+            let n = fs.read(inode, buf.len() as u64, &mut part)?;
+            if n == 0 { break; }
+            buf.extend_from_slice(&part[..n]);
+        }
+    }
     // Cache if reasonably sized.  Files in RAM gain nothing, and the contents of
     // the synthetic file systems change with no write.
     let on_disk = !fs.is_in_memory() && !matches!(fs.name(), "procfs" | "sysfs");
@@ -2605,51 +2622,6 @@ pub fn fd_truncate(pid: crate::proc::Pid, fd_num: usize, size: u64) -> VfsResult
 
 // ===== Process File Descriptor Operations =====
 
-/// Translate `/proc/<N>/foo` → `/proc/self/foo` for per-PID pseudo-files.
-/// Returns `None` if the path does not match the numeric-PID pattern.
-fn redirect_proc_pid_path(path: &str) -> Option<alloc::string::String> {
-    let rest = path.strip_prefix("/proc/")?;
-    let slash_pos = rest.find('/')?;
-    let pid_str = &rest[..slash_pos];
-    // Only redirect purely numeric components (not "self", "net", "sys", …).
-    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let suffix = &rest[slash_pos..]; // includes the leading "/"
-    Some(alloc::format!("/proc/self{}", suffix))
-}
-
-/// True when `open_path` is `/proc/self/<leaf>` or `/proc/<N>/<leaf>` for the
-/// given `leaf` (no nested components).  Avoids the ambiguity of the previous
-/// `.ends_with("/leaf")` test which would falsely match `/proc/self/fd/leaf`,
-/// `/disk/proc/cgroup`, or any other path coincidentally ending in `/leaf`.
-fn is_proc_self_path(open_path: &str, leaf: &str) -> bool {
-    let rest = match open_path.strip_prefix("/proc/") {
-        Some(r) => r,
-        None => return false,
-    };
-    let after_pid = match rest.split_once('/') {
-        Some((pid, tail)) => {
-            // Must be "self" or all-digits.
-            if pid != "self" && (pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit())) {
-                return false;
-            }
-            tail
-        }
-        None => return false,
-    };
-    after_pid == leaf
-}
-
-/// Extract the target PID from a `/proc/<N>/...` open_path.
-/// Returns `None` for `/proc/self/...` (caller should use its own PID).
-fn proc_target_pid(open_path: &str) -> Option<u64> {
-    let rest = open_path.strip_prefix("/proc/")?;
-    let pid_str = rest.split('/').next()?;
-    if pid_str == "self" { return None; }
-    pid_str.parse::<u64>().ok()
-}
-
 /// If `path` is exactly `/proc/{self|<pid>}/fd/<N>` (no trailing components),
 /// return `(target_pid, fd_num)` where `target_pid` is `caller_pid` for the
 /// `self` form and the parsed numeric pid otherwise.  Returns `None` for any
@@ -2784,24 +2756,6 @@ fn reopen_proc_fd(
     Ok(fd_idx)
 }
 
-/// If `open_path` matches `/proc/{pid-or-self}/task/<tid>/stat`, return the TID.
-/// Returns `None` for all other paths.
-fn proc_task_tid_from_stat_path(open_path: &str) -> Option<u64> {
-    // Accepted forms:
-    //   /proc/self/task/<tid>/stat
-    //   /proc/<N>/task/<tid>/stat
-    let rest = open_path.strip_prefix("/proc/")?;
-    // Skip the pid-or-self component.
-    let after_pid = rest.splitn(2, '/').nth(1)?;
-    let after_task = after_pid.strip_prefix("task/")?;
-    // after_task = "<tid>/stat"
-    let mut parts = after_task.splitn(2, '/');
-    let tid_str = parts.next()?;
-    let tail    = parts.next()?;
-    if tail != "stat" { return None; }
-    tid_str.parse::<u64>().ok()
-}
-
 /// Open a file for a process, returning the fd number.
 pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usize> {
     // procfs magic-symlink open: `/proc/{self|<pid>}/fd/<N>` must DUP the
@@ -2820,54 +2774,26 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
             // nameless sentinel fd).  Any other result (success or a hard error)
             // is returned directly.
             Err(VfsError::NotFound) => {}
-            other => return other,
+            other => return other.inspect(|&fd| procfs::forget_reader(pid, fd)),
         }
     }
 
-    // C4: redirect /proc/<N>/... to /proc/self/... for inode resolution,
-    // while preserving the original path in the fd for target-PID detection.
-    //
-    // Per proc(5): accessing /proc/<pid>/ for a nonexistent PID returns ENOENT.
-    // We validate the target PID HERE (before the redirect) so open(2) itself
-    // fails with the correct error code — the redirect would otherwise bypass
-    // the PID-existence check in procfs::lookup().
-    let redirected;
-    let lookup_path: &str = if let Some(r) = redirect_proc_pid_path(path) {
-        // Extract and validate the numeric PID embedded in the original path.
-        // proc_target_pid returns None for /proc/self/... (no validation needed).
-        if let Some(target_pid) = proc_target_pid(path) {
-            let exists = {
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                procs.iter().any(|p| p.pid == target_pid)
-            };
-            if !exists {
-                return Err(VfsError::NotFound);
-            }
-        }
-        redirected = r;
-        &redirected
-    } else {
-        path
-    };
-
-    // Try to resolve the (possibly redirected) path.
     // A directory is remembered by its canonical name: it is where names relative
     // to the descriptor start, and what fchdir(2) makes the working directory.
-    // Below /proc the name as written tells the target process.
+    // So is a file of /proc, whose name would else depend on who reads it (self).
     let mut open_path = String::from(path);
-    if open_flags & flags::O_CREAT != 0 && lookup_path.ends_with('/') {
-        return Err(resolve_new_file(lookup_path).err().unwrap_or(VfsError::IsADirectory));
+    if open_flags & flags::O_CREAT != 0 && path.ends_with('/') {
+        return Err(resolve_new_file(path).err().unwrap_or(VfsError::IsADirectory));
     }
-    let (mount_idx, inode, newly_created) = match resolve(lookup_path, true) {
+    let (mount_idx, inode, newly_created) = match resolve(path, true) {
         Ok(r) => {
-            if r.ftype == FileType::Directory && !path.starts_with("/proc/") {
+            if r.ftype == FileType::Directory || path.starts_with("/proc/") {
                 open_path = r.path;
             }
             (r.mount, r.inode, false)
         }
         Err(VfsError::NotFound) if open_flags & flags::O_CREAT != 0 => {
-            // Create the file using the (possibly redirected) lookup path.
-            let (dir, name) = &resolve_new_file(lookup_path)?;
+            let (dir, name) = &resolve_new_file(path)?;
             let (m, parent) = (dir.mount, dir.inode);
             let fs = fs_at(m).ok_or(VfsError::NotFound)?.0;
             // Pre-invalidate (bracket the mutation — see the create_file bracket
@@ -2947,6 +2873,8 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
         }
     };
 
+    procfs::forget_reader(pid, fd_idx);
+
     // Fire inotify events now that locks are released.
     // O_CREAT on a new file: fire IN_CREATE then IN_OPEN.
     // Existing file open: fire IN_OPEN only.
@@ -3014,6 +2942,7 @@ pub fn close(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<()> {
 
         // Fire inotify IN_CLOSE_WRITE or IN_CLOSE_NOWRITE for regular files.
         if !is_console && file_type == FileType::RegularFile && mount_idx != usize::MAX {
+            procfs::forget_reader(pid, fd_num);
             let writable = open_flags & (flags::O_WRONLY | flags::O_RDWR) != 0;
             let close_mask = if writable {
                 crate::ipc::inotify::IN_CLOSE_WRITE
@@ -3195,87 +3124,6 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
                 return Ok(n);
             }
 
-            // ── Dynamic /proc entries ──────────────────────────────────────────
-            // C4: /proc/<N>/... paths store the original path in open_path; parse
-            // target PID from it so we serve the right process's data.
-            if open_path == "/proc/self/maps" || open_path.ends_with("/maps") {
-                let target_pid = proc_target_pid(&open_path).unwrap_or(pid);
-                let content = generate_proc_maps(target_pid);
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            if open_path == "/proc/self/status" || open_path.ends_with("/status") {
-                let target_pid = proc_target_pid(&open_path).unwrap_or(pid);
-                let content = generate_proc_status(target_pid);
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            // /proc/self/task/<tid>/stat — task-thread stat; field 1 = TID.
-            // Must be checked before the generic "/stat" catch-all below.
-            if let Some(tid) = proc_task_tid_from_stat_path(&open_path) {
-                let target_pid = proc_target_pid(&open_path).unwrap_or(pid);
-                let content = generate_proc_stat_for(tid, target_pid);
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            if open_path == "/proc/self/stat" || open_path.ends_with("/stat") {
-                let target_pid = proc_target_pid(&open_path).unwrap_or(pid);
-                let content = generate_proc_stat(target_pid);
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            if open_path == "/proc/self/auxv" || open_path.ends_with("/auxv") {
-                let target_pid = proc_target_pid(&open_path).unwrap_or(pid);
-                let content = generate_proc_auxv(target_pid);
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            if open_path == "/proc/self/environ" || open_path.ends_with("/environ") {
-                let target_pid = proc_target_pid(&open_path).unwrap_or(pid);
-                let content = generate_proc_environ(target_pid);
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            // ── Dynamic /proc global entries (no PID context needed) ──────────
-            // These are served from ProcFs::read() but we intercept here too so
-            // the content is always fresh regardless of which mount serves the fd.
-            if open_path == "/proc/cpuinfo" {
-                let content = procfs::generate_cpuinfo();
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            if open_path == "/proc/meminfo" {
-                let content = procfs::generate_meminfo();
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            if open_path == "/proc/uptime" {
-                let content = procfs::generate_uptime();
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            if open_path == "/proc/version" {
-                let content = procfs::generate_version();
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            // /proc/mounts — must be intercepted here because generate_mounts()
-            // acquires MOUNTS.lock() itself.  Routing through ProcFs::read() (as
-            // the fallthrough below does) would take MOUNTS.lock() first and
-            // then re-enter it in generate_mounts() — a single-thread re-entrant
-            // spin that hangs in the kernel indefinitely.
-            if open_path == "/proc/mounts" {
-                let content = procfs::generate_mounts();
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            // /proc/self/mountinfo (and /proc/<pid>/mountinfo) — same lock
-            // hazard as /proc/mounts: generate_mountinfo() takes MOUNTS.lock(),
-            // so it must be served from here (outside any FS dispatch path).
-            //
-            // Mozilla's sandbox policy builder enumerates filesystems via this
-            // file; an ENOENT previously made it fall back to refuse-all,
-            // which prevented the GPU-probe child from ever being spawned
-            // (see W39 trace: 2× ENOENT on mountinfo + zero subsequent execve).
-            if is_proc_self_path(&open_path, "mountinfo") {
-                let content = procfs::generate_mountinfo();
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-            // /proc/self/cgroup — cgroup v2 unified hierarchy root reply.
-            if is_proc_self_path(&open_path, "cgroup") {
-                let content = procfs::generate_cgroup();
-                return serve_dynamic_read(&content, offset, buf, count, pid, fd_num);
-            }
-
             let mut buffer = unsafe { core::slice::from_raw_parts_mut(buf, count) };
             // Drop MOUNTS before the FS read: the read may fault on the
             // user buffer pages (file-backed VMA), and the page-fault
@@ -3342,7 +3190,8 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
                         break;
                     }
                     let want = (count - done).min(chunk_cap);
-                    let got = fs.read(
+                    let got = fs.read_through(
+                        (pid, fd_num),
                         inode,
                         offset + done as u64,
                         &mut bounce[..want],
@@ -3486,357 +3335,9 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
     }
 }
 
-/// Helper: serve a slice of dynamic content at `offset` into `buf`, advance fd offset.
-fn serve_dynamic_read(content: &[u8], offset: u64, buf: *mut u8, count: usize,
-                       pid: crate::proc::Pid, fd_num: usize) -> VfsResult<usize> {
-    let start = offset as usize;
-    if start >= content.len() { return Ok(0); }
-    let available = content.len() - start;
-    let n = available.min(count);
-    unsafe { core::ptr::copy_nonoverlapping(content.as_ptr().add(start), buf, n); }
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(Some(fd)) = p.file_descriptors.get_mut(fd_num) {
-                fd.offset += n as u64;
-            }
-        }
-    }
-    Ok(n)
-}
-
-/// Generate /proc/self/maps content from the process's VMAs.
-///
-/// Delegates to `procfs::generate_proc_maps`, which is the single canonical
-/// implementation of the proc(5) /proc/<pid>/maps format.
-fn generate_proc_maps(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    procfs::generate_proc_maps(pid)
-}
-
-/// Generate /proc/self/status content for the process.
-///
-/// Format and field set per `man 5 proc_pid_status` (Linux man-pages 5.13)
-/// and `Documentation/filesystems/proc.rst` at kernel.org.  Many fields
-/// are computed live; signal/capability/cpu_allowed masks reflect kernel
-/// invariants (single-process token model, all-CPU affinity).  Fields not
-/// yet tracked (Umask, FDSize for kernel threads, NS* PID-namespace
-/// mirrors) are set to safe per-spec defaults so `ps`/`top`/sandbox-probe
-/// parsers do not fault on missing keys.
-fn generate_proc_status(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    generate_proc_status_impl(pid)
-}
-
-/// Test-only accessor for `generate_proc_status`.
-///
-/// Exposed so `test_runner.rs` can pin the field set against
-/// `proc_pid_status(5)` without going through the full open()/read()
-/// path.  Not part of the published kernel ABI.
+/// `/proc/<pid>/status` for the test of its field set.
 pub fn generate_proc_status_for_test(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    generate_proc_status_impl(pid)
-}
-
-fn generate_proc_status_impl(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    use crate::mm::vma::{PROT_WRITE, PROT_EXEC, MAP_ANONYMOUS};
-
-    // ── Snapshot all per-process facts under one lock acquisition ───────
-    let (
-        comm, ppid, uid, gid, euid, egid, umask, no_new_privs,
-        cap_perm, cap_eff, _fd_count, fd_capacity, n_threads,
-        vm_size_b, vm_data_b, vm_stk_b, vm_exe_b, vm_lib_b,
-        sig_pend, sig_blk, sig_ign, sig_cgt, sig_q_max,
-    ) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let p = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => {
-                // Process gone: minimal conformant reply.
-                return b"Name:\tastryx\nUmask:\t0022\nState:\tZ (zombie)\n\
-                         Tgid:\t0\nNgid:\t0\nPid:\t0\nPPid:\t0\nTracerPid:\t0\n".to_vec();
-            }
-        };
-
-        // Name: rightmost path component of exe_path, capped to the 16-char
-        // limit Linux applies to TASK_COMM_LEN ("Command run by this
-        // process" per proc_pid_status(5)).
-        let full = p.exe_path.clone()
-            .unwrap_or_else(|| alloc::string::String::from("astryx"));
-        let short = full.rsplit('/').next().unwrap_or(&full);
-        let comm: alloc::string::String = short.chars().take(15).collect();
-
-        // VMA-derived Vm* fields (bytes).
-        let mut vm_size = 0u64;
-        let mut vm_data = 0u64;
-        let mut vm_stk  = 0u64;
-        let mut vm_exe  = 0u64;
-        let mut vm_lib  = 0u64;
-        if let Some(vs) = p.vm_space.as_ref() {
-            for a in &vs.areas {
-                vm_size += a.length;
-                let writable = (a.prot & PROT_WRITE) != 0;
-                let executable = (a.prot & PROT_EXEC) != 0;
-                let anon = (a.flags & MAP_ANONYMOUS) != 0;
-                // VMA classification per proc_pid_status(5) "Vm* fields"
-                // (Linux man-pages 5.13):
-                //   - VmStk: the "[stack]" VMA (one per process)
-                //   - VmExe: executable VMAs of the main program
-                //   - VmLib: executable VMAs from shared libraries
-                //   - VmData: writable anonymous (data segment + heap + bss)
-                if a.name == "[stack]" {
-                    vm_stk += a.length;
-                } else if executable && !writable {
-                    // Heuristic: main exe distinguished by VmBacking::File
-                    // offset==0 vs nonzero is complex; coalesce all exec-only
-                    // segments into VmExe + VmLib.  We assign the first such
-                    // segment to VmExe and the rest to VmLib so the breakdown
-                    // is non-zero and round-trips through ps's column model.
-                    if vm_exe == 0 {
-                        vm_exe = a.length;
-                    } else {
-                        vm_lib += a.length;
-                    }
-                } else if writable && anon {
-                    vm_data += a.length;
-                }
-            }
-        }
-
-        // Signal masks.  Pending+blocked are tracked directly; ignored/caught
-        // are derived from the action table.
-        let (pend, blk, ign, cgt) = if let Some(ss) = p.signal_state.as_ref() {
-            let mut ign = 0u64;
-            let mut cgt = 0u64;
-            for sig in 1..crate::signal::MAX_SIGNAL {
-                match ss.actions[sig as usize] {
-                    crate::signal::SigAction::Ignore =>
-                        ign |= crate::signal::sigbit(sig),
-                    crate::signal::SigAction::Handler { .. } =>
-                        cgt |= crate::signal::sigbit(sig),
-                    _ => {}
-                }
-            }
-            (ss.pending, ss.blocked, ign, cgt)
-        } else {
-            (0u64, 0u64, 0u64, 0u64)
-        };
-
-        // FDSize is the allocated capacity of the fd table, not the count
-        // of open fds (per proc_pid_status(5)).
-        let fd_count = p.file_descriptors.iter().filter(|f| f.is_some()).count();
-        let fd_cap = p.file_descriptors.capacity().max(p.file_descriptors.len());
-
-        // SigQ second field is RLIMIT_SIGPENDING (per proc_pid_status(5)):
-        // the max queue length, not the open-fd count.  rlimits_soft index 11
-        // is RLIMIT_SIGPENDING per <sys/resource.h>; default_rlimits() leaves
-        // this at zero (not enforced), in which case we report 0 — that is
-        // the conformant "no limit set" reading per proc_pid_status(5).
-        let sig_q_max = p.rlimits_soft[11];
-
-        (
-            comm, p.parent_pid,
-            p.uid, p.gid, p.euid, p.egid,
-            p.umask, p.no_new_privs,
-            p.cap_permitted, p.cap_effective,
-            fd_count, fd_cap,
-            p.threads.len().max(1),
-            vm_size, vm_data, vm_stk, vm_exe, vm_lib,
-            pend, blk, ign, cgt, sig_q_max,
-        )
-    };
-
-    // Map process state via primary thread (best-effort).  Default: R.
-    let state_char = "R (running)";
-
-    // CPU/MEM affinity: AstryxOS schedules across all online CPUs by default.
-    // Encode as the conventional Linux-form mask (single-byte hex).
-    let online_cpus = (crate::arch::x86_64::apic::cpu_count().max(1)) as u64;
-    let cpus_mask: u64 = if online_cpus >= 64 { !0u64 } else { (1u64 << online_cpus) - 1 };
-
-    // VmPeak/VmSize/VmHWM/VmRSS are reported as the VMA-total (vm_size_kb)
-    // — a deliberate conservative *over*-report: we lack per-page resident
-    // tracking, and over-stating RSS only causes monitors like `ps`/`top`
-    // to show a slightly larger memory column.  Under-reporting would risk
-    // OOM-killer-style heuristics making bad decisions, so we round up.
-    // Conformance is structural (the fields exist and parse), not numeric.
-    alloc::format!(
-        "Name:\t{name}\n\
-         Umask:\t{umask:04o}\n\
-         State:\t{state}\n\
-         Tgid:\t{pid}\n\
-         Ngid:\t0\n\
-         Pid:\t{pid}\n\
-         PPid:\t{ppid}\n\
-         TracerPid:\t0\n\
-         Uid:\t{uid}\t{euid}\t{uid}\t{uid}\n\
-         Gid:\t{gid}\t{egid}\t{gid}\t{gid}\n\
-         FDSize:\t{fd_cap}\n\
-         Groups:\t\n\
-         NStgid:\t{pid}\n\
-         NSpid:\t{pid}\n\
-         NSpgid:\t{pid}\n\
-         NSsid:\t{pid}\n\
-         VmPeak:\t{vm_size_kb} kB\n\
-         VmSize:\t{vm_size_kb} kB\n\
-         VmLck:\t       0 kB\n\
-         VmPin:\t       0 kB\n\
-         VmHWM:\t{vm_size_kb} kB\n\
-         VmRSS:\t{vm_size_kb} kB\n\
-         RssAnon:\t{vm_data_kb} kB\n\
-         RssFile:\t{vm_exe_lib_kb} kB\n\
-         RssShmem:\t       0 kB\n\
-         VmData:\t{vm_data_kb} kB\n\
-         VmStk:\t{vm_stk_kb} kB\n\
-         VmExe:\t{vm_exe_kb} kB\n\
-         VmLib:\t{vm_lib_kb} kB\n\
-         VmPTE:\t       0 kB\n\
-         VmSwap:\t       0 kB\n\
-         HugetlbPages:\t       0 kB\n\
-         CoreDumping:\t0\n\
-         THP_enabled:\t1\n\
-         Threads:\t{n_threads}\n\
-         SigQ:\t0/{sig_q_max}\n\
-         SigPnd:\t{sig_pend:016x}\n\
-         ShdPnd:\t{sig_pend:016x}\n\
-         SigBlk:\t{sig_blk:016x}\n\
-         SigIgn:\t{sig_ign:016x}\n\
-         SigCgt:\t{sig_cgt:016x}\n\
-         CapInh:\t0000000000000000\n\
-         CapPrm:\t{cap_prm:016x}\n\
-         CapEff:\t{cap_eff:016x}\n\
-         CapBnd:\t{cap_prm:016x}\n\
-         CapAmb:\t0000000000000000\n\
-         NoNewPrivs:\t{nnp}\n\
-         Seccomp:\t0\n\
-         Seccomp_filters:\t0\n\
-         Speculation_Store_Bypass:\tthread vulnerable\n\
-         Cpus_allowed:\t{cpus_mask:x}\n\
-         Cpus_allowed_list:\t0-{cpus_last}\n\
-         Mems_allowed:\t1\n\
-         Mems_allowed_list:\t0\n\
-         voluntary_ctxt_switches:\t0\n\
-         nonvoluntary_ctxt_switches:\t0\n",
-        name      = comm,
-        umask     = umask,
-        state     = state_char,
-        pid       = pid,
-        ppid      = ppid,
-        uid       = uid,  euid = euid,
-        gid       = gid,  egid = egid,
-        fd_cap    = fd_capacity,
-        n_threads = n_threads,
-        vm_size_kb    = vm_size_b / 1024,
-        vm_data_kb    = vm_data_b / 1024,
-        vm_stk_kb     = vm_stk_b  / 1024,
-        vm_exe_kb     = vm_exe_b  / 1024,
-        vm_lib_kb     = vm_lib_b  / 1024,
-        vm_exe_lib_kb = (vm_exe_b + vm_lib_b) / 1024,
-        sig_pend  = sig_pend,
-        sig_blk   = sig_blk,
-        sig_ign   = sig_ign,
-        sig_cgt   = sig_cgt,
-        sig_q_max = sig_q_max,
-        cap_prm   = cap_perm,
-        cap_eff   = cap_eff,
-        nnp       = if no_new_privs { 1 } else { 0 },
-        cpus_mask = cpus_mask,
-        cpus_last = online_cpus.saturating_sub(1),
-    ).into_bytes()
-}
-
-/// Generate /proc/self/stat content for the process (or a task thread).
-///
-/// Linux `/proc/<pid>/stat` (and `/proc/<pid>/task/<tid>/stat`) has 52 fields.
-/// Field 28 (`startstack`) is read by glibc `start_thread` to locate the
-/// thread's stack; returning 0 for it is safe — glibc only uses it for
-/// diagnostics.  The critical requirement is that the file EXISTS and is
-/// parseable (non-empty, correct number of fields so sscanf succeeds).
-///
-/// When `tid` differs from `pid` this is a task-thread stat entry; the first
-/// field should carry the TID, not the PID.
-fn generate_proc_stat(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    generate_proc_stat_for(pid, pid)
-}
-
-/// Core stat generator.  `id` is the value placed in field 1 (TID for task
-/// entries, PID for process entries); `pid` is used to look up the process
-/// record (ppid, num_threads).
-fn generate_proc_stat_for(id: u64, pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    let (ppid, num_threads) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)
-            .map(|p| (p.parent_pid, p.threads.len().max(1) as u64))
-            .unwrap_or((0, 1))
-    };
-    // 52 fields matching Linux 5.x /proc/<pid>/stat format.
-    // Fields we can't populate meaningfully are set to 0.
-    // Field 28 (startstack) set to 0 — glibc accepts this.
-    alloc::format!(
-        "{id} (astryx) R {ppid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 {nthreads} 0 0 65536 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        id = id, ppid = ppid, nthreads = num_threads
-    ).into_bytes()
-}
-
-/// Generate /proc/self/auxv content: raw (u64 type, u64 value) pairs terminated
-/// by (AT_NULL=0, 0).  For processes with a stored auxv (user processes), the
-/// real values are emitted.  For kernel threads / idle (pid=0 or empty auxv), a
-/// synthetic minimal auxvec is returned so /proc/self/auxv is always readable.
-fn generate_proc_auxv(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    // AT_ constants (same as elf.rs; duplicated to avoid coupling)
-    const AT_NULL:   u64 = 0;
-    const AT_PAGESZ: u64 = 6;
-    const AT_CLKTCK: u64 = 17;
-    const AT_RANDOM: u64 = 25;
-
-    let auxv: alloc::vec::Vec<(u64, u64)> = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)
-            .map(|p| p.auxv.clone())
-            .unwrap_or_default()
-    };
-
-    let entries: alloc::vec::Vec<(u64, u64)> = if auxv.is_empty() {
-        // Synthetic minimal auxvec for kernel threads / PID 0.
-        // AT_RANDOM points to a stable kernel address (0xDEAD0 placeholder).
-        alloc::vec![
-            (AT_PAGESZ, 4096),
-            (AT_CLKTCK, 100),
-            (AT_RANDOM, 0xDEAD0u64),
-        ]
-    } else {
-        auxv
-    };
-
-    let mut out = alloc::vec::Vec::with_capacity((entries.len() + 1) * 16);
-    for (t, v) in &entries {
-        out.extend_from_slice(&t.to_le_bytes());
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    // AT_NULL terminator
-    out.extend_from_slice(&AT_NULL.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
-    out
-}
-
-/// Generate /proc/self/environ content: NUL-separated environment strings.
-/// For user processes, emits each stored envp entry followed by NUL.
-/// For kernel threads (empty envp), emits a single NUL byte.
-fn generate_proc_environ(pid: crate::proc::Pid) -> alloc::vec::Vec<u8> {
-    let envp: alloc::vec::Vec<alloc::string::String> = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)
-            .map(|p| p.envp.clone())
-            .unwrap_or_default()
-    };
-
-    if envp.is_empty() {
-        return alloc::vec![0u8]; // single NUL for empty env
-    }
-
-    let mut out = alloc::vec::Vec::new();
-    for e in &envp {
-        out.extend_from_slice(e.as_bytes());
-        out.push(0u8); // NUL terminator after each entry
-    }
-    out
+    proc_pid::status(pid).unwrap_or_default()
 }
 
 /// Write to a file descriptor.

@@ -2398,6 +2398,9 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
             if let Some(ss) = p.signal_state.as_mut() {
                 ss.reset_caught_for_pid(pid);
             }
+            p.info.cmdline = crate::proc::join_strings(&argv_owned);
+            p.envp = envp_owned;
+            p.auxv = result.auxv;
             // Take every descriptor marked close-on-exec out of the table;
             // the objects behind them are released below, once PROCESS_TABLE
             // is free.
@@ -2436,6 +2439,10 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
     for fd in cloexec_fds {
         crate::proc::release_detached_fd(&fd);
     }
+
+    // The thread is named after the program: the one asked for, also if it is a
+    // script (proc_pid_comm(5)).
+    crate::proc::set_program_comm(crate::proc::current_tid(), path);
 
     // 3. Get kernel stack info for this thread.
     let kstack_top = {
