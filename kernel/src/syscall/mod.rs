@@ -2354,6 +2354,7 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid && !p.state.is_terminating()) {
             // Swap in the new address space.
             p.cr3 = new_cr3;
+            p.did_exec = true;
             // Option::replace returns the prior value:
             //   (B) `Some(old)` — the previous private VmSpace, must be freed.
             //   (C) `None`      — the shared-VM child case: there was nothing

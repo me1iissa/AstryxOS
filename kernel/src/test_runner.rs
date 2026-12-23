@@ -1865,6 +1865,14 @@ pub fn run() -> ! {
     total += 1;
     if test_process_groups() { passed += 1; }
 
+    // ── kill, tkill, tgkill, setpgid: whom they address, and their errors ─────
+    total += 1;
+    if test_kill_and_setpgid_targets() { passed += 1; }
+    total += 1;
+    if test_kill_permission() { passed += 1; }
+    total += 1;
+    if test_kill_spares_init() { passed += 1; }
+
     // ── Test 84: Capabilities + no_new_privs + per-process rlimits ────────────
 
     total += 1;
@@ -6551,7 +6559,7 @@ fn test_cleartid_cow_refcount_balance() -> bool {
             file_descriptors: alloc::vec::Vec::new(),
             cwd: alloc::string::String::from("/"),
             uid: 0, gid: 0, euid: 0, egid: 0,
-            pgid: test_pid as u32, sid: test_pid as u32,
+            pgid: test_pid as u32, sid: test_pid as u32, did_exec: false,
             no_new_privs: false,
             cap_permitted: !0u64, cap_effective: !0u64,
             rlimits_soft: [u64::MAX; 16],
@@ -29867,7 +29875,7 @@ fn test_crash_recovery_supervisor() -> bool {
                 file_descriptors: alloc::vec::Vec::new(),
                 cwd: alloc::string::String::from("/"),
                 uid: 0, gid: 0, euid: 0, egid: 0,
-                pgid: pid as u32, sid: pid as u32,
+                pgid: pid as u32, sid: pid as u32, did_exec: false,
                 no_new_privs: false,
                 cap_permitted: !0u64, cap_effective: !0u64,
                 rlimits_soft: [u64::MAX; 16],
@@ -32477,6 +32485,237 @@ fn test_process_groups() -> bool {
     }
 
     if ok { test_pass!("Process Groups: pgid/sid fields + kill(-pgid) group delivery"); }
+    ok
+}
+
+/// Runs /disk/bin/kill_target_test (userspace/kill_target_test.c): which
+/// processes kill(2) reaches with 0, -1 and a group, that tkill(2) and tgkill(2)
+/// check the thread, and each error of these calls and of setpgid(2).
+fn test_kill_and_setpgid_targets() -> bool {
+    const NAME: &str = "kill, tgkill and setpgid: targets and errors";
+    const PATH: &str = "/disk/bin/kill_target_test";
+    test_header!(NAME);
+    let elf = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => { test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e); return false; }
+    };
+    let Some(pid) = blocked_user_process("kill_target_test", &elf, &[PATH]) else {
+        test_fail!(NAME, "cannot create the process"); return false;
+    };
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe_id);
+    let ended = run_until_ended(pid);
+    // About 4 KiB of output, well inside the pipe's capacity.
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 512];
+    while let Some(n) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n]);
+    }
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    let text = core::str::from_utf8(&out).unwrap_or("<non-utf8>");
+    for line in text.lines() { test_println!("  {}", line); }
+    if ended.is_none() {
+        crate::proc::exit_group_pid(pid, 0); // not into the rest of the suite
+    }
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if ended != Some((0, 0)) || !text.contains("[KILLTGT] done failures=0") {
+        test_fail!(NAME, "(exit status, signal) = {:?} — see [KILLTGT] FAIL lines", ended);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// kill(2): -1 leaves out process 1, the sender and the kernel's own processes,
+/// and process 1 gets only the signals it has a handler for.  On a table of the
+/// test's own, so that no process outside it can be hit.
+fn test_kill_spares_init() -> bool {
+    use crate::signal::*;
+    const NAME: &str = "kill: process 1 and kernel processes are spared";
+    test_header!(NAME);
+    // Kernel processes that never run, taken out of the real table.
+    let mut table: Vec<crate::proc::Process> = Vec::new();
+    for _ in 0..4 {
+        let pid = crate::proc::create_kernel_process_suspended("kill_table", 0);
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        if let Some(i) = procs.iter().position(|p| p.pid == pid) { table.push(procs.swap_remove(i)); }
+        drop(procs);
+        for t in crate::proc::THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) {
+            t.state = crate::proc::ThreadState::Dead;
+        }
+    }
+    const INIT: usize = 0;
+    const SENDER: usize = 1;
+    const USER: usize = 2;
+    const KERNEL: usize = 3;
+    for (i, p) in table.iter_mut().enumerate() {
+        p.signal_state = Some(SignalState::new());
+        if i != KERNEL { p.cr3 = 0x1000; } // not the kernel's: a user process
+    }
+    table[INIT].pid = 1;
+    let (sender, kernel) = (table[SENDER].pid, table[KERNEL].pid);
+    let saved_hint = crate::proc::signal_pending_hint_get(1);
+    let mut ok = true;
+    // Post, and compare the result (or number of actions due) and what is then
+    // pending, which is cleared.
+    let mut check = |what: &str, table: &mut [crate::proc::Process], to, sig, from, want: (i64, [u64; 4])| {
+        let result = post_signal(table, to, sig, from).map_or_else(|e| e, |due| due.len() as i64);
+        let mut pending = [0u64; 4];
+        for (set, p) in pending.iter_mut().zip(table.iter_mut()) {
+            if let Some(ss) = p.signal_state.as_mut() { *set = core::mem::take(&mut ss.pending); }
+        }
+        if (result, pending) != want {
+            test_fail!(NAME, "{}: {:#x?} (want {:#x?})", what, (result, pending), want);
+            ok = false;
+        }
+    };
+    let (from, init) = (Some(sender), Addressee::Process(1));
+    check("kill(-1)", &mut table, Addressee::Everyone, SIGUSR1, from, (0, [0, 0, sigbit(SIGUSR1), 0]));
+    check("kill(-1), nobody left", &mut table[..USER], Addressee::Everyone, SIGUSR1, from, (-3, [0; 4]));
+    check("kill of a kernel process", &mut table, Addressee::Process(kernel), SIGKILL, from, (0, [0; 4]));
+    for sig in [SIGTERM, SIGABRT, SIGTSTP, SIGKILL, SIGSTOP] {
+        check(&alloc::format!("signal {} to process 1", sig), &mut table, init, sig, from, (0, [0; 4]));
+    }
+    check("SIGINT of the kernel to process 1", &mut table, init, SIGINT, None, (0, [0; 4]));
+    check("SIGKILL of the kernel to process 1", &mut table, init, SIGKILL, None, (0, [sigbit(SIGKILL), 0, 0, 0]));
+    let term = sigbit(SIGTERM);
+    if let Some(ss) = table[INIT].signal_state.as_mut() { ss.blocked = term; }
+    check("SIGTERM, blocked by process 1", &mut table, init, SIGTERM, from, (0, [term, 0, 0, 0]));
+    if let Some(ss) = table[INIT].signal_state.as_mut() {
+        ss.pending = term;
+        ss.set_blocked_for_pid(0, 1);
+    }
+    check("SIGTERM, then unblocked", &mut table, init, 0, from, (0, [0; 4]));
+    if let Some(ss) = table[INIT].signal_state.as_mut() {
+        ss.actions[SIGTERM as usize] = SigAction::Handler { addr: 0x1000, restorer: 0 };
+    }
+    check("SIGTERM, caught by process 1", &mut table, init, SIGTERM, from, (0, [term, 0, 0, 0]));
+    // sigsuspend(2) with everything unblocked, while SIGTERM and SIGTSTP are
+    // blocked and pending: neither ends or stops process 1, nor its wait.  A
+    // caught signal and the kernel's SIGKILL do end the wait.
+    let usr1 = sigbit(SIGUSR1);
+    let mut suspend = |what: &str, mask, posted: u64, want: (bool, u64)| {
+        let p = &mut table[INIT];
+        p.state = crate::proc::ProcessState::Active;
+        let mut ss = SignalState::new();
+        ss.actions[SIGUSR1 as usize] = SigAction::Handler { addr: 0x1000, restorer: 0 };
+        ss.blocked = !UNBLOCKABLE_SIGNALS;
+        ss.pending = posted;
+        p.signal_state = Some(ss);
+        let ended = claim_from(p, 0, Some(mask));
+        let left = p.signal_state.as_mut().map_or(0, |ss| {
+            // Its handler runs with the mask of the wait.
+            if ended && posted & usr1 != 0 { ss.block_for_handler(mask, SIGUSR1, 1); }
+            ss.pending
+        });
+        if (ended, left) != want || p.state != crate::proc::ProcessState::Active {
+            test_fail!(NAME, "sigsuspend, {}: (ended, pending) = {:#x?} (want {:#x?}), state {:?}",
+                what, (ended, left), want, p.state);
+            ok = false;
+        }
+    };
+    suspend("SIGTERM and SIGTSTP", 0, term | sigbit(SIGTSTP), (false, 0));
+    suspend("SIGTERM still blocked", term, term, (false, term));
+    suspend("SIGUSR1 caught, SIGTERM", 0, usr1 | term, (true, 0));
+    suspend("SIGKILL of the kernel", 0, sigbit(SIGKILL), (true, 0));
+    crate::proc::signal_pending_hint_set(1, saved_hint);
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+/// kill(2): the sender's real or effective user ID must be the target's real or
+/// saved one, unless it has CAP_KILL or sends SIGCONT within its session.  A
+/// group is refused only if every member is.  Made as system calls of the
+/// running process, whose IDs are changed for it, to two that never run.
+fn test_kill_permission() -> bool {
+    use crate::signal::{sigbit, SIGCONT, SIGUSR1};
+    const NAME: &str = "kill permission by user ID, capability and session";
+    const EPERM: i64 = -1;
+    test_header!(NAME);
+    let made = ["kill_perm_a", "kill_perm_b"]
+        .map(|n| blocked_user_process(n, &crate::proc::hello_elf::HELLO_ELF, &[n]));
+    let end = || for pid in made.iter().flatten() {
+        crate::proc::exit_group_pid(*pid, 0);
+        let _ = crate::proc::waitpid(0, *pid as i64);
+    };
+    let [Some(a), Some(b)] = made else {
+        end(); test_fail!(NAME, "cannot create the processes"); return false;
+    };
+    let me = crate::proc::current_pid();
+    // Set (uid, euid, effective capabilities, session), returning the old values.
+    let set_ids = |pid: u64, new: (u32, u32, u64, u32)| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let p = procs.iter_mut().find(|p| p.pid == pid).expect("a live process");
+        let old = (p.uid, p.euid, p.cap_effective, p.sid);
+        (p.uid, p.euid, p.cap_effective, p.sid) = new;
+        old
+    };
+    // The signals pending for `pid`, which are cleared.
+    let take_pending = |pid: u64| {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let ss = procs.iter_mut().find(|p| p.pid == pid).and_then(|p| p.signal_state.as_mut());
+        let set = ss.map_or(0, |ss| core::mem::take(&mut ss.pending));
+        crate::proc::signal_pending_hint_set(pid, 0);
+        set
+    };
+    let main_tid = |pid: u64| crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).map_or(0, |p| p.threads[0]);
+    let (a_tid, own) = (main_tid(a), set_ids(me, (0, 0, 0, 0)));
+    let call = |nr: u64, x: u64, y: u64, z: u64| crate::syscall::dispatch_linux_kernel(nr, x, y, z, 0, 0, 0);
+    let (usr1, cont) = (SIGUSR1 as u64, SIGCONT as u64);
+    const CAP_KILL: u64 = 1 << 5;
+    let mut ok = true;
+
+    // Sender (uid, euid, caps), target (uid, euid = saved), same session, signal, result.
+    let cases: [(&str, (u32, u32, u64), (u32, u32), bool, u64, i64); 11] = [
+        ("real is the target's real",       (10, 11, 0), (10, 20), false, usr1, 0),
+        ("real is the target's saved",      (10, 11, 0), (20, 10), false, usr1, 0),
+        ("effective is the target's real",  (11, 10, 0), (10, 20), false, usr1, 0),
+        ("effective is the target's saved", (11, 10, 0), (20, 10), false, usr1, 0),
+        ("no ID in common",                 (10, 11, 0), (20, 21), false, usr1, EPERM),
+        ("no ID in common, signal 0",       (10, 11, 0), (20, 21), false, 0, EPERM),
+        ("no ID in common, same session",   (10, 11, 0), (20, 21), true, usr1, EPERM),
+        ("SIGCONT in the session",          (10, 11, 0), (20, 21), true, cont, 0),
+        ("SIGCONT outside the session",     (10, 11, 0), (20, 21), false, cont, EPERM),
+        ("another capability",              (10, 11, !CAP_KILL), (20, 21), false, usr1, EPERM),
+        ("CAP_KILL",                        (10, 11, CAP_KILL), (20, 21), false, usr1, 0),
+    ];
+    for (what, (uid, euid, caps), (t_uid, t_euid), same_session, sig, want) in cases {
+        set_ids(me, (uid, euid, caps, me as u32));
+        set_ids(a, (t_uid, t_euid, 0, if same_session { me } else { a } as u32));
+        let by = [("kill", call(62, a, sig, 0)), ("tkill", call(200, a_tid, sig, 0)),
+                  ("tgkill", call(234, a, a_tid, sig)), ("kill group", call(62, (a as i64).wrapping_neg() as u64, sig, 0))];
+        // SIGCONT is ignored by default, so it is never pending here.
+        let posted = take_pending(a);
+        let want_posted = if want == 0 && sig == usr1 { sigbit(SIGUSR1) } else { 0 };
+        for (name, got) in by {
+            if got != want {
+                test_fail!(NAME, "{}: {} = {} (want {})", what, name, got, want);
+                ok = false;
+            }
+        }
+        if posted != want_posted {
+            test_fail!(NAME, "{}: pending {:#x} (want {:#x})", what, posted, want_posted);
+            ok = false;
+        }
+    }
+
+    // A group with one member that may be signalled and one that may not.
+    if let Some(p) = crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == b) { p.pgid = a as u32; }
+    set_ids(me, (10, 10, 0, me as u32));
+    set_ids(a, (20, 20, 0, a as u32));
+    set_ids(b, (10, 10, 0, b as u32));
+    let got = call(62, (a as i64).wrapping_neg() as u64, usr1, 0);
+    let posted = (take_pending(a), take_pending(b));
+    if got != 0 || posted != (0, sigbit(SIGUSR1)) {
+        test_fail!(NAME, "mixed group: {} (want 0), pending {:#x?} (want only the second)", got, posted);
+        ok = false;
+    }
+
+    set_ids(me, own);
+    end();
+    if ok { test_pass!(NAME); }
     ok
 }
 
@@ -40471,7 +40710,7 @@ fn test_syscall_alarm_delivers_sigalrm() -> bool {
             file_descriptors: alloc::vec::Vec::new(),
             cwd: alloc::string::String::from("/"),
             uid: 0, gid: 0, euid: 0, egid: 0,
-            pgid: test_pid as u32, sid: test_pid as u32,
+            pgid: test_pid as u32, sid: test_pid as u32, did_exec: false,
             no_new_privs: false,
             cap_permitted: !0u64, cap_effective: !0u64,
             rlimits_soft: [u64::MAX; 16],
@@ -40547,7 +40786,7 @@ fn test_syscall_setitimer_itimer_real() -> bool {
             file_descriptors: alloc::vec::Vec::new(),
             cwd: alloc::string::String::from("/"),
             uid: 0, gid: 0, euid: 0, egid: 0,
-            pgid: test_pid as u32, sid: test_pid as u32,
+            pgid: test_pid as u32, sid: test_pid as u32, did_exec: false,
             no_new_privs: false,
             cap_permitted: !0u64, cap_effective: !0u64,
             rlimits_soft: [u64::MAX; 16],
@@ -41480,38 +41719,27 @@ fn test_eventfd2_nonblock() -> bool {
     true
 }
 
-// ── Test 163: rt_tgsigqueueinfo delivers SIGUSR1 to calling process ───────────
+// ── Test 163: rt_tgsigqueueinfo makes SIGUSR1 pending ───────────
 
 fn test_rt_tgsigqueueinfo_delivers() -> bool {
     test_header!("rt_tgsigqueueinfo(297) — SIGUSR1 becomes pending");
 
-    let pid = crate::proc::current_pid();
-    let tid = crate::proc::current_tid();
     const SIGUSR1: u8 = 10;
+    // The running process may be process 0, which no thread or process ID of
+    // this call can name, so the target is one that never runs.
+    let Some(pid) = blocked_user_process("tgsigqueue", &crate::proc::hello_elf::HELLO_ELF, &["x"]) else {
+        test_fail!("rt_tgsigqueueinfo", "cannot create the process");
+        return false;
+    };
+    let tid = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid).map_or(0, |p| p.threads[0]);
 
-    // Ensure the process has a signal state (initialise if not present).
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if p.signal_state.is_none() {
-                p.signal_state = Some(crate::signal::SignalState::new());
-            }
-        }
-    }
-
-    // Clear any existing SIGUSR1 pending bit.
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(ss) = p.signal_state.as_mut() {
-                ss.pending &= !crate::signal::sigbit(SIGUSR1);
-            }
-        }
-    }
-
-    // Build a minimal siginfo_t (128 bytes on x86_64); si_signo at offset 0.
+    // A minimal siginfo_t (128 bytes on x86_64): si_signo at offset 0, si_code at
+    // offset 8.  To another process a code of 0 or above is refused.
+    const SI_QUEUE: i32 = -1;
     let mut siginfo = [0u8; 128];
     siginfo[0..4].copy_from_slice(&(SIGUSR1 as u32).to_le_bytes());
+    siginfo[8..12].copy_from_slice(&SI_QUEUE.to_le_bytes());
 
     // rt_tgsigqueueinfo(tgid=pid, tid=tid, sig=SIGUSR1, uinfo=&siginfo)
     let r = crate::syscall::dispatch_linux_kernel(
@@ -41522,34 +41750,15 @@ fn test_rt_tgsigqueueinfo_delivers() -> bool {
         siginfo.as_ptr() as u64,
         0, 0,
     );
-    if r < 0 {
-        test_fail!("rt_tgsigqueueinfo", "syscall returned {}", r);
+    let pending = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.signal_state.as_ref())
+        .map_or(false, |ss| ss.pending & crate::signal::sigbit(SIGUSR1) != 0);
+    crate::proc::exit_group_pid(pid, 0);
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if r != 0 || !pending {
+        test_fail!("rt_tgsigqueueinfo", "returned {}, SIGUSR1 pending: {}", r, pending);
         return false;
-    }
-    test_println!("  rt_tgsigqueueinfo(pid={}, sig=SIGUSR1) → {} ✓", pid, r);
-
-    // Verify SIGUSR1 is now pending.
-    let pending = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)
-            .and_then(|p| p.signal_state.as_ref())
-            .map(|ss| ss.pending & crate::signal::sigbit(SIGUSR1) != 0)
-            .unwrap_or(false)
-    };
-    if !pending {
-        test_fail!("rt_tgsigqueueinfo", "SIGUSR1 not pending after delivery");
-        return false;
-    }
-    test_println!("  SIGUSR1 pending bit set ✓");
-
-    // Clean up pending bit so it doesn't affect other tests.
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(ss) = p.signal_state.as_mut() {
-                ss.pending &= !crate::signal::sigbit(SIGUSR1);
-            }
-        }
     }
 
     test_pass!("rt_tgsigqueueinfo(297) — SIGUSR1 becomes pending");
@@ -42013,7 +42222,7 @@ fn test_cleartid_write_demand_faults() -> bool {
             file_descriptors: alloc::vec::Vec::new(),
             cwd: alloc::string::String::from("/"),
             uid: 0, gid: 0, euid: 0, egid: 0,
-            pgid: test_pid as u32, sid: test_pid as u32,
+            pgid: test_pid as u32, sid: test_pid as u32, did_exec: false,
             no_new_privs: false,
             cap_permitted: !0u64, cap_effective: !0u64,
             rlimits_soft: [u64::MAX; 16],
@@ -42835,7 +43044,7 @@ fn test_preflight_user_write_range() -> bool {
             file_descriptors: alloc::vec::Vec::new(),
             cwd: alloc::string::String::from("/"),
             uid: 0, gid: 0, euid: 0, egid: 0,
-            pgid: test_pid as u32, sid: test_pid as u32,
+            pgid: test_pid as u32, sid: test_pid as u32, did_exec: false,
             no_new_privs: false,
             cap_permitted: !0u64, cap_effective: !0u64,
             rlimits_soft: [u64::MAX; 16],
@@ -73747,7 +73956,7 @@ fn test_mprotect_split_inode_pin_balance() -> bool {
             file_descriptors: alloc::vec::Vec::new(),
             cwd: alloc::string::String::from("/"),
             uid: 0, gid: 0, euid: 0, egid: 0,
-            pgid: test_pid as u32, sid: test_pid as u32,
+            pgid: test_pid as u32, sid: test_pid as u32, did_exec: false,
             no_new_privs: false,
             cap_permitted: !0u64, cap_effective: !0u64,
             rlimits_soft: [u64::MAX; 16],

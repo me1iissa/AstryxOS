@@ -664,6 +664,9 @@ pub struct Process {
     pub pgid: u32,
     /// Session ID.
     pub sid: u32,
+    /// The process has executed a program with execve(2) since it was created.
+    /// From then on its parent cannot change its process group (setpgid(2)).
+    pub did_exec: bool,
     /// If true, exec() cannot gain new privileges (PR_SET_NO_NEW_PRIVS).
     pub no_new_privs: bool,
     /// Linux capability permitted set (bitmask; all bits set = root).
@@ -1872,6 +1875,7 @@ pub fn init() -> u64 {
         egid: 0,
         pgid: 0,
         sid: 0,
+        did_exec: false,
         no_new_privs: false,
         cap_permitted: !0u64,
         cap_effective: !0u64,
@@ -2214,14 +2218,15 @@ pub fn current_pid() -> Pid {
 /// syscall path, which addresses a single thread by its kernel thread id;
 /// AstryxOS delivers signals at process granularity (one `signal_state` per
 /// process), so a thread-directed signal is resolved to its owning process
-/// here and then dispatched via the same path as `tgkill(2)`.
+/// here (`signal::tgkill_arg`).  A thread that has ended is not found, although
+/// its record remains until it is reaped.
 pub fn pid_for_tid(tid: Tid) -> Pid {
     #[cfg(feature = "firefox-test-core")]
     let threads = thread_table_try_lock_or_panic(
         "proc::pid_for_tid", THREAD_TABLE_DIAG_SPINS);
     #[cfg(not(feature = "firefox-test-core"))]
     let threads = THREAD_TABLE.lock();
-    threads.iter().find(|t| t.tid == tid).map(|t| t.pid).unwrap_or(0)
+    threads.iter().find(|t| t.tid == tid && t.state != ThreadState::Dead).map_or(0, |t| t.pid)
 }
 
 /// Resolve the effective credentials (pid, uid, gid) of the currently
@@ -2378,6 +2383,7 @@ fn create_kernel_process_inner(pid: Pid, name: &str, entry_point: u64, initial_s
         egid: 0,
         pgid: pid as u32,
         sid: pid as u32,
+        did_exec: false,
         no_new_privs: false,
         cap_permitted: !0u64,
         cap_effective: !0u64,
@@ -5602,6 +5608,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         egid: parent_egid,
         pgid: parent_pgid,
         sid: parent_sid,
+        did_exec: false,
         no_new_privs: parent_no_new_privs,
         cap_permitted: parent_cap_permitted,
         cap_effective: parent_cap_effective,
@@ -5867,7 +5874,7 @@ pub fn fork_process_share_vm(
         file_descriptors: fds,
         cwd,
         uid: parent_uid, gid: parent_gid, euid: parent_euid, egid: parent_egid,
-        pgid: parent_pgid, sid: parent_sid,
+        pgid: parent_pgid, sid: parent_sid, did_exec: false,
         no_new_privs: parent_no_new_privs,
         cap_permitted: parent_cap_permitted,
         cap_effective: parent_cap_effective,
@@ -6664,7 +6671,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         file_descriptors: fds,
         cwd,
         uid: 0, gid: 0, euid: 0, egid: 0,
-        pgid: parent_pgid, sid: parent_sid,
+        pgid: parent_pgid, sid: parent_sid, did_exec: false,
         no_new_privs: false,
         cap_permitted: 0, cap_effective: 0,
         rlimits_soft: default_rlimits(),
