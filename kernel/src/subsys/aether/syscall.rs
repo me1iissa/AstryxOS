@@ -56,6 +56,9 @@ pub fn dispatch(
 
             // Special fd types take priority over fd-number shortcuts
             let pid = crate::proc::current_pid();
+            if let Some(r) = crate::syscall::terminal_rw(pid, fd as usize, arg2, count, true) {
+                return r;
+            }
             if crate::syscall::is_pipe_fd(pid, fd as usize) {
                 let pipe_id = crate::syscall::get_pipe_id(pid, fd as usize);
                 match crate::ipc::pipe::pipe_write(pipe_id, slice) {
@@ -115,7 +118,7 @@ pub fn dispatch(
                     None => -9, // EBADF
                 }
             } else {
-                if let Some(r) = crate::syscall::console_rw(pid, fd as usize, arg2, count, false) {
+                if let Some(r) = crate::syscall::terminal_rw(pid, fd as usize, arg2, count, false) {
                     return r;
                 }
                 match crate::vfs::fd_read(pid, fd as usize, arg2 as *mut u8, count) {
@@ -328,7 +331,10 @@ pub fn dispatch(
             let request = arg2;
             let arg_ptr = arg3 as *mut u8;
             // TTY ioctls apply to fd 0, 1, or 2 (stdin/stdout/stderr)
-            if fd <= 2 {
+            let pid = crate::proc::current_pid();
+            if let Some(r) = crate::drivers::pty::ioctl(pid, fd as usize, request, arg3) {
+                r
+            } else if fd <= 2 {
                 crate::drivers::tty::tty_ioctl(request, arg_ptr)
             } else {
                 -25 // ENOTTY

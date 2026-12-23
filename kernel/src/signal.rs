@@ -907,11 +907,11 @@ pub fn signal_group(pgid: u32, sig: u8) -> i64 {
 }
 
 /// Ring the poll bell for a signal-injection event, and wake the readers of the
-/// console, who are not on it and end with EINTR (read(2)).  Encapsulated so
+/// terminals, who are not on it and end with EINTR (read(2)).  Encapsulated so
 /// `kill()` and any future signal-source helper share a single
 /// attribution point under `PollBellSource::SignalInject`.
 #[inline]
-fn ring_signal_bell() {
+pub(crate) fn ring_signal_bell() {
     crate::ipc::waitlist::ring_poll_bell_for(
         crate::ipc::waitlist::PollBellSource::SignalInject);
     // signalfd readability is a direct function of `pending`, so the
@@ -920,7 +920,8 @@ fn ring_signal_bell() {
     crate::ipc::waitlist::BELL_RINGS_BY_SOURCE
         [crate::ipc::waitlist::PollBellSource::Signalfd as usize]
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    crate::drivers::tty::TTY0.wake_readers();
+    crate::drivers::tty::TTY0.wake_sleepers();
+    crate::drivers::pty::wake_sleepers();
 }
 
 // ── Waiting for a signal ────────────────────────────────────────────────────

@@ -895,6 +895,21 @@ pub fn run() -> ! {
     if test_shell_start_on_pty() { passed += 1; }
 
     total += 1;
+    if test_pty_line_discipline() { passed += 1; }
+
+    total += 1;
+    if test_pty_blocking_and_readiness() { passed += 1; }
+
+    total += 1;
+    if test_pty_names() { passed += 1; }
+
+    total += 1;
+    if test_pty_sessions() { passed += 1; }
+
+    total += 1;
+    if test_pty_hangup_and_release() { passed += 1; }
+
+    total += 1;
     if test_console_not_held_by_the_dead() { passed += 1; }
 
     total += 1;
@@ -7013,19 +7028,24 @@ fn press_key_for(byte: u8) {
 
 /// Create the test program, not running yet.
 fn create_console_tty(mode: &str) -> Option<crate::proc::Pid> {
-    let elf = match crate::vfs::read_file("/disk/bin/console_tty_test") {
+    create_terminal_test("console_tty_test", mode)
+}
+
+/// Create /disk/bin/`prog`, a test program for terminals, not running yet.
+fn create_terminal_test(prog: &str, mode: &str) -> Option<crate::proc::Pid> {
+    let elf = match crate::vfs::read_file(&alloc::format!("/disk/bin/{}", prog)) {
         Ok(d) => d,
         Err(e) => {
-            test_fail!("console terminal", "cannot read /disk/bin/console_tty_test: {:?}", e);
+            test_fail!("console terminal", "cannot read /disk/bin/{}: {:?}", prog, e);
             return None;
         }
     };
     match crate::proc::usermode::create_user_process_with_args_blocked(
-        "console_tty_test", &elf, &["console_tty_test", mode], &[],
+        prog, &elf, &[prog, mode], &[],
     ) {
         Ok(pid) => Some(pid),
         Err(e) => {
-            test_fail!("console terminal", "cannot start console_tty_test: {:?}", e);
+            test_fail!("console terminal", "cannot start {}: {:?}", prog, e);
             None
         }
     }
@@ -7038,10 +7058,12 @@ fn discard_console_tty(pid: crate::proc::Pid) {
     if let Some(parent) = parent { let _ = crate::proc::waitpid(parent, pid as i64); }
 }
 
-fn run_console_tty(mode: &str) -> bool {
+fn run_console_tty(mode: &str) -> bool { run_terminal_test("console_tty_test", mode) }
+
+fn run_terminal_test(prog: &str, mode: &str) -> bool {
     use crate::arch::x86_64::irq::{get_ticks, TICK_HZ};
     use crate::proc::ProcessState;
-    let Some(pid) = create_console_tty(mode) else { return false };
+    let Some(pid) = create_terminal_test(prog, mode) else { return false };
     let pipe_id = crate::ipc::pipe::create_pipe();
     crate::proc::attach_stdout_pipe(pid, pipe_id);
     crate::drivers::tty::TTY0.give_to(pid);
@@ -7090,14 +7112,14 @@ fn run_console_tty(mode: &str) -> bool {
     if !was_active { crate::sched::disable(); }
 
     let Some((code, sig, parent)) = end else {
-        test_fail!("console terminal", "mode {}: no end within 180 s; the last [CONSOLE_TTY] line \
+        test_fail!("console terminal", "mode {}: no end within 180 s; the last line of the program \
                     names the case before the one that hangs", mode);
         return false;
     };
     let _ = crate::proc::waitpid(parent, pid as i64);
     if code != 0 || sig != 0 {
         test_fail!("console terminal", "mode {}: {} failed case(s), signal {}; see the \
-                    [CONSOLE_TTY] FAIL lines", mode, code, sig);
+                    FAIL lines of the program", mode, code, sig);
         return false;
     }
     if let Some(s) = crate::drivers::tty::TTY0.session() {
@@ -7152,6 +7174,22 @@ fn test_shell_start_on_pty() -> bool {
     if ok { test_pass!("pseudo-terminal: shell start"); }
     ok
 }
+
+/// /disk/bin/pty_test (userspace/pty_test.c), one mode: what programs see of a
+/// pseudo-terminal pair.  Contract: POSIX.1-2017 XBD chapter 11; pty(7),
+/// pts(4), termios(3), ioctl_tty(2).
+fn run_pty_test(mode: &str) -> bool {
+    test_header!(alloc::format!("pseudo-terminal pair seen from programs: {}", mode));
+    let ok = run_terminal_test("pty_test", mode);
+    if ok { test_pass!(alloc::format!("pseudo-terminal pair: {}", mode).as_str()); }
+    ok
+}
+
+fn test_pty_line_discipline() -> bool { run_pty_test("line") }
+fn test_pty_blocking_and_readiness() -> bool { run_pty_test("wait") }
+fn test_pty_names() -> bool { run_pty_test("names") }
+fn test_pty_sessions() -> bool { run_pty_test("session") }
+fn test_pty_hangup_and_release() -> bool { run_pty_test("hangup") }
 
 /// A session whose leader's exit has begun cannot get the console: the exit has
 /// looked at the terminal already, so nothing would release it again.
@@ -18101,8 +18139,8 @@ fn test_no_descriptor_after_group_exit() -> bool {
     let timerfds = || { let i = crate::ipc::timerfd::create(1); crate::ipc::timerfd::close(i); i as usize };
     let signalfds = || { let i = crate::ipc::signalfd::create(0, 0); crate::ipc::signalfd::close(i); i as usize };
     let inotifies = || { let i = crate::ipc::inotify::create(); crate::ipc::inotify::close(i); i as usize };
-    let ptys = || crate::drivers::pty::alloc()
-        .map_or(usize::MAX, |n| { crate::drivers::pty::free(n); n as usize });
+    let ptys = || crate::drivers::pty::open_master(2)
+        .map_or(usize::MAX, |fd| { crate::drivers::pty::closed(&fd); fd.inode as usize });
     let tmp_files = || crate::vfs::readdir("/tmp").map_or(0, |e| e.len());
 
     let mut out = [0u8; 8];
@@ -31239,82 +31277,64 @@ fn test_sigsegv_handler() -> bool {
     ok
 }
 
-// ── Test 77: PTY — /dev/ptmx alloc + TIOCGPTN + read/write ──────────────────
+// ── Test 77: a pseudo-terminal pair without descriptors in any process ──────
 fn test_pty() -> bool {
-    test_header!("PTY — /dev/ptmx alloc + slave I/O");
+    const NAME: &str = "PTY — a pair is one terminal with two ends";
+    test_header!(NAME);
+    use crate::drivers::{pty, tty::{End, Terminal}};
 
-    let mut ok = true;
-
-    // Allocate a PTY pair
-    let pty_n = match crate::drivers::pty::alloc() {
-        Some(n) => n,
-        None => {
-            test_fail!("pty", "pty::alloc() returned None");
-            return false;
-        }
+    let Ok(master) = pty::open_master(2) else {
+        test_fail!(NAME, "no pair");
+        return false;
     };
-    test_println!("  pty::alloc() → pair {} ✓", pty_n);
-
-    // Write to master → readable on slave
-    let msg = b"hello pty";
-    let written = crate::drivers::pty::master_write(pty_n, msg);
-    if written != msg.len() {
-        test_fail!("pty", "master_write: wrote {} of {}", written, msg.len());
-        ok = false;
-    }
-
-    if !crate::drivers::pty::slave_readable(pty_n) {
-        test_fail!("pty", "slave_readable() is false after master_write");
-        ok = false;
-    } else {
-        test_println!("  slave_readable() after master_write ✓");
-    }
-
+    let n = master.inode;
+    let locked = pty::open_slave(n, 2).is_err();
+    let Some((terminal, _)) = pty::behind(&master) else {
+        test_fail!(NAME, "no terminal behind the descriptor");
+        return false;
+    };
+    // Each end gets what the other wrote: a line, and CR LF for its newline.
     let mut buf = [0u8; 16];
-    let n = crate::drivers::pty::slave_read(pty_n, &mut buf);
-    if &buf[..n] != msg {
-        test_fail!("pty", "slave_read returned {:?}, want {:?}", &buf[..n], msg);
-        ok = false;
-    } else {
-        test_println!("  slave_read → {:?} ✓", core::str::from_utf8(&buf[..n]).unwrap_or("?"));
+    let typed = terminal.write_end(End::Master, b"hello\n", true);
+    let line = terminal.read_end(End::Slave, buf.as_mut_ptr(), buf.len(), true);
+    let line_ok = line == 6 && &buf[..6] == b"hello\n";
+    let echo = terminal.read_end(End::Master, buf.as_mut_ptr(), buf.len(), true);
+    let echo_ok = echo == 7 && &buf[..7] == b"hello\r\n";
+    let empty = terminal.read_end(End::Slave, buf.as_mut_ptr(), buf.len(), true);
+    // The number is free again once the last descriptor is closed.
+    pty::closed(&master);
+    let hung_up = terminal.write_end(End::Slave, b"x", true);
+    let gone = pty::behind(&master).is_none() && pty::mode(n).is_none();
+    if !(locked && typed == (6, 0) && line_ok && echo_ok && empty == -11 && hung_up == (0, -5) && gone) {
+        test_fail!(NAME, "locked={} typed={:?} line={} ok={} echo={} ok={} empty={} hung_up={:?} gone={}",
+            locked, typed, line, line_ok, echo, echo_ok, empty, hung_up, gone);
+        return false;
     }
-
-    // Write to slave → readable on master
-    let resp = b"world";
-    crate::drivers::pty::slave_write(pty_n, resp);
-    if !crate::drivers::pty::master_readable(pty_n) {
-        test_fail!("pty", "master_readable() is false after slave_write");
-        ok = false;
-    } else {
-        test_println!("  master_readable() after slave_write ✓");
+    let left = terminal.test_queue_memory();
+    if left != 0 {
+        test_fail!(NAME, "{} bytes of queues are left after both ends were closed", left);
+        return false;
     }
-
-    let mut buf2 = [0u8; 16];
-    let n2 = crate::drivers::pty::master_read(pty_n, &mut buf2);
-    if &buf2[..n2] != resp {
-        test_fail!("pty", "master_read returned wrong data");
-        ok = false;
-    } else {
-        test_println!("  master_read → {:?} ✓", core::str::from_utf8(&buf2[..n2]).unwrap_or("?"));
+    // A session that comes after an end was closed would never be told.
+    let claims = [None, Some(End::Master), Some(End::Slave)].map(|closed| {
+        let t = Terminal::pseudo(0);
+        if let Some(end) = closed { t.close_end(end); }
+        t.test_claim(4_000_000)
+    });
+    if claims != [Ok(()), Err(-5), Err(-5)] {
+        test_fail!(NAME, "claims as a controlling terminal: open, no master, no slave: {:?}", claims);
+        return false;
     }
-
-    // Window size
-    crate::drivers::pty::set_winsz(pty_n, 132, 50);
-    let (cols, rows) = crate::drivers::pty::get_winsz(pty_n);
-    if cols != 132 || rows != 50 {
-        test_fail!("pty", "winsz: got {}x{}, want 132x50", cols, rows);
-        ok = false;
-    } else {
-        test_println!("  winsz set/get → {}x{} ✓", cols, rows);
+    // A writer that was ended in its sleep does not keep others out.
+    let t = Terminal::pseudo(0);
+    t.test_set_writer(End::Slave, u64::MAX);
+    let after_dead_writer = t.write_end(End::Slave, b"x", true);
+    if after_dead_writer != (1, 0) {
+        test_fail!(NAME, "write after the writer before was ended: {:?}", after_dead_writer);
+        return false;
     }
-
-    // Unlock slave and free
-    crate::drivers::pty::unlock_slave(pty_n);
-    crate::drivers::pty::free(pty_n);
-    test_println!("  pty::free() ✓");
-
-    if ok { test_pass!("PTY — /dev/ptmx alloc + slave I/O"); }
-    ok
+    test_pass!(NAME);
+    true
 }
 
 // ── Test 78: SysV SHM — shmget / shmat / shmdt / shmctl ──────────────────────
@@ -58542,6 +58562,9 @@ fn test_user_range_ioctls() -> bool {
     io(&mut p, "ptmx", "TIOCGPTN", ptmx, 0x8004_5430, 4, is_zero);
     let pts = sys_open_test(&alloc::format!("/dev/pts/{}", p.u32_at(0)), 2);
     p.check(pts >= 0, "open the pty slave", pts);
+    if let Some((pair, _, _)) = crate::drivers::pty::lookup(crate::proc::current_pid(), pts as usize) {
+        pair.give_to(crate::proc::current_pid()); // TIOCGPGRP and TIOCGETSID need it
+    }
     // Each "get" leaves in the user page the object its "set" then reads.
     for (dev, fd) in [("tty", tty), ("ptmx", ptmx), ("pts", pts)] {
         for (name, req, len) in [
@@ -72256,7 +72279,7 @@ fn test_274_udp_connect_auto_bind() -> bool {
 //   2. ioctl(master, TIOCGPTN, &n)      → slave number N
 //   3. ioctl(master, TIOCSPTLCK, &zero) → unlock the slave
 //   4. open("/dev/pts/N", O_RDWR)       → slave fd
-//   5. write(slave, "hello\n", 6)       → master sees "hello\n"
+//   5. write(slave, "hello\n", 6)       → master sees "hello\r\n"
 //   6. write(master, "world\n", 6)      → slave sees "world\n"
 //   7. ioctl(slave,  TCGETS, &t)        → struct termios populated
 //   8. ioctl(slave,  TCSETS, &raw)      → flip slave to raw mode
@@ -72377,7 +72400,8 @@ fn test_275_pty_syscall_smoke() -> bool {
     let mut rx = [0u8; 32];
     let r = dispatch(SYS_READ, master as u64, rx.as_mut_ptr() as u64,
                      rx.len() as u64, 0, 0, 0);
-    if r != s2m_msg.len() as i64 || &rx[..r.max(0) as usize] != s2m_msg {
+    // Output processing makes CR LF of the newline (termios(3) ONLCR).
+    if &rx[..r.max(0) as usize] != b"hello\r\n" {
         test_fail!("275/master-read",
             "master read returned {} bytes (data {:?})", r, &rx[..r.max(0) as usize]);
         ok = false;

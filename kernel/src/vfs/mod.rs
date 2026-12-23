@@ -23,6 +23,7 @@ pub mod tmpfs;
 pub mod proc_pid;
 pub mod procfs;
 pub mod sysfs;
+pub mod devpts;
 
 extern crate alloc;
 
@@ -834,7 +835,8 @@ impl FileDescriptor {
             FileType::InotifyFd => (15, self.inode + 1, 0, 0o600),
             // Device numbers: see `drivers::pty`.
             FileType::PtyMaster => (16, 0x100 + self.inode, makedev(5, 2), 0o666),
-            FileType::PtySlave => (16, 1 + self.inode, makedev(136, self.inode), 0o666),
+            FileType::PtySlave => (16, 1 + self.inode, makedev(136, self.inode),
+                                   crate::drivers::pty::mode(self.inode).unwrap_or(0o666)),
             _ => return None,
         };
         Some(ObjectStat {
@@ -928,7 +930,6 @@ pub fn init() {
     let _ = create_file("/dev/urandom");
     let _ = create_file("/dev/random");
     create_console_nodes();
-    let _ = create_file("/dev/ptmx");
     let _ = mkdir("/dev/pts");
     // /dev/shm — POSIX shared memory (tmpfs on Linux).
     // Firefox IPC falls back to shm_open() when memfd_create fails.
@@ -1121,6 +1122,7 @@ pub fn init() {
         mount("/sys", Box::new(sys_fs), sys_root);
         crate::serial_println!("[VFS] SysFs mounted at /sys");
     }
+    mount("/dev/pts", Box::new(devpts::DevPts), devpts::ROOT_INODE);
 
     crate::serial_println!("[VFS] Initialized with root ramfs, standard directories created");
 }
@@ -2167,12 +2169,12 @@ pub fn create_file(path: &str) -> VfsResult<()> {
     Ok(())
 }
 
-/// `(mount, inode)` of `/dev/console` and `/dev/tty`.
-static CONSOLE_NODES: Mutex<[Option<(usize, u64)>; 2]> = Mutex::new([None; 2]);
+/// `(mount, inode)` of `/dev/console`, `/dev/tty` and `/dev/ptmx`.
+static CONSOLE_NODES: Mutex<[Option<(usize, u64)>; 3]> = Mutex::new([None; 3]);
 
-/// Create the device nodes of the console.
+/// Create the device nodes of terminals.
 fn create_console_nodes() {
-    for (i, path) in ["/dev/console", "/dev/tty"].into_iter().enumerate() {
+    for (i, path) in ["/dev/console", "/dev/tty", "/dev/ptmx"].into_iter().enumerate() {
         let node = resolve_parent(path, VfsError::FileExists).ok().and_then(|LastName { dir, name, .. }| {
             let inode = fs_at(dir.mount)?.0.create_char_device(dir.inode, name).ok()?;
             path_cache::invalidate(dir.mount, dir.inode, name);
@@ -2183,18 +2185,20 @@ fn create_console_nodes() {
 }
 
 /// What a device node opens.
-#[derive(PartialEq)]
-enum Device { Console, PtySlave(u8), Other }
+enum Device { Console, Pty(FileDescriptor), Other }
 
 /// open(2) of the device node `(mount, inode)`.  `/dev/tty` is the caller's
 /// controlling terminal; without one the open fails with ENXIO.  Opening
 /// `/dev/console` can give a session leader its controlling terminal.
 fn open_device_node(mount: usize, inode: u64, open_flags: u32) -> VfsResult<Device> {
-    let [console, tty] = *CONSOLE_NODES.lock();
+    let [console, tty, ptmx] = *CONSOLE_NODES.lock();
     let terminal = &crate::drivers::tty::TTY0;
     if tty == Some((mount, inode)) {
         if terminal.controls_caller() { return Ok(Device::Console); }
-        return crate::drivers::tty::caller_pty().map(Device::PtySlave).ok_or(VfsError::NoDevice);
+        return crate::drivers::pty::open_controlling(open_flags).map(Device::Pty).ok_or(VfsError::NoDevice);
+    }
+    if ptmx == Some((mount, inode)) {
+        return crate::drivers::pty::open_master(open_flags).map(Device::Pty);
     }
     if console != Some((mount, inode)) { return Ok(Device::Other); }
     terminal.opened(open_flags);
@@ -2815,10 +2819,16 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
     let file_stat = fs.stat(inode)?;
 
-    let device = if file_stat.file_type == FileType::CharDevice {
-        open_device_node(mount_idx, inode, open_flags)?
-    } else {
-        Device::Other
+    let device = match file_stat.file_type {
+        FileType::CharDevice => open_device_node(mount_idx, inode, open_flags)?,
+        FileType::PtySlave =>
+            Device::Pty(crate::drivers::pty::open_slave(devpts::pair_number(inode), open_flags)?),
+        _ => Device::Other,
+    };
+    let is_console = match device {
+        Device::Pty(fd) => return crate::drivers::pty::install(pid, fd, open_flags),
+        Device::Console => true,
+        Device::Other => false,
     };
 
     if open_flags & flags::O_TRUNC != 0 && file_stat.file_type == FileType::RegularFile {
@@ -2830,20 +2840,15 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
     }
 
     let cloexec = (open_flags & 0x0008_0000) != 0; // O_CLOEXEC
-    let fd = match device {
-        Device::PtySlave(n) => {
-            FileDescriptor { flags: open_flags, cloexec, ..FileDescriptor::pty_slave(n) }
-        }
-        _ => FileDescriptor {
-            inode,
-            mount_idx,
-            offset: 0,
-            flags: open_flags,
-            file_type: file_stat.file_type,
-            is_console: device == Device::Console,
-            cloexec,
-            open_path,
-        },
+    let fd = FileDescriptor {
+        inode,
+        mount_idx,
+        offset: 0,
+        flags: open_flags,
+        file_type: file_stat.file_type,
+        is_console,
+        cloexec,
+        open_path,
     };
 
     // Add to process's fd table.
@@ -2932,6 +2937,8 @@ pub fn close(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<()> {
                 crate::ipc::pipe::pipe_close_reader(inode);
             }
         }
+
+        crate::drivers::pty::closed_end(file_type, inode);
 
         // C5: unlink-on-last-close — check if this inode was deferred-deleted.
         if !is_console && mount_idx != usize::MAX
@@ -3042,22 +3049,8 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
                 Err(_) => Err(VfsError::BadFd),
             }
         }
-        FileType::PtyMaster => {
-            let pty_n = inode as u8;
-            if !crate::drivers::pty::master_readable(pty_n) {
-                return Err(VfsError::WouldBlock);
-            }
-            let slice = unsafe { core::slice::from_raw_parts_mut(buf, count) };
-            Ok(crate::drivers::pty::master_read(pty_n, slice))
-        }
-        FileType::PtySlave => {
-            let pty_n = inode as u8;
-            if !crate::drivers::pty::slave_readable(pty_n) {
-                return Err(VfsError::WouldBlock);
-            }
-            let slice = unsafe { core::slice::from_raw_parts_mut(buf, count) };
-            Ok(crate::drivers::pty::slave_read(pty_n, slice))
-        }
+        // Terminals can block and are read through `syscall::terminal_rw`.
+        FileType::PtyMaster | FileType::PtySlave => Err(VfsError::Unsupported),
         _ => {
             // ── Special character devices ─────────────────────────────────────────
             // bit 26 = /dev/null  → always return 0 bytes (EOF)
@@ -3359,17 +3352,9 @@ pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usi
          fd.open_path.clone())
     };
 
-    // PTY write paths
+    // Terminals can block and are written to through `syscall::terminal_rw`.
+    if matches!(file_type, FileType::PtyMaster | FileType::PtySlave) { return Err(VfsError::Unsupported); }
     let data = unsafe { core::slice::from_raw_parts(buf, count) };
-    match file_type {
-        FileType::PtyMaster => {
-            return Ok(crate::drivers::pty::master_write(inode as u8, data));
-        }
-        FileType::PtySlave => {
-            return Ok(crate::drivers::pty::slave_write(inode as u8, data));
-        }
-        _ => {}
-    }
 
     // Special character devices: accept writes silently.
     if fd_flags & (0x0400_0000 | 0x0200_0000 | 0x0100_0000) != 0 {

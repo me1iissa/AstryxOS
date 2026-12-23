@@ -1184,7 +1184,7 @@ pub fn scm_drop_fds(fds: Vec<crate::vfs::FileDescriptor>) {
         } else if fd.file_type == crate::vfs::FileType::InotifyFd {
             crate::ipc::inotify::close(fd.inode); // as for an eventfd
         } else {
-            crate::proc::release_detached_fd(&fd); // AF_INET socket, timerfd, signalfd
+            crate::proc::release_detached_fd(&fd); // AF_INET socket, timerfd, signalfd, pty end
         }
     }
 }
@@ -3819,6 +3819,9 @@ pub(crate) fn sys_waitpid(pid: i64, options: u32) -> i64 {
 
 /// ioctl — dispatch based on which device the fd refers to.
 pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
+    // A request is 32 bits wide.  A C library that passes it as an `int` extends
+    // the sign of those with the top bit set, such as TIOCGPTN.
+    let request = request & 0xFFFF_FFFF;
     // Look up the fd's open_path and file_type FIRST.  Historically fds
     // 0..=2 were short-circuited to `tty_ioctl` on the assumption they
     // were always the kernel console, but a process that closes its
@@ -3827,7 +3830,7 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     // `open(2)` guarantees the lowest free descriptor.  Routing by
     // file_type instead of by fd number keeps the per-pair termios
     // contract intact for those callers.
-    let (open_path, file_type, inode, is_console, fd_present, flags) = {
+    let (open_path, is_console, fd_present, flags) = {
         let pid = crate::proc::current_pid_lockless();
         let procs = crate::proc::PROCESS_TABLE.lock();
         let fd_opt = procs.iter()
@@ -3835,8 +3838,8 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
             .and_then(|p| p.file_descriptors.get(fd_num))
             .and_then(|f| f.as_ref());
         match fd_opt {
-            Some(f) => (f.open_path.clone(), f.file_type, f.inode, f.is_console, true, f.flags),
-            None    => (alloc::string::String::new(), crate::vfs::FileType::RegularFile, 0, false, false, crate::vfs::flags::O_RDWR),
+            Some(f) => (f.open_path.clone(), f.is_console, true, f.flags),
+            None    => (alloc::string::String::new(), false, false, crate::vfs::flags::O_RDWR),
         }
     };
 
@@ -3857,230 +3860,19 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
         return crate::drivers::tty::TTY0.ioctl(request, arg_ptr as u64, may_read);
     }
 
-    // PTY ioctls.  Both ends route through per-pair handlers so a TUI
-    // setting raw mode on its slave does not perturb the kernel-console
-    // `TTY0` (which `drivers::tty::tty_ioctl` mutates).  See POSIX
-    // `termios(3)` for the per-fd attribute model and `pty(7)` for the
-    // master/slave distinction.
-    match file_type {
-        crate::vfs::FileType::PtyMaster => {
-            return sys_pty_master_ioctl(inode as u8, request, arg_ptr);
-        }
-        crate::vfs::FileType::PtySlave => {
-            return sys_pty_slave_ioctl(inode as u8, request, arg_ptr);
-        }
-        _ => {}
-    }
+    // Each pseudo-terminal pair is a terminal of its own (pty(7)).
+    let pid = crate::proc::current_pid_lockless();
+    if let Some(r) = crate::drivers::pty::ioctl(pid, fd_num, request, arg_ptr as u64) { return r; }
 
     if open_path == "/dev/fb0" {
         sys_fbdev_ioctl(request, arg_ptr)
     } else if open_path.starts_with("/dev/input/") {
         sys_input_ioctl(request, arg_ptr)
-    } else if open_path.starts_with("/dev/pts") {
-        crate::drivers::tty::tty_ioctl(request, arg_ptr)
     } else if open_path == "/dev/dsp" {
         sys_dsp_ioctl(request, arg_ptr)
     } else {
         0 // silently accept unknown ioctls
     }
-}
-
-/// Ioctls for the PTY master side (/dev/ptmx).
-///
-/// The master handles PTY-management ioctls (`TIOCGPTN`, `TIOCSPTLCK`,
-/// `TIOCGPTLCK`) and the winsize accessors (`TIOCGWINSZ`, `TIOCSWINSZ`).
-/// `TCGETS` / `TCSETS` on the master end are routed to the same per-pair
-/// `Termios` the slave sees, which is the documented Linux semantics for
-/// PTY pairs — `man pty(7)` and `Documentation/admin-guide/devices.txt`
-/// section "PTY major/minor allocation".
-pub(crate) fn sys_pty_master_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) -> i64 {
-    // TIOCGPTN (0x80045430) — get slave number
-    const TIOCGPTN:   u64 = 0x8004_5430;
-    // TIOCSPTLCK (0x40045431) — set slave lock (0 = unlock)
-    const TIOCSPTLCK: u64 = 0x4004_5431;
-    // TIOCGPTLCK (0x80045439) — get lock state
-    const TIOCGPTLCK: u64 = 0x8004_5439;
-    // Per-pair termios + winsize accessors shared with the slave path.
-    use crate::drivers::tty::{
-        TCGETS, TCSETS, TCSETSW, TCSETSF,
-        TIOCGWINSZ, TIOCSWINSZ, TIOCGPGRP, TIOCSPGRP,
-        TIOCSCTTY, TIOCNOTTY, TIOCGETSID,
-        Winsize,
-    };
-
-    let arg_len = match request {
-        TIOCGPTN | TIOCSPTLCK | TIOCGPTLCK => 4,
-        _ => crate::drivers::tty::ioctl_arg_len(request),
-    };
-    if !user_buf_ok(arg_ptr as u64, arg_len) { return -14; } // EFAULT — ioctl(2)
-
-    // SMAP bracket — arg_ptr is a user-VA from the syscall arg.
-    // Bracketing once at the top covers all match arms.
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    match request {
-        TIOCGPTN => {
-            if !arg_ptr.is_null() {
-                unsafe { core::ptr::write(arg_ptr as *mut u32, pty_n as u32); }
-            }
-            0
-        }
-        TIOCSPTLCK => {
-            if !arg_ptr.is_null() {
-                let lock_val = unsafe { core::ptr::read(arg_ptr as *const i32) };
-                if lock_val == 0 {
-                    crate::drivers::pty::unlock_slave(pty_n);
-                }
-            }
-            0
-        }
-        TIOCGPTLCK => {
-            if !arg_ptr.is_null() {
-                unsafe { core::ptr::write(arg_ptr as *mut i32, 0i32); } // unlocked
-            }
-            0
-        }
-        TIOCGWINSZ => {
-            if !arg_ptr.is_null() {
-                let ws = crate::drivers::pty::get_winsize_full(pty_n);
-                unsafe { core::ptr::write_unaligned(arg_ptr as *mut Winsize, ws); }
-            }
-            0
-        }
-        TIOCSWINSZ => {
-            if !arg_ptr.is_null() {
-                let ws = unsafe { core::ptr::read_unaligned(arg_ptr as *const Winsize) };
-                crate::drivers::pty::set_winsize_full(pty_n, ws);
-            }
-            0
-        }
-        TCGETS => pty_tcgets(pty_n, arg_ptr),
-        TCSETS  => pty_tcsets(pty_n, arg_ptr, /*flush=*/false),
-        TCSETSW => pty_tcsets(pty_n, arg_ptr, /*flush=*/false),
-        TCSETSF => pty_tcsets(pty_n, arg_ptr, /*flush=*/true),
-        TIOCGPGRP => {
-            if !arg_ptr.is_null() {
-                let pgid = crate::drivers::pty::get_fg_pgid(pty_n) as i32;
-                unsafe { core::ptr::write_unaligned(arg_ptr as *mut i32, pgid); }
-            }
-            0
-        }
-        TIOCSPGRP => {
-            if !arg_ptr.is_null() {
-                let pgid = unsafe { core::ptr::read_unaligned(arg_ptr as *const i32) };
-                let sid = crate::drivers::tty::Caller::current().map_or(0, |c| c.sid);
-                crate::drivers::pty::set_fg_pgid(pty_n, pgid as u32, sid);
-            }
-            0
-        }
-        TIOCSCTTY | TIOCNOTTY => 0,  // controlling-tty stubs
-        TIOCGETSID => {
-            if !arg_ptr.is_null() {
-                let pid = crate::proc::current_pid() as i32;
-                unsafe { core::ptr::write_unaligned(arg_ptr as *mut i32, pid); }
-            }
-            0
-        }
-        _ => 0, // Accept all other ioctls silently
-    }
-}
-
-/// Ioctls for the PTY slave side (/dev/pts/N).
-///
-/// Mirror image of `sys_pty_master_ioctl` minus the PTMX-specific
-/// requests (`TIOCGPTN`, `TIOCSPTLCK`).  Per POSIX `termios(3)` and
-/// `pty(7)`, `tcgetattr`/`tcsetattr` on a slave fd MUST operate on the
-/// same `Termios` the master sees — both ends share the line-discipline
-/// configuration.
-pub(crate) fn sys_pty_slave_ioctl(pty_n: u8, request: u64, arg_ptr: *mut u8) -> i64 {
-    use crate::drivers::tty::{
-        TCGETS, TCSETS, TCSETSW, TCSETSF,
-        TIOCGWINSZ, TIOCSWINSZ, TIOCGPGRP, TIOCSPGRP,
-        TIOCSCTTY, TIOCNOTTY, TIOCGETSID,
-        Winsize,
-    };
-
-    if !user_buf_ok(arg_ptr as u64, crate::drivers::tty::ioctl_arg_len(request)) {
-        return -14; // EFAULT — ioctl(2)
-    }
-    let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    match request {
-        TCGETS => pty_tcgets(pty_n, arg_ptr),
-        TCSETS  => pty_tcsets(pty_n, arg_ptr, /*flush=*/false),
-        TCSETSW => pty_tcsets(pty_n, arg_ptr, /*flush=*/false),
-        TCSETSF => pty_tcsets(pty_n, arg_ptr, /*flush=*/true),
-        TIOCGWINSZ => {
-            if !arg_ptr.is_null() {
-                let ws = crate::drivers::pty::get_winsize_full(pty_n);
-                unsafe { core::ptr::write_unaligned(arg_ptr as *mut Winsize, ws); }
-            }
-            0
-        }
-        TIOCSWINSZ => {
-            if !arg_ptr.is_null() {
-                let ws = unsafe { core::ptr::read_unaligned(arg_ptr as *const Winsize) };
-                crate::drivers::pty::set_winsize_full(pty_n, ws);
-            }
-            0
-        }
-        TIOCGPGRP => {
-            if !arg_ptr.is_null() {
-                // Until the caller's session sets a foreground group, its
-                // processes are in the foreground.  An interactive shell sends
-                // itself SIGTTIN until tcgetpgrp() is its own group, so any
-                // other answer keeps it from starting.
-                use crate::drivers::pty::{fg_pgid_set_by_session, get_fg_pgid};
-                let pgid = match crate::drivers::tty::Caller::current() {
-                    Some(c) => fg_pgid_set_by_session(pty_n, c.sid).unwrap_or(c.pgid),
-                    None => get_fg_pgid(pty_n),
-                } as i32;
-                unsafe { core::ptr::write_unaligned(arg_ptr as *mut i32, pgid); }
-            }
-            0
-        }
-        TIOCSPGRP => {
-            if !arg_ptr.is_null() {
-                let pgid = unsafe { core::ptr::read_unaligned(arg_ptr as *const i32) };
-                let sid = crate::drivers::tty::Caller::current().map_or(0, |c| c.sid);
-                crate::drivers::pty::set_fg_pgid(pty_n, pgid as u32, sid);
-            }
-            0
-        }
-        TIOCSCTTY | TIOCNOTTY => 0,
-        TIOCGETSID => {
-            if !arg_ptr.is_null() {
-                let pid = crate::proc::current_pid() as i32;
-                unsafe { core::ptr::write_unaligned(arg_ptr as *mut i32, pid); }
-            }
-            0
-        }
-        _ => 0,  // Accept all other ioctls silently (e.g. TIOCMGET, FIONREAD)
-    }
-}
-
-/// Shared TCGETS handler — copies the pair's `Termios` into `arg_ptr`.
-/// Must be called inside an enclosing `UserGuard` bracket (the caller
-/// `sys_pty_*_ioctl` brackets the whole match).
-fn pty_tcgets(pty_n: u8, arg_ptr: *mut u8) -> i64 {
-    use crate::drivers::tty::Termios;
-    if arg_ptr.is_null() { return -14; } // EFAULT
-    let t = crate::drivers::pty::get_termios(pty_n);
-    unsafe { core::ptr::write_unaligned(arg_ptr as *mut Termios, t); }
-    0
-}
-
-/// Shared TCSETS / TCSETSW / TCSETSF handler.  `flush=true` selects the
-/// TCSETSF (TCSAFLUSH) variant which also discards both ring buffers
-/// before applying the new attributes — POSIX `termios(3)`.
-fn pty_tcsets(pty_n: u8, arg_ptr: *const u8, flush: bool) -> i64 {
-    use crate::drivers::tty::Termios;
-    if arg_ptr.is_null() { return -14; } // EFAULT
-    let t = unsafe { core::ptr::read_unaligned(arg_ptr as *const Termios) };
-    if flush {
-        crate::drivers::pty::set_termios_flush(pty_n, t);
-    } else {
-        crate::drivers::pty::set_termios(pty_n, t);
-    }
-    0
 }
 
 // ===== fbdev ioctls =========================================================
@@ -5524,7 +5316,7 @@ pub(crate) fn sys_lseek(fd_num: usize, offset: i64, whence: u32) -> i64 {
             Some(fd) => fd,
             None => return -9,
         };
-        if fd.is_console {
+        if fd.is_console || crate::drivers::pty::is_end(fd) {
             return -29; // ESPIPE
         }
         if whence == SEEK_SET {
@@ -5576,7 +5368,7 @@ pub(crate) fn sys_lseek(fd_num: usize, offset: i64, whence: u32) -> i64 {
             Some(fd) => fd,
             None => return -9, // EBADF
         };
-        if fd.is_console {
+        if fd.is_console || crate::drivers::pty::is_end(fd) {
             return -29; // ESPIPE
         }
         (fd.mount_idx, fd.inode)
@@ -5698,6 +5490,7 @@ pub(crate) fn dup_from(old_fd: usize, min: usize, cloexec: bool) -> i64 {
         crate::ipc::inotify::inc_ref(fd_clone.inode);
     }
     crate::proc::add_shared_ref(&fd_clone);
+    crate::drivers::pty::duplicated(&fd_clone);
 
     proc.file_descriptors[slot] = Some(fd_clone);
     slot as i64
@@ -5764,6 +5557,7 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
         crate::ipc::inotify::inc_ref(fd_clone.inode);
     }
     crate::proc::add_shared_ref(&fd_clone);
+    crate::drivers::pty::duplicated(&fd_clone);
 
     // Grow the table if needed
     while proc.file_descriptors.len() <= new_fd {
@@ -6182,6 +5976,8 @@ pub(crate) fn poll_revents(pid: u64, fd: usize, events: u16) -> u16 {
         if crate::ipc::signalfd::is_readable(get_signalfd_id(pid, fd)) { events & POLLIN } else { 0 }
     } else if is_inotify_fd(pid, fd) {
         if crate::ipc::inotify::is_readable(get_inotify_id(pid, fd)) { events & POLLIN } else { 0 }
+    } else if let Some(state) = crate::drivers::pty::poll(pid, fd) {
+        state & (events | POLLHUP)
     } else {
         events & (POLLIN | POLLOUT) // regular file always ready
     }
@@ -6222,18 +6018,24 @@ pub(crate) fn console_fd_flags(pid: u64, fd: usize) -> Option<u32> {
         .map(|f| f.flags)
 }
 
-/// read(2) (`write` false) or write(2) on a console descriptor; `None` if `fd`
-/// is something else.  The caller has range-checked the buffer.
-pub(crate) fn console_rw(pid: u64, fd: usize, buf: u64, count: usize, write: bool) -> Option<i64> {
-    let flags = console_fd_flags(pid, fd)?;
+/// read(2) (`write` false) or write(2) on a descriptor of the console or a
+/// pseudo-terminal; `None` if `fd` is something else.  The caller has
+/// range-checked the buffer.
+pub(crate) fn terminal_rw(pid: u64, fd: usize, buf: u64, count: usize, write: bool) -> Option<i64> {
+    let (pair, flags) = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        let f = procs.iter().find(|p| p.pid == pid)?.file_descriptors.get(fd)?.as_ref()?;
+        (if f.is_console { None } else { Some(crate::drivers::pty::behind(f)?) }, f.flags)
+    };
     let refused = if write { crate::vfs::flags::O_RDONLY } else { crate::vfs::flags::O_WRONLY };
+    let nonblock = flags & 0x0800 != 0;
     let tty = &crate::drivers::tty::TTY0;
-    Some(if flags & 3 == refused {
-        -9 // EBADF: not open for this
-    } else if write {
-        tty.write_user(buf as *const u8, count)
-    } else {
-        tty.read_user(buf as *mut u8, count, flags & 0x0800 != 0)
+    Some(match pair {
+        _ if flags & 3 == refused => -9, // EBADF: not open for this
+        Some((pty, end)) if write => pty.write_end_user(end, buf as *const u8, count, nonblock),
+        Some((pty, end)) => pty.read_end(end, buf as *mut u8, count, nonblock),
+        None if write => tty.write_user(buf as *const u8, count),
+        None => tty.read_user(buf as *mut u8, count, nonblock),
     })
 }
 

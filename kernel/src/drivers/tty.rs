@@ -6,6 +6,9 @@
 //! `Terminal` knows about the keyboard or the display: input comes in through
 //! [`Terminal::receive`], output leaves through the function given to
 //! [`Terminal::new`], so another kind of terminal can use the same object.
+//! The slave end of a pseudo-terminal pair is one too ([`Terminal::pseudo`]);
+//! what is written to it stays in the state until the master end is read.
+//! `drivers::pty` has the table of pairs and their names.
 //!
 //! Contract: POSIX.1-2017 XBD chapter 11 (General Terminal Interface);
 //! termios(3); ioctl_tty(2).
@@ -24,7 +27,7 @@
 //! The state lock is held only for short work and no other lock is taken under
 //! it: pollers evaluate [`Terminal::readable_by`] while they hold the poll bell.
 //! Signals are sent, sleepers woken and bytes output after it is released.
-//! The `readers` list comes before the state lock and `PROCESS_TABLE`.
+//! The `sleepers` list comes before the state lock and `PROCESS_TABLE`.
 //!
 //! Output is slow (the serial line).  It has its own lock, `output_turn`, which
 //! comes before the state lock, and which the input path never waits for: echo
@@ -40,7 +43,7 @@ use spin::{Mutex, MutexGuard};
 use crate::arch::x86_64::{irq, smap::UserGuard};
 use crate::ipc::waitlist::{self, PollBellSource, WaitList};
 use crate::mm::uaccess::{copy_in_user, copy_out_user, get_user_u32, put_user_u32};
-use crate::proc::{Pid, WaitClass};
+use crate::proc::{Pid, Tid, WaitClass};
 
 // ── termios flag constants (Linux-compatible values) ────────────────────────
 
@@ -106,8 +109,14 @@ pub const VWERASE: usize = 14;
 pub const VLNEXT: usize  = 15;
 pub const VEOL2: usize   = 16;
 
-/// Most bytes of unread input a terminal keeps (MAX_INPUT); more is dropped.
+/// Most bytes of unread input a terminal keeps (MAX_INPUT).  More is dropped,
+/// except on a pseudo-terminal, where the writer waits.
 const INPUT_MAX: usize = 4096;
+/// Most bytes of a pseudo-terminal's output that wait for the master's reader.
+const OUTPUT_MAX: usize = 4096;
+/// Echo may go further than that, because nobody waits for room to echo; what
+/// does not fit then is not shown.
+const ECHO_MAX: usize = 2 * OUTPUT_MAX;
 
 // ── ioctl request numbers ───────────────────────────────────────────────────
 
@@ -126,6 +135,7 @@ const TCSBRK: u64         = 0x5409; // tcsendbreak, tcdrain
 const TCXONC: u64         = 0x540a; // tcflow
 const TCFLSH: u64         = 0x540b; // tcflush
 const FIONREAD: u64       = 0x541b; // bytes a read would return
+const TIOCOUTQ: u64       = 0x5411; // bytes not output yet
 
 // ── Structures ──────────────────────────────────────────────────────────────
 
@@ -210,6 +220,8 @@ pub struct Tty {
     /// Canonical mode: finished lines, oldest first.  A line ended by the EOF
     /// character does not contain it, so an empty line here is an end of file.
     lines: VecDeque<Vec<u8>>,
+    /// Size of `lines`; an end of file counts as one byte.
+    lines_size: usize,
     /// Canonical mode: the line being typed.  Non-canonical: all unread input.
     pending: Vec<u8>,
     /// The session this terminal controls, if any.
@@ -218,8 +230,51 @@ pub struct Tty {
     foreground: u32,
     /// Members of the session that gave the terminal up (TIOCNOTTY).
     gave_up: Vec<Pid>,
-    /// Echo that has not been output yet.
+    /// Echo that has not been output yet.  On a pseudo-terminal: that is held
+    /// back because the slave's output is stopped.
     echoed: Vec<u8>,
+    /// Pseudo-terminal only: writing to each end, indexed by [`End`].
+    writing: [Writing; 2],
+    /// Pseudo-terminal only: the other end.
+    master: Option<Master>,
+}
+
+/// What a pseudo-terminal has where other terminals have a device (pty(7)).
+struct Master {
+    /// Output of the slave that has not been read from the master.
+    output: Vec<u8>,
+    /// The slave was open and no descriptor for it is left.
+    slave_closed: bool,
+    /// No descriptor for the master is left, which hangs up the slave for good.
+    hung_up: bool,
+}
+
+/// The state of writing to one end of a pseudo-terminal.
+#[derive(Clone, Copy)]
+struct Writing {
+    /// The thread whose write(2) is under way, also while it waits for room.
+    writer: Option<Tid>,
+    /// Somebody else wants to write.
+    wanted: bool,
+    /// Stopped by tcflow(3).
+    stopped: bool,
+}
+
+impl Writing { const IDLE: Self = Writing { writer: None, wanted: false, stopped: false }; }
+
+/// The two ends of a pseudo-terminal.  Every other terminal is a `Slave`: the
+/// end that programs use as their terminal.
+#[derive(Clone, Copy, PartialEq)]
+pub enum End { Master, Slave }
+
+/// What input did, to be acted on once the state is not locked.
+struct Arrival {
+    signals: Vec<u8>,
+    foreground: Option<u32>,
+    readable: bool,
+    arrived: bool,
+    /// Something was echoed to the master's reader.
+    echoed: bool,
 }
 
 impl Tty {
@@ -228,11 +283,14 @@ impl Tty {
             termios: Termios::default_cooked(),
             winsize: Winsize { ws_row: 25, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 },
             lines: VecDeque::new(),
+            lines_size: 0,
             pending: Vec::new(),
             session: None,
             foreground: 0,
             gave_up: Vec::new(),
             echoed: Vec::new(),
+            writing: [Writing::IDLE; 2],
+            master: None,
         }
     }
 
@@ -310,15 +368,48 @@ impl Tty {
             self.pending.push(ch);
             self.echo(ch);
         }
-        if ends_line {
-            self.lines.push_back(core::mem::take(&mut self.pending));
-        }
+        if ends_line { self.finish_line(); }
         None
+    }
+
+    fn finish_line(&mut self) {
+        self.lines_size += self.pending.len().max(1);
+        self.lines.push_back(core::mem::take(&mut self.pending));
+    }
+
+    /// Whether the line discipline has a place for `ch`, so that a writer that
+    /// can wait should not.  The rest of a line longer than the queue is dropped
+    /// (termios(3)): no reader could make room for it.  A signal character is
+    /// never kept.
+    fn accepts(&self, ch: u8) -> bool {
+        self.unread() < INPUT_MAX
+            || self.local(ICANON) && self.lines.is_empty()
+            || self.local(ISIG) && [VINTR, VQUIT, VSUSP].iter().any(|&i| self.is_special(ch, i))
+    }
+
+    /// Process `bytes`; with `may_wait`, only as many as there is room for.
+    /// Returns that number.
+    fn type_in(&mut self, bytes: &[u8], may_wait: bool) -> (usize, Arrival) {
+        let (before, shown) = (self.deliverable(), self.output_size());
+        let mut signals = Vec::new();
+        let mut taken = 0;
+        for &b in bytes {
+            if may_wait && !self.accepts(b) { break; }
+            signals.extend(self.process_input(b));
+            taken += 1;
+        }
+        // A signal character may have discarded what was there before.
+        let arrived = self.deliverable() > before || !signals.is_empty();
+        let foreground = self.session.map(|_| self.foreground);
+        (taken, Arrival {
+            signals, foreground, readable: self.readable(), arrived,
+            echoed: self.output_size() > shown,
+        })
     }
 
     /// Size of the unread input; an end of file counts as one.
     fn unread(&self) -> usize {
-        self.pending.len() + self.lines.iter().map(|l| l.len().max(1)).sum::<usize>()
+        self.pending.len() + self.lines_size
     }
 
     /// Finished lines, or bytes in non-canonical mode.
@@ -347,6 +438,7 @@ impl Tty {
         };
         let n = count.min(buf.len()).min(queue.len());
         buf[..n].copy_from_slice(&queue[..n]);
+        if canonical { self.lines_size -= n.max(1); }
         queue.drain(..n);
         if canonical && queue.is_empty() { self.lines.pop_front(); }
         n
@@ -361,7 +453,46 @@ impl Tty {
         }
     }
 
+    fn hung_up(&self) -> bool { self.master.as_ref().is_some_and(|m| m.hung_up) }
+
+    /// Bytes that wait for the master's reader.
+    fn output_size(&self) -> usize { self.master.as_ref().map_or(0, |m| m.output.len()) }
+
+    /// Whether there is room for any character that is written to the slave, also
+    /// for one that becomes two.
+    fn has_output_room(&self) -> bool { self.output_size() + 2 <= OUTPUT_MAX }
+
+    fn stopped(&self, end: End) -> bool { self.writing[end as usize].stopped }
+
+    /// Writes to `end` go on after [`Tty::stopped`].
+    fn restart(&mut self, end: End) {
+        self.writing[end as usize].stopped = false;
+        if let (End::Slave, Some(m)) = (end, self.master.as_mut()) { m.output.append(&mut self.echoed); }
+    }
+
+    /// Queue `data` for the master's reader, as much as there is room for.
+    /// Returns the number of bytes taken from `data`.
+    fn write_to_master(&mut self, data: &[u8]) -> usize {
+        let Some(m) = self.master.as_mut() else { return 0 };
+        let mut output = core::mem::take(&mut m.output);
+        let mut n = 0;
+        while n < data.len() && output.len() + 2 <= OUTPUT_MAX {
+            self.process_output(&data[n..n + 1], &mut output);
+            n += 1;
+        }
+        if let Some(m) = self.master.as_mut() { m.output = output; }
+        n
+    }
+
     fn queue_echo(&mut self, data: &[u8]) {
+        let held = self.stopped(End::Slave);
+        if held && self.echoed.len() + 2 * data.len() > ECHO_MAX { return; }
+        if let Some(m) = self.master.as_mut().filter(|_| !held) {
+            let mut output = core::mem::take(&mut m.output);
+            if output.len() + 2 * data.len() <= ECHO_MAX { self.process_output(data, &mut output); }
+            if let Some(m) = self.master.as_mut() { m.output = output; }
+            return;
+        }
         let mut echoed = core::mem::take(&mut self.echoed);
         self.process_output(data, &mut echoed);
         self.echoed = echoed;
@@ -374,8 +505,9 @@ impl Tty {
         if was_canonical && !self.local(ICANON) {
             let typed = core::mem::take(&mut self.pending);
             self.pending = self.lines.drain(..).flatten().chain(typed).collect();
+            self.lines_size = 0;
         } else if !was_canonical && self.local(ICANON) && !self.pending.is_empty() {
-            self.lines.push_back(core::mem::take(&mut self.pending));
+            self.finish_line();
         }
     }
 
@@ -383,21 +515,23 @@ impl Tty {
 
     pub fn flush_input(&mut self) {
         self.lines.clear();
+        self.lines_size = 0;
         self.pending.clear();
     }
 
     /// Whether this is the controlling terminal of process `pid` of session
     /// `sid`.  Following the session makes fork(2) inherit it, execve(2) keep it
-    /// and setsid(2) drop it.
+    /// and setsid(2) drop it.  A terminal that was hung up controls nobody.
     fn controls(&self, pid: Pid, sid: u32) -> bool {
-        self.session == Some(sid) && !self.gave_up.contains(&pid)
+        self.session == Some(sid) && !self.gave_up.contains(&pid) && !self.hung_up()
     }
 
     /// Input belongs to the terminal's session while it has one.  A reader from
     /// outside waits until the session ends, so it cannot take lines typed for
-    /// a program in it.
+    /// a program in it.  That is for the console, which any program can open; a
+    /// pseudo-terminal belongs to the program that made it.
     fn gives_input_to(&self, c: &Caller) -> bool {
-        self.session.is_none() || self.controls(c.pid, c.sid)
+        self.master.is_some() || self.session.is_none() || self.controls(c.pid, c.sid)
     }
 
     fn set_session(&mut self, sid: u32, foreground: u32) {
@@ -432,17 +566,45 @@ impl Tty {
 const OUTPUT_CHUNK: usize = 256;
 
 /// What the terminal needs to know about the calling process.
-pub(crate) struct Caller { pid: Pid, pub(crate) sid: u32, pub(crate) pgid: u32, privileged: bool }
+pub(crate) struct Caller {
+    pid: Pid,
+    pub(crate) sid: u32,
+    pub(crate) pgid: u32,
+    privileged: bool,
+    /// When its alarm(2) or setitimer(2) is due, in ticks.
+    alarm_at: u64,
+}
 
 impl Caller {
     pub(crate) fn current() -> Option<Self> { Self::of(crate::proc::current_pid_lockless()) }
 
-    fn of(pid: Pid) -> Option<Self> {
+    pub(crate) fn of(pid: Pid) -> Option<Self> {
         crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
-            .map(|p| Caller { pid, sid: p.sid, pgid: p.pgid, privileged: p.euid == 0 })
+            .map(|p| Caller {
+                pid, sid: p.sid, pgid: p.pgid, privileged: p.euid == 0,
+                alarm_at: if p.alarm_deadline_ticks == 0 { u64::MAX } else { p.alarm_deadline_ticks },
+            })
     }
 
     fn leads_session(&self) -> bool { self.pid == self.sid as Pid }
+}
+
+/// The right to write to one end of a pseudo-terminal, until it is dropped.
+pub struct WriteTurn<'a> { terminal: &'a Terminal, end: End, nested: bool }
+
+impl Drop for WriteTurn<'_> {
+    fn drop(&mut self) {
+        if self.nested { return; }
+        let wanted = {
+            let mut tty = self.terminal.lock();
+            let w = &mut tty.writing[self.end as usize];
+            // Another thread may have taken the turn over from a Dead one.
+            if w.writer != Some(crate::proc::current_tid()) { return; }
+            w.writer = None;
+            core::mem::take(&mut w.wanted)
+        };
+        if wanted { self.terminal.end_changed(self.end); }
+    }
 }
 
 /// One terminal device.
@@ -451,11 +613,14 @@ pub struct Terminal {
     /// Held while bytes are given to `output`.  See the module documentation.
     output_turn: Mutex<()>,
     unit: u8,
-    output: OutputFn,
-    /// Threads asleep in [`Terminal::read_user`].
-    readers: Mutex<WaitList>,
+    /// `None`: a pseudo-terminal, whose output waits for the master's reader.
+    output: Option<OutputFn>,
+    /// Threads asleep in read(2) or write(2) on the terminal.
+    sleepers: Mutex<WaitList>,
     /// Counts arrivals of readable input, for edge-triggered epoll watches.
     arrivals: AtomicU64,
+    /// The same for the master end: output to read, or a changed state.
+    master_arrivals: AtomicU64,
 }
 
 /// The system console.
@@ -467,11 +632,26 @@ impl Terminal {
             state: Mutex::new(Tty::new()),
             output_turn: Mutex::new(()),
             unit,
-            output,
-            readers: Mutex::new(WaitList::new()),
+            output: Some(output),
+            sleepers: Mutex::new(WaitList::new()),
             arrivals: AtomicU64::new(0),
+            master_arrivals: AtomicU64::new(0),
         }
     }
+
+    /// The terminal of pseudo-terminal pair `unit`.
+    pub fn pseudo(unit: u8) -> Self {
+        let mut terminal = Terminal::new(unit, |_, _| {});
+        terminal.output = None;
+        let tty = terminal.state.get_mut();
+        tty.winsize.ws_row = 24;
+        tty.master = Some(Master { output: Vec::new(), slave_closed: false, hung_up: false });
+        terminal
+    }
+
+    fn is_pseudo(&self) -> bool { self.output.is_none() }
+
+    pub fn unit(&self) -> u8 { self.unit }
 
     /// Lock the state; see the module documentation for what may be done under it.
     pub fn lock(&self) -> MutexGuard<'_, Tty> { self.state.lock() }
@@ -486,6 +666,27 @@ impl Terminal {
 
     pub fn arrivals(&self) -> u64 { self.arrivals.load(Ordering::Relaxed) }
 
+    pub fn arrivals_at(&self, end: End) -> u64 {
+        if end == End::Slave { &self.arrivals } else { &self.master_arrivals }.load(Ordering::Relaxed)
+    }
+
+    /// What poll(2) reports for an end of a pseudo-terminal.  An end whose other
+    /// end is closed does not block; a master's buffered output stays readable.
+    pub fn poll_end(&self, end: End) -> u16 {
+        const POLLIN: u16 = 0x0001;
+        const POLLOUT: u16 = 0x0004;
+        const POLLHUP: u16 = 0x0010;
+        let tty = self.lock();
+        let (readable, writable, hung_up) = match end {
+            End::Slave if tty.hung_up() => (true, true, true),
+            End::Slave => (tty.readable(), tty.has_output_room() && !tty.stopped(end), false),
+            End::Master => (tty.output_size() > 0, tty.accepts(0) && !tty.stopped(end),
+                            tty.master.as_ref().is_some_and(|m| m.slave_closed || m.hung_up)),
+        };
+        (if readable { POLLIN } else { 0 }) | (if writable { POLLOUT } else { 0 })
+            | if hung_up { POLLHUP } else { 0 }
+    }
+
     /// The session this terminal controls.
     pub fn session(&self) -> Option<u32> { self.lock().session }
 
@@ -495,37 +696,48 @@ impl Terminal {
 
     /// Input has arrived from the device.
     pub fn receive(&self, bytes: &[u8]) {
-        let mut signals = Vec::new();
-        let (readable, arrived, foreground) = {
-            let mut tty = self.lock();
-            let before = tty.deliverable();
-            for &b in bytes { signals.extend(tty.process_input(b)); }
-            // A signal character may have discarded what was there before.
-            let arrived = tty.deliverable() > before || !signals.is_empty();
-            (tty.readable(), arrived, tty.session.map(|_| tty.foreground))
-        };
-        for &sig in &signals { signal_group(foreground, sig); }
-        if arrived && readable {
-            self.readiness_changed();
-        } else if arrived {
-            // Not enough for poll(), but a read of fewer than MIN bytes may
-            // have what it wants.
-            self.wake_readers();
-        }
+        let (_, arrival) = self.lock().type_in(bytes, false);
+        self.announce(arrival);
         self.send_echo();
     }
 
-    /// Wake the threads blocked in read(2), to look again: for input, and for
-    /// a signal, which does not wake them by itself (`signal::kill`).
-    pub fn wake_readers(&self) {
-        let readers = self.readers.lock().drain_all();
-        waitlist::wake_tids(&readers);
+    /// Tell everybody concerned about input that was processed.
+    fn announce(&self, a: Arrival) {
+        for &sig in &a.signals { signal_group(a.foreground, sig); }
+        if a.arrived && a.readable {
+            self.readiness_changed();
+        } else if a.arrived {
+            // Not enough for poll(), but a read of fewer than MIN bytes may
+            // have what it wants.
+            self.wake_sleepers();
+        }
+        if a.echoed { self.master_changed(); }
+    }
+
+    /// Wake the threads blocked in read(2) or write(2), to look again: for
+    /// input or room, and for a signal, which does not wake them by itself
+    /// (`signal::kill`).
+    pub fn wake_sleepers(&self) {
+        let sleepers = self.sleepers.lock().drain_all();
+        waitlist::wake_tids(&sleepers);
+    }
+
+    /// Wake everybody who waits for `end`, to look again.
+    fn end_changed(&self, end: End) {
+        if end == End::Slave { self.readiness_changed() } else { self.master_changed() }
+    }
+
+    /// Wake everybody who waits for the master end, to look again.
+    fn master_changed(&self) {
+        self.master_arrivals.fetch_add(1, Ordering::Relaxed);
+        self.wake_sleepers();
+        waitlist::ring_poll_bell_for(PollBellSource::Terminal);
     }
 
     /// Wake everybody who waits for input, to look again.
     fn readiness_changed(&self) {
         self.arrivals.fetch_add(1, Ordering::Relaxed);
-        self.wake_readers();
+        self.wake_sleepers();
         waitlist::ring_poll_bell_for(PollBellSource::Terminal);
     }
 
@@ -533,66 +745,322 @@ impl Terminal {
     /// it to `buf`, which the caller has range-checked.  Returns the number of
     /// bytes (0 = end of file, or TIME ran out), -EAGAIN or -EINTR.
     pub fn read_user(&self, buf: *mut u8, count: usize, nonblock: bool) -> i64 {
+        self.read_end(End::Slave, buf, count, nonblock)
+    }
+
+    /// read(2) of either end; see [`Terminal::read_user`].
+    pub fn read_end(&self, end: End, buf: *mut u8, count: usize, nonblock: bool) -> i64 {
         if count == 0 { return 0; }
-        let mut data = alloc::vec![0u8; count.min(INPUT_MAX)];
-        match self.wait_and_read(&mut data, nonblock) {
-            Ok(n) => {
-                // SAFETY: `buf` is valid for `count >= n` bytes; no lock is held,
-                // so the copy may fault pages in.
+        let got = match end {
+            End::Slave => self.wait_and_read(count, nonblock),
+            End::Master => self.read_master(count, nonblock),
+        };
+        match got {
+            Ok(data) => {
+                // SAFETY: `buf` is valid for `count >= data.len()` bytes; no lock
+                // is held, so the copy may fault pages in.
                 unsafe {
                     let _g = UserGuard::new();
-                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf, n);
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
                 }
-                n as i64
+                data.len() as i64
             }
             Err(e) => e,
         }
     }
 
-    fn wait_and_read(&self, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
-        const TENTH: u64 = irq::TICK_HZ / 10; // the unit of TIME
+    /// Repeat `attempt` on the state until it returns `Ok`.  In between, sleep
+    /// until the terminal changes or the time in ticks that `attempt` returned
+    /// as `Err`.  -EAGAIN instead if `nonblock`, -EINTR if a signal is pending.
+    /// An alarm that is due during the sleep has to be noticed here: SIGALRM is
+    /// generated by the process itself.
+    fn wait_until<T>(
+        &self, nonblock: bool, mut attempt: impl FnMut(&mut Tty, &Caller) -> Result<T, u64>,
+    ) -> Result<T, i64> {
         let (pid, tid) = (crate::proc::current_pid_lockless(), crate::proc::current_tid());
-        let start = irq::get_ticks();
-        let (mut seen, mut last_byte) = (0, start);
         loop {
             let caller = Caller::of(pid).ok_or(-3i64)?; // ESRCH
-            // Taken before the state is examined, so that input which arrives
-            // after that finds this thread on the list.
-            let mut readers = self.readers.lock();
-            let give_up_at = {
-                let mut tty = self.lock();
-                let n = out.len();
-                if !tty.gives_input_to(&caller) {
-                    None
-                } else if tty.local(ICANON) {
-                    if tty.readable() { return Ok(tty.read(out, n)); }
-                    None
-                } else {
-                    let now = irq::get_ticks();
-                    let (min, time) = (tty.termios.c_cc[VMIN], tty.termios.c_cc[VTIME] as u64);
-                    let have = tty.pending.len();
-                    if have != seen { (seen, last_byte) = (have, now); }
-                    let deadline = match (min, time) {
-                        (0, _) => Some(start + time * TENTH),
-                        (_, 1..) if have > 0 => Some(last_byte + time * TENTH),
-                        _ => None,
-                    };
-                    if have >= n.min(min.max(1) as usize)
-                        || (nonblock && have > 0)
-                        || deadline.is_some_and(|at| now >= at)
-                    {
-                        return Ok(tty.read(out, n));
-                    }
-                    deadline
-                }
+            if caller.alarm_at <= irq::get_ticks() {
+                crate::subsys::linux::syscall::check_and_deliver_alarm(pid);
+            }
+            // Taken before the state is examined, so that a change after that
+            // finds this thread on the list.
+            let mut sleepers = self.sleepers.lock();
+            let give_up_at = match attempt(&mut self.lock(), &caller) {
+                Ok(done) => return Ok(done),
+                Err(at) => at,
             };
             if nonblock { return Err(-11); } // EAGAIN
             if crate::subsys::linux::syscall::signal_pending(pid) { return Err(-4); } // EINTR
-            readers.enqueue_self_blocked(tid, give_up_at.unwrap_or(u64::MAX), WaitClass::Uninterruptible);
-            drop(readers);
+            sleepers.enqueue_self_blocked(tid, give_up_at.min(caller.alarm_at), WaitClass::Uninterruptible);
+            drop(sleepers);
             crate::sched::schedule();
-            self.readers.lock().remove_tid(tid);
+            self.sleepers.lock().remove_tid(tid);
         }
+    }
+
+    /// Nothing is allocated for the data while the thread sleeps.
+    fn wait_and_read(&self, n: usize, nonblock: bool) -> Result<Vec<u8>, i64> {
+        const TENTH: u64 = irq::TICK_HZ / 10; // the unit of TIME
+        let start = irq::get_ticks();
+        let (mut seen, mut last_byte) = (0, start);
+        let (got, made_room) = self.wait_until(nonblock, |tty, caller| {
+            if tty.hung_up() { return Ok((Vec::new(), false)); }
+            if !tty.gives_input_to(caller) { return Err(u64::MAX); }
+            let was_full = !tty.accepts(0);
+            if tty.local(ICANON) {
+                if !tty.readable() { return Err(u64::MAX); }
+            } else {
+                let now = irq::get_ticks();
+                let (min, time) = (tty.termios.c_cc[VMIN], tty.termios.c_cc[VTIME] as u64);
+                let have = tty.pending.len();
+                if have != seen { (seen, last_byte) = (have, now); }
+                let deadline = match (min, time) {
+                    (0, _) => start + time * TENTH,
+                    (_, 1..) if have > 0 => last_byte + time * TENTH,
+                    _ => u64::MAX,
+                };
+                let enough = have >= n.min(min.max(1) as usize) || (nonblock && have > 0);
+                if !enough && now < deadline { return Err(deadline); }
+            }
+            let mut got = alloc::vec![0u8; n.min(tty.unread())];
+            let len = tty.read(&mut got, n);
+            got.truncate(len);
+            Ok((got, was_full && tty.accepts(0)))
+        })?;
+        if made_room && self.is_pseudo() { self.master_changed(); }
+        Ok(got)
+    }
+
+    /// read(2) of the master: what the slave wrote and what was echoed.  Fails
+    /// with EIO once all of it has been read and the slave is closed.
+    fn read_master(&self, count: usize, nonblock: bool) -> Result<Vec<u8>, i64> {
+        let (got, made_room) = self.wait_until(nonblock, |tty, _| {
+            let was_full = !tty.has_output_room();
+            let Some(m) = tty.master.as_mut() else { return Ok((Err(-5), false)) };
+            if m.output.is_empty() {
+                return if m.slave_closed || m.hung_up { Ok((Err(-5), false)) } else { Err(u64::MAX) };
+            }
+            let n = count.min(m.output.len());
+            let data = m.output.drain(..n).collect();
+            Ok((Ok(data), was_full && tty.has_output_room()))
+        })?;
+        if made_room { self.readiness_changed(); }
+        got
+    }
+
+    /// Wait until no other thread is writing to `end`, so that what one call
+    /// writes stays together also if it has to wait for room.  A thread that
+    /// has the turn already keeps it.  -EAGAIN or -EINTR as for a full queue.
+    pub fn write_turn(&self, end: End, nonblock: bool) -> Result<WriteTurn<'_>, i64> {
+        let me = crate::proc::current_tid();
+        // A thread that another one ended while it slept does not give the turn
+        // back.  Whether it lives is looked up without the state lock, when the
+        // turn is first found taken and then every tenth of a second.
+        let (mut asked, mut gone, mut again_at) = (None, None, 0);
+        loop {
+            let taken = self.wait_until(nonblock, |tty, _| {
+                let w = &mut tty.writing[end as usize];
+                if w.writer.is_some() && w.writer != Some(me) && w.writer != gone {
+                    w.wanted = true;
+                    let look = w.writer != asked || irq::get_ticks() >= again_at;
+                    return if look { Ok(Err(w.writer)) } else { Err(again_at) };
+                }
+                let nested = w.writer == Some(me);
+                w.writer = Some(me);
+                Ok(Ok(nested))
+            })?;
+            match taken {
+                Ok(nested) => return Ok(WriteTurn { terminal: self, end, nested }),
+                Err(writer) if writer.is_some_and(crate::proc::thread_has_ended) => gone = writer,
+                Err(writer) => (asked, again_at) = (writer, irq::get_ticks() + irq::TICK_HZ / 10),
+            }
+        }
+    }
+
+    /// Give `data` to one end of a pseudo-terminal, all of it unless `nonblock`:
+    /// from the master through the line discipline, from the slave through
+    /// output processing.  Returns the number of bytes taken, and why not all.
+    pub fn write_end(&self, end: End, data: &[u8], nonblock: bool) -> (usize, i64) {
+        let _turn = match self.write_turn(end, nonblock) {
+            Ok(turn) => turn,
+            Err(e) => return (0, e),
+        };
+        let mut done = 0;
+        while done < data.len() {
+            let rest = &data[done..];
+            let step = self.wait_until(nonblock, |tty, _| {
+                if tty.hung_up() { return Ok((Err(-5), None)); } // EIO
+                if tty.stopped(end) { return Err(u64::MAX); }
+                let (n, arrival) = match end {
+                    End::Master => { let (n, a) = tty.type_in(rest, true); (n, Some(a)) }
+                    End::Slave => (tty.write_to_master(rest), None),
+                };
+                if n == 0 { Err(u64::MAX) } else { Ok((Ok(n), arrival)) }
+            });
+            let taken = step.and_then(|(taken, arrival)| {
+                match arrival {
+                    Some(a) => self.announce(a),
+                    None if taken.is_ok() => self.master_changed(),
+                    None => {}
+                }
+                taken
+            });
+            match taken {
+                Ok(n) => done += n,
+                Err(e) => return (done, e),
+            }
+        }
+        (done, 0)
+    }
+
+    /// write(2) to one end of a pseudo-terminal, from a range-checked `buf`.
+    pub fn write_end_user(&self, end: End, buf: *const u8, count: usize, nonblock: bool) -> i64 {
+        if count == 0 { return 0; }
+        let _turn = match self.write_turn(end, nonblock) {
+            Ok(turn) => turn,
+            Err(e) => return e,
+        };
+        let mut chunk = alloc::vec![0u8; count.min(INPUT_MAX)];
+        let mut done = 0;
+        while done < count {
+            let n = chunk.len().min(count - done);
+            // SAFETY: as in `write_user`.
+            unsafe {
+                let _g = UserGuard::new();
+                core::ptr::copy_nonoverlapping(buf.add(done), chunk.as_mut_ptr(), n);
+            }
+            let (taken, e) = self.write_end(end, &chunk[..n], nonblock);
+            done += taken;
+            if e != 0 { return if done > 0 { done as i64 } else { e }; }
+            if crate::sched::reschedule_pending() { crate::sched::schedule(); }
+        }
+        done as i64
+    }
+
+    // ── The ends of a pseudo-terminal ───────────────────────────────────
+
+    pub(super) fn controls(&self, c: &Caller) -> bool { self.lock().controls(c.pid, c.sid) }
+
+    /// The slave is open (again).  The caller holds the table of pairs.
+    pub(super) fn slave_opened(&self) {
+        if let Some(m) = self.lock().master.as_mut() { m.slave_closed = false; }
+    }
+
+    /// The last descriptor of `end` is gone.  The caller holds the table of
+    /// pairs, so this takes no lock but the state, and calls
+    /// [`Terminal::end_closed`] with the result once it has released the table.
+    ///
+    /// Without its master the slave is hung up.  Without a slave, the session
+    /// that had it as its terminal has none, and output is not stopped when it
+    /// is opened again (tcflow()).
+    pub(crate) fn close_end(&self, end: End) -> Option<u32> {
+        let mut tty = self.lock();
+        if end == End::Master { tty.flush_input(); }
+        if end == End::Slave { tty.restart(End::Slave); }
+        let session = tty.session;
+        let Some(m) = tty.master.as_mut() else { return None };
+        match end {
+            End::Master => { m.hung_up = true; session }
+            End::Slave => {
+                m.slave_closed = true;
+                tty.session = None;
+                tty.gave_up.clear();
+                None
+            }
+        }
+    }
+
+    /// Both ends are closed: free what is queued, whoever still refers to this.
+    pub(super) fn discard(&self) {
+        let mut tty = self.lock();
+        (tty.lines, tty.lines_size) = (VecDeque::new(), 0);
+        (tty.pending, tty.echoed) = (Vec::new(), Vec::new());
+        if let Some(m) = tty.master.as_mut() { m.output = Vec::new(); }
+    }
+
+    /// Tell those concerned: a disconnect is SIGHUP to the leader of the
+    /// session (XBD 11.1.10), and SIGCONT so that a stopped one gets it.
+    pub(super) fn end_closed(&self, disconnected: Option<u32>) {
+        if let Some(leader @ 1..) = disconnected {
+            for sig in [crate::signal::SIGHUP, crate::signal::SIGCONT] {
+                crate::signal::kill(leader as u64, sig);
+            }
+        }
+        self.arrivals.fetch_add(1, Ordering::Relaxed);
+        self.master_changed();
+    }
+
+    /// Requests on the master end of a pseudo-terminal that are about that end;
+    /// for all others the pair is one terminal (ioctl_tty(2)).
+    pub fn master_ioctl(&self, request: u64, arg: u64, may_read: bool) -> i64 {
+        let id = match request {
+            FIONREAD => self.lock().output_size() as u32,
+            TCFLSH if arg <= 2 => {
+                if arg != 1 { // TCIFLUSH, TCIOFLUSH: what this end would read
+                    if let Some(m) = self.lock().master.as_mut() { m.output.clear(); }
+                    self.readiness_changed();
+                }
+                return 0;
+            }
+            TCXONC => return self.flow_control(End::Master, arg),
+            TIOCNOTTY => return -25, // ENOTTY: it is not the terminal of any session
+            TIOCGPGRP | TIOCGETSID => {
+                let tty = self.lock();
+                match tty.session {
+                    Some(_) if request == TIOCGPGRP => tty.foreground,
+                    Some(sid) => sid,
+                    None if request == TIOCGPGRP => 0,
+                    None => return -25,
+                }
+            }
+            _ => return self.ioctl(request, arg, may_read),
+        };
+        put_user_u32(arg, id).map_or_else(|e| e.errno(), |_| 0)
+    }
+
+    /// ioctl(2) on the slave end of a pseudo-terminal.
+    pub fn slave_ioctl(&self, request: u64, arg: u64, may_read: bool) -> i64 {
+        match self.lock().hung_up() {
+            false => {}
+            true if request == TIOCSPGRP => return -25, // ENOTTY
+            true => return -5, // EIO
+        }
+        if request == TCXONC { return self.flow_control(End::Slave, arg); }
+        self.ioctl(request, arg, may_read)
+    }
+
+    /// tcflow(3) on one end of a pseudo-terminal: stop and restart writes to it,
+    /// or send the other end the character that asks for that.
+    fn flow_control(&self, end: End, action: u64) -> i64 {
+        const TCOOFF: u64 = 0;
+        const TCOON: u64 = 1;
+        const TCIOFF: u64 = 2;
+        const TCION: u64 = 3;
+        let mut tty = self.lock();
+        match action {
+            TCOOFF => { tty.writing[end as usize].stopped = true; return 0; }
+            TCOON => tty.restart(end),
+            TCIOFF | TCION => {
+                let ch = tty.termios.c_cc[if action == TCIOFF { VSTOP } else { VSTART }];
+                if ch == 0 { return 0; }
+                if end == End::Master {
+                    let (_, arrival) = tty.type_in(&[ch], false);
+                    drop(tty);
+                    self.announce(arrival);
+                    return 0;
+                }
+                // Also while output is stopped.
+                if let Some(m) = tty.master.as_mut().filter(|m| m.output.len() < ECHO_MAX) {
+                    m.output.push(ch);
+                }
+            }
+            _ => return -22, // EINVAL
+        }
+        drop(tty);
+        self.end_changed(end); // there may be room
+        if end == End::Slave { self.master_changed(); } // and output
+        0
     }
 
     /// write(2) from `buf`, which the caller has range-checked.  Ends early,
@@ -636,7 +1104,7 @@ impl Terminal {
                 tty.process_output(data, &mut bytes);
                 bytes
             };
-            (self.output)(self.unit, &bytes);
+            if let Some(output) = self.output { output(self.unit, &bytes); }
         }
         self.send_echo();
         if crate::sched::reschedule_pending() { crate::sched::schedule(); }
@@ -646,10 +1114,11 @@ impl Terminal {
     /// to them: they call this after giving the turn back, so what was queued
     /// before the attempt here failed is seen there.
     fn send_echo(&self) {
+        let Some(output) = self.output else { return };
         while !self.lock().echoed.is_empty() {
             let Some(_turn) = self.output_turn.try_lock() else { return };
             let echoed = core::mem::take(&mut self.lock().echoed);
-            if !echoed.is_empty() { (self.output)(self.unit, &echoed); }
+            if !echoed.is_empty() { output(self.unit, &echoed); }
         }
     }
 
@@ -657,7 +1126,7 @@ impl Terminal {
 
     /// Whether this is the caller's controlling terminal.
     pub fn controls_caller(&self) -> bool {
-        Caller::current().is_some_and(|c| self.lock().controls(c.pid, c.sid))
+        Caller::current().is_some_and(|c| self.controls(&c))
     }
 
     /// open(2) of the terminal.  It becomes the controlling terminal of a
@@ -666,7 +1135,7 @@ impl Terminal {
     /// /dev/tty would then give.
     pub fn opened(&self, open_flags: u32) {
         use crate::vfs::flags::{O_NOCTTY, O_WRONLY};
-        if open_flags & O_NOCTTY == 0 && open_flags & 3 != O_WRONLY && caller_pty().is_none() {
+        if open_flags & O_NOCTTY == 0 && open_flags & 3 != O_WRONLY {
             self.acquire(false, true);
         }
     }
@@ -677,18 +1146,49 @@ impl Terminal {
     /// that only a privileged caller gets the terminal.
     fn acquire(&self, steal: bool, may_read: bool) -> i64 {
         let Some(c) = Caller::current() else { return -1 };
-        {
-            let mut tty = self.lock();
-            if c.leads_session() && tty.controls(c.pid, c.sid) { return 0; }
-            // Process 0 is the kernel, whose shell does without a session.
-            if !c.leads_session() || c.pid == 0 { return -1; } // EPERM
-            if tty.session.is_some_and(|s| s != c.sid) && !(steal && c.privileged) { return -1; }
-            if !may_read && !c.privileged { return -1; }
-            tty.set_session(c.sid, c.pgid);
-        }
+        let has_terminal = TTY0.controls(&c) || super::pty::control(&c);
+        if let Err(e) = self.claim(&c, has_terminal, steal, may_read) { return e; }
         if !self.keep_session_of(&c) { return -1; }
-        start_input_worker();
+        if !self.is_pseudo() { start_input_worker(); }
         0
+    }
+
+    /// The part of [`Terminal::acquire`] under the state lock.  An end can have
+    /// been closed since the caller looked: whoever closed it told the session
+    /// there was then, so a later one must not get the terminal.
+    fn claim(&self, c: &Caller, has_terminal: bool, steal: bool, may_read: bool) -> Result<(), i64> {
+        let mut tty = self.lock();
+        if c.leads_session() && tty.controls(c.pid, c.sid) { return Ok(()); }
+        // Process 0 is the kernel, whose shell does without a session.
+        if !c.leads_session() || c.pid == 0 { return Err(-1); } // EPERM
+        if tty.master.as_ref().is_some_and(|m| m.hung_up || m.slave_closed) { return Err(-5); } // EIO
+        // A session has at most one controlling terminal (XBD 11.1.3).
+        if has_terminal { return Err(-1); }
+        if tty.session.is_some_and(|s| s != c.sid) && !(steal && c.privileged) { return Err(-1); }
+        if !may_read && !c.privileged { return Err(-1); }
+        tty.set_session(c.sid, c.pgid);
+        Ok(())
+    }
+
+    /// `claim` for the leader of session `sid`, which need not exist.
+    #[cfg(feature = "test-mode")]
+    pub fn test_claim(&self, sid: u32) -> Result<(), i64> {
+        let c = Caller { pid: sid as Pid, sid, pgid: sid, privileged: false, alarm_at: u64::MAX };
+        self.claim(&c, false, false, true)
+    }
+
+    /// Make `tid` the thread that is writing to `end`.
+    #[cfg(feature = "test-mode")]
+    pub fn test_set_writer(&self, end: End, tid: Tid) {
+        self.lock().writing[end as usize].writer = Some(tid);
+    }
+
+    /// Bytes allocated for queues.
+    #[cfg(feature = "test-mode")]
+    pub fn test_queue_memory(&self) -> usize {
+        let tty = self.lock();
+        tty.lines.capacity() + tty.pending.capacity() + tty.echoed.capacity()
+            + tty.master.as_ref().map_or(0, |m| m.output.capacity())
     }
 
     /// Called after `c`, a session leader, got the terminal.  If its exit has
@@ -733,8 +1233,11 @@ impl Terminal {
         let foreground = {
             let mut tty = self.lock();
             if tty.session != Some(sid) { return false; }
-            tty.flush_input();
-            tty.termios = Termios::default_cooked();
+            // Those of a pseudo-terminal are its master's business.
+            if !self.is_pseudo() {
+                tty.flush_input();
+                tty.termios = Termios::default_cooked();
+            }
             tty.gave_up.clear();
             tty.session = None;
             tty.foreground
@@ -805,6 +1308,7 @@ impl Terminal {
                     tty.set_termios(&t);
                 }
                 self.readiness_changed(); // what counts as readable has changed
+                if self.is_pseudo() { self.master_changed(); } // and there may be room
                 0
             }
             TIOCSWINSZ => {
@@ -819,12 +1323,19 @@ impl Terminal {
                 signal_group(foreground, crate::signal::SIGWINCH);
                 0
             }
-            TCSBRK | TCXONC => 0,
+            TCSBRK => 0,
+            TCXONC => if arg <= 3 { 0 } else { -22 }, // EINVAL
             TCFLSH => match arg {
-                0 | 2 => { self.lock().flush_input(); 0 } // TCIFLUSH, TCIOFLUSH
+                0 | 2 => { // TCIFLUSH, TCIOFLUSH
+                    self.lock().flush_input();
+                    if self.is_pseudo() { self.master_changed(); }
+                    0
+                }
                 1 => 0,
                 _ => -22, // EINVAL
             },
+            // Written bytes are on the display, or with the master, at once.
+            TIOCOUTQ => stored(put_user_u32(arg, 0)),
             FIONREAD => {
                 let n = {
                     let tty = self.lock();
@@ -863,17 +1374,6 @@ unsafe fn bytes_of<T: Copy>(v: &T) -> &[u8] {
 /// SAFETY: `T` must have no padding, and every byte pattern must be a `T`.
 unsafe fn bytes_of_mut<T: Copy>(v: &mut T) -> &mut [u8] {
     core::slice::from_raw_parts_mut(v as *mut T as *mut u8, core::mem::size_of::<T>())
-}
-
-/// The pseudo-terminal whose slave the calling process has open, on its lowest
-/// such descriptor.  Pseudo-terminals do not record their session yet; a process
-/// that uses one, and does not have the console, has it as its terminal.
-pub(crate) fn caller_pty() -> Option<u8> {
-    let pid = crate::proc::current_pid_lockless();
-    crate::proc::PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)?
-        .file_descriptors.iter().flatten()
-        .find(|f| f.file_type == crate::vfs::FileType::PtySlave)
-        .map(|f| f.inode as u8)
 }
 
 /// Send `sig` to a foreground process group.  Call with no lock held.
@@ -1035,18 +1535,6 @@ fn key_bytes(key: crate::drivers::keyboard::KeyEvent, erase: u8, out: &mut Vec<u
 }
 
 // ── ioctl dispatch ──────────────────────────────────────────────────────────
-
-/// Size of the object the argument of a terminal request points to, or 0 for a
-/// request whose argument is not an address (ioctl_tty(2)).  Shared by the
-/// console and both ends of a PTY pair.
-pub(crate) fn ioctl_arg_len(request: u64) -> usize {
-    match request {
-        TCGETS | TCSETS | TCSETSW | TCSETSF => core::mem::size_of::<Termios>(),
-        TIOCGWINSZ | TIOCSWINSZ => core::mem::size_of::<Winsize>(),
-        TIOCGPGRP | TIOCSPGRP | TIOCGETSID => 4,
-        _ => 0,
-    }
-}
 
 /// Terminal requests on the console, for callers with a raw argument and a
 /// descriptor that is open for reading.
