@@ -1250,6 +1250,12 @@ pub fn run() -> ! {
     if test_large_tid_threads_run() { passed += 1; }
     total += 1;
     if test_exit_release_before_wait() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_ends_user_mode_loop() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_ends_loop_on_each_cpu() { passed += 1; }
+    total += 1;
+    if test_fatal_signal_before_first_instruction() { passed += 1; }
 
     // ── Test 44: mmap syscall (arg6/offset, file-backed, MAP_FIXED) ───────
 
@@ -17218,6 +17224,198 @@ fn blocked_user_process(name: &str, elf: &[u8], args: &[&str]) -> Option<u64> {
     p.subsystem = crate::win32::SubsystemType::Linux;
     p.parent_pid = 0;
     Some(pid)
+}
+
+/// A signal whose action is to end the process ends a program that runs in user
+/// mode without making system calls (POSIX.1-2017 XSH 2.4.1, signal(7)).
+///
+/// Runs /disk/bin/signal_loop_test (userspace/signal_loop_test.c), which decides
+/// each case: an empty loop, two looping threads, a loop that only faults pages
+/// in, a signal posted during a page fault, and signals that must not end a loop.
+fn test_fatal_signal_ends_user_mode_loop() -> bool {
+    use crate::proc::{exit_test_hook as hook, ProcessState, PROCESS_TABLE};
+    const NAME: &str = "fatal signal ends a user-mode loop";
+    test_header!(NAME);
+    let Some(pid) = crate::vfs::read_file("/disk/bin/signal_loop_test").ok()
+        .and_then(|elf| blocked_user_process("signal_loop_test", &elf, &["signal_loop_test"]))
+    else {
+        test_fail!(NAME, "cannot start /disk/bin/signal_loop_test — rebuild data.img");
+        return false;
+    };
+    let pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let before = hook::fatal_counts();
+    hook::count_lives(true); // opens the program's side channel
+    crate::proc::unblock_process(pid);
+
+    let mut out = alloc::vec::Vec::new();
+    let mut end = None;
+    yield_until_ticks(180 * crate::arch::x86_64::irq::TICK_HZ, || {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe, &mut buf) {
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
+        }
+        end = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal));
+        !matches!(end, Some((s, ..)) if s != ProcessState::Zombie)
+    });
+    hook::count_lives(false);
+    crate::ipc::pipe::pipe_close_reader(pipe);
+    for l in alloc::string::String::from_utf8_lossy(&out).lines() {
+        test_println!("  {}", l);
+    }
+    if !matches!(end, Some((ProcessState::Zombie, ..))) { crate::proc::exit_group_pid(pid, 1); }
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if !was_active { crate::sched::disable(); }
+    if end != Some((ProcessState::Zombie, 0, 0)) {
+        test_fail!(NAME, "(state, failed cases, signal)={:?} (Zombie expected within 180 s); \
+            see [SIGNAL_LOOP] FAIL lines", end);
+        return false;
+    }
+    if !fatal_checks_in_order(before) {
+        test_fail!(NAME, "a signal check broke its rules, see above");
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Two rules of `signal::end_process_on_fatal_signal`, over the calls since
+/// `before` = `fatal_counts()`.  Interrupts are on when it takes PROCESS_TABLE,
+/// whose holder may be waiting for this CPU to answer a TLB shootdown; a breach
+/// only stalls, rarely, and on two CPUs, so it is counted and not timed.  And
+/// the exit does not see the frame of an earlier system call.
+fn fatal_checks_in_order(before: [u32; 3]) -> bool {
+    let now = crate::proc::exit_test_hook::fatal_counts();
+    let [lookups, masked, stale] = core::array::from_fn(|i| now[i] - before[i]);
+    test_println!("  signal checks that took the process table lock: {}, with interrupts off: {}; \
+        exits with a stale system-call frame: {}", lookups, masked, stale);
+    lookups > 0 && masked == 0 && stale == 0
+}
+
+/// How a process started by `kill_spinning_process` ended.
+#[derive(Debug)]
+struct SpinEnd {
+    exit_code: i32,
+    signal: u8,
+    /// From the signal, or the start if that was later, to the end.
+    ticks: u64,
+    syscalls: u64,
+    /// Its thread got as far as its first entry to user mode.
+    entered: bool,
+}
+
+/// Run `signal_loop_test spin` in user mode on `cpu` and send it `sig`, before
+/// its first instruction (`early`) or while it loops.
+fn kill_spinning_process(elf: &[u8], cpu: usize, sig: u8, early: bool) -> Option<SpinEnd> {
+    use crate::arch::x86_64::irq::get_ticks;
+    use crate::proc::{exit_test_hook::AWAITED_ENTRY, ProcessState, PROCESS_TABLE, THREAD_TABLE};
+    use core::sync::atomic::Ordering::SeqCst;
+    let pid = blocked_user_process("signal_loop_spin", elf, &["signal_loop_test", "spin"])?;
+    for t in THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) {
+        t.cpu_affinity = Some(cpu as u8);
+    }
+    let pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe);
+    AWAITED_ENTRY.store(pid, SeqCst);
+    if early { let _ = crate::signal::kill(pid, sig); }
+    crate::proc::unblock_process(pid);
+    if !early {
+        // It writes one byte, its last system call, and loops.
+        let mut byte = [0u8; 1];
+        yield_until_ticks(1_000, || matches!(crate::ipc::pipe::pipe_read(pipe, &mut byte), Some(1)));
+        crate::proc::sleep_ticks(2);
+    }
+    let start = get_ticks();
+    if !early { let _ = crate::signal::kill(pid, sig); }
+    let mut end = None;
+    yield_until_ticks(3_000, || {
+        end = PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid && p.state == ProcessState::Zombie)
+            .map(|p| (p.exit_code, p.term_signal));
+        end.is_some()
+    });
+    let ticks = get_ticks() - start;
+    let syscalls = crate::proc::proc_metrics::snapshot(pid).map_or(u64::MAX, |m| m.sc_total);
+    let entered = AWAITED_ENTRY.swap(0, SeqCst) != pid;
+    crate::ipc::pipe::pipe_close_reader(pipe);
+    if end.is_none() { crate::proc::exit_group_pid(pid, 1); }
+    let _ = crate::proc::waitpid(0, pid as i64);
+    let (exit_code, signal) = end?;
+    Some(SpinEnd { exit_code, signal, ticks, syscalls, entered })
+}
+
+/// The same with the looping process pinned to each online CPU in turn, 50
+/// rounds each: every CPU's own timer interrupt has to act on the signal.
+/// The second CPU is covered only where the suite runs with two.
+fn test_fatal_signal_ends_loop_on_each_cpu() -> bool {
+    use crate::signal::{SIGINT, SIGKILL, SIGTERM};
+    const NAME: &str = "fatal signal ends a loop pinned to each CPU";
+    const ROUNDS: usize = 50;
+    const LIMIT: u64 = 5; // ticks: 50 ms
+    test_header!(NAME);
+    let Ok(elf) = crate::vfs::read_file("/disk/bin/signal_loop_test") else {
+        test_fail!(NAME, "cannot read /disk/bin/signal_loop_test — rebuild data.img");
+        return false;
+    };
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut ok = true;
+    let before = crate::proc::exit_test_hook::fatal_counts();
+    for cpu in 0..crate::arch::x86_64::apic::cpu_count() as usize {
+        let mut ticks = alloc::vec::Vec::new();
+        for i in 0..ROUNDS {
+            let sig = [SIGKILL, SIGINT, SIGTERM][i % 3];
+            match kill_spinning_process(&elf, cpu, sig, false) {
+                Some(end) if end.signal == sig && end.entered => ticks.push(end.ticks),
+                other => {
+                    test_println!("  cpu {} round {}: signal {} -> {:?}", cpu, i, sig, other);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ticks.sort_unstable();
+        // One round may be slow because the host does not run this virtual CPU;
+        // that half of them are is not chance.
+        let median = ticks.get(ticks.len() / 2).copied().unwrap_or(u64::MAX);
+        test_println!("  cpu {}: {}/{} ended by the signal, {} within {} ticks, median {}, longest {:?}",
+            cpu, ticks.len(), ROUNDS, ticks.iter().filter(|&&t| t <= LIMIT).count(), LIMIT,
+            median, ticks.last());
+        ok &= median <= LIMIT;
+    }
+    ok &= fatal_checks_in_order(before);
+    if !was_active { crate::sched::disable(); }
+    if ok { test_pass!(NAME); } else { test_fail!(NAME, "see above"); }
+    ok
+}
+
+/// A process that has a fatal signal pending when it is first dispatched does
+/// not run: its thread ends in the kernel, before it enters user mode.  Without
+/// the check on that path the first page fault or tick would end it, so a count
+/// of zero system calls alone does not show this.
+fn test_fatal_signal_before_first_instruction() -> bool {
+    const NAME: &str = "fatal signal pending at a thread's first entry to user mode";
+    test_header!(NAME);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let before = crate::proc::exit_test_hook::fatal_counts();
+    let end = crate::vfs::read_file("/disk/bin/signal_loop_test").ok()
+        .and_then(|elf| kill_spinning_process(&elf, 0, crate::signal::SIGTERM, true));
+    if !was_active { crate::sched::disable(); }
+    test_println!("  {:?}", end);
+    let in_order = fatal_checks_in_order(before);
+    if !in_order || !matches!(end,
+        Some(SpinEnd { signal: crate::signal::SIGTERM, syscalls: 0, entered: false, .. }))
+    {
+        test_fail!(NAME, "want an end by SIGTERM without entering user mode");
+        return false;
+    }
+    test_pass!(NAME);
+    true
 }
 
 /// clone(CLONE_VM) in a process that has begun to terminate, or without memory

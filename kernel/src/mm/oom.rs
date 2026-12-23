@@ -292,8 +292,8 @@ pub fn invoke_oom_killer(needed_frames: usize) -> Option<Pid> {
 ///    `try_lock` discipline as the scoring block, failing closed on the bound.
 /// 2. Sets the pending SIGKILL bit on the victim (the lock-free marking half of
 ///    `signal::kill`; `send_for_pid` only ORs a bitmask and stores a per-PID
-///    hint).  The victim reaps itself on its next scheduler pass through
-///    `check_signals`.
+///    hint).  The victim ends itself on its next return to user mode: from a
+///    system call, a page fault or the timer tick.
 ///
 /// It deliberately does **not** ring the poll bell.  The bell's job is to wake
 /// pollers so they re-evaluate and return `EINTR`; it is a latency

@@ -839,6 +839,9 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
             if frame.cs & 3 == 3 {
                 crate::sched::check_reschedule();
                 crate::proc::park_if_killed();
+                #[cfg(feature = "test-mode")]
+                crate::proc::exit_test_hook::signal_at_fault();
+                crate::signal::end_process_on_fatal_signal();
             }
             return; // Fault resolved
         }
