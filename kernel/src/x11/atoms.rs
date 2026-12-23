@@ -174,6 +174,12 @@ pub fn intern(name: &str, only_if_exists: bool) -> u32 {
     FIRST_DYNAMIC_ATOM + table.names.len() as u32 - 1
 }
 
+/// Whether `id` names an atom.  None (0) does not.
+pub fn exists(id: u32) -> bool {
+    id != 0 && (id < FIRST_DYNAMIC_ATOM
+        || ((id - FIRST_DYNAMIC_ATOM) as usize) < ATOMS.lock().names.len())
+}
+
 /// Return the name of an atom, or `None` if unknown.
 pub fn get_name(id: u32) -> Option<String> {
     if let Some(&(n, _)) = BUILTIN_NAMES.iter().find(|&&(_, bid)| bid == id) {

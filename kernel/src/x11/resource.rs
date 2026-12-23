@@ -7,33 +7,8 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use super::draw::{GcData, PixelBuf, Rect, SURFACE_PIXELS_MAX};
+use super::property::PropertyList;
 use alloc::collections::BTreeMap;
-
-// ── Property storage ──────────────────────────────────────────────────────────
-
-pub const MAX_PROPERTIES:    usize = 16;
-pub const MAX_PROPERTY_DATA: usize = 512;
-
-#[derive(Clone)]
-pub struct PropertyEntry {
-    pub name:   u32,                         // atom id (XA_WM_NAME etc.)
-    pub type_:  u32,                         // type atom (XA_STRING etc.)
-    pub format: u8,                          // 8, 16, or 32 bits per unit
-    pub data:   [u8; MAX_PROPERTY_DATA],     // raw bytes (truncated at MAX)
-    pub len:    usize,                       // actual byte count stored
-}
-
-impl PropertyEntry {
-    pub const fn empty() -> Self {
-        PropertyEntry {
-            name:   0,
-            type_:  0,
-            format: 8,
-            data:   [0; MAX_PROPERTY_DATA],
-            len:    0,
-        }
-    }
-}
 
 // ── Window ────────────────────────────────────────────────────────────────────
 
@@ -69,7 +44,7 @@ pub struct WindowData {
     pub bit_gravity:     u8,
     /// Place among the siblings: a window covers those with a lower number.
     pub stack:           i64,
-    pub properties:      [Option<PropertyEntry>; MAX_PROPERTIES],
+    pub properties:      PropertyList,
     /// Pixel buffer (BGRA, 4 bytes for each pixel of `area`) for compositor
     /// blitting.  Allocated on MapWindow with background_pixel fill.
     pub pixels:          PixelBuf,
@@ -104,7 +79,7 @@ impl WindowData {
             background_none: true,
             bit_gravity: 0,
             stack: super::draw::next_stack(),
-            properties: [const { None }; MAX_PROPERTIES],
+            properties: PropertyList::new(),
             pixels: PixelBuf::empty(),
             area: Rect::EMPTY,
             holes: false,
@@ -165,79 +140,6 @@ impl WindowData {
     /// Look whether any pixel is still unpainted.
     pub fn find_holes(&mut self) {
         self.holes = self.pixels.chunks_exact(4).any(|p| p[3] == 0);
-    }
-
-    /// Store or replace a property.
-    pub fn set_property(&mut self, name: u32, type_: u32, format: u8,
-                        data: &[u8], mode: u8) {
-        // mode: 0=Replace, 1=Prepend, 2=Append
-        // For simplicity we treat Prepend/Append as Replace if prop exists
-        let copy_len = data.len().min(MAX_PROPERTY_DATA);
-        // Find existing slot
-        for slot in self.properties.iter_mut() {
-            if let Some(p) = slot {
-                if p.name == name {
-                    match mode {
-                        1 => { /* prepend: insert data before existing */
-                            let old_len = p.len;
-                            let new_len = (copy_len + old_len).min(MAX_PROPERTY_DATA);
-                            // shift old data right
-                            p.data.copy_within(0..old_len.min(MAX_PROPERTY_DATA - copy_len),
-                                               copy_len);
-                            p.data[..copy_len].copy_from_slice(&data[..copy_len]);
-                            p.len = new_len;
-                        }
-                        2 => { /* append: insert data after existing */
-                            let start = p.len;
-                            let room  = MAX_PROPERTY_DATA.saturating_sub(start);
-                            let add   = copy_len.min(room);
-                            p.data[start..start + add].copy_from_slice(&data[..add]);
-                            p.len = start + add;
-                        }
-                        _ => { /* replace */
-                            p.type_  = type_;
-                            p.format = format;
-                            p.data[..copy_len].copy_from_slice(&data[..copy_len]);
-                            // zero remainder
-                            for b in p.data[copy_len..].iter_mut() { *b = 0; }
-                            p.len = copy_len;
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-        // New property
-        for slot in self.properties.iter_mut() {
-            if slot.is_none() {
-                let mut p = PropertyEntry::empty();
-                p.name   = name;
-                p.type_  = type_;
-                p.format = format;
-                p.data[..copy_len].copy_from_slice(&data[..copy_len]);
-                p.len    = copy_len;
-                *slot    = Some(p);
-                return;
-            }
-        }
-        // Table full — silent drop
-    }
-
-    pub fn get_property(&self, name: u32) -> Option<&PropertyEntry> {
-        for slot in self.properties.iter() {
-            if let Some(p) = slot {
-                if p.name == name { return Some(p); }
-            }
-        }
-        None
-    }
-
-    pub fn delete_property(&mut self, name: u32) {
-        for slot in self.properties.iter_mut() {
-            if let Some(p) = slot {
-                if p.name == name { *slot = None; return; }
-            }
-        }
     }
 }
 

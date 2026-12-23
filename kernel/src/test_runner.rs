@@ -1754,6 +1754,53 @@ pub fn run() -> ! {
     total += 1;
     if test_shm_segment_pin() { passed += 1; }
 
+    // ── X11 — properties, selections, window queries and transport ────────────
+
+    total += 1;
+    if test_x11_property_values() { passed += 1; }
+
+    total += 1;
+    if test_x11_property_errors_and_limits() { passed += 1; }
+
+    total += 1;
+    if test_x11_properties_between_clients() { passed += 1; }
+
+    total += 1;
+    if test_x11_copy_and_paste() { passed += 1; }
+
+    total += 1;
+    if test_x11_selection_ownership() { passed += 1; }
+
+    total += 1;
+    if test_x11_send_event_routing() { passed += 1; }
+
+    total += 1;
+    if test_x11_window_queries_between_clients() { passed += 1; }
+
+    total += 1;
+    if test_x11_every_request_answered() { passed += 1; }
+
+    total += 1;
+    if test_x11_core_replies_keep_the_stream() { passed += 1; }
+
+    total += 1;
+    if test_x11_slow_reader_gets_everything() { passed += 1; }
+
+    total += 1;
+    if test_x11_stalled_client() { passed += 1; }
+
+    total += 1;
+    if test_x11_events_during_long_reply() { passed += 1; }
+
+    total += 1;
+    if test_x11_unread_events_are_bounded() { passed += 1; }
+
+    total += 1;
+    if test_x11_total_queue_is_bounded() { passed += 1; }
+
+    total += 1;
+    if test_x11_destroy_notify_to_watchers() { passed += 1; }
+
     // ── Test 68: X11 RENDER extension — QueryExtension + QueryVersion ─────────
 
     total += 1;
@@ -29096,9 +29143,10 @@ fn test_x11_event_sequence_numbers() -> bool {
         let sel = crate::x11::atoms::intern("_ASTRYX_TEST_SELECTION", false);
         let mut expect = alloc::vec::Vec::new();
         expect.push((proto::EVENT_SELECTION_NOTIFY,
-            a.req32(24, 0, &[sel, proto::ROOT_WINDOW_ID, 0, win, 0])));
+            a.req32(24, 0, &[win, sel, 31, 0, 0])));
+        b.window(b.base + 2, 0);
         let owned = a.req32(22, 0, &[win, sel, 0]);
-        b.req32(24, 0, &[sel, 31, 0, b.base + 2, 0]);
+        b.req32(24, 0, &[b.base + 2, sel, 31, 0, 0]);
         expect.push((proto::EVENT_SELECTION_REQUEST, owned));
         b.req32(22, 0, &[b.base + 2, sel, 0]);
         expect.push((proto::EVENT_SELECTION_CLEAR, owned));
@@ -30672,9 +30720,18 @@ fn test_x11_get_image() -> bool {
         }
         c.req32(97, 3, &[win, 0]);
         c.sync_error(2, 97, 3)?;
-        // A reply that does not fit in the socket is refused, not cut.
+        // A reply longer than the socket holds comes whole.
         c.req32(53, 24, &[pix + 100, win, x11_pair(200, 200)]);
-        c.req32(73, 2, &[pix + 100, 0, x11_pair(200, 200), !0]);
+        x11_fill(&mut c, pix + 100, gc, [0, 0, 200, 200]);
+        c.sync_clean()?;
+        let n = c.req32(73, 2, &[pix + 100, 0, x11_pair(200, 200), !0]);
+        let r = x11_read_all(&c);
+        x11_want!(r.len() == 32 + 160_000 && r[0] == 1 && X11TestClient::u16_at(&r, 2) == n
+            && X11TestClient::u32_at(&r, 4) == 40_000 && words(&r).iter().all(|&p| p == fg),
+            "GetImage of 200x200: {} bytes", r.len());
+        // One that is longer than any reply may be (9 MB) is refused, not cut.
+        c.req32(53, 24, &[pix + 101, win, x11_pair(1500, 1500)]);
+        c.req32(73, 2, &[pix + 101, 0, x11_pair(1500, 1500), !0]);
         c.sync_error(11, 73, 0)
     }
     x11_report(NAME, run())
@@ -31188,6 +31245,843 @@ fn test_shm_segment_pin() -> bool {
         x11_want!(!free(phys), "freed while pinned");
         drop(b);
         x11_want!(free(phys) && free(phys + 4096), "not freed after the last pin");
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+// ── X11 — properties, selections, window queries and transport ──────────────
+
+/// Little-endian bytes of `words`.
+fn x11_words(words: &[u32]) -> alloc::vec::Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+impl X11TestClient {
+    /// ChangeProperty; `mode` is 0 Replace, 1 Prepend, 2 Append.
+    fn change_property(&mut self, mode: u8, window: u32, name: u32, type_: u32, format: u8, value: &[u8]) {
+        let units = value.len() as u32 / (format as u32 / 8).max(1);
+        let mut body = x11_words(&[window, name, type_, format as u32, units]);
+        body.extend_from_slice(value);
+        self.req(18, mode, &body);
+    }
+
+    /// GetProperty.  Returns (type, format, bytes-after, value).
+    fn get_property(&mut self, delete: u8, window: u32, name: u32, type_: u32, offset: u32, length: u32)
+        -> Result<(u32, u8, u32, alloc::vec::Vec<u8>), alloc::string::String> {
+        self.req32(20, delete, &[window, name, type_, offset, length]);
+        let r = self.answer().ok_or("no answer to GetProperty")?;
+        x11_want!(r[0] == 1, "GetProperty gave error {}", r[1]);
+        let len = Self::u32_at(&r, 16) as usize * (r[1] as usize / 8);
+        x11_want!(r.len() == 32 + ((len + 3) & !3), "GetProperty: {} bytes for a value of {}", r.len(), len);
+        Ok((Self::u32_at(&r, 8), r[1], Self::u32_at(&r, 12), r[32..32 + len].to_vec()))
+    }
+
+    /// ListProperties, sorted.
+    fn list_properties(&mut self, window: u32) -> Result<alloc::vec::Vec<u32>, alloc::string::String> {
+        self.req32(21, 0, &[window]);
+        let r = self.answer().ok_or("no answer to ListProperties")?;
+        x11_want!(r[0] == 1, "ListProperties gave error {}", r[1]);
+        let mut l: alloc::vec::Vec<u32> =
+            (0..Self::u16_at(&r, 8) as usize).map(|i| Self::u32_at(&r, 32 + 4 * i)).collect();
+        l.sort_unstable();
+        Ok(l)
+    }
+
+    /// Select `mask` on any window (ChangeWindowAttributes, event-mask).
+    fn select(&mut self, window: u32, mask: u32) { self.req32(2, 0, &[window, 0x0800, mask]); }
+
+    /// The 32-bit words at `offsets` of the events received so far, after the
+    /// event code.  No error may have come.
+    fn event_words(&mut self, offsets: &[usize])
+        -> Result<alloc::vec::Vec<alloc::vec::Vec<u32>>, alloc::string::String> {
+        self.sync_clean()?;
+        Ok(self.events.drain(..).map(|e| core::iter::once(e[0] as u32)
+            .chain(offsets.iter().map(|&o| Self::u32_at(&e, o))).collect()).collect())
+    }
+
+    /// PropertyNotify events received so far, as (window, atom, deleted).
+    fn property_events(&mut self) -> Result<alloc::vec::Vec<(u32, u32, bool)>, alloc::string::String> {
+        self.sync_clean()?;
+        Ok(self.events.drain(..).filter(|e| e[0] == 28)
+            .map(|e| (Self::u32_at(&e, 4), Self::u32_at(&e, 8), e[16] == 1)).collect())
+    }
+}
+
+fn x11_atom(name: &str) -> u32 { crate::x11::atoms::intern(name, false) }
+
+const X11_ROOT: u32 = crate::x11::proto::ROOT_WINDOW_ID;
+const X11_PROPERTY_CHANGE: u32 = 0x0040_0000;
+
+/// ChangeProperty modes and formats, partial reads, type mismatch, deletion.
+fn test_x11_property_values() -> bool {
+    const NAME: &str = "X11 properties: modes, formats, partial reads, deletion and rotation";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let w = c.base + 1;
+        c.window(w, X11_PROPERTY_CHANGE);
+        let [p, q, r] = ["_ASTRYX_P", "_ASTRYX_Q", "_ASTRYX_R"].map(x11_atom);
+        // Append and Prepend keep the order of the pieces, in every format.
+        for (format, a, b, z) in [(8u8, &b"mid"[..], &b"end"[..], &b"start "[..]),
+                                  (16, b"abcd", b"ef", b"0123"), (32, b"abcdefgh", b"ijkl", b"0123")] {
+            c.change_property(0, w, p, 31, format, a);
+            c.change_property(2, w, p, 31, format, b);
+            c.change_property(1, w, p, 31, format, z);
+            let whole = [z, a, b].concat();
+            let got = c.get_property(0, w, p, 31, 0, 100)?;
+            x11_want!(got == (31, format, 0, whole.clone()), "format {}: got {:?}", format, got);
+            let got = c.get_property(0, w, p, 0, 1, 1)?;
+            x11_want!(got == (31, format, whole.len() as u32 - 8, whole[4..8].to_vec()),
+                "format {}: one unit at offset 1 is {:?}", format, got);
+        }
+        // Another type: the actual type and format, the full length, no value,
+        // and no deletion.  A partial read does not delete either.
+        x11_want!(c.get_property(1, w, p, 19, 0, 100)? == (31, 32, 16, alloc::vec![]), "type mismatch reply");
+        x11_want!(c.get_property(1, w, p, 0, 0, 1)?.2 == 12, "partial read");
+        // A value of 200,000 bytes comes back whole, and in pieces.
+        let big: alloc::vec::Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        c.change_property(0, w, q, 31, 8, &big[..30_000]);
+        for part in big[30_000..].chunks(30_000) { c.change_property(2, w, q, 31, 8, part); }
+        let mut read = alloc::vec::Vec::new();
+        loop {
+            let (_, _, after, v) = c.get_property(0, w, q, 0, read.len() as u32 / 4, 2000)?;
+            read.extend_from_slice(&v);
+            if after == 0 { break; }
+            x11_want!(v.len() == 8000, "piece of {} bytes at {}", v.len(), read.len());
+        }
+        x11_want!(read == big, "large property came back changed ({} bytes)", read.len());
+        x11_want!(c.list_properties(w)? == [p, q], "ListProperties: {:?}", c.list_properties(w)?);
+        c.property_events()?;
+        // Reading everything with delete removes it, with one Deleted notice.
+        x11_want!(c.get_property(1, w, p, 0, 2, 100)?.3 == b"efghijkl", "read with delete");
+        x11_want!(c.property_events()? == [(w, p, true)], "no PropertyNotify Deleted for GetProperty");
+        x11_want!(c.get_property(1, w, p, 0, 0, 100)? == (0, 0, 0, alloc::vec![]), "deleted property");
+        c.req32(19, 0, &[w, p]);
+        x11_want!(c.property_events()?.is_empty(), "DeleteProperty of nothing was announced");
+        // RotateProperties by 1: each value moves to the next name.
+        for (name, v) in [(p, b"one."), (q, b"two."), (r, b"tri.")] { c.change_property(0, w, name, 31, 8, v); }
+        c.property_events()?;
+        c.req32(114, 0, &[w, 3 | 1 << 16, p, q, r]);
+        x11_want!(c.property_events()? == [(w, p, false), (w, q, false), (w, r, false)], "rotation notices");
+        let mut now = alloc::vec::Vec::new();
+        for name in [p, q, r] { now.extend(c.get_property(0, w, name, 0, 0, 9)?.3); }
+        x11_want!(now == b"tri.one.two.", "after rotation: {:?}", core::str::from_utf8(&now));
+        for names in [[p, q, p], [p, q, 4]] {
+            c.req32(114, 0, &[w, 3 | 1 << 16, names[0], names[1], names[2]]);
+            c.sync_error(8, 114, 0)?;
+        }
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// The errors of the property requests, and the memory limits.
+fn test_x11_property_errors_and_limits() -> bool {
+    const NAME: &str = "X11 properties: errors, more than 16 per window, bounded memory";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (w, none) = (c.base + 1, c.base + 77);
+        c.window(w, 0);
+        let p = x11_atom("_ASTRYX_P");
+        let bad_atom = 0x00FF_FFFF;
+        c.change_property(0, none, p, 31, 8, b"x");      c.sync_error(3, 18, none)?;
+        c.change_property(0, w, bad_atom, 31, 8, b"x");  c.sync_error(5, 18, bad_atom)?;
+        c.change_property(0, w, p, bad_atom, 8, b"x");   c.sync_error(5, 18, bad_atom)?;
+        c.change_property(3, w, p, 31, 8, b"x");         c.sync_error(2, 18, 3)?;
+        c.change_property(0, w, p, 31, 24, b"xyz");      c.sync_error(2, 18, 24)?;
+        c.req32(18, 0, &[w, p, 31, 8, 100]);             c.sync_error(16, 18, 0)?;
+        c.change_property(0, w, p, 31, 8, b"abcdefgh");
+        c.change_property(2, w, p, 19, 8, b"x");         c.sync_error(8, 18, 0)?;
+        c.change_property(1, w, p, 31, 16, b"xy");       c.sync_error(8, 18, 0)?;
+        c.req32(19, 0, &[none, p]);                      c.sync_error(3, 19, none)?;
+        c.req32(20, 0, &[none, p, 0, 0, 1]);             c.sync_error(3, 20, none)?;
+        c.req32(20, 0, &[w, p, 0, 3, 1]);                c.sync_error(2, 20, 3)?;
+        c.req32(20, 2, &[w, p, 0, 0, 1]);                c.sync_error(2, 20, 2)?;
+        c.req32(21, 0, &[none]);                         c.sync_error(3, 21, none)?;
+        // The largest offset and length do not wrap around.
+        x11_want!(c.get_property(0, w, p, 0, 1, u32::MAX)?.3 == b"efgh", "length 2^32 - 1");
+        // Forty properties on one window.
+        let names: alloc::vec::Vec<u32> =
+            (0..40).map(|i| x11_atom(&alloc::format!("_ASTRYX_MANY_{}", i))).collect();
+        for &n in &names { c.change_property(0, w, n, 6, 32, &n.to_le_bytes()); }
+        for &n in &names {
+            x11_want!(c.get_property(0, w, n, 6, 0, 1)?.3 == n.to_le_bytes(), "property {} lost", n);
+        }
+        // Appending without end meets an Alloc error; the value stays readable,
+        // and the memory comes back with the window.
+        let chunk = alloc::vec![7u8; 30_000];
+        for round in 0..2 {
+            let mut errors = 0;
+            for _ in 0..200 {
+                c.change_property(2, w, p, 31, 8, &chunk);
+                for e in c.sync()? {
+                    x11_want!(e[1] == 11 && e[10] == 18, "round {}: error {:x?}", round, e);
+                    errors += 1;
+                }
+            }
+            x11_want!(errors > 0, "round {}: a property grew by 6,000,000 bytes without an error", round);
+            x11_want!(c.get_property(0, w, p, 0, 0, 1)?.2 > 1_000_000, "round {}: limit too low", round);
+            c.req32(4, 0, &[w]);
+            c.window(w, 0);
+            x11_want!(c.list_properties(w)?.is_empty(), "properties outlived their window");
+        }
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Any client may use the properties of any window, and every client that
+/// selected PropertyChange on it hears of it.
+fn test_x11_properties_between_clients() -> bool {
+    const NAME: &str = "X11 properties work on other clients' windows and the root, with notices to all";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let (mut a, mut b, mut d) = (x11_open()?, x11_open()?, x11_open()?);
+        let w = a.base + 1;
+        let p = x11_atom("_ASTRYX_P");
+        a.window(w, X11_PROPERTY_CHANGE);
+        for window in [w, X11_ROOT] {
+            for c in [&mut a, &mut b] { c.select(window, X11_PROPERTY_CHANGE); }
+            b.change_property(0, window, p, 31, 8, b"from b");
+            x11_want!(a.get_property(0, window, p, 31, 0, 9)?.3 == b"from b", "{:#x}: a cannot read", window);
+            x11_want!(d.get_property(0, window, p, 31, 0, 9)?.3 == b"from b", "{:#x}: d cannot read", window);
+            x11_want!(d.list_properties(window)?.contains(&p), "{:#x}: not listed", window);
+            d.req32(19, 0, &[window, p]);
+            let want = [(window, p, false), (window, p, true)];
+            for (c, who) in [(&mut a, "a"), (&mut b, "b")] {
+                let got = c.property_events()?;
+                x11_want!(got == want, "{:#x}: {} was told {:?}", window, who, got);
+            }
+            x11_want!(d.property_events()?.is_empty(), "{:#x}: d did not select anything", window);
+        }
+        // Selecting nothing ends the notices; the owner's selection stays.
+        b.select(w, 0);
+        d.change_property(0, w, p, 31, 8, b"x");
+        x11_want!(b.property_events()?.is_empty() && a.property_events()?.len() == 1, "after deselecting");
+        // A window with the id of one that is gone starts without watchers.
+        b.select(w, X11_PROPERTY_CHANGE);
+        a.req32(4, 0, &[w]);
+        a.window(w, 0);
+        d.change_property(0, w, p, 31, 8, b"x");
+        x11_want!(b.property_events()?.is_empty(), "selection outlived the window");
+        b.select(a.base + 9, X11_PROPERTY_CHANGE);
+        b.sync_error(3, 2, a.base + 9)
+    }
+    x11_report(NAME, run())
+}
+
+/// The whole of ICCCM section 2: one client owns the clipboard, another pastes.
+fn test_x11_copy_and_paste() -> bool {
+    const NAME: &str = "X11 copy and paste between two clients";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let (mut owner, mut paster) = (x11_open()?, x11_open()?);
+        let (ow, pw) = (owner.base + 1, paster.base + 1);
+        owner.window(ow, 0);
+        paster.window(pw, X11_PROPERTY_CHANGE);
+        let [clip, utf8, dest] = ["CLIPBOARD", "UTF8_STRING", "_ASTRYX_PASTE"].map(x11_atom);
+        owner.req32(22, 0, &[ow, clip, 0]);
+        paster.req32(23, 0, &[clip]);
+        let r = paster.answer().ok_or("no GetSelectionOwner reply")?;
+        x11_want!(X11TestClient::u32_at(&r, 8) == ow, "owner is {:#x}", X11TestClient::u32_at(&r, 8));
+        paster.req32(24, 0, &[pw, clip, utf8, dest, 1234]);
+        // SelectionRequest: time, owner, requestor, selection, target, property.
+        let got = owner.event_words(&[4, 8, 12, 16, 20, 24])?;
+        x11_want!(got == [[30, 1234, ow, pw, clip, utf8, dest]], "owner was asked {:x?}", got);
+        // The owner stores the text on the requestor's window and says so.
+        let text = alloc::vec![b'q'; 20_000];
+        owner.change_property(0, pw, dest, utf8, 8, &text);
+        owner.req32(25, 0, &[pw, 0, 31, 1234, pw, clip, utf8, dest, 0, 0]);
+        owner.sync_clean()?;
+        paster.sync_clean()?;
+        paster.events.retain(|e| e[0] != 28);
+        let got = paster.event_words(&[4, 8, 12, 16, 20])?;
+        x11_want!(got == [[31 | 0x80, 1234, pw, clip, utf8, dest]], "paster was told {:x?}", got);
+        let got = paster.get_property(1, pw, dest, 0, 0, 10_000)?;
+        x11_want!(got == (utf8, 8, 0, text), "pasted {} bytes of type {}", got.3.len(), got.0);
+        x11_want!(paster.list_properties(pw)?.is_empty(), "the pasted property was not deleted");
+        paster.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// SetSelectionOwner and ConvertSelection: time rules, loss of the owner, more
+/// than eight selections, errors.
+fn test_x11_selection_ownership() -> bool {
+    const NAME: &str = "X11 selection ownership follows time stamps, windows and connections";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        fn owner_of(c: &mut X11TestClient, sel: u32) -> Result<u32, alloc::string::String> {
+            c.req32(23, 0, &[sel]);
+            let r = c.answer().ok_or("no GetSelectionOwner reply")?;
+            x11_want!(r[0] == 1, "GetSelectionOwner gave error {}", r[1]);
+            Ok(X11TestClient::u32_at(&r, 8))
+        }
+        let (mut a, mut b) = (x11_open()?, x11_open()?);
+        let (aw, bw) = (a.base + 1, b.base + 1);
+        a.window(aw, 0);
+        b.window(bw, 0);
+        let sels: alloc::vec::Vec<u32> =
+            (0..20).map(|i| x11_atom(&alloc::format!("_ASTRYX_SEL_{}", i))).collect();
+        for &s in &sels { a.req32(22, 0, &[aw, s, 0]); }
+        for &s in &sels { x11_want!(owner_of(&mut b, s)? == aw, "selection {} not recorded", s); }
+        // Too early and too late have no effect and send nothing.
+        let now = crate::arch::x86_64::irq::get_ticks() as u32;
+        for time in [1, now + 100_000] { b.req32(22, 0, &[bw, sels[0], time]); }
+        x11_want!(owner_of(&mut b, sels[0])? == aw, "a wrong time changed the owner");
+        // Same client again: no SelectionClear.  Another client, or None: one.
+        a.req32(22, 0, &[aw, sels[0], 0]);
+        b.req32(22, 0, &[bw, sels[0], 0]);
+        b.req32(22, 0, &[0, sels[1], 0]);
+        let got = a.event_words(&[8, 12])?;
+        x11_want!(got == [[29, aw, sels[0]], [29, aw, sels[1]]], "SelectionClear events: {:x?}", got);
+        // The owner window goes, then the owner's connection.
+        b.req32(4, 0, &[bw]);
+        x11_want!(owner_of(&mut b, sels[0])? == 0, "owner window is gone");
+        drop(a);
+        x11_want!(owner_of(&mut b, sels[2])? == 0, "owner client is gone");
+        // Without an owner the requestor hears it at once.
+        b.window(bw, 0);
+        b.events.clear();
+        b.req32(24, 0, &[bw, sels[2], 31, sels[3], 0]);
+        let got = b.event_words(&[8, 12, 16, 20])?;
+        x11_want!(got == [[31, bw, sels[2], 31, 0]], "no owner: {:x?}", got);
+        b.req32(24, 0, &[bw + 5, sels[2], 31, 0, 0]); b.sync_error(3, 24, bw + 5)?;
+        b.req32(22, 0, &[bw + 5, sels[2], 0]);        b.sync_error(3, 22, bw + 5)?;
+        b.req32(22, 0, &[bw, 0, 0]);                  b.sync_error(5, 22, 0)?;
+        b.req32(23, 0, &[0]);                         b.sync_error(5, 23, 0)
+    }
+    x11_report(NAME, run())
+}
+
+/// SendEvent: destinations, event-mask, propagate, do-not-propagate.
+fn test_x11_send_event_routing() -> bool {
+    const NAME: &str = "X11 SendEvent reaches the right window and clients";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const KEY: u32 = 1;          // KeyPress mask
+        const STRUCTURE: u32 = 1 << 17;
+        fn send(c: &mut X11TestClient, propagate: u8, dest: u32, mask: u32, tag: u32) {
+            c.req32(25, propagate, &[dest, mask, 33 | 32 << 8, dest, 31, tag, 0, 0, 0, 0]);
+        }
+        fn tags(c: &mut X11TestClient) -> Result<alloc::vec::Vec<u32>, alloc::string::String> {
+            let e = c.event_words(&[12])?;
+            Ok(e.iter().filter(|e| e[0] == 33 | 0x80).map(|e| e[1]).collect())
+        }
+        let (mut a, mut b, mut s) = (x11_open()?, x11_open()?, x11_open()?);
+        // a: top-level at 300,200 and a child of it; b watches the top-level.
+        let (top, child) = (a.base + 1, a.base + 2);
+        a.req32(1, 0, &[top, X11_ROOT, 300 | 200 << 16, 40 | 40 << 16, 1 << 16, 0, 0x0800, KEY]);
+        a.req32(1, 0, &[child, top, 10 | 10 << 16, 20 | 20 << 16, 1 << 16, 0, 0]);
+        b.select(top, STRUCTURE);
+        send(&mut s, 0, top, 0, 1);                   // empty mask: the creator
+        send(&mut s, 0, top, KEY, 2);                 // a selected it
+        send(&mut s, 0, top, STRUCTURE, 3);           // b selected it
+        send(&mut s, 0, top, KEY | STRUCTURE, 4);     // both
+        send(&mut s, 0, child, KEY, 5);               // nobody, no propagation
+        send(&mut s, 1, child, KEY, 6);               // up to the top-level
+        a.req32(2, 0, &[child, 0x1000, KEY]);         // do-not-propagate KeyPress
+        send(&mut s, 1, child, KEY, 7);               // stopped
+        send(&mut s, 1, child, KEY | STRUCTURE, 8);   // the other type goes on
+        let (ta, tb) = (tags(&mut a)?, tags(&mut b)?);
+        x11_want!(ta == [1, 2, 4, 6] && tb == [3, 4, 8], "tags: creator {:?}, watcher {:?}", ta, tb);
+        // PointerWindow and InputFocus.
+        for w in [top, child] { a.req32(8, 0, &[w]); }
+        a.req32(42, 0, &[top, 0]);
+        crate::x11::inject_mouse_event(5, 5, 0, 0);
+        send(&mut s, 0, 0, 0, 10);                    // pointer on the root: nobody
+        send(&mut s, 0, 1, 0, 11);                    // focus window, pointer outside
+        crate::x11::inject_mouse_event(315, 215, 0, 0);
+        a.sync_clean()?;
+        let marked = |c: &mut X11TestClient| -> Result<alloc::vec::Vec<(u32, u32)>, alloc::string::String> {
+            Ok(c.event_words(&[4, 12])?.iter().filter(|e| e[0] == 33 | 0x80).map(|e| (e[1], e[2])).collect())
+        };
+        let got = marked(&mut a)?;
+        x11_want!(got == [(1, 11)], "pointer outside: {:x?}", got);
+        a.req32(2, 0, &[child, 0x0800, 2]);           // KeyRelease on the child
+        send(&mut s, 0, 0, 2, 12);                    // the window under the pointer
+        send(&mut s, 0, 1, 2, 13);                    // it is inside the focus window
+        let got = marked(&mut a)?;
+        x11_want!(got == [(0, 12), (1, 13)], "pointer inside: {:x?}", got);
+        // A message for a window manager goes to the root's watchers.
+        b.select(X11_ROOT, 1 << 19);
+        send(&mut s, 0, X11_ROOT, 3 << 19, 14);
+        x11_want!(tags(&mut b)? == [14] && tags(&mut a)?.is_empty(), "message to the root window");
+        // So do the announcement of a new manager (ICCCM 2.8, StructureNotify) and
+        // startup notification (PropertyChange), while another window has the
+        // focus and the pointer.  Input goes to that window all the same.
+        b.select(X11_ROOT, STRUCTURE | X11_PROPERTY_CHANGE);
+        send(&mut s, 0, X11_ROOT, STRUCTURE, 15);
+        send(&mut s, 0, X11_ROOT, X11_PROPERTY_CHANGE, 16);
+        send(&mut s, 0, 1, 2, 17);
+        let (ta, tb) = (tags(&mut a)?, tags(&mut b)?);
+        x11_want!(ta == [17] && tb == [15, 16], "focus client {:?}, watcher of the root {:?}", ta, tb);
+        s.sync_clean()?;
+        // Errors.
+        let none = s.base + 9;
+        send(&mut s, 0, none, 0, 0);                  s.sync_error(3, 25, none)?;
+        send(&mut s, 2, top, 0, 0);                   s.sync_error(2, 25, 2)?;
+        send(&mut s, 0, top, 1 << 25, 0);             s.sync_error(2, 25, 1 << 25)?;
+        s.req32(25, 0, &[top, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        s.sync_error(2, 25, 1)
+    }
+    x11_report(NAME, run())
+}
+
+/// QueryTree, GetWindowAttributes, GetGeometry and TranslateCoordinates about another client's windows.
+fn test_x11_window_queries_between_clients() -> bool {
+    const NAME: &str = "X11 QueryTree, GetWindowAttributes, GetGeometry and TranslateCoordinates answer for any window";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        fn tree(c: &mut X11TestClient, w: u32)
+            -> Result<(u32, u32, alloc::vec::Vec<u32>), alloc::string::String> {
+            c.req32(15, 0, &[w]);
+            let r = c.answer().ok_or("no QueryTree reply")?;
+            x11_want!(r[0] == 1, "QueryTree({:#x}) gave error {}", w, r[1]);
+            let n = X11TestClient::u16_at(&r, 16) as usize;
+            x11_want!(r.len() == 32 + 4 * n, "QueryTree: {} children in {} bytes", n, r.len());
+            Ok((X11TestClient::u32_at(&r, 8), X11TestClient::u32_at(&r, 12),
+                (0..n).map(|i| X11TestClient::u32_at(&r, 32 + 4 * i)).collect()))
+        }
+        let (mut a, mut b) = (x11_open()?, x11_open()?);
+        let (top, kid1, kid2) = (a.base + 1, a.base + 2, a.base + 3);
+        // Override-redirect and event mask on the top-level.
+        a.req32(1, 0, &[top, X11_ROOT, 7 | 9 << 16, 50 | 60 << 16, 3 | 1 << 16, 0, 0x0A00, 1, 4]);
+        for k in [kid1, kid2] { a.req32(1, 0, &[k, top, 1 | 2 << 16, 5 | 6 << 16, 2 << 16, 0, 0x1000, 8]); }
+        a.req32(8, 0, &[kid1]);
+        let (root, parent, kids) = tree(&mut b, top)?;
+        x11_want!((root, parent) == (X11_ROOT, X11_ROOT) && kids == [kid1, kid2], "children {:x?}", kids);
+        x11_want!(tree(&mut b, kid1)? == (X11_ROOT, top, alloc::vec![]), "a child's parent");
+        let (_, parent, tops) = tree(&mut b, X11_ROOT)?;
+        x11_want!(parent == 0 && tops.contains(&top) && !tops.contains(&kid1), "root: {:x?}", tops);
+        b.select(top, X11_PROPERTY_CHANGE);
+        // (window, class, map-state, override-redirect, all masks, own, do-not-propagate)
+        for step in 0..2 {
+            let shown = 2 * step;
+            for (w, class, map, or, all, mine, dnp) in [
+                (top, 1u16, shown, 1u8, 4 | X11_PROPERTY_CHANGE, X11_PROPERTY_CHANGE, 0u16),
+                (kid1, 2, 1 + step, 0, 0, 0, 8), (kid2, 2, 0, 0, 0, 0, 8)] {
+                b.req32(3, 0, &[w]);
+                let r = b.answer().ok_or("no GetWindowAttributes reply")?;
+                x11_want!(r[0] == 1 && r.len() == 44, "GetWindowAttributes({:#x}): {:x?}", w, r);
+                let got = (X11TestClient::u16_at(&r, 12), r[26], r[27], X11TestClient::u32_at(&r, 32),
+                           X11TestClient::u32_at(&r, 36), X11TestClient::u16_at(&r, 40));
+                x11_want!(got == (class, map, or, all, mine, dnp), "step {} window {:#x}: {:x?}", step, w, got);
+            }
+            a.req32(8, 0, &[top]);
+        }
+        for (d, want) in [(top, [7u16, 9, 50, 60, 3]), (kid1, [1, 2, 5, 6, 0]),
+                          (X11_ROOT, [0, 0, 1920, 1080, 0])] {
+            b.req32(14, 0, &[d]);
+            let r = b.answer().ok_or("no GetGeometry reply")?;
+            let got = [12, 14, 16, 18, 20].map(|o| X11TestClient::u16_at(&r, o));
+            x11_want!(r[0] == 1 && got == want && X11TestClient::u32_at(&r, 8) == X11_ROOT,
+                "GetGeometry({:#x}): {:?}", d, got);
+        }
+        // (3, 4) in the child is (4, 6) in the top-level, and in the root (111, 215).
+        // These windows have no border, because the server does not model borders.
+        let (top, kid1) = (a.base + 4, a.base + 5);
+        a.req32(1, 0, &[top, X11_ROOT, 107 | 209 << 16, 50 | 60 << 16, 1 << 16, 0, 0]);
+        a.req32(1, 0, &[kid1, top, 1 | 2 << 16, 5 | 6 << 16, 1 << 16, 0, 0]);
+        for w in [kid1, top] { a.req32(8, 0, &[w]); }
+        for (src, dst, want) in [(kid1, X11_ROOT, (top, 111u16, 215u16)), (kid1, top, (kid1, 4, 6))] {
+            b.req32(40, 0, &[src, dst, 3 | 4 << 16]);
+            let r = b.answer().ok_or("no TranslateCoordinates reply")?;
+            let got = (X11TestClient::u32_at(&r, 8), X11TestClient::u16_at(&r, 12), X11TestClient::u16_at(&r, 14));
+            x11_want!(r[0] == 1 && got == want, "TranslateCoordinates to {:#x}: {:x?}", dst, got);
+        }
+        let none = a.base + 9;
+        for (op, code) in [(3, 3), (14, 9), (15, 3)] { b.req32(op, 0, &[none]); b.sync_error(code, op, none)?; }
+        a.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// A request a client waits for gets its reply or an error that names it.
+fn test_x11_every_request_answered() -> bool {
+    const NAME: &str = "X11 extension requests are answered or refused, never dropped";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::x11::proto::*;
+        let mut c = x11_open()?;
+        // Requests that have a reply, by the extensions' protocol documents.
+        const REPLIES: &[(u8, &[u8])] = &[
+            (RENDER_MAJOR_OPCODE, &[0, 1, 29]), (SHAPE_MAJOR_OPCODE, &[0, 5, 7, 8]),
+            (RANDR_MAJOR_OPCODE, &[0, 5, 6, 8, 25, 31, 32, 42]), (SYNC_MAJOR_OPCODE, &[0, 1, 13]),
+            (XFIXES_MAJOR_OPCODE, &[0]), (DAMAGE_MAJOR_OPCODE, &[0]), (COMPOSITE_MAJOR_OPCODE, &[0, 7]),
+            (XTEST_MAJOR_OPCODE, &[0, 1]), (DPMS_MAJOR_OPCODE, &[0, 1, 2, 7]), (SHM_MAJOR_OPCODE, &[0]),
+            (BIGREQ_MAJOR_OPCODE, &[0]),
+            (GLX_MAJOR_OPCODE, &[5, 6, 7, 14, 18, 19, 21, 25, 26, 29]),
+            (XKEYBOARD_MAJOR_OPCODE, &[0, 4, 6, 8, 10, 12, 13, 15, 17, 19, 21, 22, 23, 24]),
+        ];
+        // Not implemented, or not defined: Request error with this minor opcode.
+        const REFUSED: &[(u8, &[u8])] = &[
+            (RENDER_MAJOR_OPCODE, &[3, 99]), (SHAPE_MAJOR_OPCODE, &[9]),
+            (RANDR_MAJOR_OPCODE, &[2, 9, 20, 99]), (SYNC_MAJOR_OPCODE, &[5, 10, 18, 99]),
+            (XFIXES_MAJOR_OPCODE, &[4, 19, 24, 25, 99]), (DAMAGE_MAJOR_OPCODE, &[99]),
+            (COMPOSITE_MAJOR_OPCODE, &[99]), (XTEST_MAJOR_OPCODE, &[99]), (DPMS_MAJOR_OPCODE, &[99]),
+            (SHM_MAJOR_OPCODE, &[7, 99]), (BIGREQ_MAJOR_OPCODE, &[1]), (GLX_MAJOR_OPCODE, &[17, 101]),
+            (XKEYBOARD_MAJOR_OPCODE, &[99]), (XINPUT_MAJOR_OPCODE, &[99]),
+        ];
+        // No reply, and no error either: nothing waits for them.
+        const SILENT: &[(u8, &[u8])] = &[
+            (RANDR_MAJOR_OPCODE, &[4]), (XFIXES_MAJOR_OPCODE, &[2, 5, 10, 29]),
+            (SYNC_MAJOR_OPCODE, &[2, 3, 6, 14]), (DAMAGE_MAJOR_OPCODE, &[1, 2, 3, 4]),
+            (SHAPE_MAJOR_OPCODE, &[1, 2, 6]), (RENDER_MAJOR_OPCODE, &[6, 28, 30]),
+            (XKEYBOARD_MAJOR_OPCODE, &[1, 5]),
+        ];
+        let mut wrong = alloc::vec::Vec::new();
+        for (kind, table) in [(1u8, REPLIES), (0, REFUSED), (2, SILENT)] {
+            for &(major, minors) in table {
+                for &minor in minors {
+                    let n = c.req32(major, minor, &[1, 0, 0, 0, 0, 0, 0, 0]);
+                    let end = c.req(43, 0, &[]);
+                    let mut got = 2u8;
+                    while let Some(m) = c.answer() {
+                        let seq = X11TestClient::u16_at(&m, 2);
+                        if seq == end { break; }
+                        let right = seq == n && (m[0] == 1 || (m[1], m[10],
+                            X11TestClient::u16_at(&m, 8)) == (ERR_REQUEST, major, minor as u16));
+                        got = if right { m[0] } else { 9 };
+                    }
+                    if got != kind { wrong.push((major, minor, kind, got)); }
+                }
+            }
+        }
+        x11_want!(wrong.is_empty(),
+            "(major, minor, want, got) with 0 error, 1 reply, 2 nothing: {:?}", wrong);
+        // A request too short to hold its arguments is refused, not dropped.
+        for op in [3u8, 14, 15, 16, 17, 20, 21, 23, 40, 84, 98, 101] {
+            c.req(op, 0, &[]);
+            c.sync_error(16, op, 0)?;
+        }
+        // An unknown core request.
+        c.req(120, 0, &[]);
+        c.sync_error(1, 120, 0)
+    }
+    x11_report(NAME, run())
+}
+
+/// Every core request that has a reply gets exactly one message: a reply as long
+/// as its length field says, so that the next one is found where it begins, or a
+/// Request error.
+fn test_x11_core_replies_keep_the_stream() -> bool {
+    const NAME: &str = "X11 core replies are as long as they say";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (win, gc, pixmap, font) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4);
+        let text = |t: &[u8; 4]| u32::from_le_bytes(*t);
+        c.window(win, 0);
+        c.req32(45, 0, &[font, 5, text(b"fixe"), text(b"d\0\0\0")]);
+        c.req32(53, 24, &[pixmap, 1, x11_pair(4, 4)]);
+        c.req32(55, 0, &[gc, 1, 0]);
+        c.sync_clean()?;
+        let (one, area) = (x11_pair(1, 0), x11_pair(2, 2));
+        let requests: &[(u8, u8, &[u32])] = &[
+            (3, 0, &[win]), (14, 0, &[win]), (15, 0, &[win]), (16, 0, &[4, text(b"ABCD")]),
+            (17, 0, &[1]), (20, 0, &[win, 31, 0, 0, 10]), (21, 0, &[win]), (23, 0, &[1]),
+            (26, 0, &[1, 0x0101_0000, 0, 0, 0]), (31, 0, &[1, 0, 0x0101]), (38, 0, &[1]),
+            (39, 0, &[1, 0, 0]), (40, 0, &[win, 1, 0]), (43, 0, &[]), (44, 0, &[]),
+            (47, 0, &[font]), (48, 0, &[font, 0x4100_4100]), (49, 0, &[10 | 1 << 16, 0x2A]),
+            (52, 0, &[]), (73, 2, &[1, 0, area, !0]), (83, 0, &[1]), (84, 0, &[0x20, 0, 0, 0]),
+            (85, 0, &[0x20, 3, text(b"red\0")]), (86, 0, &[0x20, one, 0]),
+            (87, 0, &[0x20, one, 0, 0]), (91, 0, &[0x20, 0]), (92, 0, &[0x20, 3, text(b"red\0")]),
+            (97, 0, &[1, area]), (98, 0, &[5, text(b"SHAP"), text(b"E\0\0\0")]), (99, 0, &[]),
+            (101, 0, &[8 | 5 << 8]), (103, 0, &[]), (106, 0, &[]), (108, 0, &[]), (110, 0, &[]),
+            (116, 3, &[0x0003_0201]), (117, 0, &[]), (118, 1, &[0, 0]), (119, 0, &[]),
+        ];
+        for &(op, detail, body) in requests {
+            let n = c.req32(op, detail, body);
+            let end = c.req(43, 0, &[]);
+            for (seq, what) in [(n, "the request"), (end, "the one after it")] {
+                let m = c.answer().ok_or_else(|| alloc::format!("opcode {}: no whole reply to {}", op, what))?;
+                x11_want!(m[0] < 2 && X11TestClient::u16_at(&m, 2) == seq,
+                    "opcode {}: want an answer to {} ({}), got {:x?}", op, seq, what, &m[..32]);
+                // What the server does not implement gets a Request error (1).
+                x11_want!(m[0] == 1 || (seq, m[1], m[10]) == (n, 1, op),
+                    "opcode {}: error {} for opcode {}", op, m[1], m[10]);
+                if op == 117 && seq == n {
+                    x11_want!(m.len() == 36 && m[1] == 3 && m[32..] == [1, 2, 3, 0],
+                        "GetPointerMapping: {:x?}", m);
+                }
+            }
+        }
+        // The grabs above end with the connection; nothing else is left over.
+        c.req32(27, 0, &[0]);
+        c.req32(32, 0, &[0]);
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Several thousand requests with replies, sent without reading: every reply
+/// arrives whole and in order once the client reads.
+fn test_x11_slow_reader_gets_everything() -> bool {
+    const NAME: &str = "X11 replies to thousands of requests survive a client that reads at the end";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::net::unix;
+        const N: usize = 6000;
+        let mut c = x11_open()?;
+        let w = c.base + 1;
+        let p = x11_atom("_ASTRYX_P");
+        c.window(w, 0);
+        c.change_property(0, w, p, 31, 8, &[b'v'; 64]);
+        c.sync_clean()?;
+        // GetInputFocus and GetProperty by turns, as one stream of bytes: far
+        // more replies (384,000 bytes) than the socket holds.
+        let mut stream = alloc::vec::Vec::new();
+        for i in 0..N {
+            if i % 2 == 0 { stream.extend_from_slice(&[43, 0, 1, 0]); }
+            else { stream.extend(x11_words(&[20 | 6 << 16, w, p, 0, 0, 16])); }
+        }
+        let first = c.seq;
+        let mut sent = 0;
+        for _ in 0..200 {
+            let n = unix::write(c.fd, &stream[sent..]);
+            if n > 0 { sent += n as usize; }
+            crate::x11::poll();
+        }
+        x11_want!(sent == stream.len(), "the server took {} of {} bytes", sent, stream.len());
+        let mut buf = alloc::vec![0u8; 16384];
+        let mut got = alloc::vec::Vec::new();
+        let mut idle = 0;
+        while idle < 3 {
+            let n = unix::read(c.fd, &mut buf);
+            if n > 0 { got.extend_from_slice(&buf[..n as usize]); idle = 0; } else { idle += 1; }
+            crate::x11::poll();
+        }
+        let mut at = 0;
+        for i in 0..N {
+            let len = if i % 2 == 0 { 32 } else { 96 };
+            let Some(r) = got.get(at..at + len) else {
+                return Err(alloc::format!("replies end after {} of {}", i, N));
+            };
+            x11_want!(r[0] == 1 && X11TestClient::u16_at(r, 2) == first.wrapping_add(i as u16 + 1)
+                && X11TestClient::u32_at(r, 4) as usize * 4 == len - 32
+                && (len == 32 || r[32..].iter().all(|&b| b == b'v')),
+                "reply {} is damaged: {:x?}", i, &r[..32]);
+            at += len;
+        }
+        x11_want!(at == got.len(), "{} bytes too many", got.len() - at);
+        c.seq = c.seq.wrapping_add(N as u16);
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// A client that never reads: the server stops serving it, keeps serving the
+/// others, and drops it only after a long time.
+fn test_x11_stalled_client() -> bool {
+    const NAME: &str = "X11 a client that never reads is held back, then disconnected";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::net::unix;
+        let (mut dead, mut live) = (x11_open()?, x11_open()?);
+        let w = dead.base + 1;
+        dead.window(w, X11_PROPERTY_CHANGE);
+        // GetInputFocus without end.  The server must stop taking them.
+        let burst = [43u8, 0, 1, 0].repeat(4096);
+        let mut taken = 0usize;
+        let mut refused = 0;
+        while refused < 20 && taken < 4 << 20 {
+            let n = unix::write(dead.fd, &burst[taken % 4..]);
+            if n > 0 { taken += n as usize; refused = 0; } else { refused += 1; }
+            crate::x11::poll();
+        }
+        x11_want!(refused == 20, "the server took {} bytes of requests and no end", taken);
+        // Others are served, and may write to its window.
+        let p = x11_atom("_ASTRYX_P");
+        for _ in 0..50 { live.change_property(0, w, p, 31, 8, b"x"); }
+        live.sync_clean()?;
+        crate::x11::test_skip_time(200 * 100);
+        crate::x11::poll();
+        x11_want!(live.list_properties(w)? == [p], "disconnected after 200 seconds");
+        // Reading a little is a sign of life.
+        let mut buf = alloc::vec![0u8; 4096];
+        x11_want!(unix::read(dead.fd, &mut buf) == 4096, "no replies to read");
+        crate::x11::poll();
+        crate::x11::test_skip_time(200 * 100);
+        crate::x11::poll();
+        x11_want!(live.list_properties(w)? == [p], "disconnected 200 seconds after it read");
+        crate::x11::test_skip_time(200 * 100);
+        crate::x11::poll();
+        live.req32(21, 0, &[w]);
+        live.sync_error(3, 21, w)
+    }
+    x11_report(NAME, run())
+}
+
+/// Read everything the server has for `c`, polling it, until nothing comes.
+fn x11_read_all(c: &X11TestClient) -> alloc::vec::Vec<u8> {
+    let mut buf = alloc::vec![0u8; 32768];
+    let mut got = alloc::vec::Vec::new();
+    let mut idle = 0;
+    while idle < 3 {
+        let n = crate::net::unix::read(c.fd, &mut buf);
+        if n > 0 { got.extend_from_slice(&buf[..n as usize]); idle = 0; } else { idle += 1; }
+        crate::x11::poll();
+    }
+    got
+}
+
+/// Give `window` a property of `len` bytes, in pieces that fit the socket.
+fn x11_large_property(c: &mut X11TestClient, window: u32, name: u32, len: usize) {
+    let piece = alloc::vec![b'L'; 30_000];
+    c.change_property(0, window, name, 31, 8, &[]);
+    for at in (0..len).step_by(piece.len()) {
+        c.change_property(2, window, name, 31, 8, &piece[..piece.len().min(len - at)]);
+    }
+}
+
+/// Whether `got` begins with a whole GetProperty reply of `len` bytes 'L'.
+fn x11_is_large_reply(got: &[u8], len: usize) -> bool {
+    got.len() >= 32 + len && got[0] == 1 && X11TestClient::u32_at(got, 16) as usize == len
+        && got[32..32 + len].iter().all(|&b| b == b'L')
+}
+
+/// Events that come while a client reads a long reply do not end its connection.
+/// Reading a property with delete, as every paste does, makes such an event.
+fn test_x11_events_during_long_reply() -> bool {
+    const NAME: &str = "X11 a client that reads a reply of 3 MB gets it whole, and the events after it";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const LEN: usize = 3_000_000;
+        let mut c = x11_open()?;
+        let w = c.base + 1;
+        let p = x11_atom("_ASTRYX_P");
+        c.focused_window(w, X11_PROPERTY_CHANGE | 1);
+        x11_large_property(&mut c, w, p, LEN);
+        c.sync_clean()?;
+        c.events.clear();
+        c.req32(20, 1, &[w, p, 0, 0, u32::MAX]);
+        // A key is pressed when a part of the reply has been read.
+        let mut got = alloc::vec![0u8; 20_000];
+        x11_want!(crate::net::unix::read(c.fd, &mut got) == 20_000, "no reply to read");
+        crate::x11::poll();
+        crate::x11::inject_key_event(38, true);
+        crate::x11::inject_key_event(38, false);
+        got.extend(x11_read_all(&c));
+        x11_want!(x11_is_large_reply(&got, LEN), "got {} bytes of a reply of {}", got.len(), 32 + LEN);
+        let events: alloc::vec::Vec<u8> = got[32 + LEN..].chunks(32).map(|e| e[0]).collect();
+        x11_want!(events == [28, 2], "events after the reply: {:?}", events);
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Events for a client that reads nothing are kept up to a limit; then the
+/// client goes and the others stay.
+fn test_x11_unread_events_are_bounded() -> bool {
+    const NAME: &str = "X11 events for a client that never reads are bounded";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const N: u32 = 500;
+        let (mut dead, mut live) = (x11_open()?, x11_open()?);
+        let w = dead.base + 1;
+        dead.window(w, 0);
+        let names: alloc::vec::Vec<u32> =
+            (0..N).map(|i| x11_atom(&alloc::format!("_ASTRYX_MANY_{}", i))).collect();
+        for &n in &names { live.change_property(0, w, n, 31, 8, b"x"); }
+        dead.select(w, X11_PROPERTY_CHANGE);
+        let before = crate::x11::test_queued_bytes();
+        // Each rotation sends one PropertyNotify for each name, 16,000 bytes.
+        let mut rotate = alloc::vec![w, N | 1 << 16];
+        rotate.extend_from_slice(&names);
+        for _ in 0..100 { live.req32(114, 0, &rotate); }
+        live.sync_clean()?;
+        x11_want!(live.list_properties(w)?.len() == N as usize, "gone after 1,600,000 bytes of events");
+        for _ in 0..40 { live.req32(114, 0, &rotate); }
+        live.sync()?; // the later rotations may name a window that has gone
+        live.req32(21, 0, &[w]);
+        live.sync_error(3, 21, w)?;
+        x11_want!(crate::x11::test_queued_bytes() <= before, "its queue was not freed");
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// Many clients that ask for long replies and do not read: the replies wait for
+/// room, short ones are still given, and every reply comes in the end.
+fn test_x11_total_queue_is_bounded() -> bool {
+    const NAME: &str = "X11 unread replies of all clients together are bounded, and none is lost";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const LEN: usize = 3_900_000;
+        const LIMIT: usize = 16 << 20;
+        const PIXELS: usize = 400_000;
+        let mut live = x11_open()?;
+        let w = live.base + 1;
+        let [p, q] = ["_ASTRYX_P", "_ASTRYX_Q"].map(x11_atom);
+        live.window(w, 0);
+        x11_large_property(&mut live, w, p, LEN);
+        live.change_property(0, w, q, 31, 8, b"short");
+        live.sync_clean()?;
+        let mut slow = alloc::vec::Vec::new();
+        for _ in 0..7 {
+            let mut c = x11_open()?;
+            c.req32(20, 0, &[w, p, 0, 0, u32::MAX]);
+            slow.push(c);
+        }
+        // QueryColors in the BIG-REQUESTS form: 8 bytes of reply for each pixel.
+        let colors = x11_open()?;
+        let mut request = x11_words(&[91, 3 + PIXELS as u32, 0]);
+        request.resize(12 + 4 * PIXELS, 0x11);
+        let mut sent = 0;
+        for _ in 0..200 {
+            let n = crate::net::unix::write(colors.fd, &request[sent..]);
+            if n > 0 { sent += n as usize; }
+            crate::x11::poll();
+        }
+        x11_want!(sent == request.len(), "QueryColors: {} bytes taken", sent);
+        let queued = crate::x11::test_queued_bytes();
+        x11_want!(queued > LIMIT / 2 && queued <= LIMIT, "{} bytes are queued", queued);
+        // Another client does not notice.
+        x11_want!(live.get_property(0, w, q, 0, 0, u32::MAX)?.3 == b"short", "short property");
+        // The first four read; that makes room for the others.
+        for (i, c) in slow.iter().enumerate() {
+            let got = x11_read_all(c);
+            x11_want!(got.len() == 32 + LEN && x11_is_large_reply(&got, LEN),
+                "client {} got {} bytes", i, got.len());
+            x11_want!(crate::x11::test_queued_bytes() <= LIMIT, "over the limit while client {} read", i);
+        }
+        let got = x11_read_all(&colors);
+        x11_want!(got.len() == 32 + 8 * PIXELS && got[0] == 1, "QueryColors reply of {} bytes", got.len());
+        live.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// DestroyNotify reaches a client that selected StructureNotify on a window of
+/// another, when the window is destroyed and when its creator goes (ICCCM 2).
+fn test_x11_destroy_notify_to_watchers() -> bool {
+    const NAME: &str = "X11 DestroyNotify reaches clients that watch another client's window";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const STRUCTURE: u32 = 1 << 17;
+        let (mut a, mut b, mut d) = (x11_open()?, x11_open()?, x11_open()?);
+        let (w1, w2) = (a.base + 1, a.base + 2);
+        for w in [w1, w2] {
+            a.window(w, 0);
+            b.select(w, STRUCTURE);
+            d.select(w, X11_PROPERTY_CHANGE);
+        }
+        // Inferiors go with their parent, and before it.
+        let child = a.create(3, w1, (0, 0), (10, 10), 0);
+        a.sync_clean()?;
+        b.select(child, STRUCTURE);
+        a.req32(4, 0, &[w1]);
+        let got = b.event_words(&[4, 8])?;
+        x11_want!(got == [[17, child, child], [17, w1, w1]], "after DestroyWindow: {:x?}", got);
+        drop(a);
+        crate::x11::poll();
+        let got = b.event_words(&[4, 8])?;
+        x11_want!(got == [[17, w2, w2]], "after the connection closed: {:x?}", got);
+        let got = d.event_words(&[4])?;
+        x11_want!(got.is_empty(), "a client that did not ask was told {:x?}", got);
         Ok(())
     }
     x11_report(NAME, run())
@@ -37101,8 +37995,15 @@ fn test_x11_selection() -> bool {
     let hello: [u8; 12] = [0x6C, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     unix::write(cfd_a, &hello); unix::write(cfd_b, &hello);
     crate::x11::poll(); crate::x11::poll();
-    let mut drain = [0u8; 512];
-    unix::read(cfd_a, &mut drain); unix::read(cfd_b, &mut drain);
+    // Each creates the window it uses, with an id from its own range.
+    let mut windows = [0u32; 2];
+    for (i, &fd) in [cfd_a, cfd_b].iter().enumerate() {
+        let mut setup = [0u8; 512];
+        unix::read(fd, &mut setup);
+        windows[i] = proto::read_u32le(&setup, 12) + 1;
+        unix::write(fd, &x11_words(&[proto::OP_CREATE_WINDOW as u32 | 8 << 16, windows[i],
+            proto::ROOT_WINDOW_ID, 0, 10 | 10 << 16, 1 << 16, 0, 0]));
+    }
     test_println!("  connected clients A (fd={}) and B (fd={}) ✓", cfd_a, cfd_b);
 
     // InternAtom "CLIPBOARD" via client A.
@@ -37127,8 +38028,8 @@ fn test_x11_selection() -> bool {
     }
     test_println!("  CLIPBOARD atom={} ✓", clipboard_atom);
 
-    // SetSelectionOwner: client A claims CLIPBOARD for window 0x100001.
-    let owner_win: u32 = 0x100001;
+    // SetSelectionOwner: client A claims CLIPBOARD for its window.
+    let owner_win: u32 = windows[0];
     {
         let mut req = [0u8; 16];
         req[0] = proto::OP_SET_SELECTION_OWNER;
@@ -37141,7 +38042,7 @@ fn test_x11_selection() -> bool {
     }
     test_println!("  SetSelectionOwner owner=0x{:x} selection={} ✓", owner_win, clipboard_atom);
 
-    // GetSelectionOwner: verify owner is 0x100001.
+    // GetSelectionOwner: verify the owner.
     let returned_owner = {
         let mut req = [0u8; 8];
         req[0] = proto::OP_GET_SELECTION_OWNER;
@@ -37160,27 +38061,19 @@ fn test_x11_selection() -> bool {
     }
     test_println!("  GetSelectionOwner returned 0x{:x} ✓", returned_owner);
 
-    // ConvertSelection with no matching requestor window → SelectionNotify(None).
+    // ConvertSelection by client B → SelectionRequest to the owner, client A.
     {
-        let mut req = [0u8; 24];
-        req[0] = proto::OP_CONVERT_SELECTION;
-        req[2] = 6; // 24 bytes = 6 words
-        proto::write_u32le(&mut req, 4, clipboard_atom); // selection
-        proto::write_u32le(&mut req, 8, crate::x11::atoms::ATOM_STRING); // target
-        proto::write_u32le(&mut req, 12, 0); // property (None)
-        proto::write_u32le(&mut req, 16, 0x200001); // requestor window
-        // timestamp = 0
-        unix::write(cfd_b, &req);
+        unix::write(cfd_b, &x11_words(&[proto::OP_CONVERT_SELECTION as u32 | 6 << 16, windows[1],
+            clipboard_atom, crate::x11::atoms::ATOM_STRING, 0, 0]));
         crate::x11::poll();
-        // cfd_b gets SelectionRequest (owner is on cfd_a)
-        // cfd_a (owner) gets SelectionRequest event.
         let mut ev_a = [0u8; 64];
-        let n_a = unix::read(cfd_a, &mut ev_a) as usize;
-        if n_a >= 1 && ev_a[0] == proto::EVENT_SELECTION_REQUEST {
-            test_println!("  Owner received SelectionRequest event ✓");
-        } else {
-            test_println!("  (No SelectionRequest on owner; owner routing OK)");
+        let n_a = unix::read(cfd_a, &mut ev_a);
+        if n_a != 32 || ev_a[0] != proto::EVENT_SELECTION_REQUEST {
+            test_fail!("x11_sel", "owner got no SelectionRequest (n={}, type={})", n_a, ev_a[0]);
+            unix::close(cfd_a); unix::close(cfd_b);
+            return false;
         }
+        test_println!("  Owner received SelectionRequest event ✓");
     }
     test_println!("  ConvertSelection dispatched ✓");
 

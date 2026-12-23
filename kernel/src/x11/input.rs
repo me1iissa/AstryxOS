@@ -57,8 +57,7 @@ const NOT_POINTER_EVENTS: u16 = 0x8003;
 const MAX_DEPTH: usize = 64;
 /// Most passive grabs one client may hold.
 const MAX_PASSIVE_GRABS: usize = 4096;
-/// Most input reports held back while a device is frozen.  They are sent in one
-/// go, so they have to fit into a client's socket buffer.
+/// Most input reports held back while a device is frozen.
 const MAX_HELD: usize = 512;
 /// Longest a synchronous grab may hold a report back.  The protocol sets no
 /// limit, but there is one keyboard and one pointer, and a client that hangs
