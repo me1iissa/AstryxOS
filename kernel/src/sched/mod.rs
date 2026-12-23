@@ -1962,6 +1962,33 @@ pub fn kstack_held_for_release(base: u64) -> bool {
         || PENDING_KSTACK_FREE.lock().iter().any(|e| e.base == base)
 }
 
+/// Test-only: check that the reaper's release paths own what they hold: every
+/// frame of every stack in the dead-stack cache and in the gated free
+/// quarantine is marked used in the page allocator.  A clear frame there has
+/// two owners, because the allocator can give it to anyone.
+///
+/// `Ok(stacks examined)`, or `Err((base, clear frames))` for the first bad one.
+/// The lists are copied so that no list lock is held across `PMM_LOCK`; a stack
+/// that left them in the meantime may have been freed properly and is ignored.
+/// A frame that was freed and has already been handed out again looks used, so
+/// the check is sharpest right after the code under suspicion.
+#[cfg(feature = "test-mode")]
+pub fn test_check_held_kstack_frames() -> Result<usize, (u64, usize)> {
+    let mut held: alloc::vec::Vec<(u64, u64)> =
+        DEAD_STACK_CACHE.lock().iter().map(|e| (e.base, e.size)).collect();
+    held.extend(PENDING_KSTACK_FREE.lock().iter().map(|e| (e.base, e.size)));
+    for &(base, size) in &held {
+        let first = base.checked_sub(crate::proc::KERNEL_VIRT_OFFSET).unwrap_or(base) / 4096;
+        let clear = (first..first + size.div_ceil(4096))
+            .filter(|&pfn| !crate::mm::pmm::is_page_used_for_test(pfn as usize))
+            .count();
+        if clear != 0 && kstack_held_for_release(base) {
+            return Err((base, clear));
+        }
+    }
+    Ok(held.len())
+}
+
 /// Public interface to pre-populate the dead stack cache (called from main.rs).
 ///
 /// Pre-allocated stacks are always full-sized (`KERNEL_STACK_PAGES_PUB *
@@ -1978,15 +2005,6 @@ pub fn push_dead_stack_pub(stack_base_virt: u64) -> bool {
     push_dead_stack(stack_base_virt, stack_size, usize::MAX)
 }
 
-/// Test-only pop that bypasses the `DEAD_STACK_QUIESCE_TICKS` gate so a
-/// freshly-pushed entry can be popped in the same tick.  Behaves like
-/// `pop_dead_stack` but disregards `entry_is_quiesced`.
-///
-/// This exists for `test_runner::test_236_dead_stack_zeroing`, which pushes
-/// and pops in the same call frame to verify the zeroing contract — the
-/// quiescence gate would otherwise withhold the entry for ~20 ms and the
-/// test would deterministically fail under `--features test-mode`.
-///
 /// Return the number of entries currently in the dead-stack cache.
 ///
 /// Diagnostic helper: only compiled for test-mode to avoid polluting the
@@ -2020,14 +2038,19 @@ pub fn wait_dead_stacks_quiesced() {
     }
 }
 
-/// Production callers MUST use `pop_dead_stack`; the gate is load-bearing
-/// for closing the kstack-reuse-while-RSP-still-live race (PR #348).
-#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
-pub fn pop_dead_stack_force() -> Option<(u64, u64)> {
+/// Test-only: take the stack based at `base`, and no other, back out of the
+/// dead-stack cache and return its recorded size.  `Some` hands the frames to
+/// the caller, who must release them exactly once; after `None` the caller does
+/// not own them.
+///
+/// Ignores the quiescence gate, so it is only for a stack no thread ever ran
+/// on.  Production callers MUST use `pop_dead_stack`: the gate closes the
+/// kstack-reuse-while-RSP-still-live race (PR #348).
+#[cfg(feature = "test-mode")]
+pub fn test_take_dead_stack(base: u64) -> Option<u64> {
     let mut cache = DEAD_STACK_CACHE.lock();
-    if cache.is_empty() { return None; }
-    let entry = cache.remove(0);
-    Some((entry.base, entry.size))
+    let i = cache.iter().position(|e| e.base == base)?;
+    Some(cache.remove(i).size)
 }
 
 /// Test-only: evaluate the `entry_is_quiesced` decision for a synthetic
