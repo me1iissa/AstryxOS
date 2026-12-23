@@ -5,9 +5,8 @@
 //! keyboard scancode ring-buffer and current mouse state, performs hit
 //! testing, and posts the appropriate `WM_*` / `WM_NC*` messages.
 //!
-//! In addition to delivering events to native WM windows, this module
-//! forwards the same events to the Xastryx X11 server via
-//! [`crate::x11::inject_key_event`] and [`crate::x11::inject_mouse_event`].
+//! Each event has one consumer: a native WM window, or the Xastryx X11 server
+//! via [`crate::x11::inject_key_event`] and [`crate::x11::inject_mouse_event`].
 //! The X11 paths are no-ops when Xastryx is not yet initialised.
 
 extern crate alloc;
@@ -116,6 +115,9 @@ const CURSOR_CELL: i32 = 12;
 /// Tracks previous-frame state so we can detect deltas.
 pub struct InputState {
     pub prev_buttons: u8,
+    /// Those of `prev_buttons` whose press went to the X server; their release
+    /// goes there too.
+    x11_buttons: u8,
     pub prev_mouse_x: i32,
     pub prev_mouse_y: i32,
     pub shift_held: bool,
@@ -128,6 +130,7 @@ impl InputState {
     const fn new() -> Self {
         Self {
             prev_buttons: 0,
+            x11_buttons: 0,
             prev_mouse_x: 0,
             prev_mouse_y: 0,
             shift_held: false,
@@ -197,17 +200,26 @@ pub fn pump_input() -> bool {
                 state.prev_mouse_x, state.prev_mouse_y, CURSOR_CELL, CURSOR_CELL);
             crate::gui::compositor::damage_rect(mx, my, CURSOR_CELL, CURSOR_CELL);
         }
-        process_mouse(&state, mx, my, buttons);
+        let native_held = state.prev_buttons & !state.x11_buttons != 0
+            || desktop::with_desktop(|desk| desk.capture_window).is_some();
+        let to_x11 = !native_held && x11_owns_point(&state, mx, my);
+        let pressed = buttons & !state.prev_buttons;
+        let x11_prev = state.x11_buttons;
+        let x11_now = (x11_prev | if to_x11 { pressed } else { 0 }) & buttons;
 
-        // ── X11 mouse forwarding ───────────────────────────────────────
-        // Forward to Xastryx unconditionally (not gated on a native window
-        // being hit) so that X11 clients receive root-window pointer events
-        // even when the cursor is over the desktop background.
-        // inject_mouse_event is a no-op when Xastryx is not yet initialised.
-        let x11_x = mx.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
-        let x11_y = my.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
-        crate::x11::inject_mouse_event(
-            x11_x, x11_y, x11_buttons(buttons), x11_buttons(state.prev_buttons));
+        if !to_x11 {
+            process_mouse(&state, mx, my, buttons & !x11_now, state.prev_buttons & !x11_prev);
+            if pressed != 0 { crate::x11::release_focus(); }
+        }
+        // Clients follow the pointer wherever it goes (an X window need not be
+        // under it), except while it drags something of the desktop's own.
+        if !native_held {
+            let x11_x = mx.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
+            let x11_y = my.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
+            crate::x11::inject_mouse_event(
+                x11_x, x11_y, x11_buttons(x11_now), x11_buttons(x11_prev));
+        }
+        state.x11_buttons = x11_now;
     }
 
     // Update previous mouse state *after* processing.
@@ -228,6 +240,15 @@ const fn x11_buttons(buttons: u8) -> u8 {
     (buttons & 0x01) | (buttons & 0x02) << 1 | (buttons & 0x04) >> 1
 }
 
+/// Whether the pointer at this position is the X server's rather than that of a
+/// native window.  X windows are painted above native ones, and the start menu
+/// above both; what no window covers is the X root.
+fn x11_owns_point(state: &InputState, mx: i32, my: i32) -> bool {
+    if state.x11_buttons != 0 { return true; } // the drag began there
+    !crate::gui::content::is_start_menu_open()
+        && (crate::x11::claims_pointer(mx, my) || zorder::window_from_point(mx, my).is_none())
+}
+
 /// Build the `MK_*` wparam flags from raw button bits and modifier state.
 fn mouse_wparam(buttons: u8, state: &InputState) -> u64 {
     let mut wp: u64 = 0;
@@ -240,8 +261,7 @@ fn mouse_wparam(buttons: u8, state: &InputState) -> u64 {
 }
 
 /// Determine the target window and post the correct mouse messages.
-fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8) {
-    let prev_buttons = state.prev_buttons;
+fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8, prev_buttons: u8) {
     let left_down_early = buttons & 0x01 != 0 && prev_buttons & 0x01 == 0;
 
     // Intercept clicks on the start menu overlay (drawn on top of windows).
@@ -250,7 +270,10 @@ fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8) {
     }
 
     // Determine target window: capture overrides hit-test.
-    let target: Option<WindowHandle> = desktop::with_desktop(|desk| desk.capture_window)
+    let capture = desktop::with_desktop(|desk| desk.capture_window);
+    // A click that closed the menu does not act on what an X window hides.
+    if prev_buttons == 0 && capture.is_none() && crate::x11::claims_pointer(mx, my) { return; }
+    let target: Option<WindowHandle> = capture
         .or_else(|| zorder::window_from_point(mx, my));
 
     let handle = match target {
@@ -357,7 +380,8 @@ fn process_keyboard(state: &mut InputState) {
 #[cfg(feature = "test-mode")]
 pub fn test_feed_scancodes(bytes: &[u8]) {
     let mut state = INPUT_STATE.lock();
-    for &b in bytes { process_scancode(&mut state, 0, b); }
+    let active_hwnd = window::get_active_window().unwrap_or(0);
+    for &b in bytes { process_scancode(&mut state, active_hwnd, b); }
 }
 
 /// Handle one byte from the keyboard.
@@ -367,18 +391,15 @@ fn process_scancode(state: &mut InputState, active_hwnd: WindowHandle, scancode:
     // Track modifier keys locally.
     update_modifiers(state, key);
 
+    // The X server notes every key and says whether it goes to a client.
+    let x11_keycode = crate::x11::keymap::keycode_from_set1(key.code, key.extended);
+    if x11_keycode.map_or(false, |kc| crate::x11::inject_key_event(kc, key.pressed)) { return; }
+
     // Translate to a WM_KEYDOWN / WM_KEYUP message.
     if let Some(mut msg) = msg_input::translate_scancode(key.code, key.pressed) {
         // Route to the active (focused) window.
         msg.hwnd = active_hwnd;
         queue::post_message(msg.hwnd, msg.msg, msg.wparam, msg.lparam);
-    }
-
-    // ── X11 forwarding ────────────────────────────────────────────
-    // inject_key_event is a no-op when Xastryx is not yet initialised, so this
-    // is safe at any boot phase.
-    if let Some(keycode) = crate::x11::keymap::keycode_from_set1(key.code, key.extended) {
-        crate::x11::inject_key_event(keycode, key.pressed);
     }
 }
 

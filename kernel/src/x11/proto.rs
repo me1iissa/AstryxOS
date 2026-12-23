@@ -58,6 +58,8 @@ pub const OP_UNGRAB_BUTTON:          u8 = 29;
 pub const OP_CHANGE_ACTIVE_POINTER_GRAB: u8 = 30;
 pub const OP_GRAB_KEYBOARD:          u8 = 31;
 pub const OP_UNGRAB_KEYBOARD:        u8 = 32;
+pub const OP_GRAB_KEY:               u8 = 33;
+pub const OP_UNGRAB_KEY:             u8 = 34;
 pub const OP_ALLOW_EVENTS:           u8 = 35;
 pub const OP_GRAB_SERVER:            u8 = 36;
 pub const OP_UNGRAB_SERVER:          u8 = 37;
@@ -140,13 +142,18 @@ pub const EVENT_MASK_KEY_RELEASE:        u32 = 0x0002;
 pub const EVENT_MASK_BUTTON_PRESS:       u32 = 0x0004;
 pub const EVENT_MASK_BUTTON_RELEASE:     u32 = 0x0008;
 pub const EVENT_MASK_ENTER_WINDOW:       u32 = 0x0010;
+pub const EVENT_MASK_LEAVE_WINDOW:       u32 = 0x0020;
 pub const EVENT_MASK_POINTER_MOTION:     u32 = 0x0040;
+pub const EVENT_MASK_POINTER_MOTION_HINT:u32 = 0x0080;
+pub const EVENT_MASK_BUTTON_MOTION:      u32 = 0x2000;
 pub const EVENT_MASK_EXPOSURE:           u32 = 0x8000;
 pub const EVENT_MASK_VISIBILITY_CHANGE:  u32 = 0x0001_0000;
 pub const EVENT_MASK_STRUCTURE_NOTIFY:   u32 = 0x0002_0000;
 pub const EVENT_MASK_SUBSTRUCTURE_NOTIFY:u32 = 0x0008_0000;
+pub const EVENT_MASK_SUBSTRUCTURE_REDIRECT: u32 = 0x0010_0000;
 pub const EVENT_MASK_FOCUS_CHANGE:       u32 = 0x0020_0000;
 pub const EVENT_MASK_PROPERTY_CHANGE:    u32 = 0x0040_0000;
+pub const EVENT_MASK_OWNER_GRAB_BUTTON:  u32 = 0x0100_0000;
 
 // ── CW value-list masks ───────────────────────────────────────────────────────
 pub const CW_BACK_PIXMAP:       u32 = 0x0001;
@@ -177,6 +184,8 @@ pub const CW_X:      u16 = 0x0001;
 pub const CW_Y:      u16 = 0x0002;
 pub const CW_WIDTH:  u16 = 0x0004;
 pub const CW_HEIGHT: u16 = 0x0008;
+pub const CW_SIBLING:    u16 = 0x0020;
+pub const CW_STACK_MODE: u16 = 0x0040;
 
 // ── PutImage formats ─────────────────────────────────────────────────────────
 pub const IMAGE_FORMAT_XYPIXMAP: u8 = 1;
