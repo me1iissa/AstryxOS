@@ -972,6 +972,8 @@ pub fn run() -> ! {
     total += 1;
     if test_ext2_symlink_fast() { passed += 1; }
     total += 1;
+    if test_ext2_symlink_fast_remove_frees_no_block() { passed += 1; }
+    total += 1;
     if test_ext2_symlink_slow() { passed += 1; }
     total += 1;
     if test_ext2_link_hard() { passed += 1; }
@@ -1027,6 +1029,8 @@ pub fn run() -> ! {
     if test_fstat_objects_userspace() { passed += 1; }
     total += 1;
     if test_dupfd_minimum_userspace() { passed += 1; }
+    total += 1;
+    if test_shared_descriptors_userspace() { passed += 1; }
     total += 1;
     if test_signal_waits_userspace() { passed += 1; }
 
@@ -1340,6 +1344,11 @@ pub fn run() -> ! {
 
     total += 1;
     if test_wait_status_encoding() { passed += 1; }
+
+    // ── Path names, links, renames and directory listings (userspace) ────
+
+    total += 1;
+    if test_path_names_userspace() { passed += 1; }
 
     // ── Test 47: socket-as-fd (Phase 4 Linux socket unification) ─────────
 
@@ -8100,8 +8109,9 @@ fn test_ramfs_rename_posix() -> bool {
     fs.create_file(d2, "inside").expect("create d2/inside");
 
     // Case 1: rename to self is a successful no-op.
-    match fs.rename(root, "a", root, "a") {
-        Ok(()) => test_println!("  [1] rename-to-self → Ok"),
+    match fs.rename(root, "a", root, "a", false) {
+        Ok(None) => test_println!("  [1] rename-to-self → Ok"),
+        Ok(Some(ino)) => { test_fail!("VFS-RENAME-1", "rename-to-self replaced inode {}", ino); ok = false; }
         Err(e) => { test_fail!("VFS-RENAME-1", "rename-to-self returned {:?}, want Ok", e); ok = false; }
     }
     if fs.lookup(root, "a").is_err() {
@@ -8110,11 +8120,11 @@ fn test_ramfs_rename_posix() -> bool {
     }
 
     // Case 2: rename `.` / `..` rejected with EINVAL.
-    if !matches!(fs.rename(root, ".", root, "x"), Err(VfsError::InvalidArg)) {
+    if !matches!(fs.rename(root, ".", root, "x", false), Err(VfsError::InvalidArg)) {
         test_fail!("VFS-RENAME-1", "rename(., x) did not return EINVAL");
         ok = false;
     }
-    if !matches!(fs.rename(root, "a", root, ".."), Err(VfsError::InvalidArg)) {
+    if !matches!(fs.rename(root, "a", root, "..", false), Err(VfsError::InvalidArg)) {
         test_fail!("VFS-RENAME-1", "rename(a, ..) did not return EINVAL");
         ok = false;
     }
@@ -8123,21 +8133,21 @@ fn test_ramfs_rename_posix() -> bool {
     // Case 3: non-dir over dir → EISDIR per POSIX rename(2)
     // ("If the link named by `new` is a directory, the link named by `old`
     //  shall also name a directory.").
-    if !matches!(fs.rename(root, "a", root, "d1"), Err(VfsError::IsADirectory)) {
+    if !matches!(fs.rename(root, "a", root, "d1", false), Err(VfsError::IsADirectory)) {
         test_fail!("VFS-RENAME-1", "rename(file → dir) did not return EISDIR");
         ok = false;
     }
     test_println!("  [3] rename(file → dir) → EISDIR");
 
     // Case 4: dir over non-dir → ENOTDIR.
-    if !matches!(fs.rename(root, "d1", root, "a"), Err(VfsError::NotADirectory)) {
+    if !matches!(fs.rename(root, "d1", root, "a", false), Err(VfsError::NotADirectory)) {
         test_fail!("VFS-RENAME-1", "rename(dir → file) did not return ENOTDIR");
         ok = false;
     }
     test_println!("  [4] rename(dir → file) → ENOTDIR");
 
     // Case 5: dir over non-empty dir → ENOTEMPTY.
-    if !matches!(fs.rename(root, "d1", root, "d2"), Err(VfsError::NotEmpty)) {
+    if !matches!(fs.rename(root, "d1", root, "d2", false), Err(VfsError::NotEmpty)) {
         test_fail!("VFS-RENAME-1", "rename(d1 → non-empty d2) did not return ENOTEMPTY");
         ok = false;
     }
@@ -8147,7 +8157,7 @@ fn test_ramfs_rename_posix() -> bool {
     // d2 contains "inside" — try moving d2 to /d2/inside_dir2.  First make
     // /d2/sub a directory, then try to rename /d2 → /d2/sub/loop.
     let sub = fs.create_dir(d2, "sub").expect("create d2/sub");
-    if !matches!(fs.rename(root, "d2", sub, "loop"), Err(VfsError::InvalidArg)) {
+    if !matches!(fs.rename(root, "d2", sub, "loop", false), Err(VfsError::InvalidArg)) {
         test_fail!("VFS-RENAME-1", "rename(d2 → d2/sub/loop) did not return EINVAL");
         ok = false;
     }
@@ -8156,8 +8166,10 @@ fn test_ramfs_rename_posix() -> bool {
     // Case 7: legal overwrite of empty dir by another empty dir succeeds.
     let _d3 = fs.create_dir(root, "d3").expect("create d3");
     let d4 = fs.create_dir(root, "d4").expect("create d4");
-    if let Err(e) = fs.rename(root, "d3", root, "d4") {
-        test_fail!("VFS-RENAME-1", "rename(d3 → empty d4) returned {:?}, want Ok", e);
+    // The replaced inode comes back: the caller frees it once it is not open.
+    let replaced = fs.rename(root, "d3", root, "d4", false);
+    if replaced != Ok(Some(d4)) {
+        test_fail!("VFS-RENAME-1", "rename(d3 → empty d4) returned {:?}, want Ok(Some({}))", replaced, d4);
         ok = false;
     } else {
         if fs.lookup(root, "d3").is_ok() {
@@ -8171,13 +8183,22 @@ fn test_ramfs_rename_posix() -> bool {
             test_fail!("VFS-RENAME-1", "d4 inode = {:?}, expected {} (was d3)", new_d4, _d3);
             ok = false;
         }
-        // The OLD d4 inode must have been freed (no stale inode entry).
-        if fs.stat(d4).is_ok() {
-            test_fail!("VFS-RENAME-1", "old d4 inode {} still resolvable after overwrite", d4);
+        if fs.stat(d4).is_err() {
+            test_fail!("VFS-RENAME-1", "replaced inode {} freed by the file system", d4);
             ok = false;
         }
     }
     test_println!("  [7] rename(empty dir → empty dir) overwrites cleanly");
+
+    // Case 8: RENAME_NOREPLACE is checked by the operation itself.
+    if fs.rename(root, "a", root, "b", true) != Err(VfsError::FileExists)
+        || fs.lookup(root, "a") != Ok(_a) || fs.lookup(root, "b") != Ok(_b)
+        || fs.rename(root, "a", root, "c", true) != Ok(None)
+    {
+        test_fail!("VFS-RENAME-1", "rename without replacement");
+        ok = false;
+    }
+    test_println!("  [8] rename that must not replace");
 
     if ok {
         test_pass!("VFS-RENAME-1");
@@ -10056,6 +10077,34 @@ fn test_ext2_symlink_fast() -> bool {
     true
 }
 
+// ── EXT2-SYMLINK-REMOVE: the target text is not a list of blocks ────────
+// i_block[] of a fast symlink holds the target itself.  Each one-character
+// target here reads as the number of one of the first blocks, which hold the
+// metadata of the image; removing the link must not mark that block free.
+fn test_ext2_symlink_fast_remove_frees_no_block() -> bool {
+    use crate::vfs::FileSystemOps;
+    test_header!("EXT2-SYMLINK-REMOVE: removing a fast symlink frees no block");
+    let fs = mount_ext2_test_image();
+    // The first entry makes the directory grow; it stays.
+    fs.symlink(2, "first", "x").expect("symlink");
+    let before = fs.stat_free_blocks_count_for_test();
+    for block in 1u8..32 {
+        let target = alloc::string::String::from(block as char);
+        if let Err(e) = fs.symlink(2, "short", &target).and_then(|_| fs.remove(2, "short")) {
+            test_fail!("EXT2-SYMLINK-REMOVE", "symlink + remove: {:?}", e);
+            return false;
+        }
+        let after = fs.stat_free_blocks_count_for_test();
+        if after != before {
+            test_fail!("EXT2-SYMLINK-REMOVE",
+                "target {:#x}: free blocks {} -> {}", block, before, after);
+            return false;
+        }
+    }
+    test_pass!("EXT2-SYMLINK-REMOVE");
+    true
+}
+
 // ── EXT2-SYMLINK-SLOW: symlink with >60-byte target → slow path ─────────
 fn test_ext2_symlink_slow() -> bool {
     use crate::vfs::ext2::Ext2Fs;
@@ -10202,7 +10251,7 @@ fn test_ext2_rename_intra() -> bool {
         }
     };
 
-    if let Err(e) = fs.rename(2, "before.txt", 2, "after.txt") {
+    if let Err(e) = fs.rename(2, "before.txt", 2, "after.txt", false) {
         test_fail!("EXT2-RENAME-INTRA", "rename() failed: {:?}", e);
         return false;
     }
@@ -10224,6 +10273,22 @@ fn test_ext2_rename_intra() -> bool {
     // Old name must be gone.
     if fs.lookup(2, "before.txt").is_ok() {
         test_fail!("EXT2-RENAME-INTRA", "old name 'before.txt' still present");
+        return false;
+    }
+
+    // A name that must not be replaced, and one that is: the replaced file comes
+    // back with its contents, for the caller to free once it is not open.
+    let other = fs.create_file(2, "other.txt").expect("create");
+    fs.write(other, 0, b"other").expect("write");
+    let refused = fs.rename(2, "after.txt", 2, "other.txt", true);
+    let replaced = fs.rename(2, "after.txt", 2, "other.txt", false);
+    let mut buf = [0u8; 8];
+    let left = fs.read(other, 0, &mut buf);
+    if refused != Err(crate::vfs::VfsError::FileExists) || replaced != Ok(Some(other))
+        || left != Ok(5) || &buf[..5] != b"other" || fs.lookup(2, "other.txt") != Ok(ino)
+    {
+        test_fail!("EXT2-RENAME-INTRA", "over another file: {:?}, {:?}, then read {:?}",
+            refused, replaced, left);
         return false;
     }
 
@@ -10257,7 +10322,7 @@ fn test_ext2_rename_cross() -> bool {
     };
 
     // Move the file into the subdirectory.
-    if let Err(e) = fs.rename(2, "moveme.txt", subdir_ino, "landed.txt") {
+    if let Err(e) = fs.rename(2, "moveme.txt", subdir_ino, "landed.txt", false) {
         test_fail!("EXT2-RENAME-CROSS", "rename() failed: {:?}", e);
         return false;
     }
@@ -10840,7 +10905,7 @@ fn test_ext2_inode_cache_coherence() -> bool {
     // Unlink drops links_count to 0 → the inode is freed.  Its cache entry
     // must be invalidated so a recreate that reuses the number does not
     // surface the dead file's size/mode.
-    fs.unlink_entry(2, "coherence.txt").expect("unlink");
+    fs.unlink_entry(2, "coherence.txt", crate::vfs::Unlink::File).expect("unlink");
     // remove_inode tears the inode down when links_count hits 0 and no fd
     // holds it; that frees the inode number (and invalidates the cache).
     let _ = fs.remove_inode(ino);
@@ -11623,6 +11688,11 @@ fn test_fstat_objects_userspace() -> bool {
 fn test_dupfd_minimum_userspace() -> bool {
     run_case_program("fcntl F_DUPFD honours its minimum (userspace)",
         &["fd_wait_test", "dupfd"], "FDWAIT")
+}
+
+fn test_shared_descriptors_userspace() -> bool {
+    run_case_program("sockets, timerfd and signalfd live until their last close (userspace)",
+        &["fd_wait_test", "shared"], "FDWAIT")
 }
 
 fn test_signal_waits_userspace() -> bool {
@@ -17841,17 +17911,22 @@ fn blocked_exit_process(name: &str) -> Option<u64> {
 
 /// Let `pid` run until it is a Zombie, for 30 s at most: its (exit status,
 /// signal), (0, 0) if the program reached its exit(0).
-fn run_until_ended(pid: u64) -> Option<(i32, u8)> {
+fn run_until_ended(pid: u64) -> Option<(i32, u8)> { run_until_ended_with(pid, 30, || ()) }
+
+/// [`run_until_ended`] for `secs` seconds at most, with `poll` called again and
+/// again meanwhile.
+fn run_until_ended_with(pid: u64, secs: u64, mut poll: impl FnMut()) -> Option<(i32, u8)> {
     use crate::proc::{ProcessState, PROCESS_TABLE};
     let was_active = crate::sched::is_active();
     if !was_active { crate::sched::enable(); }
     crate::proc::unblock_process(pid);
-    let deadline = crate::arch::x86_64::irq::get_ticks() + 30 * crate::arch::x86_64::irq::TICK_HZ;
+    let deadline = crate::arch::x86_64::irq::get_ticks() + secs * crate::arch::x86_64::irq::TICK_HZ;
     let ended = || PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid && p.state == ProcessState::Zombie)
         .map(|p| (p.exit_code, p.term_signal));
     while ended().is_none() && crate::arch::x86_64::irq::get_ticks() < deadline {
         crate::sched::yield_cpu();
+        poll();
         crate::hal::enable_interrupts();
         for _ in 0..5000 { core::hint::spin_loop(); }
     }
@@ -17941,7 +18016,8 @@ fn exit_drops_references_once(name: &str, run_to_exit: bool) -> bool {
     socket.file_type = FileType::Socket;
     socket.flags = 0x4000_0000 | crate::syscall::UNIX_SOCKET_FLAG;
     // A type that carries no count stays where it is.
-    let other = FileDescriptor::timer_fd(u64::MAX);
+    let mut other = FileDescriptor::timer_fd(u64::MAX);
+    other.file_type = FileType::CharDevice;
     {
         let mut procs = PROCESS_TABLE.lock();
         let p = procs.iter_mut().find(|p| p.pid == pid).expect("just created");
@@ -18087,7 +18163,6 @@ fn test_no_descriptor_after_group_exit() -> bool {
         // What the call needs.  The process's exit closes what is opened in it.
         let creds = unix::PeerCreds { pid: 0, uid: 0, gid: 0 };
         let mut peer = None;
-        let mut listener = None;
         if what == "accept(AF_UNIX)" {
             let (l, c) = (unix::create(unix::SockKind::Stream, creds), unix::create(unix::SockKind::Stream, creds));
             let ready = unix::bind(l, b"\0late_fd") == 0 && unix::listen(l, 1) == 0
@@ -18105,7 +18180,6 @@ fn test_no_descriptor_after_group_exit() -> bool {
                 test_println!("  {}: could not connect", what); bad += 1;
             }
             args[0] = crate::syscall::alloc_socket_fd(pid, l, 1, false, false) as u64;
-            listener = Some(l);
         } else if nr == RECVMSG {
             let (a, b) = unix::socketpair(unix::SockKind::Stream, creds);
             args[0] = crate::syscall::alloc_unix_socket_fd(pid, b, false, false) as u64;
@@ -18132,16 +18206,12 @@ fn test_no_descriptor_after_group_exit() -> bool {
         proc::set_current_pid(me);
         hook::arm_group_exit(0, 0);
         if let Some(a) = peer { unix::close(a); }
-        if let Some(l) = listener { socket::socket_close(l); }
         let after = count();
         let state = open();
         let twice = unix::CLOSED_FREE.load(Ordering::Relaxed) - twice_before;
-        // An exit leaves a descriptor of an AF_INET socket (here the listener)
-        // in the table: only the counted kinds are taken out.
-        let left = open_before + listener.is_some() as usize;
         // recvmsg(2) has its message once the descriptors are open.
         let ok = (ret < 0) != (point == hook::AT_SCM_REQUEUE) && refused && after == before
-            && twice == 0 && state == Some((left, point != FULL));
+            && twice == 0 && state == Some((open_before, point != FULL));
         test_println!("  {}: returned {}, objects {} -> {}, open descriptors {} -> {:?}, \
             sockets closed twice {}, dup etc. refused {} {}",
             what, ret, before, after, open_before, state, twice, refused, if ok { "ok" } else { "WRONG" });
@@ -19191,6 +19261,82 @@ fn test_syscall_state_per_thread() -> bool {
     }
     test_pass!(NAME);
     true
+}
+
+// ── Path names, links, renames and directory listings (userspace) ───────────
+//
+// Runs /disk/bin/path_test (userspace/path_test.c) in a directory of the RAM
+// file system and in one of the disk file system.  It prints one "[PATH]" line
+// per check; its exit status is the number of failed checks.
+
+fn test_path_names_userspace() -> bool {
+    const NAME: &str = "path names (userspace)";
+    const PATH: &str = "/disk/bin/path_test";
+    test_header!(NAME);
+    let elf_data = match crate::vfs::read_file(PATH) {
+        Ok(d) => d,
+        Err(e) => {
+            test_fail!(NAME, "Cannot read {}: {:?} — rebuild data.img", PATH, e);
+            return false;
+        }
+    };
+    let pid = match crate::proc::usermode::create_user_process_with_args_blocked(
+        PATH, &elf_data, &[PATH, "/tmp", "/disk"], &[],
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            test_fail!(NAME, "create_user_process_with_args_blocked failed: {:?}", e);
+            return false;
+        }
+    };
+    let parent = {
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else {
+            test_fail!(NAME, "process {} is gone", pid);
+            return false;
+        };
+        p.linux_abi = true;
+        p.subsystem = crate::win32::SubsystemType::Linux;
+        p.parent_pid
+    };
+    let pipe_id = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe_id);
+    let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut drain = || {
+        let mut buf = [0u8; 512];
+        while let Some(n @ 1..) = crate::ipc::pipe::pipe_read(pipe_id, &mut buf) {
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    test_println!("  {}", core::str::from_utf8(&line).unwrap_or("<non-utf8>"));
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    };
+    let ended = run_until_ended_with(pid, 300, &mut drain);
+    if ended.is_none() {
+        crate::proc::exit_group_pid(pid, 0);
+    }
+    drain();
+    crate::ipc::pipe::pipe_close_reader(pipe_id);
+    let _ = crate::proc::waitpid(parent, pid as i64);
+    match ended {
+        Some((0, 0)) => { test_pass!(NAME); true }
+        Some((failed, 0)) => {
+            test_fail!(NAME, "{} failed check(s); see the [PATH] FAIL lines", failed);
+            false
+        }
+        Some((_, sig)) => {
+            test_fail!(NAME, "ended by signal {}; the last [PATH] line is the check before", sig);
+            false
+        }
+        None => {
+            test_fail!(NAME, "not finished within 300 s; the last [PATH] line is the check before");
+            false
+        }
+    }
 }
 
 // ── Test 46e: a system call copies its pathname in exactly once ─────────────
@@ -37833,6 +37979,31 @@ fn test_umount_removes_mount() -> bool {
         return false;
     }
     test_println!("  double-umount returns -ENOENT ✓");
+
+    // Of two mounts on one directory, umount takes the one that names lead to.
+    for name in ["/mnt/scratch_119/lower", "/mnt/scratch_119/upper"] {
+        if crate::syscall::sys_mount_test("tmpfs", mp, "tmpfs", 0) != 0
+            || crate::vfs::create_file(name).is_err()
+        {
+            test_fail!("umount_removes", "cannot stack a mount for {}", name);
+            return false;
+        }
+    }
+    let first = crate::syscall::sys_umount_test(mp);
+    let lower = crate::vfs::stat("/mnt/scratch_119/lower").is_ok();
+    let upper = crate::vfs::stat("/mnt/scratch_119/upper").is_ok();
+    let busy = crate::vfs::unlink(mp, crate::vfs::Unlink::Dir);
+    let second = crate::syscall::sys_umount_test(mp);
+    if (first, lower, upper, second) != (0, true, false, 0) {
+        test_fail!("umount_removes", "stacked: umount {}, lower {}, upper {}, umount {}",
+            first, lower, upper, second);
+        return false;
+    }
+    if busy != Err(crate::vfs::VfsError::Busy) {
+        test_fail!("umount_removes", "rmdir of a mount point: {:?}, want Busy", busy);
+        return false;
+    }
+    test_println!("  umount of a stacked mount takes the upper one ✓");
 
     test_pass!("mount: umount removes mount from table");
     true

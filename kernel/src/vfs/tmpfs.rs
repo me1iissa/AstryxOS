@@ -108,14 +108,19 @@ impl FileSystemOps for TmpFs {
         self.inner.readdir(inode)
     }
 
+    fn readdir_keyed(&self, inode: u64) -> VfsResult<Vec<(u64, String, u64, FileType)>> {
+        self.inner.readdir_keyed(inode)
+    }
+
     fn truncate(&self, inode: u64, size: u64) -> VfsResult<()> {
         self.check_writable()?;
         self.inner.truncate(inode, size)
     }
 
-    fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str) -> VfsResult<()> {
+    fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str,
+              noreplace: bool) -> VfsResult<Option<u64>> {
         self.check_writable()?;
-        self.inner.rename(old_parent, old_name, new_parent, new_name)
+        self.inner.rename(old_parent, old_name, new_parent, new_name, noreplace)
     }
 
     fn symlink(&self, parent_inode: u64, name: &str, target: &str) -> VfsResult<u64> {
@@ -132,9 +137,9 @@ impl FileSystemOps for TmpFs {
         self.inner.chmod(inode, mode)
     }
 
-    fn unlink_entry(&self, parent_inode: u64, name: &str) -> VfsResult<()> {
+    fn unlink_entry(&self, parent_inode: u64, name: &str, kind: super::Unlink) -> VfsResult<u64> {
         self.check_writable()?;
-        self.inner.unlink_entry(parent_inode, name)
+        self.inner.unlink_entry(parent_inode, name, kind)
     }
 
     fn remove_inode(&self, inode: u64) -> VfsResult<()> {

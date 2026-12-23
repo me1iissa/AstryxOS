@@ -10,6 +10,8 @@
  *   fstat     fstat(2) on descriptors without a file (POSIX.1-2017 fstat(),
  *             inode(7), pty(7))
  *   dupfd     fcntl(2) F_DUPFD and F_DUPFD_CLOEXEC
+ *   shared    a socket, timerfd or signalfd lives until the last descriptor for
+ *             it is closed, in any process (POSIX.1-2017 close(), fork())
  *   sigwait   pause(2), rt_sigsuspend(2), rt_sigtimedwait(2)
  *
  * Children act after a delay so that the parent is asleep by then.  A time that
@@ -23,8 +25,11 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -36,10 +41,12 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -591,11 +598,143 @@ static void timedwait_cases(void) {
     set_mask(0);
 }
 
+/* ── shared ───────────────────────────────────────────────────────────────── */
+
+static struct sockaddr_in tcp_at, udp_at;
+static int far_end, near_end, listener, udp, timer, sigfd;
+
+static int readable(int fd, int ms) {
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+/* A fixed port below the dynamic range, so that no other socket gets it. */
+static int bound_socket(int type, struct sockaddr_in *at) {
+    int s = socket(AF_INET, type, 0), on = 1;
+    *at = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(47311),
+                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    return bind(s, (void *)at, sizeof *at) ? -1 : s;
+}
+
+static int connection(int *accepted) {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(c, (void *)&tcp_at, sizeof tcp_at)) return -1;
+    *accepted = readable(listener, 5000) ? accept(listener, NULL, NULL) : -1;
+    return c;
+}
+
+/* Each object still does its work.  NULL, or the one that does not. */
+static const char *all_work(void) {
+    char c = 0;
+    if (write(near_end, "a", 1) != 1 || !readable(far_end, 5000)
+        || read(far_end, &c, 1) != 1 || c != 'a') return "connection, sending";
+    if (write(far_end, "b", 1) != 1 || !readable(near_end, 5000)
+        || read(near_end, &c, 1) != 1 || c != 'b') return "connection, receiving";
+    int other, s = connection(&other);
+    if (s < 0 || other < 0) return "listening socket";
+    close(s); close(other);
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sendto(s, "d", 1, 0, (void *)&udp_at, sizeof udp_at) != 1 || !readable(udp, 5000)
+        || recv(udp, &c, 1, 0) != 1 || c != 'd') return "datagram socket";
+    close(s);
+    struct itimerspec soon = { .it_value.tv_nsec = 20000000 };
+    uint64_t n = 0;
+    if (timerfd_settime(timer, 0, &soon, NULL) || !readable(timer, 5000)
+        || read(timer, &n, 8) != 8 || n != 1) return "timerfd";
+    struct signalfd_siginfo si = { 0 };
+    kill(getpid(), SIGUSR2);
+    if (!readable(sigfd, 5000) || read(sigfd, &si, sizeof si) != sizeof si
+        || si.ssi_signo != SIGUSR2) return "signalfd";
+    return NULL;
+}
+
+static void still_work(const char *name) {
+    const char *bad = all_work();
+    check(!bad, name, "%s: errno=%d", bad, errno);
+}
+
+/* What a program does between fork and exec to pass on no descriptor. */
+static void close_all_listed(void) {
+    DIR *d = opendir("/proc/self/fd");
+    struct dirent *e;
+    if (!d) _exit(1);
+    while ((e = readdir(d))) {
+        int fd = atoi(e->d_name);
+        if (fd > 2 && fd != dirfd(d)) close(fd);
+    }
+    for (int i = 0; i < 6; i++)
+        if (fcntl((int[]){ far_end, near_end, listener, udp, timer, sigfd }[i], F_GETFD) != -1)
+            _exit(2);
+    _exit(0);
+}
+
+static void section_shared(void) {
+    sigset_t usr2;
+    int status = -1, pair[2];
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &usr2, NULL);
+    listener = bound_socket(SOCK_STREAM, &tcp_at);
+    udp = bound_socket(SOCK_DGRAM, &udp_at);
+    timer = timerfd_create(CLOCK_MONOTONIC, 0);
+    sigfd = signalfd(-1, &usr2, 0);
+    if (listen(listener, 8) || (near_end = connection(&far_end)) < 0) far_end = -1;
+    int fds[6] = { near_end, far_end, listener, udp, timer, sigfd };
+    still_work("the objects work before they are shared");
+
+    pid_t pid = fork();
+    if (!pid) close_all_listed();
+    waitpid(pid, &status, 0);
+    check(status == 0, "a child closes every descriptor it lists", "status %#x", status);
+    still_work("they work after a child closed its descriptors");
+
+    pid = fork();
+    if (!pid) _exit(0);
+    waitpid(pid, &status, 0);
+    still_work("they work after a child exited");
+
+    for (int i = 0; i < 6; i++) close(dup(fds[i]));
+    still_work("they work after a duplicate was closed");
+    for (int i = 0; i < 6; i++) { dup2(fds[i], 100); dup2(0, 100); }
+    still_work("they work after dup2 replaced a duplicate");
+
+    /* One more descriptor for each in a message that nobody receives. */
+    union { char b[CMSG_SPACE(sizeof fds)]; struct cmsghdr h; } ctl = { 0 };
+    struct iovec iov = { "m", 1 };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1,
+                        .msg_control = ctl.b, .msg_controllen = sizeof ctl.b };
+    ctl.h.cmsg_level = SOL_SOCKET;
+    ctl.h.cmsg_type = SCM_RIGHTS;
+    ctl.h.cmsg_len = CMSG_LEN(sizeof fds);
+    memcpy(CMSG_DATA(&ctl.h), fds, sizeof fds);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    ssize_t sent = sendmsg(pair[0], &m, 0);
+    close(pair[0]); close(pair[1]);
+    check(sent == 1, "they are sent in a message", "ret=%zd errno=%d", sent, errno);
+    still_work("they work after the message was discarded");
+
+    /* The connection ends with its last descriptor: not before, and not later. */
+    int go[2];
+    char c;
+    pipe(go);
+    pid = fork();
+    if (!pid) { close(go[1]); read(go[0], &c, 1); _exit(0); }
+    close(near_end);
+    int early = readable(far_end, 200);
+    close(go[1]);
+    waitpid(pid, &status, 0);
+    int late = readable(far_end, 5000) && read(far_end, &c, 1) == 0;
+    check(!early && late, "a connection ends when its last holder exits",
+          "ended while held: %d, after: %d", early, late);
+}
+
 int main(int argc, char **argv) {
     const char *section = argc > 1 ? argv[1] : "";
     if (!strcmp(section, "select")) section_select();
     else if (!strcmp(section, "fstat")) section_fstat();
     else if (!strcmp(section, "dupfd")) section_dupfd();
+    else if (!strcmp(section, "shared")) section_shared();
     else if (!strcmp(section, "sigwait")) { suspend_cases(); pause_cases(); timedwait_cases(); }
     else check(0, "section", "unknown section '%s'", section);
 

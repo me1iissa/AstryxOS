@@ -143,6 +143,12 @@ pub fn dispatch(
                 core::slice::from_raw_parts(arg1 as *const u8, path_len).to_vec()
             };
             let path = core::str::from_utf8(&path_buf).unwrap_or("");
+            use crate::subsys::linux::syscall::{resolve_at_str, AT_FDCWD};
+            let path = match resolve_at_str(AT_FDCWD, path) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let path = path.as_str();
 
             let pid = crate::proc::current_pid();
 
@@ -198,7 +204,7 @@ pub fn dispatch(
         SYS_EXEC => {
             // exec(path_ptr, path_len) — Aether ABI has no argv/envp
             if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
-            crate::syscall::sys_exec(arg1, arg2, 0, 0)
+            crate::syscall::sys_exec(crate::subsys::linux::syscall::AT_FDCWD, arg1, arg2, 0, 0)
         }
         SYS_WAITPID => {
             // waitpid(pid, options)
@@ -236,7 +242,7 @@ pub fn dispatch(
         SYS_RMDIR => {
             // rmdir(path_ptr, path_len) -> 0 or -errno
             if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
-            crate::syscall::sys_rmdir(arg1 as *const u8, arg2 as usize)
+            crate::syscall::sys_remove(arg1 as *const u8, arg2 as usize, crate::vfs::Unlink::Dir)
         }
         SYS_STAT => {
             // stat(path_ptr, path_len, stat_buf) -> 0 or -errno
@@ -292,7 +298,7 @@ pub fn dispatch(
         SYS_UNLINK => {
             // unlink(path_ptr, path_len) -> 0 or -errno
             if !crate::syscall::user_buf_ok(arg1, arg2 as usize) { return -14; } // EFAULT
-            crate::syscall::sys_unlink(arg1 as *const u8, arg2 as usize)
+            crate::syscall::sys_remove(arg1 as *const u8, arg2 as usize, crate::vfs::Unlink::File)
         }
         SYS_GETRANDOM => {
             // getrandom(buf, count, flags) -> count or -errno

@@ -2072,6 +2072,15 @@ impl FileSystemOps for Fat32Fs {
         })
     }
 
+    /// The key comes from the inode number, which a node keeps for as long as it
+    /// exists.  Newest first: see `ramfs::DirEntry::key`.
+    fn readdir_keyed(&self, inode: u64) -> VfsResult<Vec<(u64, String, u64, FileType)>> {
+        let mut list: Vec<_> = self.readdir(inode)?.into_iter()
+            .map(|(name, ino, ft)| (i64::MAX as u64 - 1 - ino, name, ino, ft)).collect();
+        list.sort_unstable_by_key(|e| e.0);
+        Ok(list)
+    }
+
     fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {
         let node = self.find_node(inode).ok_or(VfsError::NotFound)?;
 

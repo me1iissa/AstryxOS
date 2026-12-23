@@ -638,6 +638,7 @@ pub fn update_range(mount_idx: usize, inode: u64, offset: u64, data: &[u8]) {
     if data.is_empty() {
         return;
     }
+    crate::vfs::forget_file_contents(mount_idx, inode);
     const PAGE: u64 = 4096;
     // PHYS_OFFSET is the module-level const (mm/cache.rs).
 
@@ -727,6 +728,7 @@ pub fn update_range(mount_idx: usize, inode: u64, offset: u64, data: &[u8]) {
 /// the physical frame is repurposed.  The quarantine calls are made AFTER
 /// the cache lock is released to preserve the cache → TLB → PMM lock order.
 pub fn truncate_range(mount_idx: usize, inode: u64, old_size: u64, new_size: u64) {
+    crate::vfs::forget_file_contents(mount_idx, inode);
     const PAGE: u64 = 4096;
     // PHYS_OFFSET is the module-level const (mm/cache.rs).
 

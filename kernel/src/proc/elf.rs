@@ -31,35 +31,6 @@ fn phys_to_virt(phys: u64) -> *mut u8 {
     (0xFFFF_8000_0000_0000u64 + phys) as *mut u8
 }
 
-/// Kernel-side cache for dynamic interpreter binaries.
-///
-/// Interpreters (ld-musl, ld-linux) are 300-840 KiB. On WSL2/KVM each ATA PIO
-/// sector read requires a hypervisor exit (~100 µs), making reads take 60-300
-/// seconds. Caching in kernel RAM makes all subsequent execs instant.
-/// Supports up to 4 different interpreters (ld-musl, ld-linux, etc.).
-static INTERP_CACHE: spin::Mutex<alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>> =
-    spin::Mutex::new(alloc::vec::Vec::new());
-
-/// Return the interpreter binary, reading from disk only on cache miss.
-fn read_interpreter_cached(path: &str) -> Result<alloc::vec::Vec<u8>, crate::vfs::VfsError> {
-    {
-        let cache = INTERP_CACHE.lock();
-        for (ref p, ref data) in cache.iter() {
-            if p == path {
-                return Ok(data.clone());
-            }
-        }
-    }
-    // Cache miss — read from VFS (slow).
-    crate::serial_println!("[ELF] INTERP cache miss for '{}' — reading from disk (slow)...", path);
-    let data = crate::vfs::read_file(path)?;
-    crate::serial_println!("[ELF] INTERP loaded {} bytes, caching", data.len());
-    let mut cache = INTERP_CACHE.lock();
-    if cache.len() >= 4 { cache.remove(0); } // LRU eviction
-    cache.push((alloc::string::String::from(path), data.clone()));
-    Ok(data)
-}
-
 /// ELF magic number: \x7fELF
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
@@ -1194,9 +1165,9 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
         let interp_base = interp_aslr_base();
 
         crate::serial_println!("[ELF] PT_INTERP: loading interpreter '{}'", disk_path);
-        match read_interpreter_cached(&disk_path) {
+        match crate::vfs::read_file(&disk_path) {
             Ok(interp_data) => {
-                crate::serial_println!("[ELF] PT_INTERP: {} bytes (cached)", interp_data.len());
+                crate::serial_println!("[ELF] PT_INTERP: {} bytes", interp_data.len());
                 match load_elf_dyn(&interp_data, cr3, interp_base, &mut allocated_pages, &mut vmas) {
                     Ok(interp_entry) => {
                         crate::serial_println!(
@@ -1625,13 +1596,14 @@ pub fn resolve_shebang(
             None => return Err(-8), // ENOEXEC — malformed #!
         };
 
-        // Read the interpreter. Use the same cache path ELF loader uses, so
-        // repeated shebang-dispatched execs of the same interp don't re-hit
-        // the disk (busybox wrappers all point at /bin/busybox).
-        let interp_data = match read_interpreter_cached(&interp) {
-            Ok(d) => d,
-            Err(e) => return Err(crate::subsys::linux::errno::vfs_err(e)),
-        };
+        // Read the interpreter; a relative name starts at the working directory.
+        // `read_file` keeps it, so repeated shebang-dispatched execs of the same
+        // interp don't re-hit the disk (busybox wrappers all point at
+        // /bin/busybox).
+        use crate::subsys::linux::syscall::{resolve_at_str, AT_FDCWD};
+        let interp_path = resolve_at_str(AT_FDCWD, &interp)?;
+        let interp_data = crate::vfs::read_file(&interp_path)
+            .map_err(crate::subsys::linux::errno::vfs_err)?;
         if interp_data.is_empty() {
             return Err(-8); // ENOEXEC
         }
