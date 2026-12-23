@@ -474,7 +474,9 @@ Sessions live in a private harness directory, so other sessions are not
 touched.  The data image is never rebuilt, and a guest that could write it is
 not launched.  On SIGINT, SIGTERM or SIGHUP the gate stops its guests, still
 prints the result (`interrupted: true`) and exits with 128 + the signal
-number.  `guests_left` lists guests that could not be stopped; it should be
+number.  After each boot it also ends the background helpers of that session,
+so that nothing writes to the private directory once it is removed.
+`guests_left` lists guests and helpers that could not be stopped; it should be
 empty.
 
 ---

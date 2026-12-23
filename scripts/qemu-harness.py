@@ -277,6 +277,7 @@ import argparse
 import contextlib
 import datetime
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -874,13 +875,18 @@ def _get_watch_test():
 # presumed ours → stop it") cannot reap the other agent's live QEMU.  Default
 # is the shared ~/.astryx-harness when the env var is unset.
 HARNESS_DIR = Path(os.environ.get("ASTRYX_HARNESS_DIR", str(Path.home() / ".astryx-harness")))
-HARNESS_DIR.mkdir(parents=True, exist_ok=True)
+# The background helpers of a session work in a directory that is already
+# there.  If it is gone, so is the session: they must not bring it back.
+_IS_HELPER = sys.argv[1:2] in (["_watch"], ["_ff_variant_verify"])
+if not _IS_HELPER:
+    HARNESS_DIR.mkdir(parents=True, exist_ok=True)
 
 # snap-gate: dedicated qcow2 vmstate / data-overlay files + the named-snapshot
 # manifest live here.  Separate from per-session files so they survive `stop`
 # (a snapshot must outlive the session that created it).
 SNAP_DIR = HARNESS_DIR / "snapshots"
-SNAP_DIR.mkdir(parents=True, exist_ok=True)
+if not _IS_HELPER:
+    SNAP_DIR.mkdir(parents=True, exist_ok=True)
 SNAP_MANIFEST = SNAP_DIR / "manifest.json"
 
 # ── ANSI (TTY only) ───────────────────────────────────────────────────────────
@@ -1024,9 +1030,44 @@ def _load_session(sid: str) -> dict:
     return data
 
 def _save_session(data: dict):
+    """Write the session JSON in one step.  Other commands read it at any
+    moment -- the watcher updates it while `steps`, `status` or `stop` start
+    up -- so it must never be seen empty or half written: rename(2) puts the
+    new file in place of the old one atomically."""
     p = _session_path(data["sid"])
-    with p.open("w") as f:
-        json.dump(data, f)
+    # Not *.json, which is what `list` and others look for.
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+@contextlib.contextmanager
+def _session_lock():
+    """Held while an existing session JSON is changed or removed.  flock(2)
+    on the directory itself: no lock file to clean up, and the kernel drops
+    the lock if its holder dies."""
+    fd = os.open(HARNESS_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+def _change_session(sid: str, change) -> Optional[dict]:
+    """Apply `change(sess)` to the session as it is on disk now, so that two
+    writers keep each other's fields.  Returns the new session, or None if
+    there is none any more: one that `stop` removed is not brought back."""
+    with _session_lock():
+        if not _session_path(sid).exists():
+            return None
+        sess = _load_session(sid)
+        change(sess)
+        _save_session(sess)
+        return sess
 
 def _pid_alive(pid) -> bool:
     # Defence in depth for callers that read session JSON without
@@ -1432,21 +1473,19 @@ def _ll_persist_suspected(sid: str, suspected: bool, det: "LivelockDetector",
     serial-monitor can badge a spinning session BEFORE it is reaped.  Additive
     fields — never present on sessions started before this landed.  Best-effort:
     a transient read/write race must not disturb the watcher."""
-    try:
-        sess = _load_session(sid)
-    except SystemExit:
-        return
-    sess["livelock_suspected"] = bool(suspected)
-    sess["livelock_info"] = {
-        "suspected":   bool(suspected),
-        "sc_delta":    det.sc_delta,
-        "frozen_gate": gate_id,
-        "reap_sc":     det.reap_sc,
-        "reap_secs":   det.reap_secs,
-        "enabled":     det.enabled,
+    fields = {
+        "livelock_suspected": bool(suspected),
+        "livelock_info": {
+            "suspected":   bool(suspected),
+            "sc_delta":    det.sc_delta,
+            "frozen_gate": gate_id,
+            "reap_sc":     det.reap_sc,
+            "reap_secs":   det.reap_secs,
+            "enabled":     det.enabled,
+        },
     }
     try:
-        _save_session(sess)
+        _change_session(sid, lambda sess: sess.update(fields))
     except OSError:
         pass
 
@@ -1463,8 +1502,10 @@ def _ll_reap_session(sid: str, qmp_sock: str, pid: int,
     # Record on the session JSON first (so the verdict survives even if the
     # kill below races a manual stop).
     sess = {"pid": pid}
-    try:
-        sess = _load_session(sid)
+
+    def record(on_disk):
+        nonlocal sess
+        sess = on_disk
         sess["terminal_cause"] = "livelock-autoreap"
         sess["livelock_suspected"] = True
         sess["livelock_reap_result"] = {
@@ -1476,9 +1517,8 @@ def _ll_reap_session(sid: str, qmp_sock: str, pid: int,
             "reap_secs":    det.reap_secs,
             "reaped_at":    time.time(),
         }
-        _save_session(sess)
-    except SystemExit:
-        pass
+    try:
+        _change_session(sid, record)
     except OSError:
         pass
     _emit_event(sid, {
@@ -5638,8 +5678,8 @@ def cmd_start(args):
         stderr=subprocess.DEVNULL,
         start_new_session=True,  # detach from caller's process group
     )
-    session["watcher_pid"] = watcher_proc.pid
-    _save_session(session)
+    # The watcher is already running and may have written to the session.
+    _change_session(sid, lambda s: s.update(watcher_pid=watcher_proc.pid))
 
     # W106: record the CPU-model decision in the event stream so a single
     # `events <sid>` invocation reveals whether the run was on KVM fidelity
@@ -5804,7 +5844,8 @@ def cmd_stop(args):
 
     # Clean up session file (leave serial log + events for post-mortem),
     # the QMP/QGA sockets and the session-scoped ESP directory (10-20 MB).
-    p.unlink(missing_ok=True)
+    with _session_lock():
+        p.unlink(missing_ok=True)
     cleaned = _session_dirs_cleanup(sid, sess)
 
     # Additive: already_gone=True when QEMU had exited (or was an unreaped
@@ -7643,17 +7684,11 @@ def _stamp_qemu_exit(sid: str, serial_log: str) -> None:
 
     Additive fields only (`qemu_exited_at`, `qemu_exit_cause`); the stored
     `terminal_cause` is left alone because `list` keeps sessions that carry
-    one.  Opens the JSON with "r+" so a concurrent `stop` that already
-    unlinked it is never resurrected."""
+    one.  A session that a concurrent `stop` already removed stays removed."""
     cause = _classify_exit_cause(serial_log, False)
     try:
-        with _session_path(sid).open("r+") as f:
-            sess = json.load(f)
-            sess["qemu_exited_at"] = time.time()
-            sess["qemu_exit_cause"] = cause
-            f.seek(0)
-            json.dump(sess, f)
-            f.truncate()
+        _change_session(sid, lambda sess: sess.update(
+            qemu_exited_at=time.time(), qemu_exit_cause=cause))
     except (OSError, ValueError):
         pass
     try:
@@ -7695,8 +7730,7 @@ def cmd_ff_variant_verify(args):
         fvi["kernel_chosen"] = None
         fvi["match"] = None
         fvi["probe_timeout"] = True
-        sess["firefox_variant_info"] = fvi
-        _save_session(sess)
+        _change_session(sid, lambda s: s.update(firefox_variant_info=fvi))
         _emit_event(sid, {
             "kind": "firefox_variant_probe",
             "ok": False,
@@ -7712,8 +7746,7 @@ def cmd_ff_variant_verify(args):
     fvi["kernel_chosen_family"] = family
     fvi["match"] = match
     fvi["probe_timeout"] = False
-    sess["firefox_variant_info"] = fvi
-    _save_session(sess)
+    _change_session(sid, lambda s: s.update(firefox_variant_info=fvi))
     _emit_event(sid, {
         "kind": "firefox_variant_probe",
         "ok": True,
@@ -8393,15 +8426,14 @@ def cmd_bp(args):
                 hex_addr = hex(addr)
                 if hex_addr not in bps:
                     bps.append(hex_addr)
-                sess["breakpoints"] = bps
-                _save_session(sess)
+                _change_session(args.sid, lambda s: s.update(breakpoints=bps))
         elif op == "del":
             ok = gdb.del_bp(addr)
             if ok:
                 bps = sess.get("breakpoints", [])
                 hex_addr = hex(addr)
-                sess["breakpoints"] = [b for b in bps if b != hex_addr]
-                _save_session(sess)
+                bps = [b for b in bps if b != hex_addr]
+                _change_session(args.sid, lambda s: s.update(breakpoints=bps))
         else:
             _err(f"Unknown bp op: {op}")
     except Exception as e:

@@ -400,10 +400,26 @@ class GateRules(unittest.TestCase):
         self.assertIn("No space", r["boots"][1]["error"])
         self.assertIn("surprise", r["boots"][2]["error"])
 
+    def test_whose_processes_a_sweep_may_kill(self):
+        with tempfile.TemporaryDirectory() as d:
+            pids = []
+            # Two boots, and a build, which uses the gate's directory itself.
+            for home in (f"{d}/1-1/", f"{d}/1-10/", d):
+                p = subprocess.Popen(["cat"], stdin=subprocess.PIPE, bufsize=0,
+                                     stdout=subprocess.PIPE,
+                                     env={**os.environ, "ASTRYX_HARNESS_DIR": home})
+                for undo in (p.wait, p.kill, p.stdout.close, p.stdin.close):
+                    self.addCleanup(undo)
+                p.stdin.write(b"x")
+                self.assertEqual(p.stdout.read(1), b"x")        # it is up
+                pids.append(p.pid)
+            self.assertEqual(hg.processes_of(f"{d}/1-1/"), pids[:1])
+            self.assertEqual(hg.processes_of(d), sorted(pids[:2]))
+
     def test_sweep_survives_a_guest_that_is_already_gone(self):
         p = subprocess.Popen(["true"])
         p.wait()
-        with mock.patch.object(hg, "guests_of", side_effect=[[p.pid], []]):
+        with mock.patch.object(hg, "processes_of", side_effect=[[p.pid], []]):
             self.assertEqual(hg.sweep("/nonexistent"), [])
 
 
@@ -610,7 +626,8 @@ class Harness(unittest.TestCase):
         self.assertEqual((rc, r["ok"], r["guests_left"], self.alive()), (1, False, [], []))
         self.assertEqual({c: (v["pass"], v["of"]) for c, v in r["by_smp"].items()},
                          {"1": (2, 2), "2": (0, 2)})
-        self.assertEqual([s["pass"] for s in r["by_smp"]["2"]["steps"]], [2, 2, 0])
+        self.assertEqual([s["pass"] for s in r["by_smp"]["2"]["steps"]], [2, 2, 0],
+                         [b.get("error") for b in r["boots"]])
         guests = self.guests()
         self.assertEqual(len(guests), 4)
         self.assertLessEqual(max(g["alive"] for g in guests), 2)
@@ -659,6 +676,40 @@ class Harness(unittest.TestCase):
         self.assertEqual((rc, r["ok"]), (1, False))
         self.assertIn("no such luck", r["boots"][0]["error"])
 
+    def test_gate_ends_the_helpers_of_its_boots(self):
+        # Helpers that write to the session directory all the time, and make
+        # it again if it is gone.  They give up by themselves after 20 s.
+        f = self.root / "scripts/qemu-harness.py"
+        text = f.read_text()
+        self.assertEqual(text.count("\nimport argparse\n"), 1)
+        f.write_text(text.replace("\nimport argparse\n", """
+import os, pathlib, sys, time
+if sys.argv[1] in ("_watch", "_ff_variant_verify"):
+    pathlib.Path(os.environ["FAKE_QEMU_DIR"], "helper" + sys.argv[1]).touch()
+    home, end = pathlib.Path(os.environ["ASTRYX_HARNESS_DIR"]), time.time() + 20
+    while time.time() < end:
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "late").touch()
+        time.sleep(0.001)
+    sys.exit()
+import argparse
+"""))
+        rc, r = self.run_(*self.scenario(["wait:ready", "sleep:1"]),
+                          "--boots", 1, "--smp", 1)
+        self.assertEqual((rc, r["ok"], r["guests_left"]), (0, True, []))
+        self.assertEqual(sorted(p.name for p in self.box.glob("helper*")),
+                         ["helper_ff_variant_verify", "helper_watch"])
+        for _ in range(2):
+            self.assertEqual(list(self.hdir.glob("gate-*")), [])
+            time.sleep(1)
+
+    def test_a_late_helper_does_not_bring_the_directory_back(self):
+        for helper in ("_watch", "_ff_variant_verify"):
+            p = subprocess.run(self.argv(helper, "s1"), env=self.env,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual((p.returncode, p.stderr), (0, ""), helper)
+            self.assertFalse(self.hdir.exists(), helper)
+
     def test_gate_will_not_start_a_guest_that_could_write_the_image(self):
         f = self.root / "scripts/astryx_qemu.py"
         f.write_text(f.read_text().replace("snapshot=on", "snapshot=off"))
@@ -692,6 +743,56 @@ class Harness(unittest.TestCase):
 
     def test_gate_stops_its_guests_when_interrupted_in_start(self):
         self.interrupt(signal.SIGTERM, "slow")
+
+    # ── the session file ──
+
+    def test_a_session_is_never_seen_half_written(self):
+        qh, seen = self.module(), []
+        path = self.hdir / "s1.json"
+
+        class Reader(dict):
+            """Reads the file, as another command would, while it is written."""
+            def items(self):
+                seen.append(json.loads(path.read_text()))
+                return super().items()
+        qh._save_session({"sid": "s1", "n": 1})
+        with path.open() as already_open:
+            qh._save_session(Reader(sid="s1", n=2))
+            self.assertEqual(json.load(already_open), {"sid": "s1", "n": 1})
+        self.assertEqual([s["n"] for s in seen], [1])
+        # The same for a change made by the watcher.
+        qh._change_session("s1", lambda s: s.update(more=Reader(a=1)))
+        self.assertEqual([s["n"] for s in seen], [1, 2])
+        self.assertEqual(json.loads(path.read_text()),
+                         {"sid": "s1", "n": 2, "more": {"a": 1}})
+        self.assertEqual([p.name for p in self.hdir.glob("s1*")], ["s1.json"])
+
+    def test_the_watcher_changes_only_its_own_fields(self):
+        qh = self.module()
+        qh._save_session({"sid": "s1", "serial_log": "x"})
+        det = qh.LivelockDetector(reap_sc=1, reap_secs=1)
+        threads = [threading.Thread(target=f) for f in (
+            lambda: [qh._ll_persist_suspected("s1", False, det, None)
+                     for _ in range(50)],
+            lambda: [qh._change_session("s1", lambda s: s.update(
+                count=s.get("count", 0) + 1)) for _ in range(50)],
+            lambda: [qh._change_session("s1", lambda s: s.update(
+                count=s.get("count", 0) + 1)) for _ in range(50)])]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        sess = json.loads((self.hdir / "s1.json").read_text())
+        self.assertEqual((sess["serial_log"], sess["count"],
+                          sess["livelock_suspected"]), ("x", 100, False))
+
+    def test_a_stopped_session_does_not_come_back(self):
+        qh = self.module()
+        det = qh.LivelockDetector(reap_sc=1, reap_secs=1)
+        qh._ll_persist_suspected("gone", False, det, None)
+        qh._stamp_qemu_exit("gone", str(self.root / "log"))
+        self.assertIsNone(qh._change_session("gone", lambda s: None))
+        self.assertEqual(list(self.hdir.glob("gone.json*")), [])
 
     # ── reports ──
 

@@ -86,26 +86,36 @@ def tally(boots: list, steps: list, smps: list, n: int) -> dict:
     return out
 
 
-def guests_of(private_dir: str) -> list:
-    """Pids of this user's QEMUs whose command line names `private_dir`."""
+def processes_of(private_dir: str) -> list:
+    """Pids of this user's processes that belong to the boots below
+    `private_dir`: QEMUs whose command line names it, and all that inherited a
+    boot's harness directory.  The latter finds the helpers `start` leaves
+    running in the background (`_watch`, `_ff_variant_verify`), whatever they
+    have got to; a build uses `private_dir` itself and is not meant."""
+    home = b"ASTRYX_HARNESS_DIR=" + os.fsencode(os.path.join(private_dir, ""))
     found = []
     for p in Path("/proc").glob("[0-9]*"):
         try:
             argv = (p / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
+        env = []
+        with contextlib.suppress(OSError):      # not ours to read, or just gone
+            env = (p / "environ").read_bytes().split(b"\0")
         # argv[1] too: QEMU may be a wrapper script run by an interpreter.
-        if any(os.path.basename(a).startswith(b"qemu-system") for a in argv[:2]) \
-                and any(os.fsencode(private_dir) in a for a in argv):
+        if any(v.startswith(home) for v in env) or (
+                any(os.path.basename(a).startswith(b"qemu-system") for a in argv[:2])
+                and any(os.fsencode(private_dir) in a for a in argv)):
             found.append(int(p.name))
     return sorted(found)
 
 
 def sweep(private_dir: str, timeout: float = 5.0) -> list:
-    """Kill the guests of `private_dir`; returns those that would not go."""
+    """Kill the guests and helpers of `private_dir` and wait until they are
+    gone; returns those that would not go."""
     deadline = time.monotonic() + timeout
     while True:
-        left = guests_of(private_dir)
+        left = processes_of(private_dir)
         if not left or time.monotonic() >= deadline:
             return left
         for pid in left:
@@ -241,8 +251,9 @@ class Gate:
         rec["ok"] = played.get("ok") is True and not end
 
     def clean_up(self, rec: dict, folder: Path, home: str) -> None:
-        """Stop the boot's guest, also one whose `start` never answered, then
-        keep its logs."""
+        """Stop the boot's guest, also one whose `start` never answered, and
+        its helpers, which could write to `home` while or after run() removes
+        it; then keep its logs."""
         try:
             for p in Path(home).glob("*.json"):
                 if "." not in p.stem:            # <sid>.json, not <sid>.kdb.json
