@@ -40,7 +40,11 @@ pub const MAX_FDS_PER_PROCESS: usize = 1024;
 pub enum VfsError {
     NotFound = 2,       // ENOENT
     PermissionDenied = 13, // EACCES
+    /// The directory to remove or rename is a mount point.
+    Busy = 16,          // EBUSY
     FileExists = 17,    // EEXIST
+    /// The two names of a rename(2) are on different file systems.
+    CrossDevice = 18,   // EXDEV
     NotADirectory = 20, // ENOTDIR
     IsADirectory = 21,  // EISDIR
     InvalidArg = 22,    // EINVAL
@@ -56,6 +60,8 @@ pub enum VfsError {
     /// standard-mandated one.
     Fault = 14,         // EFAULT
     NotEmpty = 39,      // ENOTEMPTY
+    /// Too many symbolic links in the resolution of one pathname.
+    Loop = 40,          // ELOOP
     Unsupported = 95,   // EOPNOTSUPP
     Io = 5,             // EIO
     WouldBlock = 11,    // EAGAIN / EWOULDBLOCK
@@ -78,6 +84,9 @@ impl From<VfsError> for astryx_shared::NtStatus {
             VfsError::NotFound => STATUS_NO_SUCH_FILE,
             VfsError::PermissionDenied => STATUS_ACCESS_DENIED,
             VfsError::FileExists => STATUS_OBJECT_NAME_COLLISION,
+            VfsError::CrossDevice => STATUS_NOT_SAME_DEVICE,
+            VfsError::Loop => STATUS_REPARSE_POINT_NOT_RESOLVED,
+            VfsError::Busy => STATUS_SHARING_VIOLATION,
             VfsError::NotADirectory => STATUS_NOT_A_DIRECTORY,
             VfsError::IsADirectory => STATUS_FILE_IS_A_DIRECTORY,
             VfsError::InvalidArg => STATUS_INVALID_PARAMETER,
@@ -228,20 +237,29 @@ fn dec_pin(mount_idx: usize, inode: u64) -> bool {
     }
 }
 
+/// Does a descriptor of any process refer to this inode?  Takes `PROCESS_TABLE`.
+fn inode_is_open(mount_idx: usize, inode: u64) -> bool {
+    crate::proc::PROCESS_TABLE.lock().iter().any(|p| {
+        p.file_descriptors.iter().flatten().any(|f| f.mount_idx == mount_idx && f.inode == inode)
+    })
+}
+
+/// A name of `(mount_idx, inode)` was removed or given to another file: free the
+/// inode, now or when the last descriptor or mapping lets go of it (POSIX
+/// unlink(), rename()).  A file that has another name is kept by
+/// [`FileSystemOps::remove_inode`].
+fn release_unlinked(mount_idx: usize, inode: u64) {
+    DELETED_INODES.lock().push((mount_idx, inode));
+    try_free_orphan_inode(mount_idx, inode);
+}
+
 /// Free `(mount_idx, inode)` iff it was deferred-deleted (unlinked while open or
 /// mapped) and no process fd table still references it.  Returns `true` if the
 /// inode was actually freed.  Takes `PROCESS_TABLE`, so callers MUST NOT already
 /// hold it (use [`unpin_inode_deferred`] + [`reap_pending_inodes`] instead).
-///
-/// Mirrors the close()-time last-close test in [`close`] (its C5 path).
 fn try_free_orphan_inode(mount_idx: usize, inode: u64) -> bool {
-    let still_open = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().any(|p| p.file_descriptors.iter().any(|fdo| {
-            fdo.as_ref().map(|f| f.mount_idx == mount_idx && f.inode == inode)
-                .unwrap_or(false)
-        }))
-    };
+    if !DELETED_INODES.lock().contains(&(mount_idx, inode)) { return false; }
+    let still_open = inode_is_open(mount_idx, inode);
     // Another live kernel pin (e.g. an in-flight SCM_RIGHTS descriptor) keeps the
     // inode alive even after this one was dropped.
     if still_open || inode_is_pinned(mount_idx, inode) { return false; }
@@ -253,6 +271,8 @@ fn try_free_orphan_inode(mount_idx: usize, inode: u64) -> bool {
     };
     if was_deleted {
         if let Some((fs, _)) = fs_at(mount_idx) {
+            // The next file or directory may get this inode number.
+            forget_file_contents(mount_idx, inode);
             let _ = fs.remove_inode(inode);
             return true;
         }
@@ -461,6 +481,28 @@ pub struct FileLockEntry {
 /// Global file-lock table (F_SETLK / F_SETLKW / F_GETLK).
 pub static FILE_LOCKS: Mutex<Vec<FileLockEntry>> = Mutex::new(Vec::new());
 
+/// Which call removes a name, and so what the name may refer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlink {
+    /// unlink(2): anything but a directory.
+    File,
+    /// rmdir(2): an empty directory.
+    Dir,
+    /// remove(3): either.
+    Any,
+}
+
+impl Unlink {
+    /// EISDIR or ENOTDIR if the name is not of the wanted kind.
+    fn check(self, is_dir: bool) -> VfsResult<()> {
+        match (self, is_dir) {
+            (Unlink::File, true) => Err(VfsError::IsADirectory),
+            (Unlink::Dir, false) => Err(VfsError::NotADirectory),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Filesystem operations trait — each filesystem type must implement this.
 pub trait FileSystemOps: Send + Sync {
     fn name(&self) -> &str;
@@ -477,6 +519,16 @@ pub trait FileSystemOps: Send + Sync {
     fn write(&self, inode: u64, offset: u64, data: &[u8]) -> VfsResult<usize>;
     fn stat(&self, inode: u64) -> VfsResult<FileStat>;
     fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>>;
+    /// [`readdir`](Self::readdir) with a key for each entry, in increasing order.
+    /// The key + 1 is the position after that entry (d_off of getdents64(2)), so
+    /// an entry must keep its key for as long as it exists: then a listing
+    /// returns every entry that is there throughout exactly once, whatever is
+    /// added or removed meanwhile (POSIX readdir).  The default, the entry's
+    /// index, is for directories whose entries do not come and go.
+    fn readdir_keyed(&self, inode: u64) -> VfsResult<Vec<(u64, String, u64, FileType)>> {
+        let list = self.readdir(inode)?;
+        Ok(list.into_iter().enumerate().map(|(i, (name, ino, ft))| (i as u64, name, ino, ft)).collect())
+    }
     fn truncate(&self, inode: u64, size: u64) -> VfsResult<()>;
     /// Flush any dirty in-memory state to the backing store.
     fn sync(&self) -> VfsResult<()> { Ok(()) }
@@ -504,7 +556,14 @@ pub trait FileSystemOps: Send + Sync {
     fn is_in_memory(&self) -> bool { false }
 
     /// Rename / move an entry from one directory to another.
-    fn rename(&self, _old_parent: u64, _old_name: &str, _new_parent: u64, _new_name: &str) -> VfsResult<()> {
+    ///
+    /// With `noreplace`, FileExists if the new name exists (RENAME_NOREPLACE of
+    /// renameat2(2)): the file system checks that where it adds the entry, as
+    /// for a create.  Otherwise returns the inode that had the new name, if any.
+    /// It has lost that name but is not freed: it may be open, which is for the
+    /// caller to find out, as after `unlink_entry`.
+    fn rename(&self, _old_parent: u64, _old_name: &str, _new_parent: u64, _new_name: &str,
+              _noreplace: bool) -> VfsResult<Option<u64>> {
         Err(VfsError::Unsupported)
     }
 
@@ -523,9 +582,11 @@ pub trait FileSystemOps: Send + Sync {
         Err(VfsError::Unsupported)
     }
 
-    /// Unlink just the directory entry (name→inode link) without freeing the inode.
-    /// Used for unlink-on-last-close: the inode survives while fds are open.
-    fn unlink_entry(&self, _parent_inode: u64, _name: &str) -> VfsResult<()> {
+    /// Unlink just the directory entry (name→inode link) without freeing the inode,
+    /// which is returned: it survives while it is open or mapped, and then goes to
+    /// `remove_inode`.  Fails if it is not what `kind` asks for, and with NotEmpty
+    /// for a directory that is not empty.
+    fn unlink_entry(&self, _parent_inode: u64, _name: &str, _kind: Unlink) -> VfsResult<u64> {
         Err(VfsError::Unsupported)
     }
 
@@ -1488,19 +1549,65 @@ fn init_ata_disks() {
 }
 
 
+/// Where a pathname leads.
+struct Resolved {
+    mount: usize,
+    inode: u64,
+    ftype: FileType,
+    /// The absolute name of the file without ".", ".." or symbolic links.
+    path: String,
+}
+
+fn resolve(path: &str, follow_final: bool) -> VfsResult<Resolved> {
+    resolve_path_opts(path, follow_final, &mut ResolveDeadline::arm(), &mut ResolveTrace::new())
+}
+
 /// Resolve a path to (mount_index, inode), following all symlinks.
 pub fn resolve_path(path: &str) -> VfsResult<(usize, u64)> {
-    let mut tctx = ResolveTrace::new();
-    let mut dl = ResolveDeadline::arm();
-    resolve_path_opts(path, 0, true, &mut dl, &mut tctx)
+    resolve(path, true).map(|r| (r.mount, r.inode))
 }
 
 /// Resolve a path but do NOT follow the final component if it is a symlink.
 /// Intermediate symlinks are still followed.  Used by lstat() and readlink().
 fn resolve_path_no_follow(path: &str) -> VfsResult<(usize, u64)> {
-    let mut tctx = ResolveTrace::new();
-    let mut dl = ResolveDeadline::arm();
-    resolve_path_opts(path, 0, false, &mut dl, &mut tctx)
+    resolve(path, false).map(|r| (r.mount, r.inode))
+}
+
+/// The name of the directory `path` leads to, without ".", ".." or symbolic
+/// links: what the working directory is stored as.  ENOTDIR if it is not one.
+pub fn canonical_dir(path: &str) -> VfsResult<String> {
+    let r = resolve(path, true)?;
+    if r.ftype == FileType::Directory { Ok(r.path) } else { Err(VfsError::NotADirectory) }
+}
+
+/// `name` as an absolute name, starting at the directory `dir` if it is relative.
+///
+/// "." and ".." are taken out of all but its last component, so that a name
+/// under /dev or /proc that needs special treatment is recognised however it was
+/// written.  The last component stays as it is: whether it may be "." or a
+/// symbolic link, or need not exist, is for the call to decide.
+pub fn absolute_path(dir: &str, name: &str) -> VfsResult<String> {
+    let full = if name.starts_with('/') {
+        String::from(name)
+    } else {
+        alloc::format!("{}/{}", dir.trim_end_matches('/'), name)
+    };
+    let last_at = full.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+    let (head, last) = full.split_at(last_at);
+    if !head.contains("//") && !head.split('/').any(|c| c == "." || c == "..") {
+        return Ok(full);
+    }
+    let mut out = if head.split('/').any(|c| c == "..") {
+        // The parent of what the name before the ".." leads to, which only a
+        // walk can tell when that is a symbolic link.
+        canonical_dir(head)?
+    } else {
+        head.split('/').filter(|c| !c.is_empty() && *c != ".")
+            .fold(String::new(), |s, c| s + "/" + c)
+    };
+    if !out.ends_with('/') { out.push('/'); }
+    out.push_str(last);
+    Ok(out)
 }
 
 /// Test-only entrypoint to resolve a path with a caller-supplied absolute
@@ -1515,7 +1622,7 @@ fn resolve_path_no_follow(path: &str) -> VfsResult<(usize, u64)> {
 pub fn _test_resolve_with_deadline(path: &str, deadline_ticks: u64) -> VfsResult<(usize, u64)> {
     let mut tctx = ResolveTrace::new();
     let mut dl = ResolveDeadline::with_per_component_deadline(deadline_ticks);
-    resolve_path_opts(path, 0, true, &mut dl, &mut tctx)
+    resolve_path_opts(path, true, &mut dl, &mut tctx).map(|r| (r.mount, r.inode))
 }
 
 /// Test-only check of the no-progress re-arm semantics, decoupled from the
@@ -1651,11 +1758,9 @@ impl ResolveDeadline {
 /// Per-resolution trace state.
 ///
 /// We cap to a small number of lines per outermost resolve to keep the
-/// serial log readable even on a wedged path (which would otherwise emit
-/// one line per loop iteration × symlink-recursion-depth combinations).
+/// serial log readable even on a wedged path.
 struct ResolveTrace {
-    /// Lines already emitted by this outermost resolve call (and its
-    /// recursive descendants).
+    /// Lines already emitted by this resolve call.
     emitted: u32,
 }
 
@@ -1700,11 +1805,41 @@ fn resolve_trace(tctx: &mut ResolveTrace, args: core::fmt::Arguments<'_>) {
     }
 }
 
-/// Inner resolver with symlink depth tracking and final-follow control.
+/// The deepest mount whose path is a whole-component prefix of `path` (the last
+/// mounted of several on one path), and the length of that prefix: where a walk
+/// starts.  Takes `MOUNTS` once and does not hold it across an FS dispatch (#82).
+fn start_of_walk(path: &str) -> VfsResult<(Resolved, usize)> {
+    let mounts = MOUNTS.lock();
+    let (mount, m) = mounts.iter().enumerate()
+        .filter(|(_, m)| path.strip_prefix(m.path.as_str())
+            .is_some_and(|rest| m.path == "/" || rest.is_empty() || rest.starts_with('/')))
+        .max_by_key(|(_, m)| m.path.len())
+        .or_else(|| mounts.iter().enumerate().next()) // no leading slash: from the root
+        .ok_or(VfsError::NotFound)?;
+    let taken = if path.starts_with(m.path.as_str()) { m.path.len() } else { 0 };
+    let at = Resolved {
+        mount, inode: m.root_inode, ftype: FileType::Directory, path: m.path.clone(),
+    };
+    Ok((at, taken))
+}
+
+/// Following more symbolic links than this for one name is a loop (ELOOP).
+const MAX_SYMLINKS: u32 = 40;
+
+/// Pathname resolution (IEEE Std 1003.1-2017, XBD 4.13): the one routine every
+/// call that takes a name goes through.  `path` is absolute; the system-call
+/// layer applies the working directory or a directory descriptor first
+/// ([`absolute_path`]).
 ///
+/// * "." and ".." are resolved here, on every file system: ".." returns to the
+///   directory the walk came from, out of a mount point if need be, and at the
+///   root stays there.
+/// * A component that is followed by another one, or by a slash, must be a
+///   directory (ENOTDIR).
 /// * `follow_final` – when `true`, follow the last path component if it is a
 ///   symlink (stat / open behaviour).  When `false`, stop at the symlink inode
-///   itself (lstat / readlink behaviour).
+///   itself (lstat / readlink behaviour), unless a slash follows it.
+/// * More than `MAX_SYMLINKS` symbolic links are a loop (ELOOP).
 ///
 /// # Forward-progress deadline (W83 safety net, corrected)
 ///
@@ -1712,9 +1847,7 @@ fn resolve_trace(tctx: &mut ResolveTrace, args: core::fmt::Arguments<'_>) {
 /// concrete-FS state can cause path resolution to make no forward progress
 /// (W83 reproducer: every `firefox-test` trial wedged on the first traversal
 /// of `/usr → /disk/usr/.../libGL.so.1`).  To bound the worst case we carry a
-/// [`ResolveDeadline`] threaded through `resolve_path_opts` as a mutable
-/// argument (so a symlink chase shares one deadline across recursion rather
-/// than resetting the whole budget).  The deadline is **re-armed on each
+/// [`ResolveDeadline`].  The deadline is **re-armed on each
 /// component that successfully resolves**, so it measures lack of *forward
 /// progress* on a single component — a genuinely-stuck FS dispatch — rather
 /// than absolute wall-clock across deschedule windows.  A resolve that is
@@ -1727,92 +1860,63 @@ fn resolve_trace(tctx: &mut ResolveTrace, args: core::fmt::Arguments<'_>) {
 ///
 /// POSIX `open(2)` does not define `ETIMEDOUT` for a present file, and
 /// pathname resolution (IEEE Std 1003.1 §4.13) is bounded by structural
-/// limits (symlink recursion → `ELOOP`, here `MAX_SYMLINK_DEPTH`), not a
+/// limits (symlinks → `ELOOP`, here `MAX_SYMLINKS`), not a
 /// wall-clock timer.  The deadline is purely an internal anti-wedge net for
 /// a driver that never returns; sizing is documented on [`ResolveDeadline`].
 fn resolve_path_opts(
     path: &str,
-    depth: u32,
     follow_final: bool,
     deadline: &mut ResolveDeadline,
     tctx: &mut ResolveTrace,
-) -> VfsResult<(usize, u64)> {
-    const MAX_SYMLINK_DEPTH: u32 = 16;
-    if depth > MAX_SYMLINK_DEPTH {
-        return Err(VfsError::NotFound); // symlink loop
-    }
+) -> VfsResult<Resolved> {
+    use alloc::borrow::Cow;
     // Test-only: park the armed process here, before the walk reads `path`,
     // as a slow directory read would (see `syscall::test_park_point`).
     #[cfg(feature = "test-mode")]
-    if depth == 0 && path.starts_with("/tmp/.cstr-park") {
+    if path.starts_with("/tmp/.cstr-park") {
         crate::syscall::test_park_point();
     }
 
-    // Per POSIX pathname resolution (IEEE Std 1003.1 §4.13), "." (the
-    // current-directory entry) is consumed by the resolver as a no-op
-    // (it refers to the directory itself), and ".." steps one level
-    // toward the root.  Filter out "." components here so callers that
-    // pass paths like "/." (= "/"), "/tmp/repo/./hello.txt", etc. do not
-    // try to look up "." as a literal directory entry against an inode's
-    // child list — which would NotFound because POSIX dirent enumeration
-    // does not always materialise "." and ".." as user-visible names.
-    // ".." is left for explicit handling further down (or absorbed by the
-    // mount-walker which can pop the resolved_so_far stack); on AstryxOS
-    // tmpfs no callers currently rely on ".." resolution outside of
-    // openat/realpath which canonicalise client-side.
-    let components: Vec<&str> = path
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
+    // What is left to resolve is `todo[pos..]`; following a link replaces it.
+    let mut todo: Cow<'_, str> = Cow::Borrowed(path);
+    let (mut cur, mut pos) = start_of_walk(&todo)?;
+    // The directories above `cur` that the walk came through: (mount, inode,
+    // length of their name in `cur.path`).
+    let mut above: Vec<(usize, u64, usize)> = Vec::new();
+    let mut links = 0u32;
 
-    // Start from root mount and walk component by component.
-    // After each lookup, check if the result is a symlink and follow it.
-    //
-    // Resolve the starting mount in a SINGLE `MOUNTS` acquisition: pick the
-    // mount whose mount-path is the longest prefix of `path` (the deepest
-    // covering mount).  Snapshotting the relevant fields and dropping the lock
-    // here — rather than taking it twice per resolve — halves the contention on
-    // the global mount lock, which under heavy load (many threads resolving
-    // concurrently) is a major source of the deschedule gaps the resolve
-    // deadline must tolerate.  Consistent with the snapshot-then-drop pattern
-    // used for every other `MOUNTS` access on this path: never hold `MOUNTS`
-    // across an FS dispatch (#82).
-    let mut resolved_so_far;
-    let (mut cur_mount, mut cur_inode) = {
-        let mounts = MOUNTS.lock();
-        if mounts.is_empty() {
-            return Err(VfsError::NotFound);
+    loop {
+        while todo[pos..].starts_with('/') { pos += 1; }
+        if cur.ftype != FileType::Directory && (pos < todo.len() || todo.ends_with('/')) {
+            return Err(VfsError::NotADirectory);
         }
-        let mut best_mount = 0;
-        let mut best_len = 0;
-        for (i, mount) in mounts.iter().enumerate() {
-            if path.starts_with(mount.path.as_str()) && mount.path.len() >= best_len {
-                best_mount = i;
-                best_len = mount.path.len();
+        if pos == todo.len() {
+            return Ok(cur);
+        }
+        let end = todo[pos..].find('/').map_or(todo.len(), |n| pos + n);
+        let component = &todo[pos..end];
+        pos = end;
+        if component == "." { continue; }
+        if component == ".." {
+            if let Some((mount, inode, len)) = above.pop() {
+                cur.mount = mount;
+                cur.inode = inode;
+                cur.path.truncate(len);
+            } else if cur.path != "/" {
+                // The walk started at this mount.  Its parent directory is in
+                // another file system: find it by name.
+                let up = &cur.path[..cur.path.rfind('/').unwrap_or(0)];
+                let next = alloc::format!("{}/{}", up, &todo[end..]);
+                (cur, pos) = start_of_walk(&next)?;
+                todo = Cow::Owned(next);
             }
+            continue;
         }
-        resolved_so_far = mounts[best_mount].path.clone();
-        if resolved_so_far.is_empty() {
-            resolved_so_far = String::from("/");
-        }
-        (best_mount, mounts[best_mount].root_inode)
-    };
-
-    // Determine which components are already consumed by the mount path.
-    let mount_path = resolved_so_far.clone();
-    let mount_components: Vec<&str> = mount_path
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let remaining = &components[mount_components.len()..];
-
-    for (i, component) in remaining.iter().enumerate() {
-        let is_final = i + 1 == remaining.len();
 
         // ── W83 trace: per-component progress marker ────────────────────────
         resolve_trace(tctx, format_args!(
             "[VFS/resolve] depth={} component='{}' cur_mount={} resolved_so_far='{}'",
-            depth, component, cur_mount, resolved_so_far,
+            links, component, cur.mount, cur.path,
         ));
 
         // ── W83 deadline: fail-fast only on a genuinely-wedged dispatch ────
@@ -1829,9 +1933,24 @@ fn resolve_path_opts(
         if deadline.expired() {
             crate::serial_println!(
                 "[VFS/resolve] DEADLINE EXCEEDED depth={} stuck-at='{}' next-component='{}' input-path='{}'",
-                depth, resolved_so_far, component, path,
+                links, cur.path, component, path,
             );
             return Err(VfsError::TimedOut);
+        }
+
+        // A mount point hides the directory it is on.
+        let dir_len = cur.path.len();
+        if !cur.path.ends_with('/') { cur.path.push('/'); }
+        cur.path.push_str(component);
+        let mounted = MOUNTS.lock().iter().enumerate().rev()
+            .find(|(_, m)| m.path == cur.path)
+            .map(|(i, m)| (i, m.root_inode));
+        if let Some((mount, root)) = mounted {
+            deadline.note_progress();
+            above.push((cur.mount, cur.inode, dir_len));
+            cur.mount = mount;
+            cur.inode = root;
+            continue;
         }
 
         // ── Path-cache fast path ────────────────────────────────────────
@@ -1842,17 +1961,10 @@ fn resolve_path_opts(
         // hit replaces ONLY the `lookup`+`stat` dispatches below; the
         // deadline, trace, symlink-follow and mount-crossing logic are
         // identical on both paths (byte-identical uncached walk on a miss,
-        // per IEEE Std 1003.1-2017 §4.13 Pathname Resolution).  `".."` is
-        // never cached: rename(2) of a directory rewires its parent linkage
-        // without touching any by-name-invalidatable key.  Entries only ever
-        // exist for filesystems that opt in via `lookup_cacheable`, so a hit
-        // implies the FS already consented — the hit path needs no FS handle.
-        let cache_this = *component != "..";
-        let cached = if cache_this {
-            path_cache::lookup(cur_mount, cur_inode, component)
-        } else {
-            None
-        };
+        // per IEEE Std 1003.1-2017 §4.13 Pathname Resolution).  Entries only
+        // ever exist for filesystems that opt in via `lookup_cacheable`, so a
+        // hit implies the FS already consented — the hit path needs no FS handle.
+        let cached = path_cache::lookup(cur.mount, cur.inode, component);
 
         let (child_inode, child_file_type) = match cached {
             Some(path_cache::Cached::Negative) => return Err(VfsError::NotFound),
@@ -1869,18 +1981,18 @@ fn resolve_path_opts(
                 // the FS implementation faults on a user-supplied or file-backed
                 // buffer — the page-fault handler also needs `MOUNTS` to demand-page
                 // the missing frame, but this thread already holds it (#82).
-                let fs = fs_at(cur_mount).ok_or(VfsError::NotFound)?.0;
-                let cacheable = cache_this && fs.lookup_cacheable();
+                let fs = fs_at(cur.mount).ok_or(VfsError::NotFound)?.0;
+                let cacheable = fs.lookup_cacheable();
 
                 // Lookup this component in the current directory.
-                let child_inode = match fs.lookup(cur_inode, component) {
+                let child_inode = match fs.lookup(cur.inode, component) {
                     Ok(c) => c,
                     Err(VfsError::NotFound) => {
                         // Memoize the ENOENT so repeat probes of the same
                         // missing name skip the directory scan entirely.
                         if cacheable {
                             path_cache::insert(
-                                gen, cur_mount, cur_inode, component,
+                                gen, cur.mount, cur.inode, component,
                                 path_cache::Cached::Negative,
                             );
                         }
@@ -1893,7 +2005,7 @@ fn resolve_path_opts(
                 let child_stat = fs.stat(child_inode)?;
                 if cacheable {
                     path_cache::insert(
-                        gen, cur_mount, cur_inode, component,
+                        gen, cur.mount, cur.inode, component,
                         path_cache::Cached::Positive {
                             child: child_inode,
                             ftype: child_stat.file_type,
@@ -1904,96 +2016,111 @@ fn resolve_path_opts(
             }
         };
 
-        if child_file_type == FileType::SymLink {
-            // If this is the final component and we were asked not to follow,
-            // return the symlink inode directly.
-            if is_final && !follow_final {
-                return Ok((cur_mount, child_inode));
+        // Follow a link, unless it is the last component, with no slash after
+        // it, and the caller wants the link itself.
+        if child_file_type == FileType::SymLink && (follow_final || end < todo.len()) {
+            links += 1;
+            if links > MAX_SYMLINKS {
+                return Err(VfsError::Loop);
             }
-
-            // Read the symlink target.  Re-fetch the FS handle here: on the
-            // path-cache hit path no handle was fetched (the hit replaced the
-            // lookup/stat dispatches), and `readlink` must observe the live
-            // target — symlink targets are intentionally NOT cached.
-            let fs = fs_at(cur_mount).ok_or(VfsError::NotFound)?.0;
+            // Re-fetch the FS handle here: on the path-cache hit path no handle
+            // was fetched (the hit replaced the lookup/stat dispatches), and
+            // `readlink` must observe the live target — symlink targets are
+            // intentionally NOT cached.
+            let fs = fs_at(cur.mount).ok_or(VfsError::NotFound)?.0;
             let target = fs.readlink(child_inode)?;
-
-            // Build the new path: target + remaining components after this one.
-            // We borrow `target` here rather than moving it so the W83 trace
-            // below can still print its raw value.
-            let rest: Vec<&str> = remaining[i + 1..].to_vec();
-            let new_path: String = if rest.is_empty() {
-                if target.starts_with('/') {
-                    target.clone()
-                } else {
-                    alloc::format!("{}/{}", resolved_so_far.trim_end_matches('/'), target)
-                }
-            } else {
-                let rest_str = rest.join("/");
-                if target.starts_with('/') {
-                    alloc::format!("{}/{}", target.trim_end_matches('/'), rest_str)
-                } else {
-                    alloc::format!("{}/{}/{}", resolved_so_far.trim_end_matches('/'), target, rest_str)
-                }
-            };
-            // Recurse with incremented depth.  When following intermediate
-            // symlinks the recursive call always follows the final component
-            // (the rest of the path after the symlink).
-            resolve_trace(tctx, format_args!(
-                "[VFS/resolve] follow-symlink depth={} from='{}' target='{}' new_path='{}'",
-                depth, resolved_so_far, target, new_path,
-            ));
-            // Resolving + reading this symlink component is forward progress;
-            // re-arm the no-progress deadline before recursing so the shared
-            // budget measures time-since-last-progress, not total chase time.
-            deadline.note_progress();
-            return resolve_path_opts(&new_path, depth + 1, true, deadline, tctx);
-        }
-
-        // Not a symlink — advance.  This component resolved: re-arm the
-        // no-progress deadline so a slow-but-progressing walk is not failed.
-        deadline.note_progress();
-        cur_inode = child_inode;
-        if resolved_so_far.ends_with('/') {
-            resolved_so_far.push_str(component);
-        } else {
-            resolved_so_far.push('/');
-            resolved_so_far.push_str(component);
-        }
-
-        // Check if there's a deeper mount point at the resolved path.
-        {
-            let mounts = MOUNTS.lock();
-            for (mi, mount) in mounts.iter().enumerate() {
-                if mount.path == resolved_so_far {
-                    cur_mount = mi;
-                    cur_inode = mount.root_inode;
-                    break;
-                }
+            if target.is_empty() {
+                return Err(VfsError::NotFound);
             }
+            resolve_trace(tctx, format_args!(
+                "[VFS/resolve] follow-symlink depth={} from='{}' target='{}'",
+                links, cur.path, target,
+            ));
+            // Resolving + reading this symlink component is forward progress.
+            deadline.note_progress();
+            // The target replaces the link: an absolute one starts at the root,
+            // a relative one in the directory that holds the link.
+            let next = target + &todo[end..];
+            if next.starts_with('/') {
+                (cur, pos) = start_of_walk(&next)?;
+                above.clear();
+            } else {
+                cur.path.truncate(dir_len);
+                pos = 0;
+            }
+            todo = Cow::Owned(next);
+            continue;
         }
-    }
 
-    Ok((cur_mount, cur_inode))
+        // This component resolved: re-arm the no-progress deadline so a
+        // slow-but-progressing walk is not failed.
+        deadline.note_progress();
+        above.push((cur.mount, cur.inode, dir_len));
+        cur.inode = child_inode;
+        cur.ftype = child_file_type;
+    }
 }
 
-/// Resolve a path to (mount_index, parent_inode, last_component).
-fn resolve_parent(path: &str) -> VfsResult<(usize, u64, String)> {
-    let path = path.trim_end_matches('/');
-    if path.is_empty() || path == "/" {
-        return Err(VfsError::InvalidArg);
+/// The last component of a pathname, which need not exist.
+struct LastName<'a> {
+    /// The directory it is in.
+    dir: Resolved,
+    name: &'a str,
+    /// A slash follows it: it can only be the name of a directory (XBD 4.13).
+    slash: bool,
+}
+
+impl LastName<'_> {
+    /// Its absolute name, canonical as that of `dir` is.
+    fn full(&self) -> String {
+        alloc::format!("{}/{}", self.dir.path.trim_end_matches('/'), self.name)
     }
+}
 
-    let last_slash = path.rfind('/').unwrap_or(0);
-    let parent_path = if last_slash == 0 { "/" } else { &path[..last_slash] };
-    let name = &path[last_slash + 1..];
-
-    if name.is_empty() {
-        return Err(VfsError::InvalidArg);
+/// Resolve the directory that holds the last component of `path`.  "." and ".."
+/// name no entry that could be made, removed or renamed: they, and the root, are
+/// the error `if_dot`.
+fn resolve_parent(path: &str, if_dot: VfsError) -> VfsResult<LastName<'_>> {
+    if path.is_empty() {
+        return Err(VfsError::NotFound);
     }
+    let (dir, name) = split_parent_name(path);
+    let dir = resolve(dir, true)?;
+    if dir.ftype != FileType::Directory {
+        return Err(VfsError::NotADirectory);
+    }
+    if matches!(name, "" | "." | "..") {
+        return Err(if_dot);
+    }
+    Ok(LastName { dir, name, slash: path.ends_with('/') })
+}
 
-    let (mount_idx, parent_inode) = resolve_path(parent_path)?;
-    Ok((mount_idx, parent_inode, String::from(name)))
+/// Where open(O_CREAT) makes the file for a name that leads to none: the
+/// directory and the name in it.  If the last component is a symbolic link, that
+/// is where the link leads (POSIX open()).  EISDIR for a name with a slash after
+/// it, which cannot become a regular file.
+fn resolve_new_file(path: &str) -> VfsResult<(Resolved, String)> {
+    let mut path = String::from(path);
+    for _ in 0..=MAX_SYMLINKS {
+        let last = resolve_parent(&path, VfsError::IsADirectory)?;
+        if last.slash {
+            return Err(VfsError::IsADirectory);
+        }
+        let fs = fs_at(last.dir.mount).ok_or(VfsError::NotFound)?.0;
+        let target = match fs.lookup(last.dir.inode, last.name) {
+            Ok(ino) if fs.stat(ino)?.file_type == FileType::SymLink => fs.readlink(ino)?,
+            _ => {
+                let name = String::from(last.name);
+                return Ok((last.dir, name));
+            }
+        };
+        path = if target.starts_with('/') {
+            target
+        } else {
+            alloc::format!("{}/{}", last.dir.path, target)
+        };
+    }
+    Err(VfsError::Loop)
 }
 
 /// Split an absolute path into (parent_dir, filename).
@@ -2008,19 +2135,24 @@ fn split_parent_name(path: &str) -> (&str, &str) {
 
 /// Create a file at the given absolute path.
 pub fn create_file(path: &str) -> VfsResult<()> {
-    let (mount_idx, parent_inode, name) = resolve_parent(path)?;
+    let LastName { dir: parent, name, slash } = resolve_parent(path, VfsError::FileExists)?;
+    if slash {
+        return Err(VfsError::IsADirectory);
+    }
+    let (mount_idx, parent_inode) = (parent.mount, parent.inode);
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
     // Bracket the FS mutation (pre + post invalidate); see the "bracketed
     // invalidation" contract in path_cache. The pre-invalidate removes any
     // warm entry so a concurrent reader cannot short-circuit on the stale
     // binding (the hit path consults no generation) and bumps the generation
     // so a reader that snapshotted earlier has its stale re-insert dropped.
-    path_cache::invalidate(mount_idx, parent_inode, &name);
-    fs.create_file(parent_inode, &name)?;
+    path_cache::invalidate(mount_idx, parent_inode, name);
+    let inode = fs.create_file(parent_inode, name)?;
+    forget_file_contents(mount_idx, inode);
     // The name now exists: post-invalidate sweeps any entry a mid-window
     // reader re-derived from pre-mutation FS state, so once this call returns
     // no stale entry for the key survives (path_cache invalidation contract).
-    path_cache::invalidate(mount_idx, parent_inode, &name);
+    path_cache::invalidate(mount_idx, parent_inode, name);
     // Fire IN_CREATE on the parent directory.
     let (parent_dir, filename) = split_parent_name(path);
     crate::ipc::inotify::notify_event(parent_dir, filename, crate::ipc::inotify::IN_CREATE, 0);
@@ -2033,10 +2165,10 @@ static CONSOLE_NODES: Mutex<[Option<(usize, u64)>; 2]> = Mutex::new([None; 2]);
 /// Create the device nodes of the console.
 fn create_console_nodes() {
     for (i, path) in ["/dev/console", "/dev/tty"].into_iter().enumerate() {
-        let node = resolve_parent(path).ok().and_then(|(mount, parent, name)| {
-            let inode = fs_at(mount)?.0.create_char_device(parent, &name).ok()?;
-            path_cache::invalidate(mount, parent, &name);
-            Some((mount, inode))
+        let node = resolve_parent(path, VfsError::FileExists).ok().and_then(|LastName { dir, name, .. }| {
+            let inode = fs_at(dir.mount)?.0.create_char_device(dir.inode, name).ok()?;
+            path_cache::invalidate(dir.mount, dir.inode, name);
+            Some((dir.mount, inode))
         });
         CONSOLE_NODES.lock()[i] = node;
     }
@@ -2063,15 +2195,16 @@ fn open_device_node(mount: usize, inode: u64, open_flags: u32) -> VfsResult<Devi
 
 /// Create a directory.
 pub fn mkdir(path: &str) -> VfsResult<()> {
-    let (mount_idx, parent_inode, name) = resolve_parent(path)?;
+    let LastName { dir: parent, name, .. } = resolve_parent(path, VfsError::FileExists)?;
+    let (mount_idx, parent_inode) = (parent.mount, parent.inode);
     // Pre-invalidate (bracket the mutation — see the create_file bracket note).
-    path_cache::invalidate(mount_idx, parent_inode, &name);
+    path_cache::invalidate(mount_idx, parent_inode, name);
     {
         let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-        fs.create_dir(parent_inode, &name)?;
+        fs.create_dir(parent_inode, name)?;
     }
     // Post-invalidate: no stale entry for the key survives once this returns.
-    path_cache::invalidate(mount_idx, parent_inode, &name);
+    path_cache::invalidate(mount_idx, parent_inode, name);
     // Fire IN_CREATE|IN_ISDIR on the parent directory.
     let (parent_dir, filename) = split_parent_name(path);
     crate::ipc::inotify::notify_event(
@@ -2082,43 +2215,52 @@ pub fn mkdir(path: &str) -> VfsResult<()> {
     Ok(())
 }
 
-/// Remove a file or empty directory.
-/// For regular files that are currently open, the directory entry is removed
-/// immediately but the inode is kept alive until all file descriptors are closed
-/// (Unix unlink-on-last-close semantics — C5).
+/// Remove a file or empty directory (remove(3)).
 pub fn remove(path: &str) -> VfsResult<()> {
-    let (mount_idx, parent_inode, name) = resolve_parent(path)?;
+    unlink(path, Unlink::Any)
+}
 
+/// Remove a name: unlink(2), rmdir(2) or remove(3), as `kind` says.
+///
+/// The directory entry goes immediately; the inode is kept until no descriptor
+/// and no shared mapping refers to it (unlink-on-last-close, C5).
+pub fn unlink(path: &str, kind: Unlink) -> VfsResult<()> {
+    let if_dot = if kind == Unlink::File { VfsError::IsADirectory } else { VfsError::InvalidArg };
+    let last = resolve_parent(path, if_dot)?;
+    let (mount_idx, parent_inode, name) = (last.dir.mount, last.dir.inode, last.name);
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-
-    // Resolve the target inode to check whether it is open.
-    let target_inode = fs.lookup(parent_inode, &name)?;
-
-    // Determine whether it is a regular file that any process has open.
-    let is_open = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().any(|p| p.file_descriptors.iter().any(|fdo| {
-            fdo.as_ref().map(|f| f.mount_idx == mount_idx && f.inode == target_inode)
-                .unwrap_or(false)
-        }))
-    };
+    let target = fs.lookup(parent_inode, name)?;
+    let is_dir = fs.stat(target)?.file_type == FileType::Directory;
+    if last.slash && !is_dir {
+        return Err(VfsError::NotADirectory);
+    }
+    if is_dir && kind != Unlink::File && is_mount_point(&last.full()) {
+        return Err(VfsError::Busy);
+    }
 
     // Pre-invalidate (bracket the mutation — see the create_file bracket note).
     // Critical here: a stale positive surviving an unlink could resolve under
     // inode-number reuse to a *different* file's data, so the warm entry must
     // be gone before the directory entry is unlinked, not only after.
-    path_cache::invalidate(mount_idx, parent_inode, &name);
-    if is_open {
-        // Deferred deletion: unlink directory entry, keep inode until last close.
-        fs.unlink_entry(parent_inode, &name)?;
-        DELETED_INODES.lock().push((mount_idx, target_inode));
-    } else {
-        fs.remove(parent_inode, &name)?;
+    path_cache::invalidate(mount_idx, parent_inode, name);
+    match fs.unlink_entry(parent_inode, name, kind) {
+        Ok(inode) => {
+            if is_dir {
+                directory_moved(&last.full(), None);
+            }
+            release_unlinked(mount_idx, inode);
+        }
+        // A file system that cannot keep a file without a name, such as FAT.
+        Err(VfsError::Unsupported) if !inode_is_open(mount_idx, target) => {
+            kind.check(is_dir)?;
+            fs.remove(parent_inode, name)?;
+            forget_file_contents(mount_idx, target);
+        }
+        Err(e) => return Err(e),
     }
-    // The name is gone (immediately in both branches — deferred deletion only
-    // keeps the *inode* alive; the directory entry is already unlinked):
+    // The name is gone, even if the inode is still in use:
     // post-invalidate so no stale positive for the key survives this return.
-    path_cache::invalidate(mount_idx, parent_inode, &name);
+    path_cache::invalidate(mount_idx, parent_inode, name);
     // Fire IN_DELETE on the parent directory.
     let (parent_dir, filename) = split_parent_name(path);
     crate::ipc::inotify::notify_event(parent_dir, filename, crate::ipc::inotify::IN_DELETE, 0);
@@ -2167,9 +2309,6 @@ pub fn write_file(path: &str, data: &[u8]) -> VfsResult<usize> {
     if n > 0 {
         crate::mm::cache::update_range(mount_idx, inode, 0, &data[..n]);
     }
-    // Path-keyed read cache (`FILE_READ_CACHE`) must be invalidated so
-    // subsequent `read_file(path)` does not return the stale snapshot.
-    invalidate_path_read_cache(path);
     // Fire IN_MODIFY so inotify watchers (and poll/epoll) see the update.
     // This mirrors the notification in the fd-based write() syscall path.
     let (parent_dir, filename) = split_parent_name(path);
@@ -2177,39 +2316,69 @@ pub fn write_file(path: &str, data: &[u8]) -> VfsResult<usize> {
     Ok(n)
 }
 
-/// File read cache — avoids re-reading large files from slow ATA PIO.
-/// On WSL2/KVM, ATA PIO takes ~100µs per sector (hypervisor exit), making
-/// a 3MB file take 5+ minutes. Caching makes repeated reads instant.
-static FILE_READ_CACHE: spin::Mutex<Vec<(alloc::string::String, Vec<u8>)>> =
-    spin::Mutex::new(Vec::new());
+/// File read cache — avoids re-reading large files from slow disks.
+///
+/// Keyed by (mount, inode), so a name always gives the contents of the file it
+/// refers to now, and least recently used first.  Whatever changes a file's
+/// contents calls [`forget_file_contents`].
+struct FileReadCache {
+    /// Counts the drops, so that a reader that raced with one does not insert.
+    gen: u64,
+    files: Vec<(usize, u64, Vec<u8>)>,
+}
+static FILE_READ_CACHE: spin::Mutex<FileReadCache> =
+    spin::Mutex::new(FileReadCache { gen: 0, files: Vec::new() });
 const FILE_CACHE_MAX: usize = 8;
 const FILE_CACHE_MAX_SIZE: usize = 16 * 1024 * 1024;
 
 /// Read data from a file (with caching for slow disk I/O).
 pub fn read_file(path: &str) -> VfsResult<Vec<u8>> {
-    // Check cache first.
+    let gen = FILE_READ_CACHE.lock().gen;
+    let Resolved { mount: mount_idx, inode, ftype, .. } = resolve(path, true)?;
+    if ftype == FileType::Directory {
+        return Err(VfsError::IsADirectory);
+    }
     {
-        let cache = FILE_READ_CACHE.lock();
-        for (ref p, ref data) in cache.iter() {
-            if p == path {
-                return Ok(data.clone());
-            }
+        let files = &mut FILE_READ_CACHE.lock().files;
+        if let Some(i) = files.iter().position(|f| (f.0, f.1) == (mount_idx, inode)) {
+            files[i..].rotate_left(1);
+            return Ok(files[files.len() - 1].2.clone());
         }
     }
     // Cache miss — read from VFS.
-    let (mount_idx, inode) = resolve_path(path)?;
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
     let stat = fs.stat(inode)?;
     let mut buf = alloc::vec![0u8; stat.size as usize];
     let n = fs.read(inode, 0, &mut buf)?;
     buf.truncate(n);
-    // Cache if reasonably sized.
-    if buf.len() <= FILE_CACHE_MAX_SIZE {
+    // Cache if reasonably sized.  Files in RAM gain nothing, and the contents of
+    // the synthetic file systems change with no write.
+    let on_disk = !fs.is_in_memory() && !matches!(fs.name(), "procfs" | "sysfs");
+    if on_disk && buf.len() <= FILE_CACHE_MAX_SIZE {
+        let copy = buf.clone();
         let mut cache = FILE_READ_CACHE.lock();
-        if cache.len() >= FILE_CACHE_MAX { cache.remove(0); }
-        cache.push((alloc::string::String::from(path), buf.clone()));
+        if cache.gen == gen && !cache.files.iter().any(|f| (f.0, f.1) == (mount_idx, inode)) {
+            if cache.files.len() >= FILE_CACHE_MAX { cache.files.remove(0); }
+            cache.files.push((mount_idx, inode, copy));
+        }
     }
     Ok(buf)
+}
+
+/// Drop what [`read_file`] keeps of this file: it was written or truncated, or
+/// is freed, after which its inode number may belong to something else.
+pub fn forget_file_contents(mount_idx: usize, inode: u64) {
+    let mut cache = FILE_READ_CACHE.lock();
+    cache.gen += 1;
+    cache.files.retain(|f| (f.0, f.1) != (mount_idx, inode));
+}
+
+/// Drop everything [`read_file`] keeps: the mount table, whose indices are part
+/// of the key, has changed.
+fn forget_all_file_contents() {
+    let mut cache = FILE_READ_CACHE.lock();
+    cache.gen += 1;
+    cache.files.clear();
 }
 
 /// Append data to a file.
@@ -2225,22 +2394,7 @@ pub fn append_file(path: &str, data: &[u8]) -> VfsResult<usize> {
     if n > 0 {
         crate::mm::cache::update_range(mount_idx, inode, append_off, &data[..n]);
     }
-    // Path-keyed read cache must be invalidated as well.
-    invalidate_path_read_cache(path);
     Ok(n)
-}
-
-/// Drop the cached snapshot for `path` from `FILE_READ_CACHE`, if any.
-///
-/// `FILE_READ_CACHE` is a path-keyed convenience cache layered on top of
-/// the VFS for slow ATA PIO; it must be invalidated whenever a write
-/// updates the underlying file or `read_file(path)` would return a
-/// pre-write snapshot indefinitely (the cache has no TTL).  Callers in
-/// the write path invoke this after a successful write; the cost is a
-/// single mutex acquire plus an O(n≤8) scan.
-fn invalidate_path_read_cache(path: &str) {
-    let mut cache = FILE_READ_CACHE.lock();
-    cache.retain(|(p, _)| p != path);
 }
 
 /// Sync (flush) all dirty data in all mounted filesystems to their backing store.
@@ -2257,28 +2411,90 @@ pub fn sync_all() {
     }
 }
 
-/// Rename (move) a file or directory.
+/// A directory got the canonical name `new`, or was removed (`None`).
+///
+/// The working directory and open directories are remembered by name, and
+/// relative names start there, so the names of the directory and of everything
+/// below it follow it.  A removed one gets the " (deleted)" of proc(5): then
+/// relative names find nothing, instead of what may be made at the old name.
+fn directory_moved(old: &str, new: Option<&str>) {
+    let update = |name: &mut String| {
+        let Some(rest) = name.strip_prefix(old) else { return };
+        if !rest.is_empty() && !rest.starts_with('/') { return; }
+        *name = match new {
+            Some(new) => alloc::format!("{}{}", new, rest),
+            None => alloc::format!("{} (deleted)", name),
+        };
+    };
+    for p in crate::proc::PROCESS_TABLE.lock().iter_mut() {
+        update(&mut p.cwd);
+        p.file_descriptors.iter_mut().flatten()
+            .filter(|f| f.file_type == FileType::Directory)
+            .for_each(|f| update(&mut f.open_path));
+    }
+    if new.is_some() {
+        MOUNTS.lock().iter_mut().for_each(|m| update(&mut m.path));
+    }
+}
+
+/// Is something mounted on the directory with this canonical name?  Its name is
+/// then in use: rmdir and rename fail with EBUSY (POSIX).
+fn is_mount_point(path: &str) -> bool {
+    MOUNTS.lock().iter().any(|m| m.path == path)
+}
+
+/// Rename (move) a file or directory: [`rename_opts`] that may replace.
 pub fn rename(old_path: &str, new_path: &str) -> VfsResult<()> {
-    let (old_mount, old_parent, old_name) = resolve_parent(old_path)?;
-    let (new_mount, new_parent, new_name) = resolve_parent(new_path)?;
-    if old_mount != new_mount {
-        return Err(VfsError::Unsupported); // cross-mount rename not supported
+    rename_opts(old_path, new_path, false)
+}
+
+/// Rename (move) a file or directory.  A file that had the new name lives on
+/// while it is open or mapped; with `noreplace` there must be none (EEXIST).
+///
+/// EXDEV if the two names are on different file systems, which tells mv(1) to
+/// copy; EINVAL to move a directory into itself; ENOTDIR for a slash after the
+/// name of something else than a directory (POSIX rename).
+pub fn rename_opts(old_path: &str, new_path: &str, noreplace: bool) -> VfsResult<()> {
+    let old = resolve_parent(old_path, VfsError::InvalidArg)?;
+    let new = resolve_parent(new_path, VfsError::InvalidArg)?;
+    if old.dir.mount != new.dir.mount {
+        return Err(VfsError::CrossDevice);
+    }
+    let (old_full, new_full) = (old.full(), new.full());
+    if alloc::format!("{}/", new.dir.path).starts_with(&alloc::format!("{}/", old_full)) {
+        return Err(VfsError::InvalidArg);
+    }
+    let (old_mount, old_parent, old_name) = (old.dir.mount, old.dir.inode, old.name);
+    let (new_mount, new_parent, new_name) = (new.dir.mount, new.dir.inode, new.name);
+    let fs = fs_at(old_mount).ok_or(VfsError::NotFound)?.0;
+    let is_dir = fs.stat(fs.lookup(old_parent, old_name)?)?.file_type == FileType::Directory;
+    if (old.slash || new.slash) && !is_dir {
+        return Err(VfsError::NotADirectory);
+    }
+    if is_dir && (is_mount_point(&old_full) || is_mount_point(&new_full)) {
+        return Err(VfsError::Busy);
     }
     // Pre-invalidate BOTH names (bracket the mutation — see the create_file
     // bracket note); rename changes both bindings, so both warm entries must
     // be gone before the FS rename, not only after.
-    path_cache::invalidate(old_mount, old_parent, &old_name);
-    path_cache::invalidate(new_mount, new_parent, &new_name);
-    {
-        let fs = fs_at(old_mount).ok_or(VfsError::NotFound)?.0;
-        fs.rename(old_parent, &old_name, new_parent, &new_name)?;
+    path_cache::invalidate(old_mount, old_parent, old_name);
+    path_cache::invalidate(new_mount, new_parent, new_name);
+    let replaced = fs.rename(old_parent, old_name, new_parent, new_name, noreplace)?;
+    if is_dir {
+        if replaced.is_some() {
+            directory_moved(&new_full, None);
+        }
+        directory_moved(&old_full, Some(&new_full));
+    }
+    if let Some(inode) = replaced {
+        release_unlinked(new_mount, inode);
     }
     // Per rename(2) BOTH names changed binding: the old name no longer exists
     // (drop its positive entry) and the new name now exists, possibly
     // replacing an earlier ENOENT probe (drop its negative entry).  Post-
     // invalidate both so no stale entry for either key survives this return.
-    path_cache::invalidate(old_mount, old_parent, &old_name);
-    path_cache::invalidate(new_mount, new_parent, &new_name);
+    path_cache::invalidate(old_mount, old_parent, old_name);
+    path_cache::invalidate(new_mount, new_parent, new_name);
     // Fire IN_MOVED_FROM / IN_MOVED_TO with a shared non-zero cookie.
     // Use a simple increment from the tick counter as the cookie.
     let cookie = (crate::arch::x86_64::irq::TICK_COUNT
@@ -2292,21 +2508,30 @@ pub fn rename(old_path: &str, new_path: &str) -> VfsResult<()> {
 
 /// Create a symbolic link at `link_path` pointing to `target`.
 pub fn symlink(link_path: &str, target: &str) -> VfsResult<()> {
-    let (mount_idx, parent_inode, name) = resolve_parent(link_path)?;
+    let LastName { dir: parent, name, slash } = resolve_parent(link_path, VfsError::FileExists)?;
+    let (mount_idx, parent_inode) = (parent.mount, parent.inode);
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
+    if slash {
+        // A link is not a directory, so it cannot be made under such a name.
+        return Err(fs.lookup(parent_inode, name).map_or_else(|e| e, |_| VfsError::FileExists));
+    }
     // Pre-invalidate (bracket the mutation — see the create_file bracket note).
-    path_cache::invalidate(mount_idx, parent_inode, &name);
-    fs.symlink(parent_inode, &name, target)?;
+    path_cache::invalidate(mount_idx, parent_inode, name);
+    fs.symlink(parent_inode, name, target)?;
     // The link name now exists: post-invalidate so no stale negative survives.
-    path_cache::invalidate(mount_idx, parent_inode, &name);
+    path_cache::invalidate(mount_idx, parent_inode, name);
     Ok(())
 }
 
 /// Read the target of a symbolic link (does not follow the final symlink).
+/// EINVAL if it is not one.
 pub fn readlink(path: &str) -> VfsResult<String> {
-    let (mount_idx, inode) = resolve_path_no_follow(path)?;
-    let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
-    fs.readlink(inode)
+    let link = resolve(path, false)?;
+    if link.ftype != FileType::SymLink {
+        return Err(VfsError::InvalidArg);
+    }
+    let fs = fs_at(link.mount).ok_or(VfsError::NotFound)?.0;
+    fs.readlink(link.inode)
 }
 
 /// Change permission bits on a file/directory.
@@ -2353,9 +2578,6 @@ pub fn truncate_path(path: &str, size: u64) -> VfsResult<()> {
     let old_size = fs.stat(inode).map(|s| s.size).unwrap_or(size);
     fs.truncate(inode, size)?;
     crate::mm::cache::truncate_range(mount_idx, inode, old_size, size);
-    // Path-keyed read cache must be invalidated so a subsequent
-    // `read_file(path)` does not return the pre-truncate snapshot.
-    invalidate_path_read_cache(path);
     Ok(())
 }
 
@@ -2629,24 +2851,36 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
     };
 
     // Try to resolve the (possibly redirected) path.
-    let resolved = resolve_path(lookup_path);
-
-    let (mount_idx, inode, newly_created) = match resolved {
-        Ok((m, i)) => (m, i, false),
+    // A directory is remembered by its canonical name: it is where names relative
+    // to the descriptor start, and what fchdir(2) makes the working directory.
+    // Below /proc the name as written tells the target process.
+    let mut open_path = String::from(path);
+    if open_flags & flags::O_CREAT != 0 && lookup_path.ends_with('/') {
+        return Err(resolve_new_file(lookup_path).err().unwrap_or(VfsError::IsADirectory));
+    }
+    let (mount_idx, inode, newly_created) = match resolve(lookup_path, true) {
+        Ok(r) => {
+            if r.ftype == FileType::Directory && !path.starts_with("/proc/") {
+                open_path = r.path;
+            }
+            (r.mount, r.inode, false)
+        }
         Err(VfsError::NotFound) if open_flags & flags::O_CREAT != 0 => {
             // Create the file using the (possibly redirected) lookup path.
-            let (m, parent, name) = resolve_parent(lookup_path)?;
+            let (dir, name) = &resolve_new_file(lookup_path)?;
+            let (m, parent) = (dir.mount, dir.inode);
             let fs = fs_at(m).ok_or(VfsError::NotFound)?.0;
             // Pre-invalidate (bracket the mutation — see the create_file bracket
             // note): the failed resolve above cached a negative entry for this
             // name; drop it before the create so a concurrent reader cannot
             // short-circuit on the stale ENOENT during the create window.
-            path_cache::invalidate(m, parent, &name);
-            let ino = fs.create_file(parent, &name)?;
+            path_cache::invalidate(m, parent, name);
+            let ino = fs.create_file(parent, name)?;
+            forget_file_contents(m, ino);
             // The create materialized the name — post-invalidate so the next
             // resolve (the stat-ENOENT → open(O_CREAT) → stat lifecycle) sees
             // the file, not a stale ENOENT, and no stale entry survives return.
-            path_cache::invalidate(m, parent, &name);
+            path_cache::invalidate(m, parent, name);
             (m, ino, true)
         }
         Err(e) => return Err(e),
@@ -2682,7 +2916,7 @@ pub fn open(pid: crate::proc::Pid, path: &str, open_flags: u32) -> VfsResult<usi
             file_type: file_stat.file_type,
             is_console: device == Device::Console,
             cloexec,
-            open_path: String::from(path),
+            open_path,
         },
     };
 
@@ -2772,34 +3006,10 @@ pub fn close(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<()> {
         }
 
         // C5: unlink-on-last-close — check if this inode was deferred-deleted.
-        if !is_console && file_type == FileType::RegularFile && mount_idx != usize::MAX {
-            // Check remaining open fds + atomically remove from DELETED_INODES if last.
-            // A kernel pin (e.g. an in-flight SCM_RIGHTS descriptor that is queued
-            // for delivery but not yet installed in any fd table — invisible to the
-            // fd-table scan below) also keeps the inode alive: do NOT free while
-            // pinned.  See PINNED_INODES / pin_inode.  When the last pin is later
-            // dropped, unpin_inode performs this same last-close test and frees the
-            // inode then.
-            let should_free = {
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                let still_open = procs.iter().any(|p| p.file_descriptors.iter().any(|fdo| {
-                    fdo.as_ref().map(|f| f.mount_idx == mount_idx && f.inode == inode)
-                        .unwrap_or(false)
-                }));
-                if !still_open && !inode_is_pinned(mount_idx, inode) {
-                    let mut dl = DELETED_INODES.lock();
-                    let before = dl.len();
-                    dl.retain(|(m, n)| !(*m == mount_idx && *n == inode));
-                    dl.len() < before // true if we actually removed an entry
-                } else {
-                    false
-                }
-            };
-            if should_free {
-                if let Some((fs, _)) = fs_at(mount_idx) {
-                    let _ = fs.remove_inode(inode);
-                }
-            }
+        if !is_console && mount_idx != usize::MAX
+            && matches!(file_type, FileType::RegularFile | FileType::Directory)
+        {
+            try_free_orphan_inode(mount_idx, inode);
         }
 
         // Fire inotify IN_CLOSE_WRITE or IN_CLOSE_NOWRITE for regular files.
@@ -3739,10 +3949,6 @@ pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usi
     // POSIX citations and locking discipline.
     if n > 0 && mount_idx != usize::MAX {
         crate::mm::cache::update_range(mount_idx, inode, write_offset, &data[..n]);
-        // Invalidate the path-keyed `FILE_READ_CACHE` snapshot for this
-        // file (if any) so a subsequent `read_file(path)` does not
-        // return a pre-write copy.
-        invalidate_path_read_cache(&open_path);
     }
 
     // Update offset.
@@ -3790,11 +3996,15 @@ pub fn sys_mount(
         return -22; // EINVAL
     }
 
-    // Validate: target path must already exist.
-    if resolve_path(target).is_err() {
-        crate::serial_println!("[VFS] mount: target '{}' does not exist", target);
-        return -2; // ENOENT
-    }
+    // Validate: target path must already exist.  A walk crosses into a mount at
+    // its canonical name, so that is what the table holds.
+    let target = &match resolve(target, true) {
+        Ok(r) => r.path,
+        Err(e) => {
+            crate::serial_println!("[VFS] mount: target '{}': {:?}", target, e);
+            return -(e as i64);
+        }
+    };
 
     let rdonly = (flags & MS_RDONLY_FLAG) != 0;
 
@@ -3886,14 +4096,22 @@ pub fn sys_mount(
 ///   -EBUSY   (16) — files still open on this mount
 ///   -EINVAL  (22) — trying to umount "/" or other protected mounts
 pub fn sys_umount(target: &str, _flags: u64) -> i64 {
-    if target.is_empty() || target == "/" {
+    if target.is_empty() {
+        return -22; // EINVAL
+    }
+    let target = &match resolve(target, true) {
+        Ok(r) => r.path,
+        Err(e) => return -(e as i64),
+    };
+    if target == "/" {
         return -22; // EINVAL — cannot umount root
     }
 
-    // Find the mount index for this target.
+    // Find the mount index for this target: of several mounts on one directory
+    // the last, which is the one that names lead to (umount(2)).
     let mount_idx = {
         let mounts = MOUNTS.lock();
-        mounts.iter().position(|m| m.path == target)
+        mounts.iter().rposition(|m| m.path == *target)
     };
 
     let mount_idx = match mount_idx {

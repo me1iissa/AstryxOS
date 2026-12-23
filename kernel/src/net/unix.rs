@@ -95,8 +95,8 @@ struct UnixSocket {
     /// datagrams).  Set at creation (socket(2)/socketpair(2)) and inherited by
     /// peer sockets created by accept(2)/connect(2).
     kind:        SockKind,
-    path:        [u8; UNIX_PATH_MAX],
-    path_len:    usize,
+    /// The bound name (see `unix_name`), empty if there is none.
+    path:        Vec<u8>,
     peer_id:     u64,
     /// Receive ring.  Allocated only while the slot is a connected endpoint
     /// (socketpair(2) / connect(2)); `None` for unbound, bound and listening
@@ -194,8 +194,7 @@ impl UnixSocket {
         Self {
             state:       UnixState::Free,
             kind:        SockKind::Stream,
-            path:        [0u8; UNIX_PATH_MAX],
-            path_len:    0,
+            path:        Vec::new(),
             peer_id:     u64::MAX,
             recv_buf:    None,
             recv_head:   0,
@@ -227,7 +226,7 @@ impl UnixSocket {
         self.backlog     = Vec::new();
         self.backlog_max = 0;
         self.kind        = SockKind::Stream;
-        self.path_len    = 0;
+        self.path        = Vec::new();
         self.peer_id     = u64::MAX;
         self.recv_head   = 0;
         self.recv_tail   = 0;
@@ -398,7 +397,11 @@ pub struct PeerCreds {
 ///     every pathname name (a pathname can never begin with a NUL) and keeps
 ///     embedded NULs significant rather than truncating at the first one.
 ///
-/// Returns the slice to store/match, capped at `UNIX_PATH_MAX`.  An empty
+/// A pathname is absolute here: the syscall layer has applied the working
+/// directory, so it may be longer than the `sun_path` it came from.
+///
+/// Returns the slice to store/match; an abstract name is capped at
+/// `UNIX_PATH_MAX`, which the syscall layer's copy of `sun_path` is too.  An empty
 /// `addr` returns an empty slice (the caller maps that to EINVAL where the
 /// contract requires a non-empty name).
 fn unix_name(addr: &[u8]) -> &[u8] {
@@ -408,7 +411,7 @@ fn unix_name(addr: &[u8]) -> &[u8] {
     } else {
         // Pathname: NUL-terminated C string.
         let raw_len = addr.iter().position(|&b| b == 0).unwrap_or(addr.len());
-        &addr[..raw_len.min(UNIX_PATH_MAX)]
+        &addr[..raw_len]
     }
 }
 
@@ -443,17 +446,17 @@ pub fn bind(id: u64, path: &[u8]) -> i64 {
     // the same normaliser for bind and connect guarantees a name bound here
     // matches a name connected later in *both* namespaces.
     let new_path = unix_name(path);
-    let plen = new_path.len();
     // A zero-length name is not bindable (POSIX/`man 7 unix`: an autobind
     // would be requested with addrlen == sizeof(sa_family); here addrlen > 2
     // is already guaranteed by the syscall layer, but an all-empty slice is
     // still rejected defensively as EINVAL).
-    if plen == 0 { return -22; }
+    if new_path.is_empty() { return -22; }
+    let owned = Vec::from(new_path); // allocated with the table lock not held
     let mut t = TABLE.lock();
     for (i, s) in t.0.iter().enumerate() {
         if i as u64 == id { continue; }
         if (s.state == UnixState::Bound || s.state == UnixState::Listening)
-            && &s.path[..s.path_len] == new_path
+            && s.path == new_path
         {
             return -98; // EADDRINUSE
         }
@@ -461,8 +464,7 @@ pub fn bind(id: u64, path: &[u8]) -> i64 {
     let s = &mut t.0[id as usize];
     if s.state == UnixState::Free    { return -9;  }
     if s.state != UnixState::Unbound { return -22; }
-    s.path[..plen].copy_from_slice(new_path);
-    s.path_len = plen;
+    s.path = owned;
     s.state = UnixState::Bound;
     0
 }
@@ -508,7 +510,7 @@ pub fn listen(id: u64, backlog: i64) -> i64 {
 /// Index of the listening socket bound to `name`, if any.
 fn find_listener(t: &Table, name: &[u8]) -> Option<usize> {
     t.0.iter().position(|s| s.state == UnixState::Listening
-        && &s.path[..s.path_len] == name)
+        && s.path == name)
 }
 
 /// True when the pending queue of listener `s` cannot take another entry.
@@ -576,8 +578,8 @@ pub fn connect(id: u64, path: &[u8], _client_creds: PeerCreds) -> i64 {
                 // Pathname: does a (non-listening) bound socket exist here?
                 let exists = t.0.iter().any(|s|
                     (s.state == UnixState::Bound || s.state == UnixState::Connected)
-                    && !is_abstract(&s.path[..s.path_len])
-                    && &s.path[..s.path_len] == search);
+                    && !is_abstract(&s.path)
+                    && s.path == search);
                 return if exists { -111 } else { -2 }; // ECONNREFUSED vs ENOENT
             }
         };
@@ -1366,8 +1368,7 @@ pub struct SocketSnap {
     pub kind:     SockKind,
     pub peer_id:  u64,
     pub recv_avail: usize,
-    pub path:     [u8; UNIX_PATH_MAX],
-    pub path_len: usize,
+    pub path:     Vec<u8>,
 }
 
 /// Snapshot all non-Free unix socket slots in one lock acquisition.
@@ -1383,8 +1384,7 @@ pub fn snapshot_all() -> Vec<SocketSnap> {
             kind:        s.kind,
             peer_id:     s.peer_id,
             recv_avail:  s.recv_available(),
-            path:        s.path,
-            path_len:    s.path_len,
+            path:        s.path.clone(),
         });
     }
     out

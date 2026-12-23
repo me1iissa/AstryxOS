@@ -8,9 +8,10 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
-use super::{FileSystemOps, FileStat, FileType, VfsError, VfsResult, alloc_inode_number};
+use super::{FileSystemOps, FileStat, FileType, Unlink, VfsError, VfsResult, alloc_inode_number};
 
 /// Get current uptime in seconds (used as a pseudo-timestamp).
 ///
@@ -27,6 +28,18 @@ fn now_secs() -> u64 {
 struct DirEntry {
     name: String,
     inode: u64,
+    /// The entry's `readdir_keyed` key, which no other entry has had.  Newer
+    /// entries have smaller ones: they come before the position of a listing in
+    /// progress, so a program that makes files as it reads a directory gets to
+    /// the end of it.
+    key: u64,
+}
+
+impl DirEntry {
+    fn new(name: &str, inode: u64) -> Self {
+        static NEXT_KEY: AtomicU64 = AtomicU64::new(1 << 62); // counts down
+        DirEntry { name: String::from(name), inode, key: NEXT_KEY.fetch_sub(1, Ordering::Relaxed) }
+    }
 }
 
 /// An inode in the ramfs — either a file or a directory.
@@ -165,10 +178,7 @@ impl FileSystemOps for RamFs {
 
         // Add entry to parent.
         if let RamInode::Dir { entries, .. } = &mut inodes[parent_idx] {
-            entries.push(DirEntry {
-                name: String::from(name),
-                inode: new_ino,
-            });
+            entries.push(DirEntry::new(name, new_ino));
         }
 
         Ok(new_ino)
@@ -210,48 +220,15 @@ impl FileSystemOps for RamFs {
         inodes.push(new_dir);
 
         if let RamInode::Dir { entries, .. } = &mut inodes[parent_idx] {
-            entries.push(DirEntry {
-                name: String::from(name),
-                inode: new_ino,
-            });
+            entries.push(DirEntry::new(name, new_ino));
         }
 
         Ok(new_ino)
     }
 
     fn remove(&self, parent_inode: u64, name: &str) -> VfsResult<()> {
-        let mut inodes = self.inodes.lock();
-
-        let parent_idx = Self::find_inode_idx(&inodes, parent_inode)
-            .ok_or(VfsError::NotFound)?;
-
-        let target_inode = match &inodes[parent_idx] {
-            RamInode::Dir { entries, .. } => {
-                entries.iter().find(|e| e.name == name)
-                    .map(|e| e.inode)
-                    .ok_or(VfsError::NotFound)?
-            }
-            _ => return Err(VfsError::NotADirectory),
-        };
-
-        // Check if target is a non-empty directory.
-        let target_idx = Self::find_inode_idx(&inodes, target_inode)
-            .ok_or(VfsError::NotFound)?;
-        if let RamInode::Dir { entries, .. } = &inodes[target_idx] {
-            if !entries.is_empty() {
-                return Err(VfsError::NotEmpty);
-            }
-        }
-
-        // Remove from parent.
-        if let RamInode::Dir { entries, .. } = &mut inodes[parent_idx] {
-            entries.retain(|e| e.name != name);
-        }
-
-        // Remove the inode.
-        inodes.retain(|n| n.inode_number() != target_inode);
-
-        Ok(())
+        let inode = self.unlink_entry(parent_inode, name, Unlink::Any)?;
+        self.remove_inode(inode)
     }
 
     fn lookup(&self, parent_inode: u64, name: &str) -> VfsResult<u64> {
@@ -360,19 +337,24 @@ impl FileSystemOps for RamFs {
     }
 
     fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {
+        // Oldest first.
+        Ok(self.readdir_keyed(inode)?.into_iter().rev().map(|(_, name, ino, ft)| (name, ino, ft)).collect())
+    }
+
+    fn readdir_keyed(&self, inode: u64) -> VfsResult<Vec<(u64, String, u64, FileType)>> {
         let inodes = self.inodes.lock();
         let idx = Self::find_inode_idx(&inodes, inode).ok_or(VfsError::NotFound)?;
 
         match &inodes[idx] {
             RamInode::Dir { entries, .. } => {
                 let mut result = Vec::new();
-                for entry in entries {
+                for entry in entries.iter().rev() {
                     let ft = if let Some(eidx) = Self::find_inode_idx(&inodes, entry.inode) {
                         inodes[eidx].file_type()
                     } else {
                         FileType::RegularFile
                     };
-                    result.push((entry.name.clone(), entry.inode, ft));
+                    result.push((entry.key, entry.name.clone(), entry.inode, ft));
                 }
                 Ok(result)
             }
@@ -413,7 +395,8 @@ impl FileSystemOps for RamFs {
     ///   - dir over non-dir → `ENOTDIR`
     /// * Renaming a directory into its own descendant → `EINVAL` (POSIX:
     ///   "The new pathname contained a path prefix of the old.")
-    fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str) -> VfsResult<()> {
+    fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str,
+              noreplace: bool) -> VfsResult<Option<u64>> {
         // POSIX rename(2): "If either the old or new argument names `.` or
         // `..`, rename() shall fail." (EINVAL).
         if old_name == "." || old_name == ".." || new_name == "." || new_name == ".." {
@@ -444,6 +427,12 @@ impl FileSystemOps for RamFs {
             _ => return Err(VfsError::NotADirectory),
         }
 
+        if noreplace && matches!(&inodes[new_parent_idx],
+            RamInode::Dir { entries, .. } if entries.iter().any(|e| e.name == new_name))
+        {
+            return Err(VfsError::FileExists);
+        }
+
         // POSIX: "If the old argument and the new argument resolve to either
         // the same existing directory entry or different directory entries
         // for the same existing file, rename() shall return successfully and
@@ -451,7 +440,7 @@ impl FileSystemOps for RamFs {
         // case; the cross-link case is not representable in ramfs (no hard
         // links), so this check is sufficient here.
         if old_parent == new_parent && old_name == new_name {
-            return Ok(());
+            return Ok(None);
         }
 
         // Determine source type — needed for type-mismatch checks below and
@@ -539,33 +528,26 @@ impl FileSystemOps for RamFs {
                 }
             }
 
-            // Remove the displaced entry from new_parent and the displaced
-            // inode itself.
-            if let RamInode::Dir { entries, .. } = &mut inodes[new_parent_idx] {
-                entries.retain(|e| e.name != new_name);
-            }
-            inodes.retain(|n| n.inode_number() != existing);
+            // The entry of the displaced inode, below, gets the new one and
+            // keeps its key: the name exists throughout.
         }
 
         // All checks passed — perform the rename atomically (single lock,
-        // single inodes vector mutation sequence).  Re-resolve indices
-        // because removals above may have shifted positions.
-        let old_parent_idx = Self::find_inode_idx(&inodes, old_parent).ok_or(VfsError::NotFound)?;
+        // single inodes vector mutation sequence).
         if let RamInode::Dir { entries, modified, .. } = &mut inodes[old_parent_idx] {
             entries.retain(|e| e.name != old_name);
             *modified = now_secs();
         }
 
-        let new_parent_idx = Self::find_inode_idx(&inodes, new_parent).ok_or(VfsError::NotFound)?;
         if let RamInode::Dir { entries, modified, .. } = &mut inodes[new_parent_idx] {
-            entries.push(DirEntry {
-                name: String::from(new_name),
-                inode: target_inode,
-            });
+            match entries.iter_mut().find(|e| e.name == new_name) {
+                Some(e) => e.inode = target_inode,
+                None => entries.push(DirEntry::new(new_name, target_inode)),
+            }
             *modified = now_secs();
         }
 
-        Ok(())
+        Ok(existing_target_inode)
     }
 
     fn symlink(&self, parent_inode: u64, name: &str, target: &str) -> VfsResult<u64> {
@@ -595,10 +577,7 @@ impl FileSystemOps for RamFs {
 
         let parent_idx = Self::find_inode_idx(&inodes, parent_inode).ok_or(VfsError::NotFound)?;
         if let RamInode::Dir { entries, modified, .. } = &mut inodes[parent_idx] {
-            entries.push(DirEntry {
-                name: String::from(name),
-                inode: new_ino,
-            });
+            entries.push(DirEntry::new(name, new_ino));
             *modified = now_secs();
         }
 
@@ -629,22 +608,25 @@ impl FileSystemOps for RamFs {
         }
     }
 
-    fn unlink_entry(&self, parent_inode: u64, name: &str) -> VfsResult<()> {
+    fn unlink_entry(&self, parent_inode: u64, name: &str, kind: Unlink) -> VfsResult<u64> {
         let mut inodes = self.inodes.lock();
         let parent_idx = Self::find_inode_idx(&inodes, parent_inode)
             .ok_or(VfsError::NotFound)?;
-        match &mut inodes[parent_idx] {
-            RamInode::Dir { entries, modified, .. } => {
-                let before = entries.len();
-                entries.retain(|e| e.name != name);
-                if entries.len() == before {
-                    return Err(VfsError::NotFound);
-                }
-                *modified = now_secs();
-                Ok(())
-            }
-            _ => Err(VfsError::NotADirectory),
+        let target = match &inodes[parent_idx] {
+            RamInode::Dir { entries, .. } => entries.iter().find(|e| e.name == name)
+                .map(|e| e.inode).ok_or(VfsError::NotFound)?,
+            _ => return Err(VfsError::NotADirectory),
+        };
+        let target_idx = Self::find_inode_idx(&inodes, target).ok_or(VfsError::NotFound)?;
+        kind.check(matches!(&inodes[target_idx], RamInode::Dir { .. }))?;
+        if matches!(&inodes[target_idx], RamInode::Dir { entries, .. } if !entries.is_empty()) {
+            return Err(VfsError::NotEmpty);
         }
+        if let RamInode::Dir { entries, modified, .. } = &mut inodes[parent_idx] {
+            entries.retain(|e| e.name != name);
+            *modified = now_secs();
+        }
+        Ok(target)
     }
 
     fn remove_inode(&self, inode: u64) -> VfsResult<()> {

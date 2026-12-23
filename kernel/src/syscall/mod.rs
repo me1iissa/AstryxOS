@@ -1155,7 +1155,7 @@ pub fn scm_drain_receiver(receiver_id: u64) -> Vec<crate::vfs::FileDescriptor> {
 ///   * eventfd, inotify → drop one open-file-description reference
 ///     (`ipc::eventfd::close`, `ipc::inotify::close`); the slot is freed on the
 ///     last drop.
-///   * other sentinel fds → no per-object refcount to balance.
+///   * AF_INET socket, timerfd, signalfd → the same (`proc::release_detached_fd`).
 ///
 /// MUST be called with no unix `TABLE` / `PENDING_SCM` lock held — it re-enters
 /// `net::unix::close`, which takes the unix TABLE lock.
@@ -1183,8 +1183,9 @@ pub fn scm_drop_fds(fds: Vec<crate::vfs::FileDescriptor>) {
             crate::ipc::eventfd::close(fd.inode);
         } else if fd.file_type == crate::vfs::FileType::InotifyFd {
             crate::ipc::inotify::close(fd.inode); // as for an eventfd
+        } else {
+            crate::proc::release_detached_fd(&fd); // AF_INET socket, timerfd, signalfd
         }
-        // Other sentinel fds: no per-object refcount to drop.
     }
 }
 
@@ -1991,8 +1992,9 @@ pub(crate) fn apply_exec_subsystem(p: &mut crate::proc::Process, elf_data: &[u8]
 /// When called from kernel mode (e.g., test dispatch), it falls back to
 /// creating a new user-mode process (since there is no SYSCALL frame to return through).
 ///
-/// Arguments: arg1 = path pointer, arg2 = path length.
-pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
+/// Arguments: path pointer and length; a relative path starts at `dirfd`
+/// (execveat(2)), AT_FDCWD being the working directory.
+pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
     // Copy the path into a kernel-resident String under a SMAP bracket so
     // subsequent uses (logging, VFS lookup, shebang resolution) do not
     // re-enter user space.  Anonymising the user borrow this way means we
@@ -2008,16 +2010,26 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
             Err(_) => return -22, // EINVAL
         }
     };
-    let path = path_owned.as_str();
+    use crate::subsys::linux::syscall::{resolve_at_str, AT_FDCWD};
+    let full_path = match resolve_at_str(dirfd, &path_owned) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // What a script's interpreter is given to open: the name as the caller wrote
+    // it, unless that is relative to a descriptor the interpreter knows nothing of.
+    let path = if dirfd as i32 == AT_FDCWD as i32 { path_owned.as_str() } else { full_path.as_str() };
 
     crate::serial_println!("[SYSCALL] exec(\"{}\")", path);
 
     // Read the target file from VFS.
-    let file_data = match crate::vfs::read_file(path) {
+    let file_data = match crate::vfs::read_file(&full_path) {
         Ok(data) => data,
         Err(e) => {
             crate::serial_println!("[SYSCALL] exec: file not found: {:?}", e);
-            return crate::subsys::linux::errno::vfs_err(e);
+            return match e {
+                crate::vfs::VfsError::IsADirectory => -13, // EACCES: not a regular file
+                e => crate::subsys::linux::errno::vfs_err(e),
+            };
         }
     };
 
@@ -2045,7 +2057,10 @@ pub(crate) fn sys_exec(path_ptr: u64, path_len: u64, argv_ptr: u64, envp_ptr: u6
     let (elf_data, argv_owned, final_path) = {
         let argv_refs: alloc::vec::Vec<&str> = argv_owned.iter().map(|s| s.as_str()).collect();
         match crate::proc::elf::resolve_shebang(path, file_data, &argv_refs) {
-            Ok(r) => (r.elf_data, r.argv, r.interp_path),
+            Ok(r) => match resolve_at_str(AT_FDCWD, &r.interp_path) {
+                Ok(exe) => (r.elf_data, r.argv, exe),
+                Err(e) => return e,
+            },
             Err(e) => {
                 crate::serial_println!("[SYSCALL] exec: shebang/load error: {}", e);
                 return e;
@@ -5290,7 +5305,8 @@ pub(crate) fn sys_umask(new_mask: u32) -> i64 {
 /// getcwd(buf, size) → length of the path, without its NUL.
 ///
 /// getcwd(3): EINVAL for a zero `size`, ERANGE if the path and its NUL do not
-/// fit, EFAULT for a bad `buf` (NULL included).
+/// fit, EFAULT for a bad `buf` (NULL included), ENOENT if the directory has been
+/// removed.
 pub(crate) fn sys_getcwd(buf: *mut u8, size: usize) -> i64 {
     if size == 0 {
         return -22; // EINVAL
@@ -5311,6 +5327,12 @@ pub(crate) fn sys_getcwd(buf: *mut u8, size: usize) -> i64 {
             None => return -3,
         }
     };
+    // How the VFS marks a removed directory, unless one is really called that.
+    if cwd.ends_with(b" (deleted)")
+        && core::str::from_utf8(&cwd).map_or(true, |d| crate::vfs::canonical_dir(d).is_err())
+    {
+        return -2; // ENOENT
+    }
     cwd.push(0);
     match crate::mm::uaccess::copy_out_user(buf as u64, &cwd) {
         Ok(()) => cwd.len() as i64 - 1,
@@ -5318,7 +5340,8 @@ pub(crate) fn sys_getcwd(buf: *mut u8, size: usize) -> i64 {
     }
 }
 
-pub(crate) fn sys_chdir(path_ptr: *const u8, path_len: usize) -> i64 {
+/// Copy in a pathname given by address and length, and make it absolute.
+fn copy_path(path_ptr: *const u8, path_len: usize) -> Result<alloc::string::String, i64> {
     // Owned copy under SMAP bracket — same pattern as sys_exec, so the
     // downstream stat/PROCESS_TABLE work runs against a kernel String.
     let path_owned = {
@@ -5326,26 +5349,30 @@ pub(crate) fn sys_chdir(path_ptr: *const u8, path_len: usize) -> i64 {
         let slice = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
         match core::str::from_utf8(slice) {
             Ok(s) => alloc::string::String::from(s),
-            Err(_) => return -22,
+            Err(_) => return Err(-22),
         }
     };
-    let path = path_owned.as_str();
+    use crate::subsys::linux::syscall::{resolve_at_str, AT_FDCWD};
+    resolve_at_str(AT_FDCWD, &path_owned)
+}
 
-    // Verify the path exists and is a directory
-    match crate::vfs::stat(path) {
-        Ok(st) => {
-            if st.file_type != crate::vfs::FileType::Directory {
-                return -20; // ENOTDIR
-            }
-        }
+/// chdir: the working directory is kept as the canonical name of the directory,
+/// which is what getcwd(3) has to return.
+pub(crate) fn sys_chdir(path_ptr: *const u8, path_len: usize) -> i64 {
+    let cwd = match copy_path(path_ptr, path_len) {
+        Ok(p) => crate::vfs::canonical_dir(&p),
+        Err(e) => return e,
+    };
+    let cwd = match cwd {
+        Ok(d) => d,
         Err(e) => return crate::subsys::linux::errno::vfs_err(e),
-    }
+    };
 
     let pid = crate::proc::current_pid_lockless();
     let mut procs = crate::proc::PROCESS_TABLE.lock();
     match procs.iter_mut().find(|p| p.pid == pid) {
         Some(p) => {
-            p.cwd = alloc::string::String::from(path);
+            p.cwd = cwd;
             0
         }
         None => -3,
@@ -5353,33 +5380,19 @@ pub(crate) fn sys_chdir(path_ptr: *const u8, path_len: usize) -> i64 {
 }
 
 pub(crate) fn sys_mkdir(path_ptr: *const u8, path_len: usize) -> i64 {
-    // SMAP-bracketed copy — see sys_chdir for rationale.
-    let path_owned = {
-        let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-        let slice = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
-        match core::str::from_utf8(slice) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => return -22,
-        }
-    };
-    match crate::vfs::mkdir(path_owned.as_str()) {
-        Ok(()) => 0,
-        Err(e) => crate::subsys::linux::errno::vfs_err(e),
+    match copy_path(path_ptr, path_len).map(|p| crate::vfs::mkdir(&p)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => crate::subsys::linux::errno::vfs_err(e),
+        Err(e) => e,
     }
 }
 
-pub(crate) fn sys_rmdir(path_ptr: *const u8, path_len: usize) -> i64 {
-    let path_owned = {
-        let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-        let slice = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
-        match core::str::from_utf8(slice) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => return -22,
-        }
-    };
-    match crate::vfs::remove(path_owned.as_str()) {
-        Ok(()) => 0,
-        Err(e) => crate::subsys::linux::errno::vfs_err(e),
+/// rmdir or unlink, as `kind` says.
+pub(crate) fn sys_remove(path_ptr: *const u8, path_len: usize, kind: crate::vfs::Unlink) -> i64 {
+    match copy_path(path_ptr, path_len).map(|p| crate::vfs::unlink(&p, kind)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => crate::subsys::linux::errno::vfs_err(e),
+        Err(e) => e,
     }
 }
 
@@ -5424,17 +5437,10 @@ fn put_stat_buf(st: &crate::vfs::FileStat, buf: *mut u8) -> i64 {
 }
 
 pub(crate) fn sys_stat(path_ptr: *const u8, path_len: usize, stat_buf: *mut u8) -> i64 {
-    let path_owned = {
-        let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-        let slice = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
-        match core::str::from_utf8(slice) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => return -22,
-        }
-    };
-    match crate::vfs::stat(path_owned.as_str()) {
-        Ok(st) => put_stat_buf(&st, stat_buf),
-        Err(e) => crate::subsys::linux::errno::vfs_err(e),
+    match copy_path(path_ptr, path_len).map(|p| crate::vfs::stat(&p)) {
+        Ok(Ok(st)) => put_stat_buf(&st, stat_buf),
+        Ok(Err(e)) => crate::subsys::linux::errno::vfs_err(e),
+        Err(e) => e,
     }
 }
 
@@ -5684,6 +5690,7 @@ pub(crate) fn dup_from(old_fd: usize, min: usize, cloexec: bool) -> i64 {
     if fd_clone.file_type == crate::vfs::FileType::InotifyFd {
         crate::ipc::inotify::inc_ref(fd_clone.inode);
     }
+    crate::proc::add_shared_ref(&fd_clone);
 
     proc.file_descriptors[slot] = Some(fd_clone);
     slot as i64
@@ -5749,6 +5756,7 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
     if fd_clone.file_type == crate::vfs::FileType::InotifyFd {
         crate::ipc::inotify::inc_ref(fd_clone.inode);
     }
+    crate::proc::add_shared_ref(&fd_clone);
 
     // Grow the table if needed
     while proc.file_descriptors.len() <= new_fd {
@@ -6325,21 +6333,6 @@ pub(crate) fn sys_nanosleep(milliseconds: u64) -> i64 {
     let ticks = if milliseconds == 0 { 1 } else { milliseconds };
     crate::proc::sleep_until(crate::arch::x86_64::irq::get_ticks().saturating_add(ticks));
     0
-}
-
-pub(crate) fn sys_unlink(path_ptr: *const u8, path_len: usize) -> i64 {
-    let path_owned = {
-        let _g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-        let slice = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
-        match core::str::from_utf8(slice) {
-            Ok(s) => alloc::string::String::from(s),
-            Err(_) => return -22,
-        }
-    };
-    match crate::vfs::remove(path_owned.as_str()) {
-        Ok(()) => 0,
-        Err(e) => crate::subsys::linux::errno::vfs_err(e),
-    }
 }
 
 pub(crate) fn sys_sigaction(sig: u8, handler_addr: u64) -> i64 {

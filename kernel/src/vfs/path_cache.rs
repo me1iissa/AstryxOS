@@ -292,6 +292,7 @@ pub fn flush() {
     cache.fifo.clear();
     cache.count = 0;
     drop(cache);
+    super::forget_all_file_contents(); // also keyed by mount index
     INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
 }
 

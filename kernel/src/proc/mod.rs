@@ -5269,9 +5269,54 @@ fn inc_slot_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
         match fd.file_type {
             crate::vfs::FileType::EventFd => crate::ipc::eventfd::inc_ref(fd.inode),
             crate::vfs::FileType::InotifyFd => crate::ipc::inotify::inc_ref(fd.inode),
-            _ => {}
+            _ => add_shared_ref(fd),
         }
     }
+}
+
+/// Descriptors beyond the first that refer to one AF_INET socket, timerfd or
+/// signalfd, by object.  Their tables keep no count of their own.  May be taken
+/// with `PROCESS_TABLE` held; nothing is taken while this is held.  As for an
+/// eventfd, fork(2) counts just after it has copied the table: a close(2) by
+/// another thread in between can still end the object.
+static EXTRA_REFS: Mutex<alloc::collections::BTreeMap<(u8, u64), u32>> =
+    Mutex::new(alloc::collections::BTreeMap::new());
+
+/// For a descriptor counted in `EXTRA_REFS`: its key there, and what frees the
+/// object.
+fn shared_object(fd: &crate::vfs::FileDescriptor) -> Option<((u8, u64), fn(u64))> {
+    use crate::syscall::{SOCKET_FLAG, UNIX_SOCKET_FLAG};
+    use crate::vfs::FileType;
+    match fd.file_type {
+        FileType::TimerFd => Some(((1, fd.inode), crate::ipc::timerfd::close)),
+        FileType::SignalFd => Some(((2, fd.inode), crate::ipc::signalfd::close)),
+        _ if fd.mount_idx == usize::MAX
+            && fd.flags & (SOCKET_FLAG | UNIX_SOCKET_FLAG) == SOCKET_FLAG =>
+            Some(((0, fd.inode), crate::net::socket::socket_close)),
+        _ => None,
+    }
+}
+
+/// `fd` was duplicated, by dup(2), fork(2) or SCM_RIGHTS: count the new
+/// descriptor if `shared_object` knows its type.
+pub fn add_shared_ref(fd: &crate::vfs::FileDescriptor) {
+    if let Some((key, _)) = shared_object(fd) {
+        *EXTRA_REFS.lock().entry(key).or_insert(0) += 1;
+    }
+}
+
+/// The reverse, for a descriptor that is gone: the last one frees the object.
+fn drop_shared_ref(fd: &crate::vfs::FileDescriptor) {
+    let Some((key, free)) = shared_object(fd) else { return };
+    {
+        let mut extra = EXTRA_REFS.lock();
+        if let Some(n) = extra.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 { extra.remove(&key); }
+            return;
+        }
+    }
+    free(fd.inode);
 }
 
 /// Drop the pipe-end refcount associated with a single `FileDescriptor`
@@ -5300,8 +5345,8 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
 
 /// Drop the open-file-description reference of a descriptor that execve(2)
 /// (close-on-exec), dup2(2) (replaced slot) or a process exit has taken out of
-/// a descriptor table: an anonymous pipe end, an AF_UNIX socket, an eventfd or
-/// an inotify instance.
+/// a descriptor table: an anonymous pipe end, a socket, an eventfd, a timerfd, a
+/// signalfd or an inotify instance.
 /// The object goes away only with its last reference (POSIX `close()`), so one
 /// still open in another process is unaffected.  Other types carry no count
 /// here.
@@ -5312,13 +5357,11 @@ pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
 pub fn release_detached_fd(fd: &crate::vfs::FileDescriptor) {
     match fd.file_type {
         crate::vfs::FileType::Pipe => close_pipe_fd(fd),
-        // An AF_INET socket lives in `crate::net::socket`'s own table and is
-        // not counted by the unix layer.
         crate::vfs::FileType::Socket if fd.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
             crate::net::unix::close(fd.inode),
         crate::vfs::FileType::EventFd => crate::ipc::eventfd::close(fd.inode),
         crate::vfs::FileType::InotifyFd => crate::ipc::inotify::close(fd.inode),
-        _ => {}
+        _ => drop_shared_ref(fd),
     }
 }
 
@@ -5330,8 +5373,8 @@ fn take_if_counted(slot: &mut Option<crate::vfs::FileDescriptor>) -> Option<crat
         // Anonymous pipe ends only, as in `close_pipe_fd`.
         FileType::Pipe => f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0,
         FileType::EventFd | FileType::InotifyFd => true,
-        FileType::Socket => f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0,
-        _ => false,
+        FileType::Socket if f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 => true,
+        _ => shared_object(f).is_some(),
     };
     if counted { slot.take() } else { None }
 }

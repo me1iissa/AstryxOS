@@ -1730,6 +1730,11 @@ impl Ext2Fs {
     /// become unreferenced.  Mutates `inode.block[]` to clear the freed
     /// roots and `inode.blocks` to drop the released sector count.
     fn free_blocks_from(&self, inode: &mut Ext2Inode, first_free: usize) {
+        // In a fast symlink i_block[] is the text of the target, not a list of
+        // blocks: freeing "l2" would free block 0x326c of some other file.
+        if (inode.mode & S_IFMT) == S_IFLNK && inode.blocks == 0 {
+            return;
+        }
         let ptrs_per_block = self.block_size / 4;
         let direct_capacity = 12usize;
         let single_capacity = direct_capacity + ptrs_per_block;
@@ -2199,8 +2204,8 @@ impl Ext2Fs {
         let was_dir = (inode.mode & S_IFMT) == S_IFDIR;
         // Free all data blocks first.  For regular files this walks the
         // direct + indirect tree; for symlinks we may have a slow-link
-        // tail (fast symlinks have inode.blocks == 0 and the loop is a
-        // no-op).  For directories we free every block they own.
+        // tail (free_blocks_from leaves the text in a fast symlink
+        // alone).  For directories we free every block they own.
         self.free_blocks_from(&mut inode, 0);
         // Mark dtime + clear mode so e2fsck recognises the slot as free.
         inode.dtime = current_unix_time();
@@ -2262,6 +2267,11 @@ impl Ext2Fs {
     /// `size / 8 + 1` so a self-referencing `rec_len` cannot livelock the
     /// read loop.
     fn read_dir_entries(&self, inode: &Ext2Inode) -> Vec<(u32, String, u8)> {
+        self.read_dir_records(inode).into_iter().map(|(_, ino, name, ft)| (ino, name, ft)).collect()
+    }
+
+    /// [`Self::read_dir_entries`] with the byte offset of each record.
+    fn read_dir_records(&self, inode: &Ext2Inode) -> Vec<(u64, u32, String, u8)> {
         const EXT2_DIR_HDR: usize = 8;
         const EXT2_DIR_MIN_REC_LEN: usize = 12;
         let mut entries = Vec::new();
@@ -2355,7 +2365,7 @@ impl Ext2Fs {
                     .unwrap_or("")
                     .to_string();
                 if !name.is_empty() {
-                    entries.push((entry_inode, name, file_type));
+                    entries.push((offset as u64, entry_inode, name, file_type));
                 }
             }
 
@@ -2611,7 +2621,7 @@ impl Ext2Fs {
 }
 
 // Implement FileSystemOps trait
-use crate::vfs::{FileSystemOps, FileStat, FileType, VfsResult};
+use crate::vfs::{FileSystemOps, FileStat, FileType, Unlink, VfsResult};
 
 // Need Send + Sync. read_fn is a function pointer (Send+Sync), rest is plain data.
 unsafe impl Send for Ext2Fs {}
@@ -2691,17 +2701,23 @@ impl FileSystemOps for Ext2Fs {
     }
 
     fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {
+        Ok(self.readdir_keyed(inode)?.into_iter().map(|(_, name, ino, ft)| (name, ino, ft)).collect())
+    }
+
+    /// The key is the byte offset of the record.  Adding an entry uses free space
+    /// and removing one leaves a gap, so no other record ever moves.
+    fn readdir_keyed(&self, inode: u64) -> VfsResult<Vec<(u64, String, u64, FileType)>> {
         let ino = self.read_inode(inode).ok_or(VfsError::NotFound)?;
-        let entries = self.read_dir_entries(&ino);
+        let entries = self.read_dir_records(&ino);
         let mut result = Vec::new();
-        for (entry_ino, name, ft) in entries {
+        for (offset, entry_ino, name, ft) in entries {
             if name == "." || name == ".." { continue; }
             let file_type = match ft {
                 2 => FileType::Directory,
                 7 => FileType::SymLink,
                 _ => FileType::RegularFile,
             };
-            result.push((name, entry_ino as u64, file_type));
+            result.push((offset, name, entry_ino as u64, file_type));
         }
         Ok(result)
     }
@@ -2808,35 +2824,10 @@ impl FileSystemOps for Ext2Fs {
     }
 
     fn remove(&self, parent_inode: u64, name: &str) -> VfsResult<()> {
-        // POSIX-style combined unlink: look up the target so we can decide
-        // between rmdir(2) (ENOTEMPTY check + parent links_count decrement)
-        // and unlink(2) (regular-file or symlink path).  Then run the
-        // unlink_entry / remove_inode pair atomically.
-        let parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
-        if (parent.mode & S_IFMT) != S_IFDIR {
-            return Err(VfsError::NotADirectory);
-        }
-        // Find target.
-        let target_ino = {
-            let entries = self.read_dir_entries(&parent);
-            entries.into_iter()
-                .find(|(_, n, _)| n == name)
-                .map(|(i, _, _)| i as u64)
-                .ok_or(VfsError::NotFound)?
-        };
-        let target = self.read_inode(target_ino).ok_or(VfsError::NotFound)?;
-        let is_dir = (target.mode & S_IFMT) == S_IFDIR;
-        if is_dir && !self.dir_is_empty(&target) {
-            return Err(VfsError::NotEmpty);
-        }
-        // 1) Remove dir-entry.
-        self.unlink_entry(parent_inode, name)?;
-        // 2) Free inode if no more refs (PR-C does not maintain an
-        // in-memory open-fd ref-count; we conservatively free immediately,
-        // matching the inline-unlink behaviour POSIX requires when no fd
-        // is open on the target.  Open-fd retention is a VFS-layer concern
-        // outside this FS driver.)
-        self.remove_inode(target_ino)
+        // For callers that know the target is not open: the VFS layer calls the
+        // two halves itself and keeps an open file in between.
+        let inode = self.unlink_entry(parent_inode, name, Unlink::Any)?;
+        self.remove_inode(inode)
     }
 
     fn truncate(&self, inode: u64, size: u64) -> VfsResult<()> {
@@ -2866,7 +2857,7 @@ impl FileSystemOps for Ext2Fs {
         self.read_symlink_target(&ino).ok_or(VfsError::Io)
     }
 
-    fn unlink_entry(&self, parent_inode: u64, name: &str) -> VfsResult<()> {
+    fn unlink_entry(&self, parent_inode: u64, name: &str, kind: Unlink) -> VfsResult<u64> {
         // POSIX unlink(2) split form: remove the name→inode binding from
         // the parent directory but leave the target inode in place; the
         // VFS layer calls `remove_inode` once all open fds are closed.
@@ -2876,6 +2867,18 @@ impl FileSystemOps for Ext2Fs {
         let parent = self.read_inode(parent_inode).ok_or(VfsError::NotFound)?;
         if (parent.mode & S_IFMT) != S_IFDIR {
             return Err(VfsError::NotADirectory);
+        }
+        // rmdir(2) and unlink(2) each take one kind of file, and only an empty
+        // directory can go (ENOTEMPTY).
+        let target_ino = self.read_dir_entries(&parent).into_iter()
+            .find(|(_, n, _)| n == name)
+            .map(|(i, _, _)| i as u64)
+            .ok_or(VfsError::NotFound)?;
+        let target = self.read_inode(target_ino).ok_or(VfsError::NotFound)?;
+        let is_dir = (target.mode & S_IFMT) == S_IFDIR;
+        kind.check(is_dir)?;
+        if is_dir && !self.dir_is_empty(&target) {
+            return Err(VfsError::NotEmpty);
         }
         let dead_ino = self.remove_dir_entry(&parent, name)?;
         // Evict dentry-cache entries for this parent (PR-E).
@@ -2901,7 +2904,7 @@ impl FileSystemOps for Ext2Fs {
                 }
             }
         }
-        Ok(())
+        Ok(dead_ino as u64)
     }
 
     fn remove_inode(&self, inode: u64) -> VfsResult<()> {
@@ -3064,7 +3067,7 @@ impl FileSystemOps for Ext2Fs {
     /// crash-consistent under `e2fsck -fy` because each step is a single
     /// idempotent directory block write.
     fn rename(&self, old_parent: u64, old_name: &str,
-              new_parent: u64, new_name: &str) -> VfsResult<()> {
+              new_parent: u64, new_name: &str, noreplace: bool) -> VfsResult<Option<u64>> {
         // Locate the inode being moved.
         let old_p_inode = self.read_inode(old_parent).ok_or(VfsError::NotFound)?;
         if (old_p_inode.mode & S_IFMT) != S_IFDIR {
@@ -3087,30 +3090,42 @@ impl FileSystemOps for Ext2Fs {
         }
 
         // If new_name already exists, unlink it (POSIX rename(2) §ERRORS).
-        // For a directory target, require it to be empty (ENOTEMPTY).
+        // Two names of one file: succeed and do nothing.  Only a directory
+        // replaces a directory (EISDIR, ENOTDIR), and only an empty one
+        // (ENOTEMPTY).
+        let mut replaced = None;
         {
             let entries = self.read_dir_entries(&new_p_inode);
             if let Some((existing_ino, _, _)) = entries.into_iter()
                 .find(|(_, n, _)| n == new_name)
             {
+                if noreplace {
+                    return Err(VfsError::FileExists);
+                }
+                if existing_ino as u64 == victim_ino {
+                    return Ok(None);
+                }
                 let existing = self.read_inode(existing_ino as u64)
                     .ok_or(VfsError::NotFound)?;
-                if (existing.mode & S_IFMT) == S_IFDIR
-                    && !self.dir_is_empty(&existing)
-                {
-                    return Err(VfsError::NotEmpty);
+                match (victim_is_dir, (existing.mode & S_IFMT) == S_IFDIR) {
+                    (false, true) => return Err(VfsError::IsADirectory),
+                    (true, false) => return Err(VfsError::NotADirectory),
+                    (true, true) if !self.dir_is_empty(&existing) => {
+                        return Err(VfsError::NotEmpty);
+                    }
+                    _ => {}
                 }
-                // Unlink the existing entry; if it was a dir, remove_inode
-                // will free it once links_count drops to 0.
-                self.unlink_entry(new_parent, new_name)?;
-                self.remove_inode(existing_ino as u64)?;
+                // Unlink the existing entry.  The caller frees the inode, once
+                // it is not open any more.
+                replaced = Some(self.unlink_entry(new_parent, new_name, Unlink::Any)?);
             }
         }
 
         // Re-read new_parent (unlink_entry may have mutated it).
         new_p_inode = self.read_inode(new_parent).ok_or(VfsError::NotFound)?;
 
-        // Insert the new dir-entry in new_parent.
+        // Insert the new dir-entry in new_parent.  EEXIST if the name has come
+        // into being since the check above.
         let ft = ext2_ft_from_mode(victim.mode);
         self.insert_dir_entry(&mut new_p_inode, new_parent, new_name,
             victim_ino as u32, ft)?;
@@ -3178,7 +3193,7 @@ impl FileSystemOps for Ext2Fs {
             self.dentry_cache_evict_parent(new_parent);
         }
 
-        Ok(())
+        Ok(replaced)
     }
 
     /// Change permission bits.

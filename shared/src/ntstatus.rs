@@ -174,6 +174,10 @@ pub const STATUS_IN_PAGE_ERROR: NtStatus         = NtStatus(0xC000_0006u32 as i3
 pub const STATUS_INVALID_HANDLE: NtStatus        = NtStatus(0xC000_0008u32 as i32);
 /// Invalid parameter.
 pub const STATUS_INVALID_PARAMETER: NtStatus     = NtStatus(0xC000_000Du32 as i32);
+/// The two names of a rename are on different volumes.
+pub const STATUS_NOT_SAME_DEVICE: NtStatus       = NtStatus(0xC000_00D4u32 as i32);
+/// Too many symbolic links in a name.
+pub const STATUS_REPARSE_POINT_NOT_RESOLVED: NtStatus = NtStatus(0xC000_0280u32 as i32);
 /// Device not found.
 pub const STATUS_NO_SUCH_DEVICE: NtStatus        = NtStatus(0xC000_000Eu32 as i32);
 /// File not found.
@@ -419,6 +423,8 @@ impl NtStatus {
             0xC000_0008 => "STATUS_INVALID_HANDLE",
             0xC000_000D => "STATUS_INVALID_PARAMETER",
             0xC000_000E => "STATUS_NO_SUCH_DEVICE",
+            0xC000_00D4 => "STATUS_NOT_SAME_DEVICE",
+            0xC000_0280 => "STATUS_REPARSE_POINT_NOT_RESOLVED",
             0xC000_000F => "STATUS_NO_SUCH_FILE",
             0xC000_0010 => "STATUS_INVALID_DEVICE_REQUEST",
             0xC000_0011 => "STATUS_END_OF_FILE",

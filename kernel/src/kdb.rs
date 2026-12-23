@@ -2945,8 +2945,8 @@ fn op_unix_table(out: &mut String) {
         }
         // Render the bound name (if any).  A leading NUL marks the abstract
         // namespace per unix(7); show it as "@rest" (the ss(8) convention).
-        if s.path_len > 0 {
-            let raw = &s.path[..s.path_len.min(s.path.len())];
+        if !s.path.is_empty() {
+            let raw = &s.path[..];
             let mut name = alloc::string::String::new();
             if raw.first() == Some(&0) {
                 name.push('@');
