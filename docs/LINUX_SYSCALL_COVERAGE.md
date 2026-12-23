@@ -176,7 +176,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 59 | `execve` | Full; reads C-string path, delegates to exec subsystem |
 | 60 | `exit` | Full; exit_thread |
 | 61 | `wait4` | Exit status, WNOHANG, pid selectors; WUNTRACED/WCONTINUED report recorded events, but nothing stops a process yet; `rusage` is zeros |
-| 62 | `kill` | Full; signal delivery |
+| 62 | `kill` | Full; process, own group (0), all (-1) or group, with permission checks |
 | 63 | `uname` | Full; returns AstryxOS utsname |
 | 65 | `shmctl` (note: UAPI 65 is `semop`) | Dispatches to sysv_shm::shmctl — **number mismatch: UAPI 65=semop, 31=shmdt, 67=shmdt** |
 | 72 | `fcntl` | Full; F_DUPFD and F_DUPFD_CLOEXEC from a minimum, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETLK, F_SETLK |
@@ -198,7 +198,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 104 | `getgid` | Full (always 0) |
 | 107 | `geteuid` | Full (always 0) |
 | 108 | `getegid` | Full (always 0) |
-| 109 | `setpgid` | Full; updates PCB pgid |
+| 109 | `setpgid` | Full; EINVAL, ESRCH, EPERM and, after execve, EACCES |
 | 110 | `getppid` | Full |
 | 111 | `getpgrp` | Full |
 | 112 | `setsid` | Full; sets sid + pgid = pid |
@@ -232,7 +232,7 @@ Ranked by frequency in real program traces. Syscalls that would most unblock rea
 | 231 | `exit_group` | Full; kills all threads in process group |
 | 232 | `epoll_wait` | Full |
 | 233 | `epoll_ctl` | Full |
-| 234 | `tgkill` | Full; signal by tgid |
+| 234 | `tgkill` | Checks that the thread belongs to the process; the signal goes to the process |
 | 247 | `waitid` | P_ALL/P_PID/P_PGID, WNOWAIT, fills siginfo_t; WSTOPPED/WCONTINUED as for `wait4` |
 | 253 | `inotify_init` | Full |
 | 254 | `inotify_add_watch` | Partial; does not check that the path exists, watches by path name |

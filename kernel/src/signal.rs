@@ -7,6 +7,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
+use crate::proc::INIT_PID;
 
 // Signal numbers (Linux x86_64 compatible)
 pub const SIGHUP: u8 = 1;
@@ -444,7 +445,24 @@ impl SignalState {
     /// Generate a signal and update the fast-path hint for `pid`.
     pub fn send_for_pid(&mut self, sig: u8, pid: u64) {
         self.send(sig);
+        self.spare_init(pid);
         self.publish_hint(pid);
+    }
+
+    /// Discard what would end or stop process 1 by default action: it only gets
+    /// the signals it has a handler for (kill(2)).  A blocked one stays pending,
+    /// as in `send`.  SIGKILL is pending only if the kernel sent it, and acts.
+    fn spare_init(&mut self, pid: u64) {
+        if pid != INIT_PID {
+            return;
+        }
+        let mut deliverable = self.pending & !self.blocked & !sigbit(SIGKILL);
+        while let Some(sig) = lowest_signal(deliverable) {
+            deliverable &= !sigbit(sig);
+            if matches!(self.actions[sig as usize], SigAction::Default) {
+                self.pending &= !sigbit(sig);
+            }
+        }
     }
 
     /// Install the action for `sig` and update the fast-path hint for `pid`.
@@ -455,6 +473,7 @@ impl SignalState {
         if self.is_ignored(sig) {
             self.pending &= !sigbit(sig);
         }
+        self.spare_init(pid);
         self.publish_hint(pid);
     }
 
@@ -502,6 +521,7 @@ impl SignalState {
     /// [`SignalState::set_blocked`], updating the fast-path hint for `pid`.
     pub fn set_blocked_for_pid(&mut self, set: u64, pid: u64) {
         self.set_blocked(set);
+        self.spare_init(pid);
         self.publish_hint(pid);
     }
 
@@ -510,8 +530,8 @@ impl SignalState {
     /// it was installed with (sigaction(2)).  The caller has already saved the
     /// set to go back to in the signal frame, from which sigreturn restores
     /// it.  SA_NODEFER is not honoured yet: `sig` is always blocked.
-    fn block_for_handler(&mut self, mask: u64, sig: u8) {
-        self.set_blocked(mask | self.action_mask[sig as usize] | sigbit(sig));
+    pub(crate) fn block_for_handler(&mut self, mask: u64, sig: u8, pid: u64) {
+        self.set_blocked_for_pid(mask | self.action_mask[sig as usize] | sigbit(sig), pid);
     }
 
     /// Take the signal thread `tid` claimed, with the set it waited with.
@@ -658,110 +678,232 @@ pub fn init() {
     crate::serial_println!("[SIGNAL] Signal subsystem initialized");
 }
 
-/// [`kill`] for a signal number taken unchecked from a system-call argument:
-/// EINVAL if it is out of range (kill(2)).
-pub fn kill_arg(target_pid: u64, sig: u64) -> i64 {
-    match signal_arg(sig) {
-        Some(sig) => kill(target_pid, sig),
-        None => -22, // EINVAL
+/// The capability to signal any process (capabilities(7)), as a set.
+const CAP_KILL: u64 = 1 << 5;
+const EPERM: i64 = -1;
+const ESRCH: i64 = -3;
+const EINVAL: i64 = -22;
+
+/// The processes a signal is for, as kill(2) names them.
+#[derive(Clone, Copy)]
+pub(crate) enum Addressee {
+    Process(u64),
+    Group(u32),
+    /// The sender's own process group.
+    OwnGroup,
+    /// Every process but the sender, process 1 and the kernel's own.
+    Everyone,
+}
+
+/// What a program that sends a signal is allowed to do depends on this.
+#[derive(Clone, Copy)]
+struct Sender {
+    pid: u64,
+    uid: u32,
+    euid: u32,
+    pgid: u32,
+    sid: u32,
+    privileged: bool,
+}
+
+impl Sender {
+    /// kill(2): the real or effective user ID of the sender is the real or saved
+    /// set-user-ID of the target, or the sender is privileged, or it sends
+    /// SIGCONT within its session.  execve(2) sets the saved ID to the effective
+    /// one and no later call changes either, so `euid` stands for both.
+    fn may_signal(&self, target: &crate::proc::Process, sig: u8) -> bool {
+        let theirs = [target.uid, target.euid];
+        self.pid == target.pid
+            || self.privileged
+            || theirs.contains(&self.uid)
+            || theirs.contains(&self.euid)
+            || (sig == SIGCONT && self.sid == target.sid)
     }
 }
 
-/// Send a signal to a process by PID.
-/// Returns 0 on success, negative errno on failure.
-pub fn kill(target_pid: u64, sig: u8) -> i64 {
-    // kill(-pgid, sig): send to all processes in process group |target_pid|.
-    if (target_pid as i64) < 0 {
-        let pgid = (-(target_pid as i64)) as u32;
-        if sig == 0 {
-            let procs = crate::proc::PROCESS_TABLE.lock();
-            return if procs.iter().any(|p| p.pgid == pgid) { 0 } else { -3 };
-        }
-        if sig >= MAX_SIGNAL { return -22; }
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let mut found = false;
-        for proc in procs.iter_mut() {
-            if proc.pgid == pgid && proc.state != crate::proc::ProcessState::Zombie {
-                found = true;
-                let pid = proc.pid;
-                if let Some(ref mut ss) = proc.signal_state {
-                    ss.send_for_pid(sig, pid);
-                }
-            }
-        }
-        drop(procs);
-        if found {
-            // Wake any `epoll_pwait`/`pselect6`/`ppoll` caller whose
-            // temporary sigmask just admitted a pending signal, and
-            // any signalfd watcher whose mask includes this signal —
-            // both readiness sources flip as soon as `pending` is
-            // updated.  See `man 2 epoll_pwait2` §RETURN VALUE
-            // (interrupted by signal handler → EINTR).
-            ring_signal_bell();
-        }
-        return if found { 0 } else { -3 }; // ESRCH
-    }
+/// What is left to do for a process without signal state that a signal ended,
+/// once PROCESS_TABLE is released.
+pub(crate) enum EndDue {
+    /// It owns an address space, which the full group exit releases.
+    GroupExit,
+    /// It is a zombie already, made without passing through the exit paths,
+    /// which normally wake a parent parked in wait4/waitid.
+    WakeParent(u64),
+}
 
-    if sig == 0 {
-        // Signal 0 = check if process exists
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        return if procs.iter().any(|p| p.pid == target_pid) { 0 } else { -3 }; // ESRCH
-    }
+/// Does `p` run in the kernel only?  No program can signal such a process.
+fn is_kernel_process(p: &crate::proc::Process) -> bool {
+    p.vm_space.is_none() && (p.cr3 == 0 || p.cr3 == crate::mm::vmm::get_kernel_cr3())
+}
 
-    if sig >= MAX_SIGNAL {
-        return -22; // EINVAL
+/// Make `sig` pending for `p`, or take its default action if `p` has no signal
+/// state.  A zombie is past both.
+fn post(p: &mut crate::proc::Process, sig: u8) -> Option<EndDue> {
+    if p.state == crate::proc::ProcessState::Zombie {
+        return None;
     }
+    if let Some(ss) = p.signal_state.as_mut() {
+        ss.send_for_pid(sig, p.pid);
+        return None;
+    }
+    let ends = matches!(SignalState::default_action(sig), SigDefault::Terminate | SigDefault::CoreDump);
+    if !ends || p.state.is_terminating() {
+        return None;
+    }
+    if p.vm_space.is_some() {
+        return Some(EndDue::GroupExit);
+    }
+    p.state = crate::proc::ProcessState::Zombie;
+    p.exit_code = -(sig as i32);
+    p.term_signal = sig;
+    crate::proc::proc_metrics::mark_exited(p.pid);
+    Some(EndDue::WakeParent(p.parent_pid))
+}
 
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == target_pid) {
-        Some(p) => p,
-        None => return -3, // ESRCH
+/// Post `sig` to the processes in `procs` that `to` names; 0 posts nothing and
+/// only checks.  `from` is the program that sends it, or `None` for a signal of
+/// the kernel, which needs no permission.
+///
+/// Fails with ESRCH if there is no such process, a zombie being one, and with
+/// EPERM if the sender may signal none of them (kill(2)).  The caller holds
+/// PROCESS_TABLE and does what is returned after releasing it.
+pub(crate) fn post_signal(
+    procs: &mut [crate::proc::Process], to: Addressee, sig: u8, from: Option<u64>,
+) -> Result<alloc::vec::Vec<(u64, EndDue)>, i64> {
+    let sender = match from {
+        None => None,
+        Some(pid) => {
+            let p = procs.iter().find(|p| p.pid == pid).ok_or(ESRCH)?;
+            let privileged = p.cap_effective & CAP_KILL != 0;
+            Some(Sender { pid, uid: p.uid, euid: p.euid, pgid: p.pgid, sid: p.sid, privileged })
+        }
     };
+    let mut due = alloc::vec::Vec::new();
+    let mut result = Err(ESRCH);
+    for p in procs.iter_mut() {
+        let addressed = match to {
+            Addressee::Process(pid) => p.pid == pid,
+            Addressee::Group(pgid) => p.pgid == pgid,
+            Addressee::OwnGroup => sender.is_some_and(|s| s.pgid == p.pgid),
+            Addressee::Everyone => p.pid > INIT_PID && from != Some(p.pid) && !is_kernel_process(p),
+        };
+        if !addressed {
+            continue;
+        }
+        if sender.is_some_and(|s| !s.may_signal(p, sig)) {
+            if result.is_err() { result = Err(EPERM); }
+            continue;
+        }
+        result = Ok(());
+        // A program can neither end nor stop process 1, not even with a signal
+        // that cannot be caught; `spare_init` sees to the others.
+        let immune = is_kernel_process(p)
+            || (p.pid == INIT_PID
+                && (sigbit(sig) & UNBLOCKABLE_SIGNALS != 0 || p.signal_state.is_none()));
+        if sig == 0 || (sender.is_some() && immune) {
+            continue;
+        }
+        if let Some(end) = post(p, sig) {
+            due.push((p.pid, end));
+        }
+    }
+    result.map(|()| due)
+}
 
-    let mut zombie_parent = None;
-    let mut run_exit = false;
-    if let Some(ref mut sig_state) = proc.signal_state {
-        sig_state.send_for_pid(sig, target_pid);
-    } else {
-        // No signal state — handle default action directly
-        match SignalState::default_action(sig) {
-            SigDefault::Terminate | SigDefault::CoreDump
-                if !proc.state.is_terminating() =>
-            {
-                if proc.vm_space.is_some() {
-                    run_exit = true;
-                } else {
-                    proc.state = crate::proc::ProcessState::Zombie;
-                    proc.exit_code = -(sig as i32);
-                    proc.term_signal = sig;
-                    crate::proc::proc_metrics::mark_exited(target_pid);
-                    zombie_parent = Some(proc.parent_pid);
-                }
-            }
-            _ => {}
+/// Send a signal: [`post_signal`] on the process table, then, with the table
+/// released, whatever takes other locks.
+fn send_signal(to: Addressee, sig: u8, from: Option<u64>) -> i64 {
+    if sig >= MAX_SIGNAL {
+        return EINVAL;
+    }
+    let posted = post_signal(&mut crate::proc::PROCESS_TABLE.lock()[..], to, sig, from);
+    let due = match posted {
+        Ok(due) => due,
+        Err(errno) => return errno,
+    };
+    if sig == 0 {
+        return 0;
+    }
+    let me = crate::proc::current_pid_lockless();
+    let mut end_self = false;
+    for (pid, end) in due {
+        match end {
+            EndDue::GroupExit if pid == me => end_self = true, // last: it does not return
+            EndDue::GroupExit => { crate::proc::exit_group_pid_signaled(pid, sig, -(sig as i64)); }
+            EndDue::WakeParent(parent) => { crate::proc::wake_child_waiters(parent); }
         }
     }
-    drop(procs);
-    // A process that owns an address space must release it before it becomes a
-    // zombie: run the full group exit on its behalf.
-    if run_exit {
-        if target_pid == crate::proc::current_pid_lockless() {
-            crate::proc::exit_group_signaled(sig, -(sig as i64));
-        }
-        crate::proc::exit_group_pid_signaled(target_pid, sig, -(sig as i64));
-    }
-    // A kernel process has none; it is made a zombie without passing through
-    // the exit paths, which normally wake a parent parked in wait4/waitid.
-    if let Some(parent) = zombie_parent {
-        crate::proc::wake_child_waiters(parent);
-    }
-    // Wake any blocking syscall (`epoll_pwait*`, `pselect6`, `ppoll`,
-    // `signalfd`-driven `read`) that is now interruptible because
-    // `pending` was just updated.  Lock order: PROCESS_TABLE released
-    // above before touching POLL_BELL.
+    // Wake any `epoll_pwait*`, `pselect6`, `ppoll` or signalfd-driven `read`
+    // that the change of `pending` makes ready or interrupts.
     ring_signal_bell();
-
+    if end_self {
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
+    }
     0
+}
+
+/// kill(2), with the arguments as the system call got them.  Both are C `int`s,
+/// so only the low 32 bits of each count.
+pub fn kill_arg(target: u64, sig: u64) -> i64 {
+    let Some(sig) = signal_arg(sig) else { return EINVAL };
+    let to = match target as i32 {
+        0 => Addressee::OwnGroup,
+        -1 => Addressee::Everyone,
+        pid if pid > 0 => Addressee::Process(pid as u64),
+        // INT_MIN too: 2^31 is a number that no group has, so ESRCH.
+        group => Addressee::Group(group.unsigned_abs()),
+    };
+    send_signal(to, sig, Some(crate::proc::current_pid_lockless()))
+}
+
+/// tgkill(2), or tkill(2) if `tgid` is `None`, with the arguments as the system
+/// call got them.  The thread must exist, and belong to the process if one is
+/// given.  The signal then goes to the process as a whole: pending signals and
+/// the blocked set are not kept per thread.
+///
+/// tkill(2) knows a thread by the number gettid(2) returns, and by no other.
+/// For a first thread that should be the process ID, but here it can differ,
+/// and tkill of the process ID then finds no thread, or another process's.  With
+/// no `tgid` to compare, the number does not show which of the two was meant.
+pub fn tgkill_arg(tgid: Option<u64>, tid: u64, sig: u64) -> i64 {
+    let tid = tid as i32;
+    let tgid = tgid.map(|t| t as i32);
+    let Some(sig) = signal_arg(sig) else { return EINVAL };
+    if tid <= 0 || tgid.is_some_and(|t| t <= 0) {
+        return EINVAL;
+    }
+    // The process ID names the first thread (gettid(2)), whatever number that
+    // thread was given here.
+    let pid = match tgid {
+        Some(tgid) if tgid == tid => tgid as u64,
+        _ => crate::proc::pid_for_tid(tid as u64),
+    };
+    if pid == 0 || tgid.is_some_and(|t| t as u64 != pid) {
+        return ESRCH;
+    }
+    send_signal(Addressee::Process(pid), sig, Some(crate::proc::current_pid_lockless()))
+}
+
+/// Send a signal of the kernel's own to a process.  Returns 0 or a negative
+/// errno.  No permission is needed.
+///
+/// A negative number names a process group, -1 being group 1 and not every
+/// process: this is not the kill(2) call, which is [`kill_arg`].
+pub fn kill(target: u64, sig: u8) -> i64 {
+    let target = target as i64;
+    if target >= 0 {
+        return send_signal(Addressee::Process(target as u64), sig, None);
+    }
+    match u32::try_from(target.unsigned_abs()) {
+        Ok(pgid) => signal_group(pgid, sig),
+        Err(_) => ESRCH,
+    }
+}
+
+/// Send a signal of the kernel's own to every member of a process group, such
+/// as one a terminal generates.  Returns 0, or ESRCH if the group is empty.
+pub fn signal_group(pgid: u32, sig: u8) -> i64 {
+    send_signal(Addressee::Group(pgid), sig, None)
 }
 
 /// Ring the poll bell for a signal-injection event, and wake the readers of the
@@ -800,7 +942,10 @@ fn ring_signal_bell() {
 
 /// The lowest signal pending in `proc` and not in `mask` whose delivery runs a
 /// handler or ends the process.  A lower one that does neither (a stop signal)
-/// has its action applied here, as on the way back to user mode.
+/// has its action applied here, as on the way back to user mode.  Process 1 gets
+/// only the signals it has a handler for: one that `mask` lets through and that
+/// would take its default action is discarded.  [`SignalState::spare_init`] goes
+/// by the process's own blocked set and has let it stay.
 fn next_interrupting_signal(proc: &mut crate::proc::Process, mask: u64) -> Option<u8> {
     let pid = proc.pid;
     loop {
@@ -811,11 +956,12 @@ fn next_interrupting_signal(proc: &mut crate::proc::Process, mask: u64) -> Optio
             _ if sig == SIGKILL => false,
             SigAction::Handler { .. } => false,
             SigAction::Ignore => true,
-            SigAction::Default => !matches!(default, SigDefault::Terminate | SigDefault::CoreDump),
+            SigAction::Default => pid == INIT_PID
+                || !matches!(default, SigDefault::Terminate | SigDefault::CoreDump),
         };
         if !inert { return Some(sig); }
         let stops = matches!(ss.actions[sig as usize], SigAction::Default)
-            && default == SigDefault::Stop;
+            && default == SigDefault::Stop && pid != INIT_PID;
         ss.take_from_set(sigbit(sig), pid);
         if stops && !proc.state.is_terminating() {
             proc.state = crate::proc::ProcessState::Waiting;
@@ -830,10 +976,15 @@ fn next_interrupting_signal(proc: &mut crate::proc::Process, mask: u64) -> Optio
 pub fn claim_signal(pid: u64, wait_mask: Option<u64>) -> bool {
     let mut procs = crate::proc::PROCESS_TABLE.lock();
     let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) else { return false };
+    claim_from(proc, crate::proc::current_tid(), wait_mask)
+}
+
+/// [`claim_signal`] for thread `tid` of `proc`.
+pub(crate) fn claim_from(proc: &mut crate::proc::Process, tid: u64, wait_mask: Option<u64>) -> bool {
+    let pid = proc.pid;
     let Some(blocked) = proc.signal_state.as_ref().map(|ss| ss.blocked) else { return false };
     let wait_mask = wait_mask.map_or(blocked, |m| m & !UNBLOCKABLE_SIGNALS);
     let Some(sig) = next_interrupting_signal(proc, wait_mask) else { return false };
-    let tid = crate::proc::current_tid();
     if let Some(ss) = proc.signal_state.as_mut() {
         ss.pending &= !sigbit(sig);
         ss.claimed.retain(|c| c.tid != tid);
@@ -1176,6 +1327,8 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 
     match action {
         SigAction::Ignore => 0,
+        // Claimed for a handler that another thread has removed since.
+        SigAction::Default if pid == INIT_PID => 0,
         SigAction::Default => {
             match SignalState::default_action(sig) {
                 SigDefault::Terminate | SigDefault::CoreDump => {
@@ -1250,7 +1403,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             // The choice is made: `sig` is taken and blocked together with what
             // its handler asked for, in this hold, so no other thread sees the
             // one without the other.  The frame is written without the lock.
-            sig_state.block_for_handler(mask, sig);
+            sig_state.block_for_handler(mask, sig, pid);
             drop(procs);
 
             // ── User stack layout (growing downward) ─────────────────────
@@ -1561,7 +1714,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
 
     // As on the system-call path: block for the handler in the hold that chose
     // it, then let the lock go before the frame is written.
-    sig_state.block_for_handler(saved_mask, signo);
+    sig_state.block_for_handler(saved_mask, signo, pid);
     drop(procs);
 
     // ── User stack layout (growing downward) ─────────────────────────────────

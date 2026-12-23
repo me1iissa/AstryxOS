@@ -4455,10 +4455,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             crate::proc::exit_group(arg1 as i64)
         }
         // 234: tgkill(tgid, tid, sig)
-        // Sends signal `sig` to thread `tid` in thread group `tgid`.
-        // For single-threaded processes tgid == pid; look up by tgid (arg1),
-        // not by tid (arg2) which is only a thread identifier, not a process id.
-        234 => crate::signal::kill_arg(arg1, arg3),
+        234 => crate::signal::tgkill_arg(Some(arg1), arg2, arg3),
         // 247: waitid(idtype, id, infop, options, rusage)
         247 => crate::syscall::sys_waitid(arg1 as u32, arg2 as i32, arg3, arg4 as u32, arg5),
         // 257: openat(dirfd, pathname, flags, mode)
@@ -5290,16 +5287,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         94 => 0,
         // 97: getrlimit(resource, rlim)
         97 => sys_getrlimit(arg1, arg2),
-        // 109: setpgid(pid, pgid) — real: update pgid in PCB
-        109 => {
-            let target = if arg1 == 0 { crate::proc::current_pid_lockless() } else { arg1 };
-            let new_pgid = if arg2 == 0 { target as u32 } else { arg2 as u32 };
-            let mut procs = crate::proc::PROCESS_TABLE.lock();
-            match procs.iter_mut().find(|p| p.pid == target) {
-                Some(p) => { p.pgid = new_pgid; 0 }
-                None    => -3, // ESRCH
-            }
-        }
+        // 109: setpgid(pid, pgid)
+        109 => sys_setpgid(arg1 as i32, arg2 as i32),
         // 111: getpgrp() — return caller's pgid
         111 => {
             let pid = crate::proc::current_pid_lockless();
@@ -5529,19 +5518,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // obsolete-but-still-used predecessor of tgkill(2)).  musl's raise(3)
         // and the abort(3) re-raise path issue tkill(self->tid, sig); returning
         // ENOSYS here breaks that path (a crashing thread cannot re-raise to
-        // produce its default-action termination).  AstryxOS delivers signals
-        // at process granularity (one signal_state per process), so resolve the
-        // target thread's owning process and dispatch via the same path as
-        // tgkill(2) (signal::kill).  Per tkill(2): ESRCH if no such thread.
-        200 => {
-            let tid = arg1;
-            let owner_pid = crate::proc::pid_for_tid(tid);
-            if owner_pid == 0 {
-                -3 // ESRCH — no thread carries this tid
-            } else {
-                crate::signal::kill_arg(owner_pid, arg2)
-            }
-        }
+        // produce its default-action termination).
+        200 => crate::signal::tgkill_arg(None, arg1, arg2),
         // 201: time(tloc) — seconds since Epoch; optionally write to *tloc.
         // glibc calls this as a vDSO fallback; returning an error here makes
         // `time(NULL)` appear to fail with the kernel's errno, confusing callers.
@@ -5771,15 +5749,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // ─── T1 batch 2 additions ─────────────────────────────────────────
 
         // 297: rt_tgsigqueueinfo(tgid, tid, sig, uinfo)
-        // Deliver signal `sig` to thread `tid` in thread group `tgid`.
-        // The siginfo_t user pointer is accepted but we delegate to the
-        // existing kill primitive which carries no extra info payload.
-        297 => {
-            // arg1=tgid, arg2=tid, arg3=sig, arg4=uinfo*
-            // sig==0 is a validity probe — just return 0.
-            if arg3 == 0 { return 0; }
-            crate::signal::kill_arg(arg1, arg3)
-        }
+        297 => sys_rt_tgsigqueueinfo(arg1, arg2, arg3, arg4),
 
         // 300: fanotify_init(flags, event_f_flags) — stub ENOSYS
         // 301: fanotify_mark(fanotify_fd, flags, mask, dirfd, pathname) — stub ENOSYS
@@ -7936,6 +7906,65 @@ pub fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
         }
         _ => -22 // EINVAL
     }
+}
+
+/// setpgid(pid, pgid) — move a process, the caller or a child of it, to a
+/// process group of the caller's session: an existing one, or a new one numbered
+/// like the process.  0 stands for the caller, and for the process's own ID.
+/// Errors per POSIX.1-2017 setpgid() and setpgid(2).
+fn sys_setpgid(pid: i32, pgid: i32) -> i64 {
+    const EPERM: i64 = -1;
+    const ESRCH: i64 = -3;
+    const EACCES: i64 = -13;
+    const EINVAL: i64 = -22;
+
+    if pgid < 0 { return EINVAL; }
+    if pid < 0 { return ESRCH; }
+    let caller = crate::proc::current_pid_lockless();
+    let pid = if pid == 0 { caller } else { pid as u64 };
+    let pgid = if pgid == 0 { pid as u32 } else { pgid as u32 };
+
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    let Some(session) = procs.iter().find(|p| p.pid == caller).map(|p| p.sid) else { return ESRCH };
+    let Some(target) = procs.iter().position(|p| p.pid == pid) else { return ESRCH };
+    let p = &procs[target];
+    if pid != caller {
+        if p.parent_pid != caller { return ESRCH; }
+        if p.sid != session { return EPERM; }
+        if p.did_exec { return EACCES; }
+    }
+    // A session leader stays in its group.
+    if p.sid as u64 == pid { return EPERM; }
+    if pgid as u64 != pid && !procs.iter().any(|g| g.pgid == pgid && g.sid == session) {
+        return EPERM;
+    }
+    procs[target].pgid = pgid;
+    0
+}
+
+/// rt_tgsigqueueinfo(tgid, tid, sig, uinfo) — tgkill(2) with a `siginfo_t` of
+/// the sender's.  That is read and checked, but not delivered.
+fn sys_rt_tgsigqueueinfo(tgid: u64, tid: u64, sig: u64, uinfo: u64) -> i64 {
+    const EPERM: i64 = -1;
+    const EINVAL: i64 = -22;
+    const SI_TKILL: i32 = -6;
+
+    let mut info = [0u8; 128]; // sizeof(siginfo_t)
+    if let Err(e) = crate::mm::uaccess::copy_in_user(&mut info, uinfo) {
+        return e.errno();
+    }
+    if tgid as i32 <= 0 || tid as i32 <= 0 {
+        return EINVAL;
+    }
+    // Only to itself may a process send a code that stands for a signal from
+    // the kernel, kill() or tgkill() (rt_sigqueueinfo(2)).
+    let si_code = i32::from_le_bytes([info[8], info[9], info[10], info[11]]);
+    if (si_code >= 0 || si_code == SI_TKILL)
+        && tgid as u32 as u64 != crate::proc::current_pid_lockless()
+    {
+        return EPERM;
+    }
+    crate::signal::tgkill_arg(Some(tgid), tid, sig)
 }
 
 /// set_tid_address(tidptr) — Store clear_child_tid pointer, return current TID.
