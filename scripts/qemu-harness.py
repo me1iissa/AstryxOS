@@ -4200,8 +4200,9 @@ _BOOT_CHECK_MARKERS = {
                r"/ # "],
     "kernel": [r"\[SESSION\] kernel shell on the console$"],
 }
+# Not "runqueue wedged": an idle second CPU can print that in a good boot.
 _BOOT_CHECK_FATAL = re.compile(
-    r"KERNEL PANIC|BUGCHECK|DOUBLE FAULT|runqueue wedged|\[SESSION\] cannot start")
+    r"KERNEL PANIC|BUGCHECK|DOUBLE FAULT|\[SESSION\] cannot start")
 
 
 def cmd_boot_check(args):

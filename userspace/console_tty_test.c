@@ -458,10 +458,26 @@ static void mode_session(void) {
     check("and back", r == 0 && tcgetpgrp(0) == getpgrp(), tcgetpgrp(0));
     kill(p, SIGKILL);
     waitpid(p, NULL, 0);
+    /* A group lasts until its last member has been waited for. */
+    p = fork();
+    if (p == 0) { setpgid(0, 0); _exit(0); }
+    siginfo_t info;
+    r = waitid(P_PID, p, &info, WEXITED | WNOWAIT);
+    check("tcsetpgrp to a group whose only member has ended",
+          r == 0 && tcsetpgrp(0, p) == 0 && tcgetpgrp(0) == p, errno);
+    tcsetpgrp(0, getpgrp());
+    waitpid(p, NULL, 0);
+    FAILS_WITH("and once that has been waited for is EPERM", tcsetpgrp(0, p), EPERM);
     FAILS_WITH("tcsetpgrp to a group that does not exist is EPERM", tcsetpgrp(0, 999999), EPERM);
     FAILS_WITH("tcsetpgrp to a negative group is EINVAL", tcsetpgrp(0, -5), EINVAL);
 
     check("descriptor 0 is a character device", is_chr(0), 0);
+    const char *named = ttyname(0);
+    check("ttyname of descriptor 0 is /dev/console", named && !strcmp(named, "/dev/console"), errno);
+    int by_name = open("/dev/tty", O_RDWR);
+    named = ttyname(by_name);
+    check("ttyname of an open /dev/tty is that name", named && !strcmp(named, "/dev/tty"), errno);
+    close(by_name);
     check("/dev/tty is a character device", is_chr_path("/dev/tty"), 0);
     check("/dev/console is a character device", is_chr_path("/dev/console"), 0);
     int fd = open("/dev/tty", O_RDWR);

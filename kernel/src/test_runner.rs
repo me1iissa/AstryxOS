@@ -30421,7 +30421,8 @@ fn run_session_service(service: &mut crate::init::Service, starts: usize, limit:
     for _ in budget.by_ref() {
         match service.step() {
             Step::Started(pid) => current = (crate::arch::x86_64::irq::get_ticks(), pid),
-            Step::Ended(exit) => runs.push((current.0, current.1, exit)),
+            Step::Ended(Some(exit)) => runs.push((current.0, current.1, exit)),
+            Step::Ended(None) => { result = Err("somebody else collected it".into()); break; }
             Step::Failed => { result = Err("the program could not be started".into()); break; }
             Step::Running | Step::Waiting => {}
         }
@@ -30467,7 +30468,8 @@ fn test_session_init_is_process_one() -> bool {
 /// A login shell that ends is started again, and one that ends at once is
 /// started ever more slowly (inittab(5), `respawn`).
 fn test_session_shell_restart_is_rate_limited() -> bool {
-    use crate::init::FIRST_DELAY_TICKS;
+    use crate::init::{Step, FIRST_DELAY_TICKS};
+    let was_active = crate::sched::is_active();
     const NAME: &str = "session: login shell restart and its rate limit";
     const LOG: &str = "/tmp/session_test.starts";
     test_header!(NAME);
@@ -30490,6 +30492,24 @@ fn test_session_shell_restart_is_rate_limited() -> bool {
     match crate::vfs::read_file(LOG) {
         Ok(d) if d.len() == 3 => {}
         other => { test_fail!(NAME, "{} = {:?}, want one byte per start", LOG, other); return false; }
+    }
+    // One that is collected elsewhere has ended as well: the session goes on.
+    let mut shell = crate::init::Service::login_shell("/disk/bin/session_test");
+    let Step::Started(pid) = shell.step() else {
+        test_fail!(NAME, "a fourth shell did not start");
+        return false;
+    };
+    crate::sched::enable();
+    let collected = TickBudget::new(1_000).any(|_| {
+        crate::sched::yield_cpu();
+        crate::hal::enable_interrupts();
+        crate::proc::waitpid(0, pid as i64).is_some()
+    });
+    if !was_active { crate::sched::disable(); }
+    let steps = [shell.step(), shell.step()];
+    if !collected || steps != [Step::Ended(None), Step::Waiting] {
+        test_fail!(NAME, "shell collected elsewhere ({}): {:?}", collected, steps);
+        return false;
     }
     test_pass!(NAME);
     true

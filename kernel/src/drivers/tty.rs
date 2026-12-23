@@ -1273,8 +1273,11 @@ impl Terminal {
     /// a caller in the background: there is no stopped state to put it in.
     fn set_foreground(&self, c: &Caller, pgrp: i32) -> i64 {
         // Before the state lock, which must not be held around PROCESS_TABLE.
+        // A process that has ended but not been waited for is still a member of
+        // its group (POSIX.1-2017 XBD 3, "Process Group Lifetime"): the first
+        // command of a pipeline may end before the shell gets here.
         let in_session = crate::proc::PROCESS_TABLE.lock().iter()
-            .any(|p| p.pgid as i32 == pgrp && p.sid == c.sid && !p.state.is_terminating());
+            .any(|p| p.pgid as i32 == pgrp && p.sid == c.sid);
         let mut tty = self.lock();
         if !tty.controls(c.pid, c.sid) { return -25; } // ENOTTY
         if pgrp < 0 { return -22; } // EINVAL

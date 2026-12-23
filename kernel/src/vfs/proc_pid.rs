@@ -217,8 +217,8 @@ pub fn readlink(inode: u64) -> VfsResult<String> {
 /// The target of `fd/<n>` (proc_pid_fd(5)): the name of a file, or for one that
 /// has none its type, with its number if it has one.  Never empty.
 pub(crate) fn descriptor_target(fd: &FileDescriptor) -> String {
-    if fd.is_console {
-        return String::from("/dev/console");
+    if fd.is_console && fd.open_path.is_empty() {
+        return String::from("/dev/console"); // one that a session starts with
     }
     if fd.mount_idx == usize::MAX && fd.flags & 0x4000_0000 != 0 {
         // A socket.  An equal number means the same socket, but the two families
