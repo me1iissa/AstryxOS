@@ -13,6 +13,10 @@ const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
 const COMMAND_PORT: u16 = 0x64;
 
+/// Status bits that say the byte at the data port is unread (bit 0, output
+/// buffer full) and came from the mouse (bit 5).
+const MOUSE_DATA_READY: u8 = 0x21;
+
 /// Mouse state.
 static MOUSE_X: AtomicI32 = AtomicI32::new(0);
 static MOUSE_Y: AtomicI32 = AtomicI32::new(0);
@@ -20,8 +24,7 @@ static MOUSE_BUTTONS: AtomicU8 = AtomicU8::new(0);
 static MOUSE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Mouse packet assembly state.
-static PACKET_BYTE: AtomicU8 = AtomicU8::new(0);
-static PACKET_BUF: Mutex<[u8; 3]> = Mutex::new([0; 3]);
+static PACKET: Mutex<PacketAssembler> = Mutex::new(PacketAssembler::new());
 
 /// Screen dimensions for clamping.
 static SCREEN_WIDTH: AtomicI32 = AtomicI32::new(1024);
@@ -140,56 +143,104 @@ pub fn init(width: u32, height: u32) {
     crate::serial_println!("[MOUSE] PS/2 mouse initialized ({}x{})", width, height);
 }
 
+/// One decoded movement packet, in screen terms: `dx` grows to the right and
+/// `dy` grows DOWN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Motion {
+    pub dx: i32,
+    pub dy: i32,
+    /// Bit 0 = left, bit 1 = right, bit 2 = middle.
+    pub buttons: u8,
+}
+
+/// Decode a standard 3-byte PS/2 mouse movement packet.
+///
+/// Byte 0 holds, from bit 7 down: Y overflow, X overflow, Y sign, X sign,
+/// always-1, middle, right, left.  Each sign bit is bit 8 of a 9-bit
+/// two's-complement count whose low 8 bits are byte 1 (X) or byte 2 (Y).
+/// Positive X is right and positive Y is UP, so Y is negated here, once, for
+/// a screen whose rows count down.  An axis whose overflow bit is set moved
+/// further than its counter can say; the count is meaningless and is dropped.
+/// Reference: IBM Personal System/2 Hardware Interface Technical Reference,
+/// "Mouse", data packet format.
+pub fn decode_packet(packet: [u8; 3]) -> Motion {
+    let flags = packet[0] as i32;
+    let axis = |low: u8, sign: i32, overflow: i32| {
+        if flags & overflow != 0 { return 0; }
+        low as i32 - if flags & sign != 0 { 256 } else { 0 }
+    };
+    Motion {
+        dx: axis(packet[1], 0x10, 0x40),
+        dy: -axis(packet[2], 0x20, 0x80),
+        buttons: packet[0] & 0x07,
+    }
+}
+
+/// A packet's bytes follow each other within milliseconds.  A partial packet
+/// older than this (timer ticks, 0.5 s) lost its rest and is dropped.
+const PACKET_STALE_TICKS: u64 = 50;
+
+/// Collects the data stream into packets.
+pub struct PacketAssembler {
+    buf: [u8; 3],
+    len: usize,
+    last_tick: u64,
+}
+
+impl PacketAssembler {
+    pub const fn new() -> Self {
+        Self { buf: [0; 3], len: 0, last_tick: 0 }
+    }
+
+    /// Add the byte that arrived at tick `now`; returns a packet when complete.
+    pub fn push(&mut self, byte: u8, now: u64) -> Option<[u8; 3]> {
+        if self.len > 0 && now.saturating_sub(self.last_tick) > PACKET_STALE_TICKS {
+            self.len = 0;
+        }
+        self.last_tick = now;
+        // Bit 3 of a first byte is always 1; anything else is not a start.
+        if self.len == 0 && byte & 0x08 == 0 {
+            return None;
+        }
+        self.buf[self.len] = byte;
+        self.len += 1;
+        if self.len < self.buf.len() {
+            return None;
+        }
+        self.len = 0;
+        Some(self.buf)
+    }
+}
+
 /// Handle IRQ12 mouse interrupt data byte.
 /// Called from the ISR — must be quick.
 pub fn handle_irq() {
     if !MOUSE_INITIALIZED.load(Ordering::Relaxed) { return; }
 
-    let byte = unsafe { crate::hal::inb(DATA_PORT) };
-    let idx = PACKET_BYTE.load(Ordering::Relaxed);
-
-    let mut buf = PACKET_BUF.lock();
-    buf[idx as usize] = byte;
-
-    if idx == 0 {
-        // First byte: validate — bit 3 must be set (always 1 in standard PS/2)
-        if byte & 0x08 == 0 {
-            // Out of sync — reset
-            return;
-        }
-        PACKET_BYTE.store(1, Ordering::Relaxed);
-    } else if idx == 1 {
-        PACKET_BYTE.store(2, Ordering::Relaxed);
-    } else {
-        // Third byte received — process the complete packet
-        PACKET_BYTE.store(0, Ordering::Relaxed);
-
-        let buttons = buf[0] & 0x07;
-        let mut dx = buf[1] as i32;
-        let mut dy = buf[2] as i32;
-
-        // Sign extend
-        if buf[0] & 0x10 != 0 { dx -= 256; }
-        if buf[0] & 0x20 != 0 { dy -= 256; }
-
-        // WSL2 XWayland delivers relative mouse deltas with both axes already
-        // inverted before QEMU sees them.  QEMU's PS/2 layer then negates Y
-        // again (standard PS/2 spec), but not X.  Net result: X needs one
-        // explicit negation here; Y comes out correct without any negation.
-        dx = -dx;
-
-        // Update position — no-ops if the screen hasn't been sized yet
-        // (SVGA-absent boot; see clamp_to_screen). Buttons still update so a
-        // click isn't silently lost once the screen comes up.
-        if let Some((new_x, new_y)) = clamp_to_screen(
-            MOUSE_X.load(Ordering::Relaxed) + dx,
-            MOUSE_Y.load(Ordering::Relaxed) + dy,
-        ) {
-            MOUSE_X.store(new_x, Ordering::Relaxed);
-            MOUSE_Y.store(new_y, Ordering::Relaxed);
-        }
-        MOUSE_BUTTONS.store(buttons, Ordering::Relaxed);
+    // Read only a byte the controller says is there and came from the mouse.
+    // `init` polls the replies to its commands while the interrupt for them
+    // stays latched, so the first interrupt can find nothing new: the data port
+    // then repeats the last reply (0xFA), which passes for a first packet byte
+    // and shifts every byte after it.
+    if unsafe { crate::hal::inb(STATUS_PORT) } & MOUSE_DATA_READY != MOUSE_DATA_READY {
+        return;
     }
+    let byte = unsafe { crate::hal::inb(DATA_PORT) };
+    let now = crate::arch::x86_64::irq::get_ticks();
+    let Some(packet) = PACKET.lock().push(byte, now) else { return };
+    let motion = decode_packet(packet);
+
+    // Update position — no-ops if the screen hasn't been sized yet
+    // (SVGA-absent boot; see clamp_to_screen). Buttons still update so a
+    // click isn't silently lost once the screen comes up.
+    if let Some((new_x, new_y)) = clamp_to_screen(
+        MOUSE_X.load(Ordering::Relaxed) + motion.dx,
+        MOUSE_Y.load(Ordering::Relaxed) + motion.dy,
+    ) {
+        MOUSE_X.store(new_x, Ordering::Relaxed);
+        MOUSE_Y.store(new_y, Ordering::Relaxed);
+    }
+    MOUSE_BUTTONS.store(motion.buttons, Ordering::Relaxed);
 }
 
 /// Get current mouse position.

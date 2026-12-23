@@ -160,7 +160,10 @@ pub fn init() {
 ///
 /// 1. Reads mouse hardware state and posts mouse / non-client messages.
 /// 2. Drains the keyboard scancode ring-buffer and posts key messages.
-pub fn pump_input() {
+///
+/// Returns true if a mouse button changed: that can move the focus or act on
+/// the start menu without a window message to show for it.
+pub fn pump_input() -> bool {
     // Drain any pending virtio-input (tablet/mouse) events first so the mouse
     // state read below reflects the latest absolute pointer position.  No-op
     // until a virtio-input device is claimed; the relative PS/2 path is
@@ -214,6 +217,7 @@ pub fn pump_input() {
 
     // ── Keyboard ───────────────────────────────────────────────────────
     process_keyboard(&mut state);
+    buttons_changed
 }
 
 // ── Mouse processing (internal) ────────────────────────────────────────────

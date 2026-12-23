@@ -7,6 +7,8 @@ extern crate alloc;
 
 use crate::wm::window::{WindowHandle, WindowStyle};
 use crate::msg::message::*;
+use crate::ipc::waitlist::WaitList;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -199,7 +201,10 @@ pub fn launch_desktop() {
 
 /// Process all pending window messages, routing them to the appropriate
 /// handlers (interaction module for NC messages, terminal for keyboard, etc.).
-fn process_desktop_messages() {
+/// Returns true if one of them may have changed what a window shows, which a
+/// key release and a pointer move outside a drag do not.
+fn process_desktop_messages() -> bool {
+    let mut changed = false;
     let handles = crate::msg::queue::all_handles();
 
     for hwnd in handles {
@@ -210,6 +215,11 @@ fn process_desktop_messages() {
                 None => break,
             };
 
+            changed |= match msg.msg {
+                WM_KEYUP => false,
+                WM_MOUSEMOVE | WM_NCMOUSEMOVE => crate::gui::interaction::is_dragging(),
+                _ => true,
+            };
             dispatch_desktop_message(hwnd, &msg);
         }
     }
@@ -218,11 +228,13 @@ fn process_desktop_messages() {
     for _ in 0..16 {
         match crate::msg::queue::get_system_message() {
             Some(msg) => {
+                changed = true;
                 crate::msg::dispatch::dispatch_message(&msg);
             }
             None => break,
         }
     }
+    changed
 }
 
 /// Route a single message to the appropriate handler.
@@ -372,69 +384,216 @@ fn wparam_to_hittest(wp: u64) -> crate::wm::hittest::HitTestResult {
 // run_desktop_loop — main GUI event loop (never returns)
 // ---------------------------------------------------------------------------
 
-/// The main desktop event loop.
+/// Longest the idle desktop sleeps, in timer ticks (10 ms).  It paces frames
+/// and serves everything but keyboard and mouse interrupts, which alone end the
+/// sleep earlier ([`wake_from_input_irq`]): program output, what X clients drew,
+/// the network, the tablet and the clock.  An X client that waits for a reply
+/// does not wait for this tick: poll(2) and select(2) run the X server too.
 ///
-/// Enables hardware interrupts and then loops forever: pumping input events,
-/// processing window messages, re-rendering dynamic content, compositing the
-/// scene, and yielding to the next interrupt via `hlt`.
-pub fn run_desktop_loop() -> ! {
-    crate::hal::enable_interrupts();
+/// The end of this sleep makes the thread ready but does not preempt a program
+/// that computes, so beside one the loop runs once per time slice (50 ms)
+/// unless there is input.
+const IDLE_TICKS: u64 = 1;
 
-    // ── SLIRP warmup (folded into main loop so the desktop renders first) ──
-    // We do one ARP probe here, then check once per tick inside the loop
-    // for up to 300 ticks (3 s) without blocking rendering.
-    let arp_gateway = crate::net::gateway_ip();
-    crate::net::arp::send_request(arp_gateway);
-    let arp_start = crate::arch::x86_64::irq::get_ticks();
-    let mut arp_resolved = crate::net::arp::lookup(arp_gateway).is_some();
-    let mut last_arp_probe = arp_start;
+/// Ticks between taskbar repaints (it shows a clock).
+const TASKBAR_TICKS: u64 = 30;
 
-    let mut tick: u64 = 0;
+/// Priority of the desktop thread while the loop runs: just above that of a
+/// started program (`PRIORITY_HIGH`), so that it is chosen at the next
+/// scheduling point after a wake-up.  Every pass that finds no new input ends
+/// in a sleep, so other threads always get to run, but not evenly: the
+/// scheduler breaks ties by position after the thread that ran last, so when
+/// the desktop runs between two programs of equal priority that both compute,
+/// the one earlier in the thread table is preferred until the other's waiting
+/// bonus outweighs it (some 20 ticks).
+const DESKTOP_PRIORITY: u8 = crate::proc::PRIORITY_HIGH + 1;
 
-    loop {
+/// Where the desktop thread sleeps.  Its own list rather than the global poll
+/// bell: that one rings for every pipe, socket and eventfd in the system, and
+/// a pass for each of those would take most of the CPU from the programs.
+static SLEEPER: spin::Mutex<WaitList> = spin::Mutex::new(WaitList::new());
+
+/// True while the desktop thread sleeps in [`DesktopLoop::idle`].
+static DESKTOP_IDLE: AtomicBool = AtomicBool::new(false);
+
+/// Set by every keyboard and mouse interrupt, cleared before input is read.
+static INPUT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Wake the sleeping desktop loop from a keyboard or mouse interrupt.
+/// Never waits: if a lock is busy, the loop's own deadline wakes it at the
+/// next tick.
+#[inline]
+pub fn wake_from_input_irq() {
+    INPUT_PENDING.store(true, Ordering::Relaxed);
+    if DESKTOP_IDLE.load(Ordering::Relaxed) {
+        crate::ipc::waitlist::try_wake_all_from_irq(&SLEEPER);
+        // Also when the loop was ready already (its deadline passed while a
+        // program computed): it is to run now, not at the end of the slice.
+        crate::sched::request_reschedule();
+    }
+}
+
+/// Test-only stand-in for a stream of input interrupts: while switched on,
+/// every timer interrupt on the boot CPU, which serves the keyboard and mouse
+/// interrupts, also does what those do to the desktop loop.
+#[cfg(feature = "test-mode")]
+pub mod test_input {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static ON: AtomicBool = AtomicBool::new(false);
+    static MADE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn every_tick(on: bool) { ON.store(on, Ordering::Relaxed); }
+    pub fn made() -> u64 { MADE.load(Ordering::Relaxed) }
+
+    /// Called at the end of the scheduler's timer-tick work.
+    pub fn tick(cpu: usize) {
+        if cpu == 0 && ON.load(Ordering::Relaxed) {
+            MADE.fetch_add(1, Ordering::Relaxed);
+            super::wake_from_input_irq();
+        }
+    }
+}
+
+/// State the event loop carries from one pass to the next.
+struct DesktopLoop {
+    arp_gateway: [u8; 4],
+    arp_start: u64,
+    last_arp_probe: u64,
+    arp_resolved: bool,
+    last_taskbar: Option<u64>,
+}
+
+impl DesktopLoop {
+    fn new() -> Self {
+        // One ARP probe here, then a check per pass for up to 300 ticks (3 s),
+        // so the network warm-up does not hold back the first frame.
+        let arp_gateway = crate::net::gateway_ip();
+        crate::net::arp::send_request(arp_gateway);
+        let now = crate::arch::x86_64::irq::get_ticks();
+        crate::gui::compositor::damage();
+        Self {
+            arp_gateway,
+            arp_start: now,
+            last_arp_probe: now,
+            arp_resolved: crate::net::arp::lookup(arp_gateway).is_some(),
+            last_taskbar: None,
+        }
+    }
+
+    /// Serve everything that is pending and draw a frame if one is owed.
+    fn pass(&mut self) {
         // 1. Process mouse / keyboard events → post to window queues.
-        crate::gui::input::pump_input();
-
         // 2. Drain and dispatch window messages (drag, resize, keys, etc.)
-        process_desktop_messages();
+        // Native windows do not report what they redraw, so an event that may
+        // have changed one repaints the screen.
+        INPUT_PENDING.store(false, Ordering::Relaxed);
+        let clicked = crate::gui::input::pump_input();
+        if process_desktop_messages() || clicked {
+            crate::gui::compositor::damage();
+        }
 
         // 3. Poll the network stack and X11 server.
         crate::net::poll();
         crate::x11::poll();
 
-        // 3a. Drain any stdout bytes from running child processes into the
-        //     terminal widget and reap exited children.
+        // 3a. Show output of a running child process and reap it at its end.
         crate::gui::terminal::poll_output();
+        if crate::gui::terminal::take_repainted() {
+            damage_window(crate::gui::terminal::terminal_handle());
+        }
+
+        let now = crate::arch::x86_64::irq::get_ticks();
 
         // 3b. Continue ARP warmup in background (doesn't block rendering).
-        if !arp_resolved {
-            let now = crate::arch::x86_64::irq::get_ticks();
-            if crate::net::arp::lookup(arp_gateway).is_some() {
+        if !self.arp_resolved {
+            if crate::net::arp::lookup(self.arp_gateway).is_some() {
                 crate::serial_println!("[NET] Gateway ARP resolved — network ready");
-                arp_resolved = true;
-            } else if now >= arp_start + 300 {
+                self.arp_resolved = true;
+            } else if now >= self.arp_start + 300 {
                 crate::serial_println!("[NET] SLIRP warmup timed out — network may be unavailable");
-                arp_resolved = true; // stop probing
-            } else if now.saturating_sub(last_arp_probe) >= 50 {
-                crate::net::arp::send_request(arp_gateway);
-                last_arp_probe = now;
+                self.arp_resolved = true; // stop probing
+            } else if now.saturating_sub(self.last_arp_probe) >= 50 {
+                crate::net::arp::send_request(self.arp_gateway);
+                self.last_arp_probe = now;
             }
         }
 
-        // 4. Re-render dynamic content periodically (taskbar every 30 ticks).
-        if tick % 30 == 0 {
-            if let Some(tb) = *TASKBAR_HANDLE.lock() {
+        // 4. Re-render the taskbar periodically.
+        if self.last_taskbar.map_or(true, |t| now.wrapping_sub(t) >= TASKBAR_TICKS) {
+            self.last_taskbar = Some(now);
+            let taskbar = *TASKBAR_HANDLE.lock();
+            if let Some(tb) = taskbar {
                 crate::gui::content::render_taskbar(tb);
+                damage_window(Some(tb));
             }
         }
 
-        // 5. Composite and display all windows.
-        crate::gui::compositor::compose();
+        // 5. Composite and display what changed, at the compositor's rate.
+        crate::gui::compositor::compose_if_due();
+    }
 
-        tick = tick.wrapping_add(1);
+    /// Give up the CPU until there may be something to do.
+    ///
+    /// The timer interrupt does not preempt kernel code, and a CPU's run queue
+    /// is served only by that CPU while the others are busy.  A bare `hlt` here
+    /// would therefore keep every thread queued on this CPU from running, the
+    /// program just started from the terminal included.  Blocking runs them.
+    fn idle(&self) {
+        if !crate::sched::is_active() {
+            // Nothing else can run yet (the first launch enables scheduling).
+            unsafe { core::arch::asm!("hlt"); }
+            return;
+        }
+        let tid = crate::proc::current_tid();
+        let now = crate::arch::x86_64::irq::get_ticks();
+        // The input interrupts arrive on this CPU (the boot CPU).  They stay
+        // off from the check until schedule() has switched away, so input that
+        // came after `pass` read it either is seen here or wakes the sleeper.
+        crate::hal::disable_interrupts();
+        if !INPUT_PENDING.load(Ordering::Relaxed) {
+            DESKTOP_IDLE.store(true, Ordering::Relaxed);
+            SLEEPER.lock().enqueue_self_blocked(
+                tid, now + IDLE_TICKS, crate::proc::WaitClass::Uninterruptible);
+            crate::sched::schedule();
+            DESKTOP_IDLE.store(false, Ordering::Relaxed);
+            // Still listed if the deadline ended the sleep.
+            crate::hal::disable_interrupts();
+            SLEEPER.lock().remove_tid(tid);
+        }
+        crate::hal::enable_interrupts();
+    }
+}
 
-        // 6. Let programs run; sleep until the next interrupt if none is ready.
-        crate::sched::reactor_pause();
+/// Owe a repaint of one window's rectangle.
+fn damage_window(handle: Option<WindowHandle>) {
+    let rect = handle.and_then(|h| crate::wm::window::with_window(h, |w|
+        (w.x, w.y, w.width as i32, w.height as i32)));
+    if let Some((x, y, w, h)) = rect {
+        crate::gui::compositor::damage_rect(x, y, w, h);
+    }
+}
+
+/// Run the event loop on the calling thread until `done` holds (checked once
+/// per pass).
+pub fn run_desktop_until(mut done: impl FnMut() -> bool) {
+    crate::hal::enable_interrupts();
+    let tid = crate::proc::current_tid();
+    let previous = crate::proc::set_thread_priority(tid, DESKTOP_PRIORITY);
+    let mut desktop = DesktopLoop::new();
+    while !done() {
+        desktop.pass();
+        desktop.idle();
+    }
+    if let Some(priority) = previous {
+        crate::proc::set_thread_priority(tid, priority);
+    }
+}
+
+/// The main desktop event loop: serve input, window messages, X clients and
+/// program output, draw what changed, sleep.
+pub fn run_desktop_loop() -> ! {
+    loop {
+        run_desktop_until(|| false);
     }
 }
 

@@ -1006,35 +1006,54 @@ static COMPOSITOR: Mutex<Option<CompositorState>> = Mutex::new(None);
 // Pixel-level helpers (operate on raw `&mut [u32]` buffers)
 // ---------------------------------------------------------------------------
 
-/// Set a single pixel with bounds checking.
+/// The backbuffer while it is painted: nothing outside `clip` changes.  A frame
+/// repaints only the damaged regions, one after another, so a window drawn for
+/// one region must not touch another region, nor what the regions leave out.
+struct Canvas<'a> {
+    px: &'a mut [u32],
+    /// Left, top, right, bottom; within the screen.
+    clip: (i32, i32, i32, i32),
+}
+
+impl<'a> Canvas<'a> {
+    /// `region` is `(x, y, width, height)` within the screen.
+    fn new(px: &'a mut [u32], region: (u32, u32, u32, u32)) -> Self {
+        let (x, y, w, h) = region;
+        Canvas { px, clip: (x as i32, y as i32, (x + w) as i32, (y + h) as i32) }
+    }
+}
+
+/// Set a single pixel if it lies within the clip.
 #[inline]
-fn put_pixel(buf: &mut [u32], stride: u32, x: i32, y: i32, color: u32) {
-    if x >= 0 && y >= 0 {
+fn put_pixel(buf: &mut Canvas, stride: u32, x: i32, y: i32, color: u32) {
+    let (x0, y0, x1, y1) = buf.clip;
+    if x >= x0 && x < x1 && y >= y0 && y < y1 {
         let idx = y as usize * stride as usize + x as usize;
-        if idx < buf.len() {
-            buf[idx] = color;
+        if idx < buf.px.len() {
+            buf.px[idx] = color;
         }
     }
 }
 
 /// Fill a rectangle on the buffer.
-fn fill_rect(buf: &mut [u32], stride: u32, rx: i32, ry: i32, rw: u32, rh: u32, color: u32) {
-    for row in 0..rh as i32 {
-        for col in 0..rw as i32 {
-            put_pixel(buf, stride, rx + col, ry + row, color);
+fn fill_rect(buf: &mut Canvas, stride: u32, rx: i32, ry: i32, rw: u32, rh: u32, color: u32) {
+    let (x0, y0, x1, y1) = buf.clip;
+    for y in ry.max(y0)..(ry + rh as i32).min(y1) {
+        for x in rx.max(x0)..(rx + rw as i32).min(x1) {
+            put_pixel(buf, stride, x, y, color);
         }
     }
 }
 
 /// Draw a horizontal line.
-fn hline(buf: &mut [u32], stride: u32, x: i32, y: i32, len: u32, color: u32) {
+fn hline(buf: &mut Canvas, stride: u32, x: i32, y: i32, len: u32, color: u32) {
     for i in 0..len as i32 {
         put_pixel(buf, stride, x + i, y, color);
     }
 }
 
 /// Draw a vertical line.
-fn vline(buf: &mut [u32], stride: u32, x: i32, y: i32, len: u32, color: u32) {
+fn vline(buf: &mut Canvas, stride: u32, x: i32, y: i32, len: u32, color: u32) {
     for i in 0..len as i32 {
         put_pixel(buf, stride, x, y + i, color);
     }
@@ -1043,7 +1062,7 @@ fn vline(buf: &mut [u32], stride: u32, x: i32, y: i32, len: u32, color: u32) {
 /// Blit a per-window surface (`src_w × src_h` pixels, tightly packed) onto
 /// the compositor backbuffer at screen position `(dst_x, dst_y)`.
 fn blit_surface(
-    buf: &mut [u32],
+    buf: &mut Canvas,
     buf_stride: u32,
     dst_x: i32,
     dst_y: i32,
@@ -1056,21 +1075,11 @@ fn blit_surface(
         // Surface not yet sized — skip.
         return;
     }
-    for row in 0..src_h as i32 {
-        let py = dst_y + row;
-        if py < 0 || py >= buf.len() as i32 / buf_stride as i32 {
-            continue;
-        }
-        for col in 0..src_w as i32 {
-            let px = dst_x + col;
-            if px < 0 || px >= buf_stride as i32 {
-                continue;
-            }
-            let src_idx = row as usize * src_w as usize + col as usize;
-            let dst_idx = py as usize * buf_stride as usize + px as usize;
-            if dst_idx < buf.len() {
-                buf[dst_idx] = surface[src_idx];
-            }
+    let (x0, y0, x1, y1) = buf.clip;
+    for py in dst_y.max(y0)..(dst_y + src_h as i32).min(y1) {
+        for px in dst_x.max(x0)..(dst_x + src_w as i32).min(x1) {
+            let src_idx = (py - dst_y) as usize * src_w as usize + (px - dst_x) as usize;
+            put_pixel(buf, buf_stride, px, py, surface[src_idx]);
         }
     }
 }
@@ -1080,7 +1089,7 @@ fn blit_surface(
 // ---------------------------------------------------------------------------
 
 /// Draw a single 8×16 glyph onto a raw pixel buffer.
-fn draw_char_on_buffer(buf: &mut [u32], stride: u32, x: i32, y: i32, ch: char, color: u32) {
+fn draw_char_on_buffer(buf: &mut Canvas, stride: u32, x: i32, y: i32, ch: char, color: u32) {
     let c = ch as u32;
     if c < 0x20 || c > 0x7E {
         return;
@@ -1107,8 +1116,8 @@ fn draw_char_on_buffer(buf: &mut [u32], stride: u32, x: i32, y: i32, ch: char, c
 
 /// Draw a text string onto a raw pixel buffer using the embedded 8×16 font.
 /// Only foreground pixels are written (transparent background).
-pub fn draw_text_on_backbuffer(
-    buf: &mut [u32],
+fn draw_text_on_backbuffer(
+    buf: &mut Canvas,
     stride: u32,
     x: i32,
     y: i32,
@@ -1130,7 +1139,7 @@ pub fn draw_text_on_backbuffer(
 // ---------------------------------------------------------------------------
 
 /// Draw the thin 1px border around a window.
-fn draw_border(buf: &mut [u32], stride: u32, snap: &WindowSnapshot) {
+fn draw_border(buf: &mut Canvas, stride: u32, snap: &WindowSnapshot) {
     if !snap.style.has_border {
         return;
     }
@@ -1147,7 +1156,7 @@ fn draw_border(buf: &mut [u32], stride: u32, snap: &WindowSnapshot) {
 }
 
 /// Draw the close button glyph (×).
-fn draw_close_button(buf: &mut [u32], stride: u32, x: i32, y: i32, _hovered: bool) {
+fn draw_close_button(buf: &mut Canvas, stride: u32, x: i32, y: i32, _hovered: bool) {
     let bg = if _hovered { COLOR_CLOSE_HOVER } else { COLOR_TITLE_BAR_ACTIVE };
     fill_rect(buf, stride, x, y, BUTTON_WIDTH, TITLE_BAR_HEIGHT, bg);
 
@@ -1163,7 +1172,7 @@ fn draw_close_button(buf: &mut [u32], stride: u32, x: i32, y: i32, _hovered: boo
 }
 
 /// Draw the minimize button glyph (horizontal dash).
-fn draw_minimize_button(buf: &mut [u32], stride: u32, x: i32, y: i32, _hovered: bool) {
+fn draw_minimize_button(buf: &mut Canvas, stride: u32, x: i32, y: i32, _hovered: bool) {
     let bg = if _hovered { decorator::COLOR_BUTTON_HOVER } else { COLOR_TITLE_BAR_ACTIVE };
     fill_rect(buf, stride, x, y, BUTTON_WIDTH, TITLE_BAR_HEIGHT, bg);
 
@@ -1175,7 +1184,7 @@ fn draw_minimize_button(buf: &mut [u32], stride: u32, x: i32, y: i32, _hovered: 
 
 /// Draw the maximize / restore button glyph.
 fn draw_maximize_button(
-    buf: &mut [u32],
+    buf: &mut Canvas,
     stride: u32,
     x: i32,
     y: i32,
@@ -1214,7 +1223,7 @@ fn draw_maximize_button(
 }
 
 /// Draw the title bar (background + caption buttons + title text).
-fn draw_title_bar(buf: &mut [u32], stride: u32, snap: &WindowSnapshot) {
+fn draw_title_bar(buf: &mut Canvas, stride: u32, snap: &WindowSnapshot) {
     if !snap.style.has_title_bar {
         return;
     }
@@ -1279,7 +1288,7 @@ fn draw_title_bar(buf: &mut [u32], stride: u32, snap: &WindowSnapshot) {
 
 /// Draw a complete window (border + title bar + surface blit) onto the
 /// backbuffer.
-fn draw_window(buf: &mut [u32], stride: u32, snap: &WindowSnapshot) {
+fn draw_window(buf: &mut Canvas, stride: u32, snap: &WindowSnapshot) {
     // 1. Border
     draw_border(buf, stride, snap);
 
@@ -1313,7 +1322,7 @@ fn draw_window(buf: &mut [u32], stride: u32, snap: &WindowSnapshot) {
 // ---------------------------------------------------------------------------
 
 /// Draw the 12×12 arrow cursor at `(mx, my)`.
-fn draw_cursor(buf: &mut [u32], stride: u32, screen_w: u32, screen_h: u32, mx: i32, my: i32) {
+fn draw_cursor(buf: &mut Canvas, stride: u32, screen_w: u32, screen_h: u32, mx: i32, my: i32) {
     for dy in 0..12i32 {
         for dx in 0..12i32 {
             let px = mx + dx;
@@ -1512,11 +1521,8 @@ pub fn compose() {
             if wx2 <= wx || wy2 <= wy {
                 continue;
             }
-            // draw_window paints its full extent into the backbuffer; only the
-            // region is presented, so an unclipped redraw of an intersecting
-            // window is correct (and the windows are few/small).
-            if rect_intersect(region, (wx, wy, wx2 - wx, wy2 - wy)).is_some() {
-                draw_window(&mut comp.backbuffer, stride, snap);
+            if let Some(part) = rect_intersect(region, (wx, wy, wx2 - wx, wy2 - wy)) {
+                draw_window(&mut Canvas::new(&mut comp.backbuffer, part), stride, snap);
             }
         }
     }
@@ -1544,7 +1550,7 @@ pub fn compose() {
         // latch on a partial frame, or covered by the full frame), so painting
         // here lands inside a region that will be blitted below.  The old cell
         // was repainted from the scene, erasing the previous cursor.
-        draw_cursor(&mut comp.backbuffer, stride, sw, sh, mx, my);
+        draw_cursor(&mut Canvas::new(&mut comp.backbuffer, (0, 0, sw, sh)), stride, sw, sh, mx, my);
         PREV_CURSOR_X.store(mx, Ordering::Relaxed);
         PREV_CURSOR_Y.store(my, Ordering::Relaxed);
     }

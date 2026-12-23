@@ -1734,6 +1734,7 @@ extern "C" fn mouse_interrupt() {
     super::idt::note_entry_direction_flag(super::apic::MOUSE_VECTOR);
     crate::perf::record_interrupt(44); // IRQ12 = vector 44
     crate::drivers::mouse::handle_irq();
+    crate::gui::desktop::wake_from_input_irq();
 
     // Send EOI: use APIC if enabled, otherwise fall back to PIC.
     if super::apic::is_enabled() {
@@ -1754,6 +1755,7 @@ extern "C" fn keyboard_interrupt() {
     let scancode = unsafe { hal::inb(0x60) };
 
     keyboard_scancode_arrived(scancode);
+    crate::gui::desktop::wake_from_input_irq();
 
     // Send EOI: use APIC if enabled, otherwise fall back to PIC.
     if super::apic::is_enabled() {
