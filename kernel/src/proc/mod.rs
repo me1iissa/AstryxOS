@@ -774,7 +774,8 @@ pub fn test_advance_tid_allocator(next: Tid) -> Tid {
 
 /// Upper bound on PIDs covered by the hint table.  PIDs are never re-used; a
 /// process beyond the bound works, but takes the slow path on every system call.
-pub const SIGNAL_HINT_TABLE_SIZE: usize = 1024;
+/// Larger in a test build, for the reason given in [`proc_metrics`].
+pub const SIGNAL_HINT_TABLE_SIZE: usize = proc_metrics::METRICS_TABLE_SIZE;
 
 static SIGNAL_PENDING_HINT: [AtomicU64; SIGNAL_HINT_TABLE_SIZE] =
     [const { AtomicU64::new(0) }; SIGNAL_HINT_TABLE_SIZE];
@@ -1052,7 +1053,7 @@ pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
     crate::syscall::restore_entry_state(s.syscall_entry);
 }
 
-/// Acquire `PROCESS_TABLE` from a `#PF` handler running with interrupts
+/// Acquire `PROCESS_TABLE` from a trap handler running with interrupts
 /// disabled, servicing this CPU's own incoming TLB-shootdown slot on every
 /// contended spin iteration instead of blocking outright.
 ///
@@ -1089,7 +1090,8 @@ pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
 ///
 /// # Scope
 ///
-/// Used ONLY by the `handle_page_fault` acquisitions and the INT 0x2E gate's
+/// Used by the `handle_page_fault` acquisitions, by the delivery of a signal for
+/// a fault (`signal::deliver_trap_signal_from_isr`) and by the INT 0x2E gate's
 /// caller-personality check (`nt::dispatch_nt_int2e`), which run with IF=0.
 /// Every other `PROCESS_TABLE.lock()` site runs with interrupts enabled, where
 /// a plain blocking acquire cannot produce this deadlock: the shootdown IPI is

@@ -6408,6 +6408,16 @@ pub(crate) fn sys_sigprocmask(how: u32, new_mask: u64) -> i64 {
     old_mask as i64
 }
 
+/// End the process as signal(7) has it for a signal frame that cannot be
+/// accessed: SIGSEGV, whatever the action or the mask for it.
+fn sigreturn_unreadable(addr: u64) -> ! {
+    crate::serial_println!(
+        "[SIGNAL] Process {} sigreturn: cannot read the signal frame at {:#x}; terminating with SIGSEGV",
+        crate::proc::current_pid_lockless(), addr
+    );
+    crate::proc::exit_group_signaled(crate::signal::SIGSEGV, -(crate::signal::SIGSEGV as i64));
+}
+
 /// sigreturn — Restore the process context saved by signal delivery.
 ///
 /// When the signal trampoline calls `syscall` with SYS_SIGRETURN (39) or
@@ -6429,16 +6439,20 @@ pub(crate) fn sys_sigreturn() -> i64 {
     // user_rsp points to sig_num (offset 8 in SignalFrame).
     // restorer was consumed by ret → it's at user_rsp - 8.
     let frame_base = user_rsp.wrapping_sub(8);
-    // Validate the entire frame lies within the user-space address range
-    // before dereferencing any field.  A crafted frame_base pointing into
-    // kernel VA would allow a ring-3 caller to read arbitrary kernel memory
-    // via the field reads below.  Per POSIX sigaction(2) / ABI contract,
-    // the signal frame is always a user-space stack allocation; a kernel-VA
-    // value is unambiguously invalid — return EFAULT (§14.4 POSIX.1-2017).
-    if !validate_user_ptr(frame_base, core::mem::size_of::<crate::signal::SignalFrame>()) {
-        return -crate::subsys::linux::errno::EFAULT;
+    // Copy the whole frame in before looking at any field.  The checked copy
+    // refuses an address outside user space, which would otherwise let ring 3
+    // read kernel memory through the fields below, and faults in a page that is
+    // not present.  sigreturn(2) has no error return, so a frame that cannot be
+    // read ends the process.
+    let mut image = [0u64; core::mem::size_of::<crate::signal::SignalFrame>() / 8];
+    // SAFETY: the bytes of a local array of integers.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(image.as_mut_ptr() as *mut u8, core::mem::size_of_val(&image))
+    };
+    if crate::mm::uaccess::copy_in_user(bytes, frame_base).is_err() {
+        sigreturn_unreadable(frame_base);
     }
-    let frame_ptr = frame_base as *const crate::signal::SignalFrame;
+    let frame_ptr = image.as_ptr() as *const crate::signal::SignalFrame;
 
     let (sig_num, saved_mask, saved_rsp, saved_r15, saved_r14, saved_r13,
          saved_r12, saved_rbx, saved_rbp, saved_r11, saved_rcx, saved_rax,
@@ -6446,10 +6460,9 @@ pub(crate) fn sys_sigreturn() -> i64 {
     let saved_rip: u64;
     let saved_rflags: u64;
     let fpstate: u64;
-    // SMAP bracket — frame_base has already been range-validated by
-    // validate_user_ptr above so the UserGuard is safe to lift AC.
+    // SAFETY: `image` has the size and alignment of a SignalFrame, which holds
+    // nothing but integers.
     unsafe {
-        let _g = crate::arch::x86_64::smap::UserGuard::new();
         sig_num   = (*frame_ptr).sig_num;
         saved_mask = (*frame_ptr).saved_mask;
         saved_rsp = (*frame_ptr).saved_rsp;
@@ -6498,13 +6511,14 @@ pub(crate) fn sys_sigreturn() -> i64 {
     // Restore the interrupted FPU/SSE/AVX register file that signal delivery
     // saved via `fpu_save`.  `fpstate` is on the user stack and therefore
     // attacker-controllable: `fpu_restore_from_user` copies the image into a
-    // kernel buffer through the fault-immune direct map and validates the XSAVE
-    // header + MXCSR before XRSTOR, so neither an unmapped page (#PF) nor a
-    // malformed header (#GP) can fault the kernel — XRSTOR at CPL0 has no
-    // fault-recovery path.  A rejected image leaves the current FPU untouched
-    // (skip on fpstate == 0: the handler saved none).
-    if fpstate != 0 {
-        unsafe { crate::arch::x86_64::fpu_restore_from_user(fpstate); }
+    // kernel buffer with the checked copy and validates the XSAVE header +
+    // MXCSR before XRSTOR, so neither an unmapped page (#PF) nor a malformed
+    // header (#GP) can fault the kernel — XRSTOR at CPL0 has no fault-recovery
+    // path.  A malformed image leaves the current FPU untouched, one that cannot
+    // be read ends the process like the frame itself (skip on fpstate == 0: the
+    // handler saved none).
+    if fpstate != 0 && unsafe { crate::arch::x86_64::fpu_restore_from_user(fpstate) }.is_err() {
+        sigreturn_unreadable(fpstate);
     }
 
     crate::serial_println!(

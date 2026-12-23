@@ -25,9 +25,9 @@ section numbering drifts slightly between editions.
 - The security-critical function is
   `arch::x86_64::fpu_restore_from_user(user_va)` on the `sigreturn` path — it
   takes a **fully untrusted** user XSAVE image and must never let `XRSTOR`
-  fault in ring 0. It (1) range-checks the pointer is user-space,
-  (2) copies through the fault-immune direct map, (3) validates the XSAVE
-  header + MXCSR, then (4) `XRSTOR`s from a kernel buffer.
+  fault in ring 0. It (1) checks alignment, (2) range-checks the pointer is
+  user-space and (3) makes a fault-tolerant copy into a kernel buffer, (4)
+  validates the XSAVE header + MXCSR, then `XRSTOR`s from that buffer (§7).
 - Two known follow-ups: the MXCSR check uses a **fixed** reserved mask
   (`0xFFFF_0000`) rather than the CPU's real `MXCSR_MASK`; and the area is
   sized for x87|SSE|AVX only (no AVX-512). Both are documented below.
@@ -252,15 +252,20 @@ thread's on every switch. It does **not** use the lazy `CR0.TS`/#NM trap scheme.
 ### Save path
 
 Both delivery paths (`signal_check_on_syscall_return` on the syscall-return
-path, `deliver_fault_signal_from_isr` on the fault path) now:
+path, `deliver_trap_signal_from_isr` on the fault path) now:
 
-1. Reserve a **64-byte-aligned** `XSAVE_AREA_SIZE` block at the top of the
-   signal frame, just below the interrupted RSP (`fpstate_va = rsp - size & !0x3F`).
-2. `fpu_save` the interrupted register file into it **under the active SMAP
-   `UserGuard` (EFLAGS.AC=1)** — `XSAVE` is a supervisor store to a user page,
-   so AC must be lifted or SMAP faults.
+1. Choose a **64-byte-aligned** `XSAVE_AREA_SIZE` block at the top of the signal
+   frame (`place_frame`), below the 128-byte red zone of the interrupted function
+   (x86-64 psABI §3.2.2): `fpstate_va = (rsp - 128 - size) & !0x3F`.
+2. `fpu_save` the interrupted register file into a zeroed **kernel** buffer and
+   copy that out with `copy_out_user` (`store_fpstate`). The buffer starts zeroed
+   because `XSAVE` does not write the reserved header bytes, which gate 4 below
+   requires to be 0 (SDM Vol. 1 §13.7, §13.8). The copy is made with no lock
+   held: a stack page that is not present is faulted in and one shared by
+   `fork(2)` is copied. If the program itself could not have written there, the
+   process is terminated by `SIGSEGV` (signal(7)).
 3. Record `fpstate_va` in `SignalFrame.fpstate` (this slot replaced the former
-   `_pad`; the struct stays 160 bytes / 16-aligned — psABI signal-return
+   `_pad`; the struct is 176 bytes / 16-aligned — psABI signal-return
    contract, x86-64 psABI §3.2.3 / §3.4).
 
 `fpstate == 0` means "no FPU state saved" and `sigreturn` skips the restore.
@@ -273,28 +278,28 @@ controllable. Executing `XRSTOR` at CPL0 directly on that image is a
 
 - a malformed header `#GP`s **in the kernel** (see §8), and
 - a range-valid-but-unmapped page `#PF`s in the kernel;
-- AstryxOS has **no exception-fixup / extable**, and `idt.rs` only kills the
-  process for CPL3 faults — a CPL0 fault here is an unrecoverable bugcheck
-  reachable by any process crafting a `SignalFrame` and calling `sigreturn`.
+- the kernel recovers from a fault on a user operand only inside the copy
+  routines of `mm::uaccess`. `XRSTOR` is not one of them, so a fault there is an
+  unrecoverable bugcheck reachable by any process crafting a `SignalFrame` and
+  calling `sigreturn`.
 
 `fpu_restore_from_user(user_va)` closes this with four gates, in order:
 
-1. **`validate_user_ptr(user_va, XSAVE_AREA_SIZE)`** — the whole range must lie
-   below `USER_VA_LIMIT` (0x0000_8000_0000_0000) with no wrap, and be non-null.
-   *This is a security check, not cosmetic:* `virt_to_phys_in` (step 3) confirms
-   only a PTE's PRESENT bit, **not** its US (user/supervisor) bit, and the
-   kernel half + direct map are present in every process CR3 (shared
-   PML4[256..512]). Without this gate a process could point `fpstate` at a
-   64-aligned **kernel** VA and exfiltrate 1 KiB of kernel memory (via PHYS_OFF,
-   effectively arbitrary physical memory) into its own XMM/YMM. SDM Vol. 3A §4.6
-   (US bit / page-level protection).
-2. **64-byte alignment** (`user_va & 0x3F == 0`) — else `XRSTOR` `#GP`.
-3. **Copy through the fault-immune direct map** — for each page, translate via
-   `virt_to_phys_in(cr3, page)` (an unmapped page returns a clean reject, never
-   a `#PF`) and read through `PHYS_OFF`. This copies the untrusted image into a
-   64-aligned **kernel** scratch buffer and removes the TOCTOU a
-   validate-then-XRSTOR-in-place scheme would carry (a sibling unmapping the
-   page between check and use).
+1. **64-byte alignment** (`user_va & 0x3F == 0`) — else `XRSTOR` `#GP`.
+2. **User range** — `copy_in_user` refuses, before it reads anything, a range
+   that is not entirely below `USER_VA_LIMIT` (0x0000_8000_0000_0000), wraps, or
+   is null. *This is a security check, not cosmetic:* the copy runs at CPL0, to
+   which the US (user/supervisor) bit of a page is no obstacle, and the kernel
+   half + direct map are present in every process CR3 (shared PML4[256..512]).
+   Without it a process could point `fpstate` at a 64-aligned **kernel** VA and
+   read kernel memory into its own XMM/YMM. SDM Vol. 3A §4.6 (US bit /
+   page-level protection).
+3. **Fault-tolerant copy** — the same call copies the untrusted image into a
+   64-aligned **kernel** buffer. A page that is not present is faulted in; a
+   fault that cannot be resolved makes the copy return an error instead of
+   stopping the kernel. Working on the copy removes the TOCTOU a
+   validate-then-XRSTOR-in-place scheme would carry (a sibling unmapping or
+   rewriting the page between check and use).
 4. **Header + MXCSR validation on the kernel copy** so `XRSTOR` cannot `#GP`
    (see §8): `MXCSR & 0xFFFF_0000 == 0`; and when AVX is enabled, standard-form
    checks `XSTATE_BV ⊆ XCR0`, `XCOMP_BV == 0`, and header reserved bytes
@@ -302,11 +307,10 @@ controllable. Executing `XRSTOR` at CPL0 directly on that image is a
 
 Only then does it `XRSTOR` (via `fpu_restore`) **from the kernel buffer** —
 which cannot `#PF` (kernel memory, always mapped) and cannot `#GP` (validated).
-A rejected image leaves the current FPU untouched.
 
-This mirrors how a mainstream kernel handles an untrusted sigframe XSTATE image
-(header validation + a fault-tolerant copy), adapted to AstryxOS's
-no-extable, direct-map-read idiom.
+An image refused by gate 1 or 4 leaves the current FPU untouched, and the program
+continues. One that cannot be read (gates 2 and 3) ends the process with
+`SIGSEGV`, like an unreadable `SignalFrame`: sigreturn(2) has no error return.
 
 ---
 

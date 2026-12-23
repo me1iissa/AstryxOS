@@ -307,71 +307,30 @@ pub fn fpu_image_is_well_formed(image: &crate::proc::FpuState) -> bool {
 ///
 /// XRSTOR executed at CPL0 on a user-controlled image is a ring-3 → ring-0
 /// crash primitive: a malformed header raises `#GP` and an unmapped page raises
-/// `#PF`, both *in the kernel*, which has no CPL0 fault-recovery path (see
-/// `idt.rs`: only CPL3 faults kill the process).  Rather than XRSTOR the user
-/// bytes in place, copy the image into a kernel buffer through the
-/// presence-confirming direct map (translate each page via `virt_to_phys_in`
-/// and read through `PHYS_OFF` — the same fault-immune idiom the ssp/canary
-/// diagnostics use, never touching an unmapped user page), validate the XSAVE
-/// header + MXCSR so XRSTOR cannot `#GP`, then restore from the stable,
-/// always-mapped kernel buffer.  This also removes the TOCTOU a
-/// validate-then-XRSTOR-in-place scheme would carry (a sibling thread unmapping
-/// the page between the check and the XRSTOR).
+/// `#PF`, both *in the kernel*, at an instruction with no recovery path.  So the
+/// image is copied into a kernel buffer with [`crate::mm::uaccess::copy_in_user`]
+/// (which refuses kernel addresses and faults in a page that is not present),
+/// the XSAVE header and MXCSR are validated so XRSTOR cannot `#GP`, and the
+/// registers are loaded from the buffer.  This also removes the TOCTOU a
+/// validate-then-XRSTOR-in-place scheme would carry.
 ///
-/// Returns `true` if the state was restored, `false` if the image was rejected
-/// (null/misaligned, unmapped, or malformed); on reject the caller leaves the
-/// current FPU state untouched.
+/// Returns `Ok(true)` if the state was restored, `Ok(false)` if the image was
+/// rejected as misaligned or malformed (the current FPU state is untouched), and
+/// the error of the copy if it could not be read.  Call with no lock held.
 ///
 /// # Safety
-/// Reads guest memory of the current address space via the kernel direct map;
-/// `user_va` is otherwise untrusted.  Intel SDM Vol. 1 §13.8 (XRSTOR + its
+/// Replaces the live x87/SSE/AVX registers, which must belong to the calling
+/// thread; `user_va` is untrusted.  Intel SDM Vol. 1 §13.8 (XRSTOR + its
 /// `#GP` conditions), §10.5.1.1 (MXCSR reserved bits).
-pub unsafe fn fpu_restore_from_user(user_va: u64) -> bool {
-    // Reject any non-user address BEFORE walking the page tables.  This is
-    // essential, not cosmetic: `virt_to_phys_in` below confirms only a PTE's
-    // PRESENT bit, NOT its US (user/supervisor) bit, and the kernel half + the
-    // direct map are present in every process CR3 (shared PML4[256..512]).
-    // Without this gate a ring-3 process could set `fpstate` to a 64-aligned
-    // KERNEL VA; we would copy 1 KiB of kernel memory into `kbuf` and XRSTOR it
-    // into the caller's XMM/YMM — kernel-memory disclosure (and, via PHYS_OFF,
-    // effectively arbitrary-physical read).  `validate_user_ptr` requires the
-    // whole `[user_va, user_va+len)` range to lie below USER_VA_LIMIT
-    // (0x0000_8000_0000_0000) with no wrap, excluding the kernel half + direct
-    // map, and rejects null.
-    if !crate::syscall::validate_user_ptr(user_va, XSAVE_AREA_SIZE) {
-        return false;
-    }
+pub unsafe fn fpu_restore_from_user(user_va: u64) -> Result<bool, crate::mm::uaccess::UserAccessError> {
     // XRSTOR/FXRSTOR require a 64-byte-aligned operand.
     if (user_va & 0x3F) != 0 {
-        return false;
+        return Ok(false);
     }
-    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
-    #[repr(C, align(64))]
-    struct Scratch([u8; XSAVE_AREA_SIZE]);
-    let mut kbuf = Scratch([0u8; XSAVE_AREA_SIZE]);
+    let mut kbuf = crate::proc::FpuState::new_zeroed();
+    crate::mm::uaccess::copy_in_user(&mut kbuf.data, user_va)?;
 
-    // Copy the whole reserved area from user memory via the fault-immune direct
-    // map: an unmapped user page yields a clean reject, not a kernel `#PF`.
-    let cr3 = crate::mm::vmm::get_cr3();
-    let mut done = 0usize;
-    while done < XSAVE_AREA_SIZE {
-        let va = user_va.wrapping_add(done as u64);
-        let page = va & !0xFFFu64;
-        let phys = match crate::mm::vmm::virt_to_phys_in(cr3, page) {
-            Some(p) => p,
-            None => return false,
-        };
-        let off = (va & 0xFFF) as usize;
-        let n = core::cmp::min(0x1000 - off, XSAVE_AREA_SIZE - done);
-        core::ptr::copy_nonoverlapping(
-            (PHYS_OFF + phys + off as u64) as *const u8,
-            kbuf.0.as_mut_ptr().add(done),
-            n,
-        );
-        done += n;
-    }
-
-    let base = kbuf.0.as_ptr();
+    let base = kbuf.data.as_ptr();
     // MXCSR (legacy region offset 24): reserved bits 31..16 must be clear or
     // XRSTOR/FXRSTOR `#GP` (Intel SDM Vol. 1 §10.5.1.1).  NB: strictly, a set
     // bit in 15..0 that is not in the CPU's MXCSR_MASK also `#GP`s; that cannot
@@ -381,7 +340,7 @@ pub unsafe fn fpu_restore_from_user(user_va: u64) -> bool {
     // MXCSR_MASK (FXSAVE+28) — a hardening follow-up, not reachable here.
     let mxcsr = core::ptr::read_unaligned(base.add(24) as *const u32);
     if (mxcsr & 0xFFFF_0000) != 0 {
-        return false;
+        return Ok(false);
     }
     if XSAVE_AVX_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
         // XSAVE header (standard, non-compacted form): XSTATE_BV must be a
@@ -391,12 +350,12 @@ pub unsafe fn fpu_restore_from_user(user_va: u64) -> bool {
         let xcomp_bv  = core::ptr::read_unaligned(base.add(520) as *const u64);
         let xcr0 = XCR0_X87 | XCR0_SSE | XCR0_AVX;
         if (xstate_bv & !xcr0) != 0 || xcomp_bv != 0 {
-            return false;
+            return Ok(false);
         }
         let mut i = 528usize;
         while i < 576 {
             if *base.add(i) != 0 {
-                return false;
+                return Ok(false);
             }
             i += 1;
         }
@@ -405,7 +364,7 @@ pub unsafe fn fpu_restore_from_user(user_va: u64) -> bool {
     // Restore from the validated, always-mapped kernel buffer: cannot `#PF`
     // (kernel memory) and cannot `#GP` (header + MXCSR validated).
     fpu_restore(base);
-    true
+    Ok(true)
 }
 
 /// Enable hardware-enforced kernel/user separation features in CR4.
