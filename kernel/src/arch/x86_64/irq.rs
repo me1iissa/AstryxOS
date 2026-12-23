@@ -1105,6 +1105,9 @@ pub extern "C" fn irq_timer_handler() {
         // A thread killed from another CPU does not return to user mode, also
         // when the scheduler is disabled or its quantum has not run out.
         "call {park_killed}",
+        // Nor does one whose process has a fatal signal pending: a program that
+        // makes no system calls is ended here.
+        "call {fatal_signal}",
         "2:",
         // Restore all registers
         "pop r15", "pop r14", "pop r13", "pop r12",
@@ -1117,6 +1120,7 @@ pub extern "C" fn irq_timer_handler() {
         sample_tick = sym sample_tick_trampoline,
         check_resched = sym crate::sched::check_reschedule,
         park_killed = sym crate::proc::park_if_killed,
+        fatal_signal = sym crate::signal::end_process_on_fatal_signal,
         smap_enabled = sym crate::arch::x86_64::smap::SMAP_ENABLED,
     );
 }
@@ -1301,12 +1305,12 @@ extern "C" fn timer_tick() {
     // ISR body down to ~2 instructions.
     //
     // Re-entrancy safety: vector 32 is installed as an interrupt gate (IDT
-    // type 0x8E), so RFLAGS.IF is cleared for the entire handler (SDM Vol. 3A
-    // §6.12.1) and no production callee re-enables interrupts.  Per SDM Vol. 3A
-    // §10.8.4, EOI only *allows* the next same-or-lower-priority interrupt to be
-    // delivered; with IF=0 that delivery cannot occur until IRETQ.  So EOI-early
-    // does NOT re-enter this ISR — the next timer is delivered only after IRETQ,
-    // the intended periodic cadence.  This is a behavior-preserving reorder of
+    // type 0x8E), so RFLAGS.IF is clear on entry (SDM Vol. 3A §6.12.1), and no
+    // production callee of this function sets it.  Per SDM Vol. 3A §10.8.4, EOI
+    // only *allows* the next same-or-lower-priority interrupt to be delivered;
+    // with IF=0 that cannot happen before this function returns, so the tick
+    // body is not re-entered.  (What the stub does after that: see the INVARIANT
+    // below.)  This is a behavior-preserving reorder of
     // the single EOI, not an added one (the bugcheck-bail above still EOIs+
     // returns on its own path; there is no second EOI on the normal tail).
     if super::apic::is_enabled() {
@@ -1330,13 +1334,20 @@ extern "C" fn timer_tick() {
         super::apic::lapic_eoi_if_vector_in_service(super::apic::TIMER_VECTOR);
     }
 
-    // INVARIANT: no `sti`/enable_interrupts between this EOI and IRETQ — the
-    // early EOI removes the in-service PPR interlock (which previously blocked a
-    // nested same-priority timer even with IF=1), so IF=0 is now the SOLE
-    // re-entrancy guard for the tick body below.  A future timer-path helper
-    // that re-enabled interrupts here would silently reintroduce ISR
-    // re-entrancy; this assertion catches that in debug/test builds and
-    // compiles out entirely in release (zero production cost).
+    // INVARIANT: no `sti`/enable_interrupts between this EOI and the return of
+    // this function — the early EOI removes the in-service PPR interlock (which
+    // previously blocked a nested same-priority timer even with IF=1), so IF=0
+    // is now the SOLE re-entrancy guard for the tick body below.  A future
+    // timer-path helper that re-enabled interrupts here would silently
+    // reintroduce ISR re-entrancy; this assertion checks IF at the start of the
+    // body in debug/test builds and compiles out in release.
+    //
+    // The invariant ends with the tick body.  If the tick interrupted ring 3,
+    // the stub (`irq_timer_handler`) then runs the return-to-user checks, and
+    // those may enable interrupts, e.g. `signal::end_process_on_fatal_signal`
+    // before it takes PROCESS_TABLE.  A tick accepted there is safe: the body
+    // it nests in has finished, and as it interrupted ring 0 it skips the
+    // checks, so it opens no window of its own and nesting stops at one level.
     debug_assert!(
         !crate::hal::interrupts_enabled(),
         "timer_tick: interrupts must stay masked after the early EOI — IF=0 is \

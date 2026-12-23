@@ -474,6 +474,16 @@ impl SignalState {
         Some(sig)
     }
 
+    /// Dequeue the lowest pending signal that ends the process: SIGKILL, or one
+    /// that is not blocked and whose default action, to terminate, is in effect.
+    /// Others stay pending, for a return to user mode that can deliver them.
+    fn dequeue_fatal_for_pid(&mut self, pid: u64) -> Option<u8> {
+        let sig = self.fatal_pending()?;
+        self.pending &= !sigbit(sig);
+        self.publish_hint(pid);
+        Some(sig)
+    }
+
     /// Replace the blocked set.  SIGKILL and SIGSTOP are silently left out
     /// (sigprocmask(2)).  A pending signal this unblocks is discarded here if
     /// its action is to ignore it: it would be dropped at delivery anyway, and
@@ -1024,6 +1034,48 @@ pub(crate) const UCONTEXT_SIZE: u64 = 424;
 pub type UContextExport = UContext;
 /// Re-exported for test_runner (test 18c).
 pub const UCONTEXT_SIZE_EXPORT: u64 = UCONTEXT_SIZE;
+
+// ── Fatal signals on the other returns to user mode ─────────────────────────
+
+/// End the current process if a signal is pending whose action is to do so.
+///
+/// For the returns to user mode that are not the end of a system call: the
+/// timer tick, a resolved page fault, and a thread's first entry.  A program
+/// that makes no system calls is ended here, within one tick (POSIX.1-2017 XSH
+/// 2.4.1, signal(7)).  Signals with a handler, and stop signals, are left for
+/// [`signal_check_on_syscall_return`].
+///
+/// Call only when about to enter user mode on the current thread's kernel stack
+/// and its process's address space, with no lock held.  Costs two loads if the
+/// process's pending hint is zero.  Otherwise it enables interrupts before it
+/// takes PROCESS_TABLE, whose holder may be waiting for this CPU to answer a TLB
+/// shootdown, and returns with them disabled.  That is the path of every call
+/// while a blocked or handled signal stays pending, and always for a pid at or
+/// above [`SIGNAL_HINT_TABLE_SIZE`](crate::proc::SIGNAL_HINT_TABLE_SIZE), which
+/// has no hint of its own.
+pub fn end_process_on_fatal_signal() {
+    let pid = crate::proc::current_pid_lockless();
+    if crate::proc::signal_pending_hint_get(pid) == 0 {
+        return;
+    }
+    crate::hal::enable_interrupts();
+    #[cfg(feature = "test-mode")]
+    crate::proc::exit_test_hook::fatal_lookup();
+    let fatal = crate::proc::PROCESS_TABLE.lock().iter_mut()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.signal_state.as_mut())
+        .and_then(|s| s.dequeue_fatal_for_pid(pid));
+    if let Some(sig) = fatal {
+        crate::serial_println!("[SIGNAL] Process {} ended by signal {} (in user mode)", pid, sig);
+        // Not a system call: the frame recorded for this CPU is an earlier
+        // one's, since overwritten, and the exit's diagnostics would read it.
+        crate::syscall::invalidate_syscall_frame();
+        #[cfg(feature = "test-mode")]
+        crate::proc::exit_test_hook::fatal_exit();
+        crate::proc::exit_group_signaled(sig, -(sig as i64));
+    }
+    crate::hal::disable_interrupts();
+}
 
 // ── Signal Delivery on Syscall Return ───────────────────────────────────────
 

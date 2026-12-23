@@ -423,6 +423,9 @@ pub fn user_mode_bootstrap() {
         crate::syscall::set_kernel_rsp(kernel_stack_top);
     }
 
+    // A signal may have ended the process before this thread's first instruction.
+    crate::signal::end_process_on_fatal_signal();
+
     // Set per-thread TLS (FS.base).  Write unconditionally — even when tls_base
     // is 0 — so that a vfork/CLONE_VM child (which has tls_base=0) explicitly
     // zeros FS.base on the CPU.  If we skip the WRMSR when tls_base==0 the CPU
@@ -472,6 +475,8 @@ pub fn user_mode_bootstrap() {
         "[BOOT] jump_to_user_mode: rip={:#x} rsp={:#x} rdx={:#x} r8={:#x} fork_regs=[rbp={:#x} rbx={:#x} r12={:#x}]",
         entry_rip, entry_rsp, fork_regs.rdx, fork_regs.r8,
         fork_regs.rbp, fork_regs.rbx, fork_regs.r12);
+    #[cfg(feature = "test-mode")]
+    proc::exit_test_hook::entering_user_mode(pid);
     unsafe { jump_to_user_mode(entry_rip, entry_rsp, &fork_regs); }
 }
 

@@ -773,7 +773,9 @@ pub fn test_advance_tid_allocator(next: Tid) -> Tid {
 // Release/Acquire ordering on every write/read pair.
 
 /// Upper bound on PIDs covered by the hint table.  PIDs are never re-used; a
-/// process beyond the bound works, but takes the slow path on every system call.
+/// process beyond the bound works, but takes the slow path, and with it the
+/// PROCESS_TABLE lock, on every system call, every resolved user page fault and
+/// every timer tick in user mode.
 /// Larger in a test build, for the reason given in [`proc_metrics`].
 pub const SIGNAL_HINT_TABLE_SIZE: usize = proc_metrics::METRICS_TABLE_SIZE;
 
@@ -3262,6 +3264,55 @@ pub mod exit_test_hook {
         fires
     }
 
+    /// (pid << 8 | signal) to post at that process's next resolved user page
+    /// fault, once; 0 = none.
+    static SIGNAL_AT_FAULT: AtomicU64 = AtomicU64::new(0);
+    /// A user page fault has been resolved and nothing is locked: post the
+    /// signal armed for this process, as a sender on another CPU could here.
+    pub fn signal_at_fault() {
+        let armed = SIGNAL_AT_FAULT.load(Ordering::SeqCst);
+        if armed != 0 && armed >> 8 == super::current_pid_lockless()
+            && SIGNAL_AT_FAULT.compare_exchange(armed, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            crate::hal::enable_interrupts();
+            let _ = crate::signal::kill(armed >> 8, armed as u8);
+            // As found, so that the check that follows opens its own window.
+            crate::hal::disable_interrupts();
+        }
+    }
+
+    /// Pid whose first entry to user mode is awaited; 0 once it happened.
+    pub static AWAITED_ENTRY: AtomicU64 = AtomicU64::new(0);
+    /// `pid`'s new thread is about to execute its first user instruction.
+    pub fn entering_user_mode(pid: super::Pid) {
+        let _ = AWAITED_ENTRY.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// `signal::end_process_on_fatal_signal`: times it was about to take
+    /// PROCESS_TABLE, those of them with interrupts disabled, and exits it began
+    /// with an earlier system call's frame still recorded for this CPU.
+    static FATAL_LOOKUPS: AtomicU32 = AtomicU32::new(0);
+    static FATAL_LOOKUPS_MASKED: AtomicU32 = AtomicU32::new(0);
+    static FATAL_EXITS_STALE_FRAME: AtomicU32 = AtomicU32::new(0);
+    pub fn fatal_lookup() {
+        FATAL_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+        if !crate::hal::interrupts_enabled() {
+            FATAL_LOOKUPS_MASKED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    pub fn fatal_exit() {
+        let cpu = crate::arch::x86_64::apic::cpu_index();
+        // SAFETY: this CPU's own slot; kernel code is not moved between CPUs here.
+        if unsafe { crate::syscall::PER_CPU_SYSCALL[cpu].frame_rsp } != 0 {
+            FATAL_EXITS_STALE_FRAME.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    /// The three counts above, for a test to compare over its run.
+    pub fn fatal_counts() -> [u32; 3] {
+        [&FATAL_LOOKUPS, &FATAL_LOOKUPS_MASKED, &FATAL_EXITS_STALE_FRAME]
+            .map(|c| c.load(Ordering::SeqCst))
+    }
+
     /// Set while a thread waits in `before_cleartid`.
     pub static IN_CLEARTID: AtomicBool = AtomicBool::new(false);
     /// Called between the lookup of `pid`'s page tables `cr3` and the store to
@@ -3463,6 +3514,7 @@ pub mod exit_test_hook {
         let pid = super::current_pid_lockless();
         if num == 39 && a1 == CTL_MAGIC {
             match op {
+                6 => SIGNAL_AT_FAULT.store(pid << 8 | arg & 0xff, Ordering::SeqCst),
                 1 => HOLD.store(arg != 0, Ordering::SeqCst),
                 2 => {
                     super::leave_user_address_space();
