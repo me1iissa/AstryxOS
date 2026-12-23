@@ -3976,14 +3976,26 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             // must return EINVAL.
             const CAP_LAST_CAP: u64             = 40;
             match arg1 {
-                PR_SET_NAME => 0,   // ignore thread name
+                // PR_SET_NAME(name): at most 16 bytes with the NUL; a longer name
+                // is cut (prctl(2)).
+                PR_SET_NAME => {
+                    let mut name = [0xffu8; 16];
+                    match crate::mm::uaccess::copy_in_user(&mut name, arg2) {
+                        Err(e) if !name.contains(&0) => e.errno(),
+                        _ => {
+                            crate::proc::set_comm(crate::proc::current_tid(), &name);
+                            0
+                        }
+                    }
+                }
                 // PR_GET_NAME(*buf): per prctl(2), "the buffer should allow
                 // space for up to 16 bytes; the returned string will be
                 // null-terminated."  The kernel name is padded with NULs to
                 // the 16 bytes callers allocate.
                 PR_GET_NAME => {
                     let mut name = [0u8; 16];
-                    name[..6].copy_from_slice(b"astryx");
+                    let comm = crate::proc::current_comm(&crate::proc::THREAD_TABLE.lock());
+                    name[..15].copy_from_slice(&comm[..15]);
                     user_result(copy_out_user(arg2, &name))
                 }
                 PR_SET_DUMPABLE          => 0,
@@ -7105,15 +7117,6 @@ fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, _mode: u64) ->
         crate::syscall::ring::set_path(pid, idx, path);
     }
 
-    // Refresh /proc/self/maps with dynamic per-process VMA content before opening.
-    if path == "/proc/self/maps" {
-        refresh_proc_maps(pid);
-    }
-    // Refresh /proc/self/status with live PID, PPID, FDSize, VmRSS.
-    if path == "/proc/self/status" {
-        refresh_proc_status(pid);
-    }
-
     // ── /dev/dsp — OSS-compatible audio output via AC97 ─────────────────
     // Return ENODEV immediately if the AC97 controller was not probed so
     // callers can fall back gracefully rather than receiving a stale fd that
@@ -8382,7 +8385,7 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: u64, count: usize) -> i
     // be held across blocking I/O.
     let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; len];
     let n = match crate::vfs::fs_at(in_mount) {
-        Some((fs, _)) => match fs.read(in_inode, read_offset, &mut buf) {
+        Some((fs, _)) => match fs.read_through((pid, in_fd), in_inode, read_offset, &mut buf) {
             Ok(n) => n,
             Err(_) => return -5,
         },
@@ -8666,7 +8669,7 @@ fn set_dir_position(pid: u64, fd: usize, pos: u64) {
 /// Each entry: { d_ino: u64, d_off: u64, d_reclen: u16, d_type: u8, d_name: [u8] }
 fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
     let pid = crate::proc::current_pid_lockless();
-    let (mount_idx, inode, offset, open_path) = {
+    let (mount_idx, inode, offset) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
         let proc_entry = match procs.iter().find(|p| p.pid == pid) {
             Some(p) => p,
@@ -8676,13 +8679,8 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
             Some(f) => f,
             None => return -9,
         };
-        (fd_entry.mount_idx, fd_entry.inode, fd_entry.offset, fd_entry.open_path.clone())
+        (fd_entry.mount_idx, fd_entry.inode, fd_entry.offset)
     };
-
-    // ── Special case: /proc/self/fd — synthesise entries from the fd table ──
-    if open_path == "/proc/self/fd" || open_path == "/proc/self/fd/" {
-        return getdents64_proc_fd(pid, fd as usize, buf, count, offset);
-    }
 
     // Snapshot Arc<FS> under MOUNTS, drop the lock, then dispatch readdir().
     // ext2::readdir issues block I/O (read_block → virtio wait_completion →
@@ -8717,48 +8715,6 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
         pos = key + 1;
     }
     set_dir_position(pid, fd as usize, pos);
-    out.result()
-}
-
-/// Synthesise getdents64 output for the virtual /proc/self/fd directory.
-///
-/// Entries: "." and ".." (DT_DIR), then one DT_LNK entry per open fd.
-/// `dir_fd` is the fd that was opened on "/proc/self/fd" — its offset is
-/// updated so repeated calls advance through the listing correctly.
-fn getdents64_proc_fd(pid: u64, dir_fd: usize, buf: u64, count: u64, start: u64) -> i64 {
-    // Snapshot the list of open (fd_number, open_path) pairs.
-    let fds_snap: alloc::vec::Vec<(usize, alloc::string::String)> = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter().find(|p| p.pid == pid) {
-            p.file_descriptors.iter().enumerate()
-                .filter_map(|(i, slot)| slot.as_ref().map(|f| (i, f.open_path.clone())))
-                .collect()
-        } else {
-            return -3; // ESRCH
-        }
-    };
-
-    // Virtual entries: [".", ".."] + one per open fd
-    // We represent each as (key, name, inode, d_type), where the key (see
-    // `FileSystemOps::readdir_keyed`) of a descriptor is its number + 2: closing
-    // one during the listing, which is what listing them is for, moves no other.
-    // d_type: DT_DIR=4, DT_LNK=10
-    let mut virtual_entries: alloc::vec::Vec<(u64, alloc::string::String, u64, u8)> = alloc::vec::Vec::new();
-    virtual_entries.push((0, alloc::string::String::from("."),  100, 4));
-    virtual_entries.push((1, alloc::string::String::from(".."), 99,  4));
-    for (fd_num, _) in &fds_snap {
-        let name = alloc::format!("{}", fd_num);
-        let ino = 200 + *fd_num as u64;
-        virtual_entries.push((*fd_num as u64 + 2, name, ino, 10)); // DT_LNK
-    }
-
-    let mut out = DirentBuf::new(buf, count);
-    let mut pos = start;
-    for &(key, ref name, ino, d_type) in virtual_entries.iter().filter(|e| e.0 >= start) {
-        if !out.push64(ino, key + 1, d_type, name.as_bytes()) { break; }
-        pos = key + 1;
-    }
-    set_dir_position(pid, dir_fd, pos);
     out.result()
 }
 
@@ -10411,152 +10367,6 @@ pub fn sys_close_test(fd: u64) -> i64 {
     crate::syscall::sys_close_test(fd as usize)
 }
 
-/// Generate and write /proc/self/status for `pid` with live process data.
-fn refresh_proc_status(pid: u64) {
-    use alloc::string::String;
-
-    // Snapshot the fields we need while holding the lock briefly.
-    let (ppid, name_bytes, fd_count, vm_rss_kb) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter().find(|p| p.pid == pid) {
-            let ppid = p.parent_pid;
-            let name_end = p.name.iter().position(|&b| b == 0).unwrap_or(8);
-            let name_bytes = p.name[..name_end].to_vec();
-            let fd_count = p.file_descriptors.iter().filter(|f| f.is_some()).count();
-            // Estimate VmRSS from VMA list sizes.
-            let vm_rss_kb: u64 = p.vm_space.as_ref()
-                .map(|vs| vs.areas.iter().map(|a| a.length / 1024).sum())
-                .unwrap_or(4096);
-            (ppid, name_bytes, fd_count, vm_rss_kb)
-        } else {
-            return;
-        }
-    };
-
-    let name_str = core::str::from_utf8(&name_bytes).unwrap_or("astryx");
-    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-
-    macro_rules! emit {
-        ($($arg:tt)*) => {{
-            use core::fmt::Write;
-            let mut s = String::new();
-            let _ = write!(s, $($arg)*);
-            out.extend_from_slice(s.as_bytes());
-        }};
-    }
-
-    emit!("Name:\t{}\n", name_str);
-    emit!("State:\tR (running)\n");
-    emit!("Tgid:\t{}\n", pid);
-    emit!("Pid:\t{}\n", pid);
-    emit!("PPid:\t{}\n", ppid);
-    emit!("TracerPid:\t0\n");
-    emit!("Uid:\t0\t0\t0\t0\n");
-    emit!("Gid:\t0\t0\t0\t0\n");
-    emit!("FDSize:\t{}\n", fd_count.next_power_of_two().max(256));
-    emit!("Groups:\n");
-    emit!("VmPeak:\t{} kB\n", vm_rss_kb);
-    emit!("VmSize:\t{} kB\n", vm_rss_kb);
-    emit!("VmLck:\t0 kB\n");
-    emit!("VmRSS:\t{} kB\n", vm_rss_kb);
-    emit!("VmData:\t{} kB\n", vm_rss_kb / 2);
-    emit!("VmStk:\t128 kB\n");
-    emit!("VmExe:\t0 kB\n");
-    emit!("VmLib:\t0 kB\n");
-    emit!("VmPTE:\t0 kB\n");
-    emit!("Threads:\t1\n");
-    emit!("SigPnd:\t0000000000000000\n");
-    emit!("ShdPnd:\t0000000000000000\n");
-    emit!("SigBlk:\t0000000000000000\n");
-    emit!("SigIgn:\t0000000000000000\n");
-    emit!("SigCgt:\t0000000000000000\n");
-    emit!("CapInh:\t0000000000000000\n");
-    emit!("CapPrm:\t0000003fffffffff\n");
-    emit!("CapEff:\t0000003fffffffff\n");
-    emit!("CapBnd:\t0000003fffffffff\n");
-    emit!("CapAmb:\t0000000000000000\n");
-    emit!("Cpus_allowed:\t1\n");
-    emit!("Cpus_allowed_list:\t0\n");
-    emit!("voluntary_ctxt_switches:\t0\n");
-    emit!("nonvoluntary_ctxt_switches:\t0\n");
-
-    let _ = crate::vfs::write_file("/proc/self/status", &out);
-}
-
-/// This is called every time a process opens /proc/self/maps so the content
-/// always reflects the current address space.  We snapshot the VMA list while
-/// holding PROCESS_TABLE, release the lock, then format + write the VFS file.
-fn refresh_proc_maps(pid: u64) {
-    use crate::mm::vma::{VmProt, PROT_READ, PROT_WRITE, PROT_EXEC};
-
-    // Snapshot VMA data (base, end, prot, name) without holding any lock while
-    // we format and write the VFS file (which acquires its own locks).
-    struct VmaSnap {
-        base: u64,
-        end:  u64,
-        prot: VmProt,
-        name: &'static str,
-    }
-
-    let snaps: Vec<VmaSnap> = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(p) = procs.iter().find(|p| p.pid == pid) {
-            if let Some(ref vs) = p.vm_space {
-                vs.areas.iter().map(|a| VmaSnap {
-                    base: a.base,
-                    end:  a.end(),
-                    prot: a.prot,
-                    name: a.name,
-                }).collect()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        }
-    };
-
-    if snaps.is_empty() {
-        return;
-    }
-
-    // Format each VMA entry.  Linux /proc/maps format:
-    //   aaaa-bbbb rwxp 00000000 00:00 0 pathname\n
-    let mut out = Vec::new();
-    for s in &snaps {
-        let r = if s.prot & PROT_READ  != 0 { b'r' } else { b'-' };
-        let w = if s.prot & PROT_WRITE != 0 { b'w' } else { b'-' };
-        let x = if s.prot & PROT_EXEC  != 0 { b'x' } else { b'-' };
-        // Write base address
-        write_hex64(&mut out, s.base);
-        out.push(b'-');
-        write_hex64(&mut out, s.end);
-        out.push(b' ');
-        out.push(r); out.push(w); out.push(x); out.push(b'p');
-        // offset dev ino
-        out.extend_from_slice(b" 00000000 00:00 0");
-        if !s.name.is_empty() {
-            out.push(b' ');
-            out.push(b' ');
-            out.extend_from_slice(s.name.as_bytes());
-        }
-        out.push(b'\n');
-    }
-
-    let _ = crate::vfs::write_file("/proc/self/maps", &out);
-}
-
-/// Write a 64-bit value as 16 lowercase hex digits into a Vec<u8>.
-fn write_hex64(out: &mut Vec<u8>, mut v: u64) {
-    let mut buf = [0u8; 16];
-    for i in (0..16).rev() {
-        let nibble = (v & 0xF) as u8;
-        buf[i] = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
-        v >>= 4;
-    }
-    out.extend_from_slice(&buf);
-}
-
 // ─── epoll helpers ───────────────────────────────────────────────────────────
 
 /// Determine the current ready event mask for fd `fd` in process `pid`.
@@ -11641,53 +11451,10 @@ fn sys_readlinkat(dirfd: u64, pathname: u64, buf: u64, bufsiz: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    // /proc/self/exe, /proc/self/cwd, /proc/self/root, /proc/self/fd/<N>
-    // are special-cased: they are symlinks whose targets are derived
-    // from live process state, not stored on disk.  Falling through
-    // to vfs::readlink() for these would return EINVAL on the symlink
-    // dispatch (per proc(5)).
-    let target: alloc::string::String = if full_path == "/proc/self/exe" {
-        // Per readlink(2) / readlinkat(2), return ENOENT when the
-        // target symlink has no recorded destination.  An empty string
-        // would cause callers that slice the result without bounds
-        // checking to fault or panic.  ENOENT is the canonical
-        // "symlink target not available" error; callers handle it
-        // gracefully via their own fallback paths.  (POSIX.1-2017.)
-        let pid = crate::proc::current_pid_lockless();
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        match procs.iter().find(|p| p.pid == pid)
-            .and_then(|p| p.exe_path.as_ref())
-            .map(|s| s.clone())
-        {
-            Some(p) => p,
-            None => return -2, // ENOENT
-        }
-    } else if full_path == "/proc/self/cwd" {
-        let pid = crate::proc::current_pid_lockless();
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)
-            .map(|p| p.cwd.clone())
-            .unwrap_or_else(|| alloc::string::String::from("/"))
-    } else if full_path == "/proc/self/root" {
-        alloc::string::String::from("/")
-    } else if full_path.starts_with("/proc/self/fd/") {
-        let fd_part = &full_path["/proc/self/fd/".len()..];
-        let fd_num = fd_part.parse::<usize>().unwrap_or(usize::MAX);
-        let pid = crate::proc::current_pid_lockless();
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)
-            .and_then(|p| p.file_descriptors.get(fd_num))
-            .and_then(|f| f.as_ref())
-            .map(|f| f.open_path.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| alloc::format!("/dev/fd/{}", fd_num))
-    } else {
-        match crate::vfs::readlink(&full_path) {
-            Ok(t) => t,
-            Err(e) => return crate::subsys::linux::errno::vfs_err(e),
-        }
-    };
-    put_link_target(buf, bufsiz, &target)
+    match crate::vfs::readlink(&full_path) {
+        Ok(target) => put_link_target(buf, bufsiz, &target),
+        Err(e) => crate::subsys::linux::errno::vfs_err(e),
+    }
 }
 /// getdents(fd, buf, count) — 32-bit inode/offset variant of getdents64.
 ///

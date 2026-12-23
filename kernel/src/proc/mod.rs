@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod cputime;
 pub mod elf;
 pub mod hello_elf;
 pub mod hello_pe;
@@ -247,8 +248,10 @@ pub struct Thread {
     pub wake_tick: u64,
     /// While `Blocked` or `Sleeping`: which signals may end the wait.
     pub wait_class: WaitClass,
-    /// Thread name (for debugging).
+    /// Thread name, the `comm` of proc_pid_comm(5): see [`comm_of`].
     pub name: [u8; 32],
+    /// When the thread started and how long it has run.
+    pub cpu_time: cputime::ThreadTime,
     /// Exit code.
     pub exit_code: i64,
     /// FPU/SSE state saved by `fxsave` (512 bytes, 16-byte aligned).
@@ -436,6 +439,7 @@ impl Thread {
             wake_tick: u64::MAX - 2,
             wait_class: WaitClass::Uninterruptible,
             name: [0u8; 32],
+            cpu_time: cputime::ThreadTime::starting_now(),
             exit_code: 0,
             fpu_state: None,
             user_entry_rip: 0,
@@ -629,8 +633,120 @@ pub fn attach_fpu_state(t: &mut Thread, fpu: alloc::boxed::Box<FpuState>) {
 /// dispatch it without one.
 fn push_user_thread(mut t: Thread, fpu: alloc::boxed::Box<FpuState>) {
     attach_fpu_state(&mut t, fpu);
-    THREAD_TABLE.lock().push(t);
+    let mut threads = THREAD_TABLE.lock();
+    t.name = current_comm(&threads);
+    threads.push(t);
 }
+
+/// What `/proc/<pid>` shows (proc(5)) and nothing else in the kernel needs.
+pub struct ProcInfo {
+    /// When the process was created, in ticks since boot.
+    pub start_tick: u64,
+    /// The arguments of the program as execve(2) got them, each ended by NUL.
+    /// Empty for a process of the kernel.
+    pub cmdline: Vec<u8>,
+    /// User and system time, in ticks, of the threads that have ended.
+    pub ended_threads_time: [u64; 2],
+    /// Name of the first thread when the process ended: a zombie has no thread.
+    pub last_comm: [u8; 32],
+}
+
+impl ProcInfo {
+    pub fn starting_now() -> Self {
+        ProcInfo {
+            start_tick: crate::arch::x86_64::irq::get_ticks(),
+            cmdline: Vec::new(),
+            ended_threads_time: [0; 2],
+            last_comm: [0; 32],
+        }
+    }
+}
+
+/// `strings` one after the other, each ended by NUL: the form of the arguments
+/// and the environment in proc_pid_cmdline(5) and proc_pid_environ(5).
+pub fn join_strings<S: AsRef<str>>(strings: &[S]) -> Vec<u8> {
+    strings.iter().flat_map(|s| s.as_ref().bytes().chain([0])).collect()
+}
+
+/// Longest name of a thread that a program can set or see (prctl(2),
+/// PR_SET_NAME: 16 bytes with the NUL).
+const COMM_MAX: usize = 15;
+
+/// The name of a thread as a program sees it: the bytes that were set, which need
+/// not be UTF-8.
+pub fn comm_of(name: &[u8; 32]) -> &[u8] {
+    let len = name.iter().position(|&b| b == 0).unwrap_or(COMM_MAX).min(COMM_MAX);
+    &name[..len]
+}
+
+/// A thread name of the first bytes of `name`, up to a NUL.
+fn comm_from(name: &[u8]) -> [u8; 32] {
+    let mut comm = [0u8; 32];
+    for (to, &b) in comm[..COMM_MAX].iter_mut().zip(name.iter().take_while(|&&b| b != 0)) {
+        *to = b;
+    }
+    comm
+}
+
+/// The name of a thread that runs the program `path`: its last component.
+fn program_comm(path: &str) -> [u8; 32] {
+    comm_from(path.rsplit('/').next().unwrap_or(path).as_bytes())
+}
+
+/// Name thread `tid`.
+pub fn set_comm(tid: Tid, name: &[u8]) {
+    if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        t.name = comm_from(name);
+    }
+}
+
+/// Name thread `tid` after the program it now runs (execve(2)).
+pub fn set_program_comm(tid: Tid, path: &str) {
+    if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        t.name = program_comm(path);
+    }
+}
+
+/// The name of the running thread, which a thread or process it creates starts
+/// with (fork(2), pthread_setname_np(3)).
+pub fn current_comm(threads: &[Thread]) -> [u8; 32] {
+    let tid = current_tid();
+    threads.iter().find(|t| t.tid == tid).map_or([0; 32], |t| t.name)
+}
+
+/// Until it calls execve(2), `child` runs the program of its parent, with the
+/// parent's arguments, environment and auxiliary vector.
+fn inherit_program(procs: &[Process], child: &mut Process) {
+    if let Some(parent) = procs.iter().find(|p| p.pid == child.parent_pid) {
+        child.info.cmdline = parent.info.cmdline.clone();
+        child.envp = parent.envp.clone();
+        child.auxv = parent.auxv.clone();
+    }
+}
+
+/// Move the CPU time of thread `tid`, or of all threads, to process `pid`:
+/// their records do not last as long as its.
+fn keep_cpu_time(pid: Pid, tid: Option<Tid>) {
+    let mut sum = [0; 2];
+    let mut first = None;
+    for t in THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) {
+        if first.map_or(true, |(id, _)| t.tid < id) { first = Some((t.tid, t.name)); }
+        if tid.map_or(true, |id| id == t.tid) {
+            let time = cputime::take(t);
+            sum = [sum[0] + time[0], sum[1] + time[1]];
+        }
+    }
+    if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid) {
+        let kept = &mut p.info.ended_threads_time;
+        *kept = [kept[0] + sum[0], kept[1] + sum[1]];
+        if let (None, 0, Some((_, name))) = (tid, p.info.last_comm[0], first) {
+            p.info.last_comm = name;
+        }
+    }
+}
+
+/// The number of processes created since boot, and the ID of the last one.
+pub fn processes_created() -> u64 { NEXT_PID.load(Ordering::Relaxed) - 1 }
 
 /// Process Control Block (PCB).
 pub struct Process {
@@ -704,6 +820,8 @@ pub struct Process {
     /// Environment strings stored at exec time; exposed via /proc/self/environ
     /// as NUL-separated bytes.  Empty for kernel threads.
     pub envp: Vec<alloc::string::String>,
+    /// What else /proc says of the process.
+    pub info: ProcInfo,
     /// POSIX alarm()/setitimer(ITIMER_REAL) deadline in PIT ticks.
     /// 0 means no alarm is set.  Checked at dispatch entry — SIGALRM is
     /// delivered lazily (on the next syscall after expiry) to avoid acquiring
@@ -1892,6 +2010,7 @@ pub fn init() -> u64 {
         epoll_sets: alloc::vec::Vec::new(),
         auxv: Vec::new(),
         envp: Vec::new(),
+        info: ProcInfo::starting_now(),
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
@@ -1916,6 +2035,7 @@ pub fn init() -> u64 {
             name[..11].copy_from_slice(b"idle_thread");
             name
         },
+        cpu_time: cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: 0,
@@ -2356,9 +2476,7 @@ fn create_kernel_process_inner(pid: Pid, name: &str, entry_point: u64, initial_s
     let len = bytes.len().min(63);
     proc_name[..len].copy_from_slice(&bytes[..len]);
 
-    let mut thread_name = [0u8; 32];
-    let tname = b"main";
-    thread_name[..tname.len()].copy_from_slice(tname);
+    let thread_name = program_comm(name);
 
     let process = Process {
         pid,
@@ -2400,6 +2518,7 @@ fn create_kernel_process_inner(pid: Pid, name: &str, entry_point: u64, initial_s
         epoll_sets: alloc::vec::Vec::new(),
         auxv: Vec::new(),
         envp: Vec::new(),
+        info: ProcInfo::starting_now(),
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
@@ -2416,6 +2535,7 @@ fn create_kernel_process_inner(pid: Pid, name: &str, entry_point: u64, initial_s
         wake_tick: u64::MAX,
         wait_class: WaitClass::Uninterruptible,
         name: thread_name,
+        cpu_time: cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: 0,
@@ -2489,6 +2609,7 @@ pub fn create_thread(pid: Pid, name: &str, entry_point: u64) -> Option<Tid> {
         wake_tick: u64::MAX,
         wait_class: WaitClass::Uninterruptible,
         name: thread_name,
+        cpu_time: cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: 0,
@@ -2566,6 +2687,7 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
         wake_tick: u64::MAX, // indefinite — caller marks Ready explicitly
         wait_class: WaitClass::Uninterruptible,
         name: thread_name,
+        cpu_time: cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: 0,
@@ -2716,6 +2838,7 @@ fn claim_exit(pid: Pid, exit_code: i64, term_signal: u8) -> bool {
 /// the parent's own sweep of its children may already have run.  Parent 0 is
 /// the kernel, which collects its children itself.
 fn publish_zombie(pid: Pid) -> Pid {
+    keep_cpu_time(pid, None);
     let mut procs = PROCESS_TABLE.lock();
     let Some(i) = procs.iter().position(|p| p.pid == pid) else { return 0 };
     let can_wait = |q: Pid| q != pid
@@ -2809,6 +2932,7 @@ pub fn exit_thread(exit_code: i64) -> ! {
     // Step 3: The last thread ends the process, unless a group exit already
     // owns that (this thread was killed on its way here).  Checked again below.
     let mut ends_process = all_dead && claim_exit(pid, exit_code, 0);
+    if !ends_process { keep_cpu_time(pid, Some(tid)); }
 
     // If this thread is a vfork child that ends without execve(2), give back
     // the ranges mapped for it in the address space it borrows.  Before
@@ -4602,6 +4726,7 @@ fn exit_group_inner(pid: Pid, calling_tid: Tid, exit_code: i64, yield_self: bool
     // FUTEX_WAITERS and THREAD_TABLE).  Must run with no kernel locks
     // held, which is the state at function entry.
     fire_cleartid_for_group(pid);
+    keep_cpu_time(pid, None);
 
     // Kill every OTHER thread in the process immediately, but NOT the caller
     // (if the caller is itself a thread of this process).
@@ -5632,10 +5757,9 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
     let base_len = name_len.min(57); // Leave room for ".child"
     child_name[..base_len].copy_from_slice(&parent_name[..base_len]);
 
-    let mut thread_name = [0u8; 32];
-    thread_name[..4].copy_from_slice(b"main");
+    let thread_name = [0u8; 32]; // set by push_user_thread
 
-    let child_proc = Process {
+    let mut child_proc = Process {
         pid: child_pid,
         parent_pid,
         name: child_name,
@@ -5672,6 +5796,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         epoll_sets: alloc::vec::Vec::new(),
         auxv: Vec::new(),
         envp: Vec::new(),
+        info: ProcInfo::starting_now(),
         // POSIX: alarm state is NOT inherited across fork (POSIX.1-2008 §2.4)
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
@@ -5691,6 +5816,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         wake_tick: u64::MAX,
         wait_class: WaitClass::Uninterruptible,
         name: thread_name,
+        cpu_time: cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: user_rip, // clone3 handler overrides with original_rip + func/arg
@@ -5716,7 +5842,11 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         idle_role: IdleRole::None,
     };
 
-    PROCESS_TABLE.lock().push(child_proc);
+    {
+        let mut procs = PROCESS_TABLE.lock();
+        inherit_program(&procs, &mut child_proc);
+        procs.push(child_proc);
+    }
     push_user_thread(child_thread, fpu_state_for_child());
     proc_metrics::register(child_pid);
 
@@ -5738,7 +5868,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
 ///
 /// `false`: refused, and everything the child held has been given back.  The
 /// clone(2) caller gets EAGAIN; if it is being killed it never sees it.
-fn publish_borrower(child: Process, mut thread: Thread) -> bool {
+fn publish_borrower(mut child: Process, mut thread: Thread) -> bool {
     let pid = child.pid;
     let refused = {
         let mut procs = PROCESS_TABLE.lock();
@@ -5747,6 +5877,7 @@ fn publish_borrower(child: Process, mut thread: Thread) -> bool {
         {
             #[cfg(feature = "test-mode")]
             exit_test_hook::life(pid, exit_test_hook::BORROWED);
+            inherit_program(&procs, &mut child);
             procs.push(child);
             None
         } else {
@@ -5903,8 +6034,7 @@ pub fn fork_process_share_vm(
     let suf_len = suffix.len().min(64 - base_len);
     child_name[base_len..base_len+suf_len].copy_from_slice(&suffix[..suf_len]);
 
-    let mut thread_name = [0u8; 32];
-    thread_name[..4].copy_from_slice(b"main");
+    let thread_name = [0u8; 32]; // set by push_user_thread
 
     let child_proc = Process {
         pid: child_pid,
@@ -5942,6 +6072,7 @@ pub fn fork_process_share_vm(
         epoll_sets: alloc::vec::Vec::new(),
         auxv: Vec::new(),
         envp: Vec::new(),
+        info: ProcInfo::starting_now(),
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
@@ -5960,6 +6091,7 @@ pub fn fork_process_share_vm(
         wake_tick: u64::MAX,
         wait_class: WaitClass::Uninterruptible,
         name: thread_name,
+        cpu_time: cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: user_rip, // overridden by clone3 dispatcher
@@ -6700,8 +6832,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
     let suf_len = suffix.len().min(64 - name_len);
     child_name[name_len..name_len+suf_len].copy_from_slice(&suffix[..suf_len]);
 
-    let mut thread_name = [0u8; 32];
-    thread_name[..4].copy_from_slice(b"main");
+    let thread_name = [0u8; 32]; // set by push_user_thread
 
     let child_proc = Process {
         pid: child_pid,
@@ -6732,6 +6863,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         epoll_sets: alloc::vec::Vec::new(),
         auxv: Vec::new(),
         envp: Vec::new(),
+        info: ProcInfo::starting_now(),
         alarm_deadline_ticks: 0,
         alarm_interval_ticks: 0,
         pdeath_signal: 0,
@@ -6748,6 +6880,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         wake_tick: u64::MAX,
         wait_class: WaitClass::Uninterruptible,
         name: thread_name,
+        cpu_time: cputime::ThreadTime::starting_now(),
         exit_code: 0,
         fpu_state: None,
         user_entry_rip: child_rip, // skip clone child path → land on `ret`

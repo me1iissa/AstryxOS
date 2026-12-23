@@ -2492,6 +2492,9 @@ was_emergency_4k={}",
         // lost-wakeup window deterministically (cheap relaxed probe in the
         // common no-deferral case).
         drain_due_wakes_if_pending(&mut threads);
+        if let Some(cur) = threads.iter_mut().find(|t| t.tid == current_tid) {
+            proc::cputime::charge(cur);
+        }
         let len = threads.len();
         if len <= 1 {
             // Only this thread (idle) exists.  Decide based on its state.

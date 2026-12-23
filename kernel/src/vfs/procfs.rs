@@ -9,8 +9,9 @@
 //!    console. Used by the kernel debug shell. Unchanged from before.
 //!
 //! 2. **VFS-mounted filesystem** — `ProcFs` implements `FileSystemOps` and is
-//!    mounted at `/proc` by `vfs::init()`.  Every `read()` call generates fresh
-//!    content from live kernel state so userspace programs see up-to-date data.
+//!    mounted at `/proc` by `vfs::init()`.  A read from the start of a file
+//!    generates its text from live kernel state; reads further on continue in
+//!    that text (see `CONTINUED`).
 //!
 //! # Inode layout (ProcFs-internal; never exposed across a mount boundary)
 //! ```
@@ -19,25 +20,13 @@
 //! 2002  meminfo
 //! 2003  uptime
 //! 2004  version
-//! 2005  mounts
-//! 2006  cmdline  (kernel command line — NOT /proc/self/cmdline)
-//! 2010  self/    (directory — resolved to caller's /proc/<pid>/ by VFS open)
-//! 2011  self/maps
-//! 2012  self/status
-//! 2013  self/cmdline
-//! 2014  self/stat
-//! 2015  self/exe
-//! 2016  self/comm
-//! 2017  self/environ
-//! 2018  self/auxv
-//! 2020  self/fd/ (directory)
-//! 2050  self/task/ (directory)
-//! 2051  self/task/<tid>/ (shared inode — tid encoded in open_path)
-//! 2052  self/task/<tid>/stat (shared inode)
-//! 2060  self/mountinfo
-//! 2061  self/cgroup
-//! 2062  self/oom_score_adj
-//! 2063  self/loginuid
+//! 2005  mounts      (link to self/mounts)
+//! 2006  cmdline     (kernel command line)
+//! 2007  stat
+//! 2008  loadavg
+//! 2009  filesystems
+//! 2010  self        (link to <pid> of the caller)
+//! 2011  thread-self (link to <pid>/task/<tid> of the caller)
 //! 2030  sys/     (directory)
 //! 2031  sys/vm/  (directory)
 //! 2032  sys/kernel/ (directory)
@@ -47,13 +36,16 @@
 //! 2042  sys/kernel/pid_max
 //! 2043  sys/kernel/random/uuid
 //! ```
+//! The directory of a process and everything below it is in `proc_pid`, with
+//! inode numbers from 65536 up.
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{FileSystemOps, FileStat, FileType, VfsError, VfsResult};
+use super::{proc_pid, FileSystemOps, FileStat, FileType, VfsError, VfsResult};
+use crate::proc::{Pid, Tid};
 
 // ── Inode constants ──────────────────────────────────────────────────────────
 
@@ -64,34 +56,15 @@ const INO_UPTIME:            u64 = 2003;
 const INO_VERSION:           u64 = 2004;
 const INO_MOUNTS:            u64 = 2005;
 const INO_CMDLINE:           u64 = 2006;
-const INO_SELF_DIR:          u64 = 2010;
-const INO_SELF_MAPS:         u64 = 2011;
-const INO_SELF_STATUS:       u64 = 2012;
-const INO_SELF_CMDLINE:      u64 = 2013;
-const INO_SELF_STAT:         u64 = 2014;
-const INO_SELF_EXE:          u64 = 2015;
-const INO_SELF_COMM:         u64 = 2016;
-const INO_SELF_ENVIRON:      u64 = 2017;
-const INO_SELF_AUXV:         u64 = 2018;
-const INO_SELF_FD_DIR:       u64 = 2020;
-// /proc/self/task  — per-thread subtree required by glibc start_thread
-// Range 2050-2059 reserved for task entries.
-const INO_SELF_TASK_DIR:     u64 = 2050; // /proc/self/task/
-const INO_SELF_TASK_TID_DIR: u64 = 2051; // /proc/self/task/<tid>/   (shared, tid in fd open_path)
-const INO_SELF_TASK_STAT:    u64 = 2052; // /proc/self/task/<tid>/stat
-// /proc/self/{mountinfo,cgroup,oom_score_adj,loginuid} — needed by glibc's
-// scandir hook, Mozilla's sandbox policy builder, and various process-info
-// probers (per proc(5)).  ENOENT here makes Mozilla fall back to a refuse-all
-// sandbox policy that then prevents glxtest from ever being spawned.
-const INO_SELF_MOUNTINFO:    u64 = 2060;
-const INO_SELF_CGROUP:       u64 = 2061;
-const INO_SELF_OOM_ADJ:      u64 = 2062;
-const INO_SELF_LOGINUID:     u64 = 2063;
+const INO_STAT:              u64 = 2007;
+const INO_LOADAVG:           u64 = 2008;
+const INO_FILESYSTEMS:       u64 = 2009;
+const INO_SELF:              u64 = 2010;
+const INO_THREAD_SELF:       u64 = 2011;
 const INO_SYS_DIR:           u64 = 2030;
 const INO_SYS_VM_DIR:        u64 = 2031;
 const INO_SYS_KERNEL_DIR:    u64 = 2032;
 const INO_SYS_KERNEL_RAND:   u64 = 2033;
-const INO_STAT:              u64 = 2007;
 const INO_OVERCOMMIT:        u64 = 2040;
 const INO_MAX_MAP_COUNT:     u64 = 2041;
 const INO_PID_MAX:           u64 = 2042;
@@ -111,9 +84,42 @@ const INO_DISABLE_IPV6_DEF:  u64 = 2076; // sys/net/ipv6/conf/default/disable_ip
 
 /// A read-only virtual filesystem mounted at `/proc`.
 ///
-/// All inode numbers are fixed constants — there is no mutable state.
-/// Content is generated fresh on every `read()` call.
+/// Its inode numbers mean the same in every mount of it.
 pub struct ProcFs;
+
+/// Who reads: an open descriptor, or a thread of the kernel that reads a file by
+/// name.
+#[derive(Clone, Copy, PartialEq)]
+enum Reader { Descriptor(Pid, usize), Thread(Tid) }
+
+/// The text each reader was last given, with its inode, the least recently used
+/// first.
+///
+/// The text of these files changes between any two reads.  A reader that takes
+/// it in several pieces must see one text, or lines are cut and repeated where
+/// it grew or shrank; so only a read from the start makes a new one.  A reader
+/// that has no text yet, or whose text was dropped for others, starts a new one
+/// where it is.
+static CONTINUED: spin::Mutex<Vec<(Reader, u64, Vec<u8>)>> = spin::Mutex::new(Vec::new());
+const CONTINUED_MAX: usize = 32;
+
+/// Descriptor `fd` of `pid` has been opened or closed: what was read through an
+/// earlier one of that number is not the text of the next.
+pub fn forget_reader(pid: Pid, fd: usize) {
+    CONTINUED.lock().retain(|k| k.0 != Reader::Descriptor(pid, fd));
+}
+
+/// A process or thread ID as a name in /proc: decimal, without leading zeros.
+pub fn parse_id(name: &str) -> Option<u64> {
+    let canonical = name.bytes().all(|b| b.is_ascii_digit()) && (name == "0" || !name.starts_with('0'));
+    // Bounded, so that it fits an inode number (see `proc_pid`).
+    name.parse().ok().filter(|&id: &u64| canonical && id < 1 << 45)
+}
+
+/// The caller as (process, thread).
+fn caller() -> (Pid, Tid) {
+    (crate::proc::current_pid_lockless(), crate::proc::current_tid())
+}
 
 impl ProcFs {
     pub fn new() -> Self {
@@ -128,10 +134,6 @@ impl ProcFs {
     fn file_type_for(inode: u64) -> Option<FileType> {
         match inode {
             INO_ROOT
-            | INO_SELF_DIR
-            | INO_SELF_FD_DIR
-            | INO_SELF_TASK_DIR
-            | INO_SELF_TASK_TID_DIR
             | INO_SYS_DIR
             | INO_SYS_VM_DIR
             | INO_SYS_KERNEL_DIR
@@ -146,22 +148,10 @@ impl ProcFs {
             | INO_MEMINFO
             | INO_UPTIME
             | INO_VERSION
-            | INO_MOUNTS
             | INO_CMDLINE
             | INO_STAT
-            | INO_SELF_MAPS
-            | INO_SELF_STATUS
-            | INO_SELF_CMDLINE
-            | INO_SELF_STAT
-            | INO_SELF_EXE
-            | INO_SELF_COMM
-            | INO_SELF_ENVIRON
-            | INO_SELF_AUXV
-            | INO_SELF_TASK_STAT
-            | INO_SELF_MOUNTINFO
-            | INO_SELF_CGROUP
-            | INO_SELF_OOM_ADJ
-            | INO_SELF_LOGINUID
+            | INO_LOADAVG
+            | INO_FILESYSTEMS
             | INO_OVERCOMMIT
             | INO_MAX_MAP_COUNT
             | INO_PID_MAX
@@ -169,67 +159,23 @@ impl ProcFs {
             | INO_DISABLE_IPV6_ALL
             | INO_DISABLE_IPV6_DEF => Some(FileType::RegularFile),
 
-            // /proc/self/fd/<N> entries — modelled as symlinks per the Linux
-            // procfs(5) contract.  Inode encoding: 3000 + fd_num (see
-            // `lookup` and `readdir` for the encoding).  The cap of 4096
-            // is 4× MAX_FDS_PER_PROCESS (currently 1024), giving headroom
-            // for future expansion of the per-process fd table without
-            // re-encoding inode numbers.
-            n if n >= 3000 && n < 3000 + 4096 => Some(FileType::SymLink),
+            INO_MOUNTS | INO_SELF | INO_THREAD_SELF => Some(FileType::SymLink),
 
             _ => None,
         }
     }
 
-    /// Generate the content for inodes that don't require caller-PID context.
-    /// Returns `None` for inodes whose content is generated by `vfs::fd_read()`
-    /// special-case dispatch (maps, status, stat, cmdline — all need PID).
+    /// The text of a file, or `None` for a directory or link.
     fn generate_content(inode: u64) -> Option<Vec<u8>> {
         match inode {
             INO_CPUINFO => Some(generate_cpuinfo()),
             INO_MEMINFO => Some(generate_meminfo()),
             INO_UPTIME  => Some(generate_uptime()),
             INO_VERSION => Some(generate_version()),
-            INO_MOUNTS  => Some(generate_mounts()),
+            INO_LOADAVG => Some(generate_loadavg()),
+            INO_FILESYSTEMS => Some(generate_filesystems()),
             INO_STAT    => Some(generate_stat()),
             INO_CMDLINE => Some(b"astryx_kernel root=/dev/ramdisk0 console=fb0\n".to_vec()),
-            // /proc/self/maps — real content from the calling process's VMA table.
-            // fd_read() intercepts this path first (see vfs/mod.rs) and delegates
-            // to generate_proc_maps() with the caller's PID.  This arm is the
-            // fallback when ProcFs::read() is invoked directly (e.g. from the
-            // kernel debug shell or a stat-only probe).
-            INO_SELF_MAPS     => Some(generate_proc_maps(crate::proc::current_pid())),
-            INO_SELF_STATUS   => Some(b"Name:\tastryx\nState:\tR (running)\nPid:\t1\nPPid:\t0\n".to_vec()),
-            INO_SELF_CMDLINE  => Some(b"astryx\0".to_vec()),
-            INO_SELF_STAT     => Some(b"1 (astryx) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 0 65536 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n".to_vec()),
-            // task/<tid>/stat — stub; real content generated by fd_read() using TID from path.
-            INO_SELF_TASK_STAT => Some(b"1 (astryx) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 0 65536 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n".to_vec()),
-            // /proc/self/mountinfo — stub (real content emitted by fd_read() to
-            // avoid re-entering MOUNTS.lock(); see generate_mountinfo()).
-            // Stub format per proc(5): the canonical 11-column mountinfo line.
-            INO_SELF_MOUNTINFO => Some(b"1 0 0:1 / / rw,relatime shared:1 - ramfs ramfs rw\n".to_vec()),
-            // /proc/self/cgroup — cgroup v2 unified hierarchy; no controllers.
-            // The "0::/" form is the universal "process not in any cgroup" reply.
-            INO_SELF_CGROUP    => Some(b"0::/\n".to_vec()),
-            // /proc/self/oom_score_adj — readable score adjustment.  Mozilla
-            // reads this to detect the [-1000, 1000] range; "0\n" is safe.
-            INO_SELF_OOM_ADJ   => Some(b"0\n".to_vec()),
-            // /proc/self/loginuid — per audit(7), -1 (0xFFFFFFFF as u32, written
-            // as 4294967295) means "no audit login uid set" which is the
-            // expected reply on a system without auditd.
-            INO_SELF_LOGINUID  => Some(b"4294967295\n".to_vec()),
-            INO_SELF_EXE      => Some(b"/disk/bin/init".to_vec()),
-            INO_SELF_COMM     => Some(b"astryx\n".to_vec()),
-            INO_SELF_ENVIRON  => Some(b"\0".to_vec()),
-            // auxv is intercepted by fd_read() which generates live content.
-            // Return a minimal AT_NULL pair as a non-empty stub.
-            INO_SELF_AUXV     => {
-                let mut v = [0u8; 16];
-                // AT_NULL (0), 0 — valid terminated auxvec
-                v[0..8].copy_from_slice(&0u64.to_le_bytes());
-                v[8..16].copy_from_slice(&0u64.to_le_bytes());
-                Some(v.to_vec())
-            }
             INO_OVERCOMMIT    => Some(b"0\n".to_vec()),
             INO_MAX_MAP_COUNT => Some(b"65530\n".to_vec()),
             INO_PID_MAX       => Some(b"65536\n".to_vec()),
@@ -249,153 +195,42 @@ impl ProcFs {
             _ => None,
         }
     }
-}
 
-impl FileSystemOps for ProcFs {
-    fn name(&self) -> &str { "procfs" }
-
-    fn lookup(&self, parent_inode: u64, name: &str) -> VfsResult<u64> {
-        match (parent_inode, name) {
-            (INO_ROOT, "cpuinfo")           => Ok(INO_CPUINFO),
-            (INO_ROOT, "meminfo")           => Ok(INO_MEMINFO),
-            (INO_ROOT, "uptime")            => Ok(INO_UPTIME),
-            (INO_ROOT, "version")           => Ok(INO_VERSION),
-            (INO_ROOT, "mounts")            => Ok(INO_MOUNTS),
-            (INO_ROOT, "cmdline")           => Ok(INO_CMDLINE),
-            (INO_ROOT, "stat")              => Ok(INO_STAT),
-            (INO_ROOT, "self")              => Ok(INO_SELF_DIR),
-            (INO_ROOT, "sys")               => Ok(INO_SYS_DIR),
-            // /proc/<numeric-pid> — resolve to INO_SELF_DIR so that child
-            // lookups (maps, status, …) use the shared per-process inode set.
-            // The fd's open_path retains the original numeric path so fd_read()
-            // can serve the *target* process's data (see vfs/mod.rs C4).
-            //
-            // Per proc(5): accessing /proc/<pid>/ for a nonexistent PID must
-            // return ENOENT — we validate here rather than at read time so
-            // that open(2) itself fails with the correct error code.
-            (INO_ROOT, name) if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) => {
-                let target_pid: crate::proc::Pid = name.parse().map_err(|_| VfsError::NotFound)?;
-                let exists = {
-                    let procs = crate::proc::PROCESS_TABLE.lock();
-                    procs.iter().any(|p| p.pid == target_pid)
-                };
-                if !exists {
-                    return Err(VfsError::NotFound);
-                }
-                Ok(INO_SELF_DIR)
-            }
-            (INO_SELF_DIR, "maps")          => Ok(INO_SELF_MAPS),
-            (INO_SELF_DIR, "status")        => Ok(INO_SELF_STATUS),
-            (INO_SELF_DIR, "cmdline")       => Ok(INO_SELF_CMDLINE),
-            (INO_SELF_DIR, "stat")          => Ok(INO_SELF_STAT),
-            (INO_SELF_DIR, "exe")           => Ok(INO_SELF_EXE),
-            (INO_SELF_DIR, "comm")          => Ok(INO_SELF_COMM),
-            (INO_SELF_DIR, "environ")       => Ok(INO_SELF_ENVIRON),
-            (INO_SELF_DIR, "auxv")          => Ok(INO_SELF_AUXV),
-            (INO_SELF_DIR, "fd")            => Ok(INO_SELF_FD_DIR),
-            // /proc/self/task/ — required by glibc start_thread for thread-specific stat
-            (INO_SELF_DIR, "task")          => Ok(INO_SELF_TASK_DIR),
-            // /proc/self/mountinfo — Mozilla sandbox policy enumerates filesystems
-            // via this; ENOENT used to make it fall back to a refuse-all policy
-            // that prevented glxtest from being spawned at all.
-            (INO_SELF_DIR, "mountinfo")     => Ok(INO_SELF_MOUNTINFO),
-            // /proc/self/cgroup — cgroup-aware userspace reads "0::/\n" for the
-            // unified hierarchy root on a system without cgroup controllers.
-            (INO_SELF_DIR, "cgroup")        => Ok(INO_SELF_CGROUP),
-            // /proc/self/oom_score_adj — Mozilla / systemd / pulseaudio all
-            // probe this; ENOENT makes them log noisy warnings.
-            (INO_SELF_DIR, "oom_score_adj") => Ok(INO_SELF_OOM_ADJ),
-            // /proc/self/loginuid — audit(7) login uid; -1 = unset.
-            (INO_SELF_DIR, "loginuid")      => Ok(INO_SELF_LOGINUID),
-            // /proc/self/task/<tid>/ — any numeric TID maps to the shared tid-dir inode.
-            (INO_SELF_TASK_DIR, name)
-                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) => {
-                Ok(INO_SELF_TASK_TID_DIR)
-            }
-            // /proc/self/task/<tid>/stat
-            (INO_SELF_TASK_TID_DIR, "stat") => Ok(INO_SELF_TASK_STAT),
-            (INO_SYS_DIR,  "vm")            => Ok(INO_SYS_VM_DIR),
-            (INO_SYS_DIR,  "kernel")        => Ok(INO_SYS_KERNEL_DIR),
-            (INO_SYS_DIR,  "net")           => Ok(INO_SYS_NET_DIR),
-            (INO_SYS_VM_DIR, "overcommit_memory") => Ok(INO_OVERCOMMIT),
-            (INO_SYS_VM_DIR, "max_map_count")     => Ok(INO_MAX_MAP_COUNT),
-            (INO_SYS_KERNEL_DIR, "pid_max")       => Ok(INO_PID_MAX),
-            (INO_SYS_KERNEL_DIR, "random")        => Ok(INO_SYS_KERNEL_RAND),
-            (INO_SYS_KERNEL_RAND, "uuid")         => Ok(INO_RAND_UUID),
-            // /proc/sys/net/ipv6/conf/{all,default}/disable_ipv6 — runtime IPv6
-            // toggle (see net::ipver).  Path components per the Linux
-            // ip-sysctl(7) layout.
-            (INO_SYS_NET_DIR,        "ipv6")         => Ok(INO_SYS_NET_IPV6_DIR),
-            (INO_SYS_NET_IPV6_DIR,   "conf")         => Ok(INO_SYS_NET_IPV6_CONF),
-            (INO_SYS_NET_IPV6_CONF,  "all")          => Ok(INO_SYS_NET_IPV6_ALL),
-            (INO_SYS_NET_IPV6_CONF,  "default")      => Ok(INO_SYS_NET_IPV6_DEF),
-            (INO_SYS_NET_IPV6_ALL,   "disable_ipv6") => Ok(INO_DISABLE_IPV6_ALL),
-            (INO_SYS_NET_IPV6_DEF,   "disable_ipv6") => Ok(INO_DISABLE_IPV6_DEF),
-            // /proc/self/fd/<N> — any numeric name is accepted (returns a stub inode)
-            (INO_SELF_FD_DIR, _) if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) => {
-                // Use the fd number as part of the inode.  The VFS readlink syscall
-                // handles /proc/self/fd/<N> specially anyway.
-                let n: u64 = name.parse().unwrap_or(0);
-                Ok(3000 + n)
-            }
-            _ => Err(VfsError::NotFound),
-        }
-    }
-
-    fn stat(&self, inode: u64) -> VfsResult<FileStat> {
-        // Dynamic files report size 0 — callers must not rely on size for reads.
-        // The VFS fd_read() path advances the offset through serve_dynamic_read()
-        // which re-generates content on every read call.
-        let file_type = Self::file_type_for(inode)
-            .ok_or(VfsError::NotFound)?;
-        let size = match file_type {
-            FileType::RegularFile => {
-                // Provide a non-zero size hint so callers that pre-allocate a
-                // buffer based on stat().size get *something* reasonable.
-                // Dynamic files may produce more or fewer bytes; callers must
-                // handle short or extended reads.
-                4096u64
-            }
-            FileType::Directory => 0,
-            _ => 0,
+    fn read_as(reader: Reader, inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        let take = |text: &[u8], buf: &mut [u8]| {
+            let rest = text.get(offset as usize..).unwrap_or(&[]);
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            n
         };
-        // oom_score_adj / loginuid are writable per proc(5).
-        let perms = match inode {
-            INO_SELF_OOM_ADJ | INO_SELF_LOGINUID => 0o644,
-            // disable_ipv6 sysctls are writable per the Linux sysctl contract.
-            INO_DISABLE_IPV6_ALL | INO_DISABLE_IPV6_DEF => 0o644,
-            _ => match file_type {
-                FileType::Directory   => 0o555,
-                FileType::RegularFile => 0o444,
-                _                     => 0o444,
-            },
-        };
-        Ok(FileStat {
-            inode,
-            file_type,
-            size,
-            permissions: perms,
-            created: 0,
-            modified: 0,
-            accessed: 0,
-        })
-    }
-
-    fn read(&self, inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        // For inodes whose content is generated entirely here.
-        let content = Self::generate_content(inode)
-            .ok_or(VfsError::IsADirectory)?;
-        let start = offset as usize;
-        if start >= content.len() {
-            return Ok(0);
+        if proc_pid::owns(inode) && proc_pid::stat(inode).is_err() {
+            return Err(VfsError::NoProcess); // also when its text is still kept
         }
-        let available = &content[start..];
-        let n = available.len().min(buf.len());
-        buf[..n].copy_from_slice(&available[..n]);
+        if offset != 0 {
+            let mut kept = CONTINUED.lock();
+            if let Some(i) = kept.iter().position(|k| (k.0, k.1) == (reader, inode)) {
+                kept[i..].rotate_left(1);
+                return Ok(kept.last().map_or(0, |k| take(&k.2, buf)));
+            }
+        }
+        let text = if proc_pid::owns(inode) {
+            proc_pid::content(inode)?
+        } else {
+            Self::generate_content(inode).ok_or(VfsError::IsADirectory)?
+        };
+        let n = take(&text, buf);
+        // Kept also when all of it fitted: the reader asks once more, for the
+        // end, and must not find a longer text there.
+        let mut kept = CONTINUED.lock();
+        kept.retain(|k| k.0 != reader);
+        if kept.len() >= CONTINUED_MAX { kept.remove(0); }
+        kept.push((reader, inode, text));
         Ok(n)
     }
 
-    fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {
+    /// The entries of a directory that are always there.
+    fn fixed_entries(inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {
+        macro_rules! l { ($n:expr, $i:expr) => { (String::from($n), $i, FileType::SymLink) }; }
         macro_rules! f { ($n:expr, $i:expr) => { (String::from($n), $i, FileType::RegularFile) }; }
         macro_rules! d { ($n:expr, $i:expr) => { (String::from($n), $i, FileType::Directory) }; }
         let entries: Vec<(String, u64, FileType)> = match inode {
@@ -404,60 +239,15 @@ impl FileSystemOps for ProcFs {
                 f!("meminfo",  INO_MEMINFO),
                 f!("uptime",   INO_UPTIME),
                 f!("version",  INO_VERSION),
-                f!("mounts",   INO_MOUNTS),
+                l!("mounts",   INO_MOUNTS),
                 f!("cmdline",  INO_CMDLINE),
                 f!("stat",     INO_STAT),
-                d!("self",     INO_SELF_DIR),
+                f!("loadavg",  INO_LOADAVG),
+                f!("filesystems", INO_FILESYSTEMS),
+                l!("self",     INO_SELF),
+                l!("thread-self", INO_THREAD_SELF),
                 d!("sys",      INO_SYS_DIR),
             ],
-            INO_SELF_DIR => alloc::vec![
-                f!("maps",          INO_SELF_MAPS),
-                f!("status",        INO_SELF_STATUS),
-                f!("cmdline",       INO_SELF_CMDLINE),
-                f!("stat",          INO_SELF_STAT),
-                f!("exe",           INO_SELF_EXE),
-                f!("comm",          INO_SELF_COMM),
-                f!("environ",       INO_SELF_ENVIRON),
-                f!("auxv",          INO_SELF_AUXV),
-                f!("mountinfo",     INO_SELF_MOUNTINFO),
-                f!("cgroup",        INO_SELF_CGROUP),
-                f!("oom_score_adj", INO_SELF_OOM_ADJ),
-                f!("loginuid",      INO_SELF_LOGINUID),
-                d!("fd",            INO_SELF_FD_DIR),
-                d!("task",          INO_SELF_TASK_DIR),
-            ],
-            INO_SELF_TASK_DIR => {
-                // Enumerate live threads of the calling process.
-                let pid = crate::proc::current_pid();
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(p) = procs.iter().find(|p| p.pid == pid) {
-                    p.threads.iter()
-                        .map(|&tid| (alloc::format!("{}", tid), INO_SELF_TASK_TID_DIR, FileType::Directory))
-                        .collect()
-                } else {
-                    alloc::vec![]
-                }
-            }
-            INO_SELF_TASK_TID_DIR => alloc::vec![
-                f!("stat", INO_SELF_TASK_STAT),
-            ],
-            INO_SELF_FD_DIR => {
-                // Return live fd entries for the calling process as symlinks.
-                // Each open fd is represented as a DT_LNK entry named by fd number.
-                let pid = crate::proc::current_pid();
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(p) = procs.iter().find(|p| p.pid == pid) {
-                    p.file_descriptors.iter().enumerate()
-                        .filter_map(|(i, slot)| {
-                            slot.as_ref().map(|_| {
-                                (alloc::format!("{}", i), 3000 + i as u64, FileType::SymLink)
-                            })
-                        })
-                        .collect()
-                } else {
-                    alloc::vec![]
-                }
-            }
             INO_SYS_DIR => alloc::vec![
                 d!("vm",     INO_SYS_VM_DIR),
                 d!("kernel", INO_SYS_KERNEL_DIR),
@@ -495,6 +285,119 @@ impl FileSystemOps for ProcFs {
         };
         Ok(entries)
     }
+}
+
+impl FileSystemOps for ProcFs {
+    fn name(&self) -> &str { "procfs" }
+
+    fn lookup(&self, parent_inode: u64, name: &str) -> VfsResult<u64> {
+        if proc_pid::owns(parent_inode) {
+            return proc_pid::lookup(parent_inode, name);
+        }
+        match (parent_inode, name) {
+            (INO_ROOT, "cpuinfo")           => Ok(INO_CPUINFO),
+            (INO_ROOT, "meminfo")           => Ok(INO_MEMINFO),
+            (INO_ROOT, "uptime")            => Ok(INO_UPTIME),
+            (INO_ROOT, "version")           => Ok(INO_VERSION),
+            (INO_ROOT, "mounts")            => Ok(INO_MOUNTS),
+            (INO_ROOT, "cmdline")           => Ok(INO_CMDLINE),
+            (INO_ROOT, "stat")              => Ok(INO_STAT),
+            (INO_ROOT, "loadavg")           => Ok(INO_LOADAVG),
+            (INO_ROOT, "filesystems")       => Ok(INO_FILESYSTEMS),
+            (INO_ROOT, "self")              => Ok(INO_SELF),
+            (INO_ROOT, "thread-self")       => Ok(INO_THREAD_SELF),
+            (INO_ROOT, "sys")               => Ok(INO_SYS_DIR),
+            (INO_ROOT, name) => {
+                // Process 0 is the kernel; only the kernel itself can see it.
+                let dir = parse_id(name)
+                    .filter(|&pid| pid != 0 || caller().0 == 0)
+                    .map(proc_pid::dir_inode)
+                    .ok_or(VfsError::NotFound)?;
+                proc_pid::stat(dir).map(|_| dir)
+            }
+            (INO_SYS_DIR,  "vm")            => Ok(INO_SYS_VM_DIR),
+            (INO_SYS_DIR,  "kernel")        => Ok(INO_SYS_KERNEL_DIR),
+            (INO_SYS_DIR,  "net")           => Ok(INO_SYS_NET_DIR),
+            (INO_SYS_VM_DIR, "overcommit_memory") => Ok(INO_OVERCOMMIT),
+            (INO_SYS_VM_DIR, "max_map_count")     => Ok(INO_MAX_MAP_COUNT),
+            (INO_SYS_KERNEL_DIR, "pid_max")       => Ok(INO_PID_MAX),
+            (INO_SYS_KERNEL_DIR, "random")        => Ok(INO_SYS_KERNEL_RAND),
+            (INO_SYS_KERNEL_RAND, "uuid")         => Ok(INO_RAND_UUID),
+            // /proc/sys/net/ipv6/conf/{all,default}/disable_ipv6 — runtime IPv6
+            // toggle (see net::ipver).  Path components per the Linux
+            // ip-sysctl(7) layout.
+            (INO_SYS_NET_DIR,        "ipv6")         => Ok(INO_SYS_NET_IPV6_DIR),
+            (INO_SYS_NET_IPV6_DIR,   "conf")         => Ok(INO_SYS_NET_IPV6_CONF),
+            (INO_SYS_NET_IPV6_CONF,  "all")          => Ok(INO_SYS_NET_IPV6_ALL),
+            (INO_SYS_NET_IPV6_CONF,  "default")      => Ok(INO_SYS_NET_IPV6_DEF),
+            (INO_SYS_NET_IPV6_ALL,   "disable_ipv6") => Ok(INO_DISABLE_IPV6_ALL),
+            (INO_SYS_NET_IPV6_DEF,   "disable_ipv6") => Ok(INO_DISABLE_IPV6_DEF),
+            _ => Err(VfsError::NotFound),
+        }
+    }
+
+    fn stat(&self, inode: u64) -> VfsResult<FileStat> {
+        // No file here has a size: its text is made when it is read.
+        if proc_pid::owns(inode) {
+            let (file_type, permissions) = proc_pid::stat(inode)?;
+            return Ok(FileStat {
+                inode, file_type, size: 0, permissions, created: 0, modified: 0, accessed: 0,
+            });
+        }
+        let file_type = Self::file_type_for(inode)
+            .ok_or(VfsError::NotFound)?;
+        let perms = match inode {
+            // disable_ipv6 sysctls are writable per the Linux sysctl contract.
+            INO_DISABLE_IPV6_ALL | INO_DISABLE_IPV6_DEF => 0o644,
+            _ => match file_type {
+                FileType::Directory   => 0o555,
+                FileType::SymLink     => 0o777,
+                _                     => 0o444,
+            },
+        };
+        Ok(FileStat {
+            inode,
+            file_type,
+            size: 0,
+            permissions: perms,
+            created: 0,
+            modified: 0,
+            accessed: 0,
+        })
+    }
+
+    fn read(&self, inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        Self::read_as(Reader::Thread(caller().1), inode, offset, buf)
+    }
+
+    fn read_through(&self, fd: (Pid, usize), inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        Self::read_as(Reader::Descriptor(fd.0, fd.1), inode, offset, buf)
+    }
+
+    fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {
+        Ok(self.readdir_keyed(inode)?.into_iter().skip(2).map(|e| (e.1, e.2, e.3)).collect())
+    }
+
+    /// With `.` and `..` and, in the root, the processes.  Fixed entries have keys
+    /// below 64; processes, threads and descriptors have 64 plus their number, so
+    /// that none moves when others come and go.
+    fn readdir_keyed(&self, inode: u64) -> VfsResult<Vec<(u64, String, u64, FileType)>> {
+        const FIXED: u64 = 2;
+        const NUMBERED: u64 = 64;
+        let mut out = alloc::vec![
+            (0, String::from("."), inode, FileType::Directory),
+            (1, String::from(".."), proc_pid::parent(inode).unwrap_or(INO_ROOT), FileType::Directory),
+        ];
+        if proc_pid::owns(inode) {
+            out.extend(proc_pid::readdir(inode)?.into_iter().map(|(k, n, i, t)| (NUMBERED + k, n, i, t)));
+        } else {
+            out.extend(Self::fixed_entries(inode)?.into_iter().zip(FIXED..).map(|((n, i, t), k)| (k, n, i, t)));
+        }
+        if inode == INO_ROOT {
+            proc_pid::list_processes(NUMBERED, &mut out);
+        }
+        Ok(out)
+    }
 
     // ── Unsupported write operations ─────────────────────────────────────────
 
@@ -504,11 +407,10 @@ impl FileSystemOps for ProcFs {
     /// being able to *write* to these without an error, even if the value is
     /// not persisted across reads.
     fn write(&self, inode: u64, _offset: u64, data: &[u8]) -> VfsResult<usize> {
+        if proc_pid::owns(inode) {
+            return proc_pid::write(inode, data);
+        }
         match inode {
-            // oom_score_adj / loginuid — accept, discard.  POSIX has no
-            // canonical behaviour here; the Linux contract is "write succeeds
-            // and returns the byte count" (per proc(5) / man 5 proc).
-            INO_SELF_OOM_ADJ | INO_SELF_LOGINUID => Ok(data.len()),
             // /proc/sys/net/ipv6/conf/{all,default}/disable_ipv6 — the
             // Linux-faithful runtime IPv6 toggle (see net::ipver).  Per the
             // sysctl contract a leading "1" disables IPv6, a leading "0"
@@ -541,45 +443,20 @@ impl FileSystemOps for ProcFs {
         Err(VfsError::PermissionDenied)
     }
 
-    fn truncate(&self, _inode: u64, _size: u64) -> VfsResult<()> {
-        Err(VfsError::PermissionDenied)
+    /// `echo 1 > file` opens with O_TRUNC; a writable file here has nothing to cut.
+    fn truncate(&self, inode: u64, _size: u64) -> VfsResult<()> {
+        if self.stat(inode)?.permissions & 0o222 != 0 { Ok(()) } else { Err(VfsError::PermissionDenied) }
     }
 
-    /// Resolve `/proc/self/fd/<N>` symlinks to the path the corresponding fd
-    /// was opened with.
-    ///
-    /// Per procfs(5), each entry in `/proc/<pid>/fd` is a symbolic link
-    /// pointing at the underlying file.  Programs (notably runtime loaders
-    /// and Mozilla's IPC layer) `openat(/proc/self/fd/<N>, ...)` to obtain
-    /// an independently-flagged handle on the same file — typically a
-    /// read-only dup of an `O_RDWR` memfd.
-    ///
-    /// The callable `pid` is the current task's pid (resolution always
-    /// applies to the caller, since this filesystem only supports the
-    /// `/proc/self/...` view; numeric pid paths are pre-redirected by
-    /// `vfs::open()`).
     fn readlink(&self, inode: u64) -> VfsResult<String> {
-        if !(3000..3000 + 4096).contains(&inode) {
-            return Err(VfsError::Unsupported);
+        let (pid, tid) = caller();
+        match inode {
+            _ if proc_pid::owns(inode) => proc_pid::readlink(inode),
+            INO_MOUNTS => Ok(String::from("self/mounts")),
+            INO_SELF => Ok(alloc::format!("{}", pid)),
+            INO_THREAD_SELF => Ok(alloc::format!("{}/task/{}", pid, tid)),
+            _ => Err(VfsError::InvalidArg),
         }
-        let fd_num = (inode - 3000) as usize;
-        let pid = crate::proc::current_pid();
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .ok_or(VfsError::NotFound)?;
-        let fd = proc
-            .file_descriptors
-            .get(fd_num)
-            .and_then(|slot| slot.as_ref())
-            .ok_or(VfsError::NotFound)?;
-        if fd.open_path.is_empty() {
-            // Anonymous fd (pipe, eventfd, socket): synthesise a stable
-            // name so callers that only need uniqueness still succeed.
-            return Ok(alloc::format!("/dev/fd/{}", fd_num));
-        }
-        Ok(fd.open_path.clone())
     }
 }
 
@@ -734,32 +611,42 @@ pub fn generate_cpuinfo() -> Vec<u8> {
     flags.push("syscall");
 
     let flags_str = flags.join(" ");
-    let ticks = crate::arch::x86_64::irq::get_ticks();
-    // Estimate MHz from ticks: we run at 100 Hz PIT, so each tick = 10ms.
-    // This is a rough placeholder — real TSC calibration would be needed.
-    let _ = ticks;
+    // The rate of the time-stamp counter, which is what the kernel measures.
+    let khz = crate::arch::x86_64::irq::TSC_PER_TICK.load(core::sync::atomic::Ordering::Relaxed)
+        * crate::arch::x86_64::irq::TICK_HZ / 1000;
+    // CPUID leaf 0x80000006, ECX bits 31..16: size of the L2 cache in KiB; leaf
+    // 0x80000008, EAX: address widths (Intel SDM Vol. 2A, CPUID).
+    use core::arch::x86_64::__cpuid;
+    let leaf = |n: u32| (__cpuid(0x8000_0000).eax >= n).then(|| __cpuid(n));
+    let cache_kb = leaf(0x8000_0006).map_or(0, |r| r.ecx >> 16);
+    let (phys, virt) = leaf(0x8000_0008).map_or((0, 0), |r| (r.eax & 0xff, r.eax >> 8 & 0xff));
 
-    let content = alloc::format!(
-        "processor\t: 0\n\
-         vendor_id\t: {vendor}\n\
-         cpu family\t: {family}\n\
-         model\t\t: {model}\n\
-         model name\t: {brand}\n\
-         stepping\t: {stepping}\n\
-         cpu MHz\t\t: 2000.000\n\
-         cache size\t: 4096 KB\n\
-         flags\t\t: {flags}\n\
-         bogomips\t: 4000.00\n\
-         address sizes\t: 48 bits virtual, 39 bits physical\n\
-         \n",
-        vendor   = vendor_str,
-        family   = family,
-        model    = model,
-        brand    = brand,
-        stepping = stepping,
-        flags    = flags_str,
-    );
-    out.extend_from_slice(content.as_bytes());
+    // The CPUs are of one kind: each block describes the one this runs on.
+    for cpu in 0..crate::arch::x86_64::apic::cpu_count().max(1) {
+        let content = alloc::format!(
+            "processor\t: {cpu}\n\
+             vendor_id\t: {vendor}\n\
+             cpu family\t: {family}\n\
+             model\t\t: {model}\n\
+             model name\t: {brand}\n\
+             stepping\t: {stepping}\n\
+             cpu MHz\t\t: {mhz}.{khz:03}\n\
+             cache size\t: {cache_kb} KB\n\
+             flags\t\t: {flags}\n\
+             bogomips\t: 0.00\n\
+             address sizes\t: {phys} bits physical, {virt} bits virtual\n\
+             \n",
+            vendor   = vendor_str,
+            family   = family,
+            model    = model,
+            brand    = brand,
+            stepping = stepping,
+            flags    = flags_str,
+            mhz      = khz / 1000,
+            khz      = khz % 1000,
+        );
+        out.extend_from_slice(content.as_bytes());
+    }
     out
 }
 
@@ -832,6 +719,8 @@ pub fn generate_meminfo() -> Vec<u8> {
     let reserved = crate::mm::pmm::reserved_page_count();
     let free = total.saturating_sub(used);
     let available = free;
+    let (cached, dirty) = crate::mm::cache::stats();
+    let (cached_kb, dirty_kb) = (cached * 4, dirty * 4);
     // Each PMM page = 4 KiB.
     let total_kb  = total.saturating_sub(reserved) * 4;
     // Fail closed: `MemFree` is derived from `used` and `MemTotal` from
@@ -845,13 +734,13 @@ pub fn generate_meminfo() -> Vec<u8> {
          MemFree:        {free_kb:>8} kB\n\
          MemAvailable:   {avail_kb:>8} kB\n\
          Buffers:               0 kB\n\
-         Cached:                0 kB\n\
+         Cached:         {cached_kb:>8} kB\n\
          SwapCached:            0 kB\n\
          Active:                0 kB\n\
          Inactive:              0 kB\n\
          SwapTotal:             0 kB\n\
          SwapFree:              0 kB\n\
-         Dirty:                 0 kB\n\
+         Dirty:          {dirty_kb:>8} kB\n\
          Writeback:             0 kB\n\
          AnonPages:             0 kB\n\
          Mapped:                0 kB\n\
@@ -864,13 +753,38 @@ pub fn generate_meminfo() -> Vec<u8> {
     content.into_bytes()
 }
 
-/// Generate `/proc/uptime` content: `<seconds>.<hundredths> <idle_secs>.<hundredths>\n`.
+/// `/proc/uptime`: seconds since boot, and the sum over all CPUs of the seconds
+/// they were idle (proc_uptime(5)).
 pub fn generate_uptime() -> Vec<u8> {
-    let ticks = crate::arch::x86_64::irq::get_ticks();
-    let secs = ticks / 100;
-    let frac = ticks % 100;
-    alloc::format!("{secs}.{frac:02} {secs}.{frac:02}\n", secs = secs, frac = frac)
-        .into_bytes()
+    use crate::proc::cputime::cpu_ticks;
+    let up = crate::arch::x86_64::irq::get_ticks();
+    let idle: u64 = (0..crate::arch::x86_64::apic::cpu_count()).map(|c| cpu_ticks(c)[2]).sum();
+    alloc::format!("{}.{:02} {}.{:02}\n", up / 100, up % 100, idle / 100, idle % 100).into_bytes()
+}
+
+/// The threads that run or could, and all threads.  Those of process 0, the
+/// kernel's idle loops, count as neither.
+fn count_threads() -> (usize, usize) {
+    use crate::proc::ThreadState::{Dead, Ready, Running};
+    let threads = crate::proc::THREAD_TABLE.lock();
+    let alive = threads.iter().filter(|t| t.pid != 0 && t.state != Dead);
+    let runnable = alive.clone().filter(|t| matches!(t.state, Running | Ready)).count();
+    (runnable, alive.count())
+}
+
+/// `/proc/loadavg` (proc_loadavg(5)).
+fn generate_loadavg() -> Vec<u8> {
+    let [one, five, fifteen] = crate::proc::cputime::load_averages();
+    let (runnable, all) = count_threads();
+    alloc::format!("{}.{:02} {}.{:02} {}.{:02} {}/{} {}\n",
+        one / 100, one % 100, five / 100, five % 100, fifteen / 100, fifteen % 100,
+        runnable, all, crate::proc::processes_created()).into_bytes()
+}
+
+/// `/proc/filesystems` (proc_filesystems(5)): the types that `/proc/mounts` can
+/// show, "nodev" for those that are not on a disk.
+fn generate_filesystems() -> Vec<u8> {
+    b"nodev\tramfs\nnodev\ttmpfs\nnodev\tprocfs\nnodev\tsysfs\n\text2\n\tfat32\n\tntfs\n".to_vec()
 }
 
 /// Generate `/proc/version` content.
@@ -924,10 +838,7 @@ pub(crate) fn mount_opts_for(path: &str, fstype: &str) -> &'static str {
 /// octal-escaped by [`mangle_field`] so single-pass tokenizers
 /// (getmntent_r / strtok / split_whitespace) parse each line into six fields.
 ///
-/// LOCKING: the caller must NOT hold `MOUNTS.lock()` when invoking this
-/// function — it acquires that lock itself.  `fd_read()` handles this by
-/// intercepting `/proc/mounts` before it reaches `ProcFs::read()`, which
-/// would otherwise already be holding `MOUNTS` (recursive-lock deadlock).
+/// LOCKING: takes `MOUNTS`, which `fs_at` has released before it dispatches.
 pub fn generate_mounts() -> Vec<u8> {
     // Snapshot (path, fstype) pairs under the MOUNTS lock, then release it
     // before formatting.  Keeping the critical section small avoids blocking
@@ -988,9 +899,7 @@ pub fn generate_mounts() -> Vec<u8> {
 /// only mounts; ENOENT used to make it fall back to a refuse-all policy that
 /// prevented the GPU-probe child (`glxtest`) from being spawned.
 ///
-/// LOCKING: this function acquires `MOUNTS.lock()` itself.  Callers must not
-/// hold it on entry.  `fd_read()` intercepts the path so this is always called
-/// outside the dispatch path.
+/// LOCKING: takes `MOUNTS`, as `generate_mounts` does.
 pub fn generate_mountinfo() -> Vec<u8> {
     // Snapshot under the MOUNTS lock, then release before formatting.
     let snapshot: alloc::vec::Vec<(alloc::string::String, alloc::string::String)> = {
@@ -1108,9 +1017,6 @@ pub fn generate_cgroup() -> Vec<u8> {
 /// The output is sorted by start address; the VMA list is always maintained
 /// in sorted order (`VmSpace::insert_vma`), so no re-sorting is needed here.
 ///
-/// This function is the single source of truth for maps content.  Both the
-/// VFS `fd_read` hot-path (`vfs/mod.rs`) and the ProcFs inode fallback
-/// delegate to it.
 pub fn generate_proc_maps(pid: crate::proc::Pid) -> Vec<u8> {
     use crate::mm::vma::{PROT_READ, PROT_WRITE, PROT_EXEC, MAP_SHARED, VmBacking};
 
@@ -1187,32 +1093,27 @@ pub fn generate_proc_maps(pid: crate::proc::Pid) -> Vec<u8> {
     out
 }
 
-/// Generate `/proc/stat` content.
-///
-/// Firefox's CPU topology detection code reads this to determine the number of
-/// online CPUs (lines starting with "cpu" followed by a digit) and get
-/// aggregate scheduler ticks.  A minimal two-line file (aggregate + cpu0)
-/// satisfies it.
+/// `/proc/stat` (proc_stat(5)).  Of the ten times of a CPU the kernel records
+/// user, system and idle; time in interrupts is part of the other two.  `intr`
+/// gives the total and then the 16 legacy interrupt lines.
 pub fn generate_stat() -> Vec<u8> {
-    let ticks = crate::arch::x86_64::irq::get_ticks();
-    // Provide plausible user/nice/system/idle values derived from the PIT tick counter.
-    // Fields: user nice system idle iowait irq softirq steal guest guest_nice
-    let user   = ticks / 4;
-    let system = ticks / 8;
-    let idle   = ticks.saturating_sub(user + system);
-    alloc::format!(
-        "cpu  {user} 0 {system} {idle} 0 0 0 0 0 0\n\
-         cpu0 {user} 0 {system} {idle} 0 0 0 0 0 0\n\
-         intr 0\n\
-         ctxt 0\n\
-         btime 1700000000\n\
-         processes 1\n\
-         procs_running 1\n\
-         procs_blocked 0\n",
-        user   = user,
-        system = system,
-        idle   = idle,
-    ).into_bytes()
+    use core::fmt::Write;
+    let cpus: Vec<[u64; 3]> = (0..crate::arch::x86_64::apic::cpu_count().max(1))
+        .map(crate::proc::cputime::cpu_ticks).collect();
+    let sum = |i: usize| cpus.iter().map(|c| c[i]).sum::<u64>();
+    let mut s = alloc::format!("cpu  {} 0 {} {} 0 0 0 0 0 0\n", sum(0), sum(1), sum(2));
+    for (n, [user, system, idle]) in cpus.iter().enumerate() {
+        let _ = write!(s, "cpu{} {} 0 {} {} 0 0 0 0 0 0\n", n, user, system, idle);
+    }
+    let _ = write!(s, "intr {}", crate::perf::total_interrupts());
+    for vector in 32..48 {
+        let _ = write!(s, " {}", crate::perf::interrupt_count(vector));
+    }
+    // procs_blocked: threads that wait for a disk are not told apart.
+    let _ = write!(s, "\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
+        crate::perf::context_switches(), crate::proc::vdso::wall_secs_at_boot(),
+        crate::proc::processes_created(), count_threads().0);
+    s.into_bytes()
 }
 
 // ── Legacy shell interface (unchanged) ──────────────────────────────────────

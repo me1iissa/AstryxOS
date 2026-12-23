@@ -60,6 +60,7 @@ pub fn create_user_thread(
     // Populate the run-time fields and mark the thread Ready in one lock region.
     {
         let mut threads = THREAD_TABLE.lock();
+        let comm = proc::current_comm(&threads);
         if let Some(t) = threads.iter_mut().find(|t| t.tid == tid) {
             proc::attach_fpu_state(t, fpu);
             // Route the first dispatch through the scheduler's first-run FPU
@@ -70,6 +71,7 @@ pub fn create_user_thread(
             t.user_entry_rsp = user_rsp;
             t.tls_base       = tls;
             t.context.cr3    = cr3;
+            t.name           = comm;
             t.fork_user_regs = parent_regs;
             // Safe to schedule now, unless a group exit has marked it Dead.
             if t.state == proc::ThreadState::Blocked {
@@ -233,6 +235,7 @@ fn create_user_process_impl(
             };
             // Store auxv/envp for /proc/self/auxv and /proc/self/environ.
             p.auxv = result.auxv.clone();
+            p.info.cmdline = proc::join_strings(argv);
             p.envp = envp.iter().map(|s| alloc::string::String::from(*s)).collect();
             // Initialize signal state for Linux user processes.
             // Without this, rt_sigaction returns -1 and signal handlers
