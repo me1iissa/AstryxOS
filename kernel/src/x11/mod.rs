@@ -8,7 +8,8 @@
 //!   DestroyWindow(4), MapWindow(8), UnmapWindow(10), ConfigureWindow(12),
 //!   GetGeometry(14), QueryTree(15).
 //! - Atoms: InternAtom(16), GetAtomName(17).
-//! - Properties: ChangeProperty(18), DeleteProperty(19), GetProperty(20), ListProperties(21).
+//! - Properties: ChangeProperty(18), DeleteProperty(19), GetProperty(20), ListProperties(21),
+//!   RotateProperties(114).
 //! - Input: SelectInput(25), grabs and AllowEvents(26-35), QueryPointer(38), WarpPointer(41),
 //!   SetInputFocus(42), GetInputFocus(43), QueryKeymap(44).
 //! - Fonts: OpenFont(45), CloseFont(46), QueryFont(47), ListFonts(49).
@@ -28,12 +29,18 @@
 
 pub mod atoms;
 mod colors;
+mod extreq;
 mod input;
+mod interclient;
 pub mod draw;
 pub mod keymap;
+mod property;
 pub mod proto;
 pub mod resource;
 pub mod event;
+mod transport;
+#[cfg(feature = "test-mode")]
+pub use transport::{test_queued_bytes, test_skip_time};
 
 extern crate alloc;
 use alloc::boxed::Box;
@@ -86,6 +93,12 @@ struct Client {
     /// Per-client event mask selected on the root window (updated by
     /// ChangeWindowAttributes when the target is ROOT_WINDOW_ID).
     root_event_mask: u32,
+    /// Events this client selected on windows of other clients: (window, mask).
+    foreign_masks:   Vec<(u32, u32)>,
+    /// Bytes the client's socket had no room for yet.
+    out:             transport::Output,
+    /// A pass ended with requests of this client still to be served.
+    more:            bool,
     /// Persistent receive-reassembly buffer.  A single X request can be larger
     /// than one socket read returns (the AF_UNIX recv ring is bounded, and a
     /// BIG-REQUESTS PutImage can be up to MAX_REQUEST_BYTES), so request bytes
@@ -97,8 +110,6 @@ struct Client {
     /// Guards against two concurrent `service_fd` calls (poll() can run on more
     /// than one CPU) draining the same client's `recv` buffer simultaneously.
     servicing:       bool,
-    /// `recv` holds complete requests: the client's turn ended before them.
-    more:            bool,
     resources:       Box<ResourceTable>,
 }
 
@@ -108,8 +119,9 @@ impl Client {
         Client { fd, seq: 0, setup_done: false,
                  id_base: (slot as u32 + 1) << RESOURCE_ID_BITS,
                  root_event_mask: 0,
+                 foreign_masks: Vec::new(), out: transport::Output::new(), more: false,
                  recv: alloc::vec::Vec::new(),
-                 servicing: false, more: false,
+                 servicing: false,
                  resources: Box::new(ResourceTable::new()) }
     }
     /// Whether `id` lies in the range assigned to this client.
@@ -149,7 +161,7 @@ impl Client {
             let s = core::str::from_utf8(&hx[..p]).unwrap_or("");
             crate::serial_println!("[X11EVTHEX] type={}: {}", etype, s);
         }
-        unix::write(self.fd, data);
+        self.out.send(self.fd, data);
     }
     /// Send an event another client or an input device caused, stamped with
     /// this client's own request number.
@@ -173,19 +185,12 @@ impl Client {
 
 // ── Selection owner table ─────────────────────────────────────────────────────
 
-const MAX_SELECTIONS: usize = 8;
-
 #[derive(Clone, Copy)]
 struct SelectionOwner {
-    selection: u32,   // selection atom ID (0 = unused slot)
+    selection: u32,   // selection atom ID
     owner:     u32,   // owner window ID (0 = no current owner)
     owner_fd:  u64,   // client fd that set ownership (u64::MAX = none)
     timestamp: u32,   // X timestamp when ownership was acquired
-}
-impl SelectionOwner {
-    const fn empty() -> Self {
-        SelectionOwner { selection: 0, owner: 0, owner_fd: u64::MAX, timestamp: 0 }
-    }
 }
 
 // ── Server state ─────────────────────────────────────────────────────────────
@@ -195,9 +200,9 @@ struct Server {
     listen_fd:       u64,
     clients:         [Option<Client>; MAX_CLIENTS],
     /// Properties on the root window (shared across all clients).
-    root_properties: [Option<resource::PropertyEntry>; resource::MAX_PROPERTIES],
+    root_properties: property::PropertyList,
     /// ICCCM selection ownership table.
-    selections:      [SelectionOwner; MAX_SELECTIONS],
+    selections:      Vec<SelectionOwner>,
     /// Server-global input focus window.  Per X11 protocol §SetInputFocus,
     /// focus is a server-wide resource, not per-connection.  All clients share
     /// this value; the last SetInputFocus request wins.
@@ -215,8 +220,8 @@ impl Server {
             initialized:     false,
             listen_fd:       0,
             clients:         [const { None }; MAX_CLIENTS],
-            root_properties: [const { None }; resource::MAX_PROPERTIES],
-            selections:      [SelectionOwner::empty(); MAX_SELECTIONS],
+            root_properties: property::PropertyList::new(),
+            selections:      Vec::new(),
             focus_window:    proto::ROOT_WINDOW_ID,
             seat:            input::Seat::new(),
             input:           keymap::InputState::new(),
@@ -230,9 +235,7 @@ impl Server {
     fn remove_client(&mut self, slot: usize) {
         draw::destroy_windows_of(self, slot);
         let Some(c) = self.clients[slot].take() else { return };
-        for s in self.selections.iter_mut() {
-            if s.owner_fd == c.fd { *s = SelectionOwner::empty(); }
-        }
+        self.forget_gone_windows();
         input::client_gone(self, slot);
         glx_release_client(c.fd);
         unix::close(c.fd);
@@ -308,75 +311,6 @@ fn glx_release_client(fd: u64) {
 #[inline] fn w16(b: &mut [u8], o: usize, v: u16) { proto::write_u16le(b, o, v); }
 #[inline] fn w32(b: &mut [u8], o: usize, v: u32) { proto::write_u32le(b, o, v); }
 
-// ── Root-window property helpers ─────────────────────────────────────────────
-
-/// Set a property in a raw property-array (same semantics as WindowData::set_property).
-fn prop_arr_set(arr: &mut [Option<resource::PropertyEntry>; resource::MAX_PROPERTIES],
-                name: u32, type_: u32, format: u8, data: &[u8], mode: u8) {
-    let copy_len = data.len().min(resource::MAX_PROPERTY_DATA);
-    for slot in arr.iter_mut() {
-        if let Some(p) = slot {
-            if p.name == name {
-                match mode {
-                    1 => { /* prepend: put new data before existing — just replace for simplicity */
-                        let old_len = p.len;
-                        let new_len = (copy_len + old_len).min(resource::MAX_PROPERTY_DATA);
-                        p.data.copy_within(0..old_len.min(resource::MAX_PROPERTY_DATA - copy_len), copy_len);
-                        p.data[..copy_len].copy_from_slice(&data[..copy_len]);
-                        p.len = new_len;
-                    }
-                    2 => { /* append */
-                        let start = p.len;
-                        let room  = resource::MAX_PROPERTY_DATA.saturating_sub(start);
-                        let n = copy_len.min(room);
-                        p.data[start..start+n].copy_from_slice(&data[..n]);
-                        p.len = start + n;
-                    }
-                    _ => { /* replace */
-                        p.data[..copy_len].copy_from_slice(&data[..copy_len]);
-                        p.len = copy_len;
-                        p.type_ = type_; p.format = format;
-                    }
-                }
-                return;
-            }
-        }
-    }
-    // Insert new entry.
-    for slot in arr.iter_mut() {
-        if slot.is_none() {
-            let mut p = resource::PropertyEntry::empty();
-            p.name = name; p.type_ = type_; p.format = format;
-            p.data[..copy_len].copy_from_slice(&data[..copy_len]);
-            p.len = copy_len;
-            *slot = Some(p);
-            return;
-        }
-    }
-}
-
-/// Get a property from a raw property-array; returns (type_, format, len, data_copy).
-fn prop_arr_get(arr: &[Option<resource::PropertyEntry>; resource::MAX_PROPERTIES], name: u32)
-    -> Option<(u32, u8, usize, [u8; resource::MAX_PROPERTY_DATA])> {
-    for slot in arr.iter() {
-        if let Some(p) = slot {
-            if p.name == name {
-                let mut buf = [0u8; resource::MAX_PROPERTY_DATA];
-                buf[..p.len].copy_from_slice(&p.data[..p.len]);
-                return Some((p.type_, p.format, p.len, buf));
-            }
-        }
-    }
-    None
-}
-
-/// Delete a property from a raw property-array.
-fn prop_arr_del(arr: &mut [Option<resource::PropertyEntry>; resource::MAX_PROPERTIES], name: u32) {
-    for slot in arr.iter_mut() {
-        if let Some(p) = slot { if p.name == name { *slot = None; return; } }
-    }
-}
-
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Bind and listen on `/tmp/.X11-unix/X0`.
@@ -429,8 +363,7 @@ pub fn init() {
         for (i, &a) in supported.iter().enumerate() {
             proto::write_u32le(&mut buf, i * 4, a);
         }
-        prop_arr_set(&mut srv.root_properties,
-            net_supported, atoms::ATOM_ATOM, 32,
+        let _ = srv.root_properties.change(net_supported, atoms::ATOM_ATOM, 32,
             &buf[..supported.len() * 4], 0);
     }
     X11_INITIALIZED.store(true, Ordering::Release);
@@ -715,6 +648,7 @@ pub fn poll() {
             });
             if dead { srv.remove_client(i); }
         }
+        transport::flush_all(&mut srv);
     }
 
     while unix::has_pending(lfd) {
@@ -785,41 +719,96 @@ fn service_fd(fd: u64) {
     // read loop.  Moving `recv` out (rather than holding SERVER across the parse
     // loop) is mandatory: per-op handlers re-take SERVER via `with_client`, so
     // holding it across dispatch would deadlock.
-    let mut more;
     let mut recv = {
         let mut srv = SERVER.lock();
         match srv.clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd) {
             Some(c) if !c.servicing => {
                 c.servicing = true;
-                more = c.more;
                 core::mem::take(&mut c.recv)
             }
             _ => return,
         }
     };
 
-    // Drain every byte currently queued on the socket and append it to the
-    // reassembly buffer.  Draining fully (rather than a single ≤4096 read) frees
-    // the peer's bounded AF_UNIX send ring promptly, so a client streaming a
-    // request larger than the ring (e.g. a 128 KiB BIG-REQUESTS PutImage) can
-    // push the remainder — without this, a request bigger than the recv ring
-    // could never be fully delivered.
+    // Read and serve by turns, until the socket is empty or this client has had
+    // its share of the pass, in requests, bytes or time.  Freeing the bounded
+    // socket buffer promptly lets a client stream a request larger than that
+    // buffer (e.g. a 128 KiB BIG-REQUESTS PutImage).  What is not read stays in
+    // the socket, where it makes a client that sends faster than it is served
+    // wait; so `recv` never holds more than one unfinished request and one chunk.
+    let mut setup = false;
+    with_client(fd, |c| setup = c.setup_done);
     let mut chunk = [0u8; 4096];
-    let mut overflow = false;
-    // What is left from the last turn comes first; the socket, which then fills,
-    // makes a client wait that sends faster than it can be served.
-    while !more {
-        let n = unix::read(fd, &mut chunk);
-        if n <= 0 { break; } // -EAGAIN (empty) / EOF / error → stop draining
-        let n = n as usize;
-        // DoS guard: never let the per-client buffer exceed the advertised
-        // maximum request length.  A pending request larger than the cap is a
-        // protocol violation (or hostile input); disconnect the client rather
-        // than grow the buffer unbounded (panic=abort makes OOM fatal).
-        if recv.len() + n > MAX_REQUEST_BYTES {
-            overflow = true;
-            break;
+    let start = crate::arch::x86_64::irq::get_ticks();
+    let (mut requests, mut bytes) = (0usize, 0usize);
+    let mut off = 0usize;
+    let mut more = true;
+    while (requests == 0 || crate::arch::x86_64::irq::get_ticks() - start < PASS_TICKS)
+        && requests < transport::PASS_REQUESTS && bytes < transport::PASS_BYTES
+        && transport::may_continue(fd)
+    {
+        if !setup {
+            // The first message (ClientHello) may itself span reads.  Only consume
+            // it once fully buffered; otherwise retain everything for the next read.
+            match try_parse_setup(&recv[off..]) {
+                SetupParse::NeedMore => {}
+                SetupParse::Consumed(used) => {
+                    handle_setup(fd, &recv[off..off + used]);
+                    off += used;
+                    setup = true;
+                    continue;
+                }
+                SetupParse::Failed(reason) => {
+                    send_fail(fd, reason);
+                    // Drop all buffered bytes for a failed setup; the client is
+                    // expected to close after a failure reply.
+                    off = recv.len();
+                    more = false;
+                    break;
+                }
+            }
+        } else {
+            // Dispatch one request if it is complete.
+            match transport::request_len(&recv[off..]) {
+                Err(()) => {
+                    // Cannot resync; drop the client.
+                    disconnect_client(fd);
+                    return; // `recv` (the local Vec) is dropped — client state is gone.
+                }
+                Ok(Some(len)) if off + len <= recv.len() => {
+                    let end = off + len;
+                    if !transport::reply_fits(&recv[off..end]) { break; }
+                    if r16(&recv, off + 2) == 0 {
+                        // Big request: normalise to standard layout before dispatch so
+                        // the per-op handlers (which read fields at fixed standard
+                        // offsets) see a conventional request.  Splice out the inserted
+                        // 4-byte extended-length word: keep the 4-byte header
+                        // [off..off+4], then the body [off+8..end].
+                        let mut norm = alloc::vec::Vec::with_capacity(len - 4);
+                        norm.extend_from_slice(&recv[off..off + 4]);
+                        norm.extend_from_slice(&recv[off + 8..end]);
+                        handle_request(fd, &norm);
+                    } else {
+                        // Dispatch the complete request in place.  `handle_request` may
+                        // re-enter the X11 server (event delivery) but never touches this
+                        // client's `recv` — it was moved out and is protected by the
+                        // `servicing` guard — so borrowing a slice of the local buffer
+                        // across the call is sound and avoids a per-request copy.
+                        handle_request(fd, &recv[off..end]);
+                    }
+                    off = end;
+                    requests += 1;
+                    continue;
+                }
+                Ok(_) => {} // not fully buffered yet
+            }
         }
+        recv.drain(..off);
+        off = 0;
+        let n = unix::read(fd, &mut chunk);
+        if n <= 0 { more = false; break; } // -EAGAIN (empty) / EOF / error
+        let n = n as usize;
+        bytes += n;
         recv.extend_from_slice(&chunk[..n]);
         // [X11SVC] read-chunk trace: one line per 4 KiB chunk drained from a
         // client fd.  Under Firefox (which streams MOZ_LOG over its stderr fd
@@ -828,104 +817,6 @@ fn service_fd(fd: u64) {
         // see the [X11POLL] note above for the cadence-starvation rationale.
         #[cfg(any(feature = "firefox-test-trace", feature = "xeyes-test"))]
         crate::serial_println!("[X11SVC] fd={} read {} bytes (buffered={})", fd, n, recv.len());
-    }
-
-    if overflow {
-        #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
-        crate::serial_println!("[X11SVC] fd={} pending request exceeds max ({} bytes) — disconnecting",
-            fd, MAX_REQUEST_BYTES);
-        disconnect_client(fd);
-        return; // `recv` (the local Vec) is dropped — client state is gone.
-    }
-
-    // Is the connection-setup handshake complete?  (Re-read under the lock; it
-    // may have been set by a prior `service_fd` for the same fd.)
-    let setup = {
-        let s = SERVER.lock();
-        s.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-         .map(|c| c.setup_done).unwrap_or(false)
-    };
-
-    let mut off = 0usize;
-    more = false;
-    if !setup {
-        // The first message (ClientHello) may itself span reads.  Only consume
-        // it once fully buffered; otherwise retain everything for the next read.
-        match try_parse_setup(&recv) {
-            SetupParse::NeedMore => off = 0,
-            SetupParse::Consumed(used) => { handle_setup(fd, &recv[..used]); off = used; }
-            SetupParse::Failed(reason) => {
-                send_fail(fd, reason);
-                // Drop all buffered bytes for a failed setup; the client is
-                // expected to close after a failure reply.
-                off = recv.len();
-            }
-        }
-    }
-
-    if setup {
-        // Request-stream parse loop over the persistent buffer.  Dispatch every
-        // COMPLETE request and advance `off`; stop (retaining the tail) at the
-        // first request that is not yet fully buffered.
-        let start = crate::arch::x86_64::irq::get_ticks();
-        while off + 4 <= recv.len() {
-            if off > 0 && crate::arch::x86_64::irq::get_ticks() - start >= PASS_TICKS { more = true; break; }
-            let data = &recv[..];
-            // X11 core request length is a 16-bit count of 4-byte units
-            // (§Requests).  Under the BIG-REQUESTS extension a length field of 0
-            // means the real length is the following 32-bit word (in 4-byte
-            // units), inserted between the 4-byte request header and the body —
-            // so the body that would normally start at offset 4 starts at
-            // offset 8.  Treating length 0 as "stop parsing" would silently drop
-            // this request and every request batched after it, desynchronising
-            // the client's reply/sequence stream.  (X11 BIG-REQUESTS extension.)
-            let short_len = r16(data, off + 2) as usize;
-            let req_len_units = if short_len == 0 {
-                // Need the inserted 32-bit length word to know the real size.
-                if off + 8 > data.len() { break; } // not yet buffered → wait
-                // A big request always spans ≥ 2 units (header + inserted word).
-                // A reported length of 0 or 1 is malformed; accepting it makes
-                // the body splice [off+8..end] have start > end → slice panic
-                // (panic=abort would take the kernel down on hostile input).
-                let big = r32(data, off + 4) as usize;
-                if big < 2 {
-                    // Malformed big request — cannot resync; drop the client.
-                    disconnect_client(fd);
-                    return;
-                }
-                big
-            } else {
-                short_len
-            };
-            let end = off + req_len_units * 4;
-            // Sanity: a non-overflowing end that is still past what we have
-            // buffered means the request is incomplete → retain and wait.
-            if end <= off { // overflow / malformed length
-                disconnect_client(fd);
-                return;
-            }
-            if end > recv.len() { break; } // not fully buffered yet → wait
-
-            if short_len == 0 {
-                // Big request: normalise to standard layout before dispatch so
-                // the per-op handlers (which read fields at fixed standard
-                // offsets) see a conventional request.  Splice out the inserted
-                // 4-byte extended-length word: keep the 4-byte header
-                // [off..off+4], then the body [off+8..end].
-                let mut norm = alloc::vec::Vec::with_capacity(4 + (end - (off + 8)));
-                norm.extend_from_slice(&recv[off..off + 4]);
-                norm.extend_from_slice(&recv[off + 8..end]);
-                handle_request(fd, &norm);
-            } else {
-                // Dispatch the complete request in place.  `handle_request` may
-                // re-enter the X11 server (event delivery) but never touches this
-                // client's `recv` — it was moved out and is protected by the
-                // `servicing` guard — so borrowing a slice of the local buffer
-                // across the call is sound and avoids a per-request copy.
-                handle_request(fd, &recv[off..end]);
-            }
-            off = end;
-        }
     }
 
     // Drain the consumed prefix; retain the partial tail for the next read.
@@ -1135,12 +1026,8 @@ fn handle_request(fd: u64, data: &[u8]) {
     let seq = { let mut srv = SERVER.lock();
         match srv.clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd) {
             Some(c) => c.next_seq(), None => return } };
-    if !draw::length_ok(data) {
-        let minor = if opcode >= 128 { data[1] } else { 0 };
-        with_client(fd, |c| c.send_error_minor(proto::ERR_LENGTH, 0, minor, opcode));
-        return;
-    }
-    if new_id_refused(fd, data) { return; }
+    if extreq::wrong_length(fd, data) || new_id_refused(fd, data) { return; }
+    if interclient::handle(fd, data, seq) { return; }
     // Snapshot the compositor's damage-accounted counter: a handler that reports
     // fine per-rectangle damage (see `draw`) advances it, which
     // suppresses the coarse full-surface fallback below.  Handlers we have not
@@ -1149,8 +1036,7 @@ fn handle_request(fd: u64, data: &[u8]) {
     let pre_noted = crate::gui::compositor::damage_noted_seq();
     match opcode {
         proto::OP_CREATE_WINDOW         => op_create_window(fd, data, seq),
-        proto::OP_CHANGE_WINDOW_ATTRS   => op_change_win_attrs(fd, data),
-        proto::OP_GET_WINDOW_ATTRS      => op_get_win_attrs(fd, data, seq),
+        proto::OP_CHANGE_WINDOW_ATTRS   => { op_change_win_attrs(fd, data); interclient::window_attributes_changed(fd, data); }
         proto::OP_DESTROY_WINDOW | proto::OP_DESTROY_SUBWINDOWS
         | proto::OP_UNMAP_WINDOW | proto::OP_UNMAP_SUBWINDOWS => draw::remove_windows(fd, data),
         proto::OP_CHANGE_SAVE_SET       => {} // ICCCM bookkeeping; ignored
@@ -1159,18 +1045,8 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_MAP_SUBWINDOWS        => op_map_subwindows(fd, data, seq),
         proto::OP_CIRCULATE_WINDOW      => {} // no Z-order beyond top window
         proto::OP_CONFIGURE_WINDOW      => draw::configure_window(fd, data),
-        proto::OP_GET_GEOMETRY          => op_get_geometry(fd, data, seq),
-        proto::OP_QUERY_TREE            => op_query_tree(fd, data, seq),
         proto::OP_INTERN_ATOM           => op_intern_atom(fd, data, seq),
         proto::OP_GET_ATOM_NAME         => op_get_atom_name(fd, data, seq),
-        proto::OP_CHANGE_PROPERTY       => op_change_property(fd, data),
-        proto::OP_DELETE_PROPERTY       => op_delete_property(fd, data),
-        proto::OP_GET_PROPERTY          => op_get_property(fd, data, seq),
-        proto::OP_LIST_PROPERTIES       => op_list_properties(fd, data, seq),
-        proto::OP_SET_SELECTION_OWNER   => op_set_selection_owner(fd, data, seq),
-        proto::OP_GET_SELECTION_OWNER   => op_get_selection_owner(fd, data, seq),
-        proto::OP_CONVERT_SELECTION     => op_convert_selection(fd, data, seq),
-        proto::OP_SEND_EVENT            => op_send_event(fd, data, seq),
         proto::OP_GRAB_POINTER | proto::OP_GRAB_KEYBOARD => input::op_grab_device(fd, data, seq),
         proto::OP_UNGRAB_POINTER | proto::OP_UNGRAB_KEYBOARD => input::op_ungrab_device(fd, data),
         proto::OP_GRAB_BUTTON | proto::OP_GRAB_KEY => input::op_grab_passive(fd, data),
@@ -1180,7 +1056,6 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_GRAB_SERVER           => {}
         proto::OP_UNGRAB_SERVER         => {}
         proto::OP_QUERY_POINTER         => input::op_query_pointer(fd, data, seq),
-        proto::OP_TRANSLATE_COORDINATES => op_translate_coordinates(fd, data, seq),
         proto::OP_WARP_POINTER          => {}
         proto::OP_SET_INPUT_FOCUS       => input::op_set_input_focus(fd, data),
         proto::OP_GET_INPUT_FOCUS       => input::op_get_input_focus(fd, seq),
@@ -1245,8 +1120,7 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_GET_MODIFIER_MAPPING  => op_get_modifier_mapping(fd, seq),
         proto::OP_NO_OPERATION          => {}
         _ => {
-            #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
-            crate::serial_println!("[X11] unknown opcode={} len={}", opcode, data.len());
+            extreq::log_unknown(opcode, 0);
             with_client(fd, |c| c.send_error(proto::ERR_REQUEST, 0, opcode));
         }
     }
@@ -1360,8 +1234,9 @@ fn op_change_win_attrs(fd: u64, data: &[u8]) {
     with_client(fd, |c| {
         if wid == proto::ROOT_WINDOW_ID {
             // Root window has no per-client resource entry.  Track CWEventMask
-            // changes in Client::root_event_mask so that deliver_property_notify
-            // and op_send_event can respect the per-client root event mask.
+            // changes in Client::root_event_mask so that events sent to
+            // the root (see `interclient` and `input`) respect the per-client
+            // root event mask.
             // Per X11 protocol §ChangeWindowAttributes, setting CWEventMask on
             // root registers the client's interest in root-window events.
             let mut vi = 12usize;
@@ -1402,34 +1277,6 @@ fn op_change_win_attrs(fd: u64, data: &[u8]) {
             if vmask & proto::CW_COLORMAP          != 0 { vi += 4; }
             if vmask & proto::CW_CURSOR            != 0 { let _ = vi; }
         }
-    });
-}
-
-// ── GetWindowAttrs (3) ───────────────────────────────────────────────────────
-
-fn op_get_win_attrs(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 8 { return; }
-    let wid = r32(data, 4);
-    with_client(fd, |c| {
-        // Look up window
-        let info = c.resources.entries.iter()
-            .filter_map(|s| s.as_ref()).find(|r| r.id == wid)
-            .and_then(|r| if let ResourceBody::Window(ref w) = r.body {
-                Some((w.visual, w.class, w.event_mask, w.mapped)) } else { None });
-        let (visual, class, evmask, mapped) = if let Some(v) = info { v }
-            else if wid == proto::ROOT_WINDOW_ID {
-                (proto::ROOT_VISUAL, 1u16, 0u32, true)
-            } else {
-                c.send_error(proto::ERR_WINDOW, wid, proto::OP_GET_WINDOW_ATTRS); return;
-            };
-        let mut b = [0u8; 44];
-        b[0]=1; b[1]=0; w16(&mut b,2,seq); w32(&mut b,4,3);
-        w32(&mut b,8,visual); w16(&mut b,12,class);
-        b[14]=1; b[15]=1;
-        b[26] = if mapped { 2 } else { 0 };
-        w32(&mut b,28,proto::DEFAULT_COLORMAP);
-        w32(&mut b,32,evmask); w32(&mut b,36,evmask);
-        c.send(&b);
     });
 }
 
@@ -1695,50 +1542,6 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
     input::windows_changed();
 }
 
-// ── GetGeometry (14) ──────────────────────────────────────────────────────────
-
-fn op_get_geometry(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 8 { return; }
-    let draw = r32(data, 4);
-    with_client(fd, |c| {
-        // Try to find the drawable in the resource table
-        let info = c.resources.entries.iter().filter_map(|s| s.as_ref())
-            .find(|r| r.id == draw)
-            .map(|r| match &r.body {
-                ResourceBody::Window(w) => (w.width,w.height,w.depth,w.x as u16,w.y as u16,w.border_width),
-                ResourceBody::Pixmap(p) => (p.width,p.height,p.depth,0u16,0u16,0u16),
-                _ => (0,0,0,0,0,0),
-            });
-        let (w_,h_,dep,x_,y_,bw_) = info.unwrap_or_else(|| {
-            if draw == proto::ROOT_WINDOW_ID {
-                (proto::SCREEN_WIDTH, proto::SCREEN_HEIGHT, proto::ROOT_DEPTH, 0, 0, 0)
-            } else { (0,0,0,0,0,0) }
-        });
-        if w_ == 0 && draw != proto::ROOT_WINDOW_ID {
-            c.send_error(proto::ERR_DRAWABLE, draw, proto::OP_GET_GEOMETRY); return;
-        }
-        let mut b = [0u8; 32];
-        b[0]=1; b[1]=dep; w16(&mut b,2,seq); w32(&mut b,8,proto::ROOT_WINDOW_ID);
-        w16(&mut b,12,x_); w16(&mut b,14,y_); w16(&mut b,16,w_); w16(&mut b,18,h_); w16(&mut b,20,bw_);
-        c.send(&b);
-    });
-}
-
-// ── QueryTree (15) ────────────────────────────────────────────────────────────
-
-fn op_query_tree(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 8 { return; }
-    let wid = r32(data, 4);
-    with_client(fd, |c| {
-        let ok = wid == proto::ROOT_WINDOW_ID || c.resources.has(wid);
-        if !ok { c.send_error(proto::ERR_WINDOW, wid, proto::OP_QUERY_TREE); return; }
-        let parent = if wid == proto::ROOT_WINDOW_ID { 0 } else { proto::ROOT_WINDOW_ID };
-        let mut b = [0u8; 32];
-        b[0]=1; w16(&mut b,2,seq); w32(&mut b,8,proto::ROOT_WINDOW_ID); w32(&mut b,12,parent);
-        c.send(&b);
-    });
-}
-
 // ── InternAtom (16) ───────────────────────────────────────────────────────────
 
 fn op_intern_atom(fd: u64, data: &[u8], seq: u16) {
@@ -1779,553 +1582,6 @@ fn op_get_atom_name(fd: u64, data: &[u8], seq: u16) {
                 c.send(&v);
             }
         }
-    });
-}
-
-// ── ChangeProperty (18) ───────────────────────────────────────────────────────
-//
-// Per X11 protocol §ChangeProperty: after updating the property, deliver a
-// PropertyNotify (28) event to every client that selected PropertyChangeMask
-// (0x0040_0000) on the target window.  ICCCM §4 requires this so that window
-// managers tracking WM_NAME, WM_HINTS, _NET_WM_NAME etc. learn of changes.
-
-fn op_change_property(fd: u64, data: &[u8]) {
-    if data.len() < 24 { return; }
-    let mode   = data[1];
-    let wid    = r32(data, 4);
-    let prop   = r32(data, 8);
-    let type_  = r32(data, 12);
-    let fmt    = data[16];
-    let nunits = r32(data, 20) as usize;
-    let nbytes = nunits * (fmt as usize / 8).max(1);
-    let pdata  = &data[24..data.len().min(24+nbytes)];
-    if wid == proto::ROOT_WINDOW_ID {
-        let mut srv = SERVER.lock();
-        prop_arr_set(&mut srv.root_properties, prop, type_, fmt, pdata, mode);
-    } else {
-        with_client(fd, |c| {
-            if let Some(w) = c.resources.get_window_mut(wid) {
-                w.set_property(prop, type_, fmt, pdata, mode);
-            }
-        });
-    }
-    // Doc-load progress marker: a client sets WM_NAME on its toplevel exactly
-    // when it has a title to show — for a browser that is the moment the
-    // document has been parsed far enough to know <title>.  Emitting the tick
-    // here gives a low-cost "document parsed" timestamp on the serial log for
-    // page-load latency measurement (no equivalent existed in the perf profile).
-    // WM_NAME is the fixed predefined atom (39); fires only on title changes
-    // (rare), so the cost is negligible.
-    if prop == atoms::ATOM_WM_NAME && !pdata.is_empty() {
-        let mut title = [0u8; 96];
-        let n = core::cmp::min(pdata.len(), title.len());
-        for (dst, &b) in title[..n].iter_mut().zip(pdata[..n].iter()) {
-            *dst = if (0x20..=0x7e).contains(&b) { b } else { b'.' };
-        }
-        if let Ok(s) = core::str::from_utf8(&title[..n]) {
-            crate::serial_println!(
-                "[FF/TITLE] tick={} wm_name={:?}",
-                crate::arch::x86_64::irq::get_ticks(), s
-            );
-        }
-    }
-    // Deliver PropertyNotify to all clients watching this window.
-    deliver_property_notify(wid, prop, false);
-}
-
-/// Deliver a PropertyNotify event to all clients that selected
-/// PropertyChangeMask on `window`.  `deleted` is true for DeleteProperty.
-///
-/// Per X11 protocol §ChangeProperty, PropertyNotify on the root window is
-/// gated by PropertyChangeMask just like any other window.  Clients register
-/// their interest by calling ChangeWindowAttributes(root, CWEventMask,
-/// PropertyChangeMask), which is recorded in `Client::root_event_mask`.
-fn deliver_property_notify(window: u32, atom: u32, deleted: bool) {
-    let tick = input::server_time();
-    let mut srv = SERVER.lock();
-    for slot in srv.clients.iter_mut() {
-        if let Some(c) = slot {
-            // Check if the client has selected PropertyChangeMask on this window.
-            let has_mask = if window == proto::ROOT_WINDOW_ID {
-                // Root window: use the per-client root event mask set via
-                // ChangeWindowAttributes(root, CWEventMask, ...).
-                c.root_event_mask & proto::EVENT_MASK_PROPERTY_CHANGE != 0
-            } else {
-                c.resources.entries.iter()
-                    .filter_map(|s| s.as_ref())
-                    .find(|r| r.id == window)
-                    .map(|r| match &r.body {
-                        resource::ResourceBody::Window(w) =>
-                            w.event_mask & proto::EVENT_MASK_PROPERTY_CHANGE != 0,
-                        _ => false,
-                    })
-                    .unwrap_or(false)
-            };
-            if has_mask {
-                // Per X11 protocol §11.1, every event carries the sequence
-                // number of the last REQUEST received from that client — it
-                // does NOT advance the request counter.  Advancing c.seq here
-                // would desynchronise subsequent reply sequence numbers from
-                // what the client's Xlib expects, manifesting as silent client
-                // exit on the next reply.
-                let ev = event::encode_property_notify(c.seq, window, atom, tick, deleted);
-                unix::write(c.fd, &ev);
-            }
-        }
-    }
-}
-
-// ── DeleteProperty (19) ──────────────────────────────────────────────────────
-
-fn op_delete_property(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let wid  = r32(data, 4);
-    let atom = r32(data, 8);
-    if wid == proto::ROOT_WINDOW_ID {
-        let mut srv = SERVER.lock();
-        prop_arr_del(&mut srv.root_properties, atom);
-    } else {
-        with_client(fd, |c| { if let Some(w) = c.resources.get_window_mut(wid) { w.delete_property(atom); } });
-    }
-    // Deliver PropertyNotify (state=Deleted) per X11 protocol §DeleteProperty.
-    deliver_property_notify(wid, atom, true);
-}
-
-// ── GetProperty reply helper ──────────────────────────────────────────────────
-
-fn send_get_property_reply(
-    fd:      u64,
-    seq:     u16,
-    rtype:   u32,
-    offset:  usize,
-    req_len: usize,
-    result:  Option<(u32, u8, usize, [u8; resource::MAX_PROPERTY_DATA])>,
-) {
-    match result {
-        None => {
-            let mut b = [0u8; 32]; b[0] = 1; w16(&mut b, 2, seq);
-            unix::write(fd, &b);
-        }
-        Some((t, f, n, raw)) => {
-            if rtype != 0 && rtype != t {
-                let mut b = [0u8; 32]; b[0]=1; w16(&mut b,2,seq); w32(&mut b,8,t);
-                w32(&mut b,12,n as u32); unix::write(fd, &b);
-                return;
-            }
-            let start  = offset.min(n);
-            let avail  = n - start;
-            let slen   = avail.min(req_len);
-            let remain = avail - slen;
-            let pd     = proto::pad4(slen);
-            let mut rep = alloc::vec![0u8; 32 + pd];
-            rep[0]=1; rep[1]=f; w16(&mut rep,2,seq); w32(&mut rep,4,(pd/4) as u32);
-            w32(&mut rep,8,t); w32(&mut rep,12,remain as u32);
-            w32(&mut rep,16,(slen/(f as usize/8).max(1)) as u32);
-            if slen > 0 { rep[32..32+slen].copy_from_slice(&raw[start..start+slen]); }
-            unix::write(fd, &rep);
-        }
-    }
-}
-
-// ── GetProperty (20) ─────────────────────────────────────────────────────────
-
-fn op_get_property(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 24 { return; }
-    let delete  = data[1] != 0;
-    let wid     = r32(data, 4);
-    let atom    = r32(data, 8);
-    let rtype   = r32(data, 12);
-    let offset  = r32(data, 16) as usize * 4;
-    let req_len = r32(data, 20) as usize * 4;
-    #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
-    crate::serial_println!("[X11GP] fd={} wid={} atom={} seq={}", fd, wid, atom, seq);
-
-    // Root-window properties are stored in SERVER.root_properties, not per-client.
-    if wid == proto::ROOT_WINDOW_ID {
-        let result = if atom == 0 { None } else {
-            SERVER.lock().root_properties
-                .iter().filter_map(|s| s.as_ref()).find(|p| p.name == atom)
-                .map(|p| {
-                    let mut arr = [0u8; resource::MAX_PROPERTY_DATA];
-                    arr[..p.len].copy_from_slice(&p.data[..p.len]);
-                    (p.type_, p.format, p.len, arr)
-                })
-        };
-        let client_fd_for_send = fd;
-        send_get_property_reply(client_fd_for_send, seq, rtype, offset, req_len, result);
-        if delete { let mut srv = SERVER.lock(); prop_arr_del(&mut srv.root_properties, atom); }
-        return;
-    }
-
-    with_client(fd, |c| {
-        if atom == 0 {
-            let mut b = [0u8;32]; b[0]=1; w16(&mut b,2,seq);
-            let wr = unix::write(c.fd, &b);
-            #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
-            crate::serial_println!("[X11GP] atom=0 empty reply fd={} wr={}", c.fd, wr);
-            return;
-        }
-        let result = c.resources.get_window_mut(wid).and_then(|w| {
-            w.get_property(atom).map(|p| {
-                let mut arr = [0u8; resource::MAX_PROPERTY_DATA];
-                arr[..p.len].copy_from_slice(&p.data[..p.len]);
-                (p.type_, p.format, p.len, arr)
-            })
-        });
-        #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
-        crate::serial_println!("[X11GP] result={} wid={} atom={}", result.is_some(), wid, atom);
-        match result {
-            None => {
-                let mut b=[0u8;32]; b[0]=1; w16(&mut b,2,seq);
-                let wr = unix::write(c.fd, &b);
-                #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
-                crate::serial_println!("[X11GP] none-reply fd={} seq={} wr={}", c.fd, seq, wr);
-            }
-            Some((type_,fmt,total,raw)) => {
-                if rtype != 0 && rtype != type_ {
-                    let mut b=[0u8;32]; b[0]=1; w16(&mut b,2,seq); w32(&mut b,8,type_);
-                    w32(&mut b,12,total as u32); c.send(&b); return;
-                }
-                let start    = offset.min(total);
-                let avail    = total - start;
-                let slen     = avail.min(req_len);
-                let remain   = avail - slen;
-                let pd       = proto::pad4(slen);
-                let mut rep  = vec![0u8; 32+pd];
-                rep[0]=1; rep[1]=fmt; w16(&mut rep,2,seq); w32(&mut rep,4,(pd/4) as u32);
-                w32(&mut rep,8,type_); w32(&mut rep,12,remain as u32);
-                w32(&mut rep,16,(slen/(fmt as usize/8).max(1)) as u32);
-                rep[32..32+slen].copy_from_slice(&raw[start..start+slen]);
-                c.send(&rep);
-                if delete && remain == 0 {
-                    if let Some(w) = c.resources.get_window_mut(wid) { w.delete_property(atom); }
-                }
-            }
-        }
-    });
-}
-
-// ── ListProperties (21) ─────────────────────────────────────────────────────
-
-fn op_list_properties(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 8 { return; }
-    let wid = r32(data, 4);
-    with_client(fd, |c| {
-        let mut list = [0u32; resource::MAX_PROPERTIES]; let mut cnt = 0usize;
-        if let Some(w) = c.resources.get_window_mut(wid) {
-            for sl in w.properties.iter() {
-                if let Some(p) = sl { list[cnt] = p.name; cnt += 1; }
-            }
-        }
-        let bd = cnt*4; let pd = proto::pad4(bd); let tot = 32+pd;
-        let mut rep = vec![0u8; tot];
-        rep[0]=1; w16(&mut rep,2,seq); w32(&mut rep,4,(pd/4) as u32); w16(&mut rep,8,cnt as u16);
-        for (i,&a) in list[..cnt].iter().enumerate() { w32(&mut rep, 32+i*4, a); }
-        c.send(&rep);
-    });
-}
-
-// ── SelectInput (25) ─────────────────────────────────────────────────────────
-
-fn op_select_input(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let wid = r32(data, 4); let evmask = r32(data, 8);
-    with_client(fd, |c| { if let Some(w) = c.resources.get_window_mut(wid) { w.event_mask = evmask; } });
-}
-
-// ── SetSelectionOwner (22) ───────────────────────────────────────────────────
-
-fn op_set_selection_owner(fd: u64, data: &[u8], _seq: u16) {
-    if data.len() < 16 { return; }
-    // [4..8]=owner window, [8..12]=selection atom, [12..16]=timestamp
-    let owner_win = r32(data, 4);
-    let selection = r32(data, 8);
-    let timestamp = r32(data, 12);
-    let tick = input::server_time();
-    let ts = if timestamp == 0 { tick } else { timestamp };
-
-    let mut srv = SERVER.lock();
-    // Find existing entry for this selection atom.
-    let mut old_owner_fd = u64::MAX;
-    let mut old_owner_win = 0u32;
-    let mut found = false;
-    for slot in srv.selections.iter_mut() {
-        if slot.selection == selection {
-            found = true;
-            old_owner_fd  = slot.owner_fd;
-            old_owner_win = slot.owner;
-            slot.owner     = owner_win;
-            slot.owner_fd  = if owner_win != 0 { fd } else { u64::MAX };
-            slot.timestamp = ts;
-            break;
-        }
-    }
-    // If no slot found, allocate a new one.  A slot whose selection has no owner
-    // at present counts as found: a second one for the same atom would keep
-    // naming a former owner.
-    if !found && owner_win != 0 {
-        for slot in srv.selections.iter_mut() {
-            if slot.selection == 0 {
-                slot.selection = selection;
-                slot.owner     = owner_win;
-                slot.owner_fd  = fd;
-                slot.timestamp = ts;
-                break;
-            }
-        }
-    }
-    // Send SelectionClear to the previous owner if it differs.
-    if old_owner_win != 0 && old_owner_win != owner_win && old_owner_fd != u64::MAX {
-        let mut ev = [0u8; 32];
-        ev[0] = proto::EVENT_SELECTION_CLEAR;
-        w32(&mut ev, 4, ts);
-        w32(&mut ev, 8, old_owner_win);
-        w32(&mut ev, 12, selection);
-        if let Some(c) = srv.clients.iter().flatten().find(|c| c.fd == old_owner_fd) {
-            c.send_event(ev);
-        }
-    }
-}
-
-// ── GetSelectionOwner (23) ───────────────────────────────────────────────────
-
-fn op_get_selection_owner(fd: u64, data: &[u8], seq: u16) {
-    let selection = if data.len() >= 8 { r32(data, 4) } else { 0 };
-    let owner = SERVER.lock().selections.iter()
-        .find(|s| s.selection == selection).map(|s| s.owner).unwrap_or(0);
-    let mut b = [0u8; 32]; b[0]=1; w16(&mut b,2,seq); w32(&mut b,8,owner);
-    unix::write(fd, &b);
-}
-
-// ── ConvertSelection (24) ────────────────────────────────────────────────────
-
-fn op_convert_selection(fd: u64, data: &[u8], _seq: u16) {
-    if data.len() < 24 { return; }
-    let selection  = r32(data, 4);
-    let target     = r32(data, 8);
-    let property   = r32(data, 12);
-    let requestor  = r32(data, 16);
-    let timestamp  = r32(data, 20);
-    let tick = input::server_time();
-    let ts = if timestamp == 0 { tick } else { timestamp };
-
-    let (owner_win, owner_fd) = {
-        let srv = SERVER.lock();
-        srv.selections.iter().find(|s| s.selection == selection)
-            .map(|s| (s.owner, s.owner_fd))
-            .unwrap_or((0, u64::MAX))
-    };
-
-    if owner_win == 0 || owner_fd == u64::MAX {
-        // No owner — send SelectionNotify with property=None to requestor.
-        let mut ev = [0u8; 32];
-        ev[0] = proto::EVENT_SELECTION_NOTIFY;
-        w32(&mut ev, 4, ts);
-        w32(&mut ev, 8, requestor);
-        w32(&mut ev, 12, selection);
-        w32(&mut ev, 16, target);
-        // property = 0 (None)
-        with_client(fd, |c| c.send_event(ev));
-    } else {
-        // Owner exists — send SelectionRequest to owner.
-        let mut ev = [0u8; 32];
-        ev[0] = proto::EVENT_SELECTION_REQUEST;
-        w32(&mut ev, 4, ts);
-        w32(&mut ev, 8, owner_win);
-        w32(&mut ev, 12, requestor);
-        w32(&mut ev, 16, selection);
-        w32(&mut ev, 20, target);
-        w32(&mut ev, 24, property);
-        with_client(owner_fd, |c| c.send_event(ev));
-    }
-}
-
-// ── SendEvent (25) ───────────────────────────────────────────────────────────
-//
-// Per X11 protocol §SendEvent:
-//   Request layout:
-//     [0]    opcode (25)
-//     [1]    propagate (BOOL)
-//     [2-3]  length (11 4-byte units = 44 bytes total)
-//     [4-7]  destination window (or 0=PointerWindow, 1=InputFocus)
-//     [8-11] event-mask (SETofEVENT: which event types to deliver)
-//     [12-43] event (32 bytes, the raw event packet)
-//
-// Server action: force the most significant bit of the event-type byte (byte 0
-// of the event) to 1 (to mark it as a synthetic event), set the sequence number,
-// then deliver the 32-byte event to every client that has selected any of the
-// event-mask bits on the destination window.
-//
-// Special destination values per spec:
-//   0 (PointerWindow): the window containing the pointer.
-//   1 (InputFocus): deliver to the client whose input focus window matches.
-//
-// This is the mechanism ICCCM WM_DELETE_WINDOW uses: the WM sends a ClientMessage
-// (type=WM_PROTOCOLS, data[0]=WM_DELETE_WINDOW) to the window via SendEvent.
-
-fn op_send_event(fd: u64, data: &[u8], _seq: u16) {
-    if data.len() < 44 { return; }
-    let _propagate  = data[1] != 0;
-    let destination = r32(data, 4);
-    let event_mask  = r32(data, 8);
-
-    // Copy the 32-byte event payload, forcing bit 7 of the type byte (synthetic).
-    // ev[0] is set once here (synthetic MSB); ev[2..4] is overwritten per-client
-    // (per-client sequence number) inside the delivery loop below.
-    let mut ev = [0u8; 32];
-    ev.copy_from_slice(&data[12..44]);
-    ev[0] |= 0x80; // mark as synthetic per X11 protocol §SendEvent
-
-    // Resolve destination: 0=PointerWindow, 1=InputFocus.
-    let dest_window = match destination {
-        0 => SERVER.lock().pointer_window(),
-        1 => {
-            // InputFocus — deliver to the server-global focused window.
-            SERVER.lock().focus_window
-        }
-        w => {
-            // Explicit XID.  Per X11 protocol §SendEvent, if the window does not
-            // exist on any client, return BadWindow to the sender.
-            let exists = {
-                let srv = SERVER.lock();
-                w == proto::ROOT_WINDOW_ID
-                    || srv.clients.iter().filter_map(|s| s.as_ref())
-                        .any(|c| c.resources.entries.iter()
-                            .filter_map(|s| s.as_ref())
-                            .any(|r| r.id == w))
-            };
-            if !exists {
-                with_client(fd, |c| {
-                    c.send_error(proto::ERR_WINDOW, w, proto::OP_SEND_EVENT);
-                });
-                return;
-            }
-            w
-        }
-    };
-
-    // Deliver to every client that owns dest_window and has any of the
-    // event_mask bits selected on that window.  Root delivery respects the
-    // event-mask filter just like any other window (X11 protocol §SendEvent).
-    let mut srv = SERVER.lock();
-    for slot in srv.clients.iter_mut() {
-        if let Some(c) = slot {
-            // Determine whether this client receives the event.
-            // event_mask==0 (NoEventMask): deliver to the window owner only,
-            // unconditionally — per X11 §SendEvent, propagate=false + mask=0
-            // goes to the client that created the window.
-            let matches = if dest_window == proto::ROOT_WINDOW_ID {
-                // Root window: apply the per-client root event mask, just as
-                // any other window.  WMs register by setting their mask on root.
-                if event_mask == 0 {
-                    true // root always "owns" itself; deliver to all clients
-                } else {
-                    c.root_event_mask & event_mask != 0
-                }
-            } else if event_mask == 0 {
-                c.resources.entries.iter()
-                    .filter_map(|s| s.as_ref())
-                    .any(|r| r.id == dest_window)
-            } else {
-                c.resources.entries.iter()
-                    .filter_map(|s| s.as_ref())
-                    .find(|r| r.id == dest_window)
-                    .map(|r| match &r.body {
-                        resource::ResourceBody::Window(w) =>
-                            w.event_mask & event_mask != 0,
-                        _ => false,
-                    })
-                    .unwrap_or(false)
-            };
-            if matches {
-                // Per X11 protocol §11.1, events carry the sequence number
-                // of the last REQUEST from the receiving client — they do
-                // NOT advance the request counter.  Stamping a fresh seq
-                // here would desync subsequent reply sequence numbers.
-                ev[2] = (c.seq & 0xFF) as u8;
-                ev[3] = (c.seq >> 8) as u8;
-                unix::write(c.fd, &ev);
-            }
-        }
-    }
-}
-
-// ── TranslateCoordinates (40) ────────────────────────────────────────────────
-//
-// Per X11 core protocol §TranslateCoordinates: given a point (src_x, src_y) in
-// the coordinate space of src_window, return the equivalent point (dst_x, dst_y)
-// in the coordinate space of dst_window, the `child` of dst_window that contains
-// the point (or None), and `same_screen`.  GDK calls this through
-// gdk_window_get_origin / gdk_x11_window_get_root_coords during window
-// realization and pointer handling; an unanswered request (the server replying
-// BadRequest) makes those return garbage coordinates.
-//
-// Request layout (4 words, 16 bytes):
-//   [0] opcode/unused/length   [4] src_window   [8] dst_window
-//   [12] src_x (CARD16)        [14] src_y (CARD16)
-//
-// Reply (32 bytes): byte 1 = same_screen (BOOL), word at 8 = child (WINDOW,
-// 0 = None), INT16 at 16 = dst_x, INT16 at 18 = dst_y.
-//
-// We translate via each window's absolute (root-relative) origin: the point in
-// root space is src_abs_origin + (src_x, src_y), and the result is that minus
-// dst_abs_origin.  This is exact for the flat-under-root window model the
-// server presents (toplevels positioned by their x/y, children offset by their
-// parents'); `child` is reported as None (0), which is a valid answer when no
-// mapped child of dst_window contains the point and is what GDK tolerates.
-
-/// Absolute (root-relative) origin of a window resource, walking the parent
-/// chain.  Returns (0,0) for the root window or an unknown drawable.
-fn window_abs_origin(c: &Client, wid: u32) -> (i32, i32) {
-    let mut ax = 0i32;
-    let mut ay = 0i32;
-    let mut cur = wid;
-    // Bound the walk to the resource-table size to defend against a malformed
-    // parent cycle; a legitimate hierarchy is at most a few levels deep.
-    for _ in 0..resource::MAX_RESOURCES {
-        if cur == proto::ROOT_WINDOW_ID || cur == 0 { break; }
-        let found = c.resources.entries.iter().filter_map(|s| s.as_ref())
-            .find(|r| r.id == cur)
-            .and_then(|r| match &r.body {
-                ResourceBody::Window(w) => Some((w.x as i32, w.y as i32, w.parent)),
-                _ => None,
-            });
-        match found {
-            Some((x, y, parent)) => { ax += x; ay += y; cur = parent; }
-            None => break,
-        }
-    }
-    (ax, ay)
-}
-
-fn op_translate_coordinates(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 16 { return; }
-    let src_win = r32(data, 4);
-    let dst_win = r32(data, 8);
-    let src_x   = r16(data, 12) as i16 as i32;
-    let src_y   = r16(data, 14) as i16 as i32;
-    with_client(fd, |c| {
-        let valid = |w: u32| w == proto::ROOT_WINDOW_ID || c.resources.has(w);
-        if !valid(src_win) {
-            c.send_error(proto::ERR_WINDOW, src_win, proto::OP_TRANSLATE_COORDINATES);
-            return;
-        }
-        if !valid(dst_win) {
-            c.send_error(proto::ERR_WINDOW, dst_win, proto::OP_TRANSLATE_COORDINATES);
-            return;
-        }
-        let (sox, soy) = window_abs_origin(c, src_win);
-        let (dox, doy) = window_abs_origin(c, dst_win);
-        let dst_x = (sox + src_x) - dox;
-        let dst_y = (soy + src_y) - doy;
-        let mut b = [0u8; 32];
-        b[0] = 1; b[1] = 1; // same_screen = True (single-screen server)
-        w16(&mut b, 2, seq);
-        // child = 0 (None) at bytes 8-11; dst-x INT16 at byte 12, dst-y INT16 at
-        // byte 14 (X11 core protocol TranslateCoordinates reply encoding).
-        w16(&mut b, 12, dst_x as i16 as u16);
-        w16(&mut b, 14, dst_y as i16 as u16);
-        c.send(&b);
     });
 }
 
@@ -2518,7 +1774,11 @@ fn op_recolor_cursor(fd: u64, data: &[u8]) {
 fn op_query_colors(fd: u64, data: &[u8], seq: u16) {
     if data.len() < 8 { return; }
     let n = (data.len()-8)/4; let bd = n*8; let pd = proto::pad4(bd);
-    let mut rep = vec![0u8; 32+pd];
+    let mut rep = Vec::new();
+    if rep.try_reserve_exact(32+pd).is_err() {
+        return with_client(fd, |c| c.send_error(proto::ERR_ALLOC, 0, proto::OP_QUERY_COLORS));
+    }
+    rep.resize(32+pd, 0u8);
     rep[0]=1; w16(&mut rep,2,seq); w32(&mut rep,4,(pd/4) as u32); w16(&mut rep,8,n as u16);
     for i in 0..n {
         let px = r32(data, 8+i*4);
@@ -2643,7 +1903,7 @@ fn op_set_pointer_mapping(fd: u64, seq: u16) {
 // ── GetPointerMapping (117) ───────────────────────────────────────────────────
 
 fn op_get_pointer_mapping(fd: u64, seq: u16) {
-    let mut b = [0u8;36]; b[0]=1; b[1]=3; w16(&mut b,2,seq);
+    let mut b = [0u8;36]; b[0]=1; b[1]=3; w16(&mut b,2,seq); w32(&mut b,4,1);
     b[32]=1; b[33]=2; b[34]=3;
     with_client(fd, |c| c.send(&b[..36]));
 }
@@ -2672,7 +1932,7 @@ fn op_render(fd: u64, data: &[u8], seq: u16) {
         proto::RENDER_COMPOSITE_GLYPHS16  => op_render_composite_glyphs(fd, data, 2),
         proto::RENDER_COMPOSITE_GLYPHS32  => op_render_composite_glyphs(fd, data, 4),
         proto::RENDER_FILL_RECTANGLES     => op_render_fill_rectangles(fd, data),
-        _                                 => {}
+        _                                 => extreq::other(fd, data, seq),
     }
 }
 
@@ -2849,12 +2109,8 @@ fn op_shm(fd: u64, data: &[u8], seq: u16) {
         proto::SHM_ATTACH    => op_shm_attach(fd, data),
         proto::SHM_DETACH    => op_shm_detach(fd, data),
         proto::SHM_PUT_IMAGE => op_shm_put_image(fd, data),
-        // SHM_GET_IMAGE: return unimplemented error
-        proto::SHM_GET_IMAGE => {
-            with_client(fd, |c| c.send_error(proto::ERR_IMPLEMENTATION, 0, proto::SHM_MAJOR_OPCODE));
-        }
         proto::SHM_CREATE_PIXMAP => op_shm_create_pixmap(fd, data),
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3046,7 +2302,7 @@ fn op_glx(fd: u64, data: &[u8], seq: u16) {
         proto::GLX_SET_CLIENT_INFO_2ARB | proto::GLX_WAIT_GL |
         proto::GLX_WAIT_X | proto::GLX_SWAP_BUFFERS |
         proto::GLX_RENDER | proto::GLX_RENDER_LARGE => {}
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3298,8 +2554,9 @@ fn op_bigreq(fd: u64, data: &[u8], seq: u16) {
         // length field (b[4..8]) = 0 — the reply body fits in the 32-byte header.
         w32(&mut b, 8, proto::BIGREQ_MAX_REQUEST_LEN);
         with_client(fd, |c| c.send(&b));
+    } else {
+        extreq::other(fd, data, seq);
     }
-    // No other opcodes are defined for BIG-REQUESTS; ignore anything else.
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -3318,8 +2575,7 @@ fn op_xfixes(fd: u64, data: &[u8], seq: u16) {
             w32(&mut b, 12, 0); // minor_version
             with_client(fd, |c| c.send(&b));
         }
-        // All other XFIXES ops (hide/show cursor, region ops) are side-effect only
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3339,10 +2595,7 @@ fn op_damage(fd: u64, data: &[u8], seq: u16) {
             w32(&mut b, 12, 1); // minor_version
             with_client(fd, |c| c.send(&b));
         }
-        // Create/Destroy/Subtract/Add: stub accept
-        proto::DAMAGE_CREATE | proto::DAMAGE_DESTROY |
-        proto::DAMAGE_SUBTRACT | proto::DAMAGE_ADD => {}
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3482,13 +2735,7 @@ fn op_xinput(fd: u64, data: &[u8], seq: u16) {
             b[0] = 1; w16(&mut b, 2, seq);
             with_client(fd, |c| c.send(&b));
         }
-        _ => {
-            // Unknown XInputExtension minor.  Treat as a no-reply request
-            // (best-effort; the alternative is a BadRequest error which
-            // many toolkits handle worse than silence).
-            #[cfg(any(feature = "firefox-test-core", feature = "xeyes-test"))]
-            crate::serial_println!("[X11/XI] unhandled minor={} (no reply)", minor);
-        }
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3515,8 +2762,7 @@ fn op_composite(fd: u64, data: &[u8], seq: u16) {
             w32(&mut b, 8, proto::ROOT_WINDOW_ID);
             with_client(fd, |c| c.send(&b));
         }
-        // All other Composite ops: redirect/unredirect, name pixmap — side-effect only
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3543,8 +2789,7 @@ fn op_xtest(fd: u64, data: &[u8], seq: u16) {
             w16(&mut b, 2, seq);
             with_client(fd, |c| c.send(&b));
         }
-        // FakeInput (2) / GrabControl (3): side-effect only
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3563,8 +2808,7 @@ fn op_sync_ext(fd: u64, data: &[u8], seq: u16) {
             b[8] = 3; b[9] = 1; // version 3.1
             with_client(fd, |c| c.send(&b));
         }
-        // All SYNC counter/alarm/fence operations: stub accept
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3691,8 +2935,8 @@ fn op_xkeyboard(fd: u64, data: &[u8], seq: u16) {
         // Request-only opcodes (1 SelectEvents, 3 Bell, 5 LatchLockState,
         // 7 SetControls, 9 SetMap, 11 SetCompatMap, 14 SetIndicatorMap,
         // 16 SetNamedIndicator, 18 SetNames, 20 SetGeometry, 25 SetDeviceInfo):
-        // no reply — sending one would desync the client.  Ignore.
-        _ => {}
+        // no reply — sending one would desync the client.
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3732,8 +2976,7 @@ fn op_dpms(fd: u64, data: &[u8], seq: u16) {
             b[10] = 1; // state = enabled
             with_client(fd, |c| c.send(&b));
         }
-        // SetTimeouts(3), Enable(4), Disable(5), ForceLevel(6): side-effect only
-        _ => {}
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3752,47 +2995,7 @@ fn op_randr(fd: u64, data: &[u8], seq: u16) {
             w32(&mut b, 12, 6); // minor = 6
             with_client(fd, |c| c.send(&b));
         }
-        2 => {
-            // GetScreenInfo: single config (1920x1080 @ 60 Hz)
-            //  Return a minimal RRGetScreenInfoReply with one size entry.
-            let mut b = [0u8; 96];
-            b[0] = 1; w16(&mut b, 2, seq);
-            w32(&mut b, 4, (96-32)/4);  // length in 4-byte units
-            w32(&mut b, 8, 0x1000001);  // root window
-            w32(&mut b, 12, 0x1000001); // timestamp
-            w16(&mut b, 16, 1920);      // width
-            w16(&mut b, 18, 1080);      // height
-            w16(&mut b, 20, 0);         // current rate
-            w16(&mut b, 22, 0);         // current config
-            w16(&mut b, 24, 0);         // nSizes=0 (simplified)
-            w16(&mut b, 26, 0);         // nRates=0
-            with_client(fd, |c| c.send(&b));
-        }
-        5 => {
-            // GetScreenResources: return empty resources reply
-            let mut b = [0u8; 32];
-            b[0] = 1; w16(&mut b, 2, seq);
-            with_client(fd, |c| c.send(&b));
-        }
-        6 => {
-            // GetOutputInfo: ENOENT — no outputs
-            // Return error instead of reply (callers handle gracefully)
-            let mut b = [0u8; 32];
-            b[0] = 1; w16(&mut b, 2, seq);
-            with_client(fd, |c| c.send(&b));
-        }
-        24 => {
-            // GetScreenResourcesCurrent: empty
-            let mut b = [0u8; 32];
-            b[0] = 1; w16(&mut b, 2, seq);
-            with_client(fd, |c| c.send(&b));
-        }
-        _ => {
-            // Unknown RandR minor: return empty reply
-            let mut b = [0u8; 32];
-            b[0] = 1; w16(&mut b, 2, seq);
-            with_client(fd, |c| c.send(&b));
-        }
+        _ => extreq::other(fd, data, seq),
     }
 }
 
@@ -3833,9 +3036,7 @@ fn op_shape(fd: u64, data: &[u8], seq: u16) {
             // w32 nrects=0 already zeroed
             with_client(fd, |c| c.send(&b));
         }
-        _ => {
-            // ShapeMask/ShapeCombine/ShapeOffset/ShapeSelectInput — no reply
-        }
+        _ => extreq::other(fd, data, seq),
     }
 }
 

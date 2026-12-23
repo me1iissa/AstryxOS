@@ -1125,13 +1125,14 @@ fn notify_owner(srv: &Server, id: u32, ev: [u8; 32]) {
     if let Some(c) = srv.clients.iter().flatten().find(|c| c.owns_id(id)) { c.send_event(ev); }
 }
 
-/// Destroy a window and its inferiors, each before its parent.
+/// Destroy a window and its inferiors, each before its parent.  A client that
+/// watches a window of another learns of its end in this way, which is how the
+/// two sides of a transfer notice each other's exit (ICCCM section 2).  The caller
+/// ends with `forget_gone_windows`.
 fn destroy(srv: &mut Server, tree: &Tree, id: u32) {
     unmap(srv, tree, id);
     for i in tree.subtree(id).into_iter().rev() {
-        if window(srv, i).map_or(false, |w| w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0) {
-            notify_owner(srv, i, event::encode_destroy_notify(0, i));
-        }
+        interclient::deliver(srv, i, EVENT_MASK_STRUCTURE_NOTIFY, event::encode_destroy_notify(0, i));
         if let Some(c) = srv.clients.iter_mut().flatten().find(|c| c.owns_id(i)) { c.resources.remove(i); }
     }
 }
@@ -1172,6 +1173,7 @@ pub(super) fn remove_windows(fd: u64, data: &[u8]) {
     for t in targets {
         if destroys { destroy(srv, &tree, t) } else { unmap(srv, &tree, t) }
     }
+    if destroys { srv.forget_gone_windows(); }
     uncover(srv, &before, None, &mut { REQUEST_WORK });
     input::windows_changed_locked(srv);
 }
@@ -1632,6 +1634,12 @@ fn image_layout(w: usize, format: u8, depth: u8, planes: u32) -> (usize, usize, 
     else { (1, row_bytes(w), planes.count_ones() as usize) }
 }
 
+/// Length in bytes of the reply that carries an image.
+pub(super) fn image_len(format: u8, w: usize, h: usize, depth: u8, planes: u32) -> usize {
+    let (_, row, count) = image_layout(w, format, depth, planes);
+    32 + row * h * count
+}
+
 /// Pack 32-bit pixels as an image.  `planes` selects the planes to return: the
 /// others are 0 in a ZPixmap and left out of an XYPixmap.
 fn pack_image(px: &[u8], w: usize, h: usize, format: u8, depth: u8, planes: u32) -> Option<Vec<u8>> {
@@ -1679,11 +1687,8 @@ pub(super) fn get_image(fd: u64, data: &[u8], seq: u16) {
     if r.is_empty() || r.and(d.bounds) != r || !on_screen { return fail(ERR_MATCH, id); }
     let planes = r32(data, 16) & if d.depth >= 32 { !0 } else { (1 << d.depth) - 1 };
     let (w, h) = (r.w() as usize, r.h() as usize);
-    // Replies are written to the socket at once.  One that does not fit would be
-    // cut and spoil everything after it, so the client gets an error instead.
     // Asked first, so that a refusal costs nothing.
-    let (_, row, count) = image_layout(w, format, d.depth, planes);
-    if 32 + row * h * count > unix::write_space(fd) { return fail(ERR_ALLOC, 0); }
+    if image_len(format, w, h, d.depth, planes) > transport::MAX_REPLY { return fail(ERR_ALLOC, 0); }
     let px = if id == ROOT_WINDOW_ID { screen_pixels(r) } else { snapshot(&SERVER.lock(), id, r, d.window) };
     let Some(mut reply) = px.and_then(|px| pack_image(&px, w, h, format, d.depth, planes)) else {
         return fail(ERR_ALLOC, 0);
@@ -1693,10 +1698,7 @@ pub(super) fn get_image(fd: u64, data: &[u8], seq: u16) {
     let words = (reply.len() - 32) / 4;
     w32(&mut reply, 4, words as u32);
     w32(&mut reply, 8, visual);
-    // An event may have used some of the space since.  With the server locked
-    // nothing else is sent to the client between this look and the reply.
-    with_client(fd, |c| if reply.len() <= unix::write_space(fd) { c.send(&reply) }
-        else { c.send_error(ERR_ALLOC, 0, OP_GET_IMAGE) });
+    with_client(fd, |c| c.send(&reply));
 }
 
 pub(super) fn query_best_size(fd: u64, data: &[u8], seq: u16) {
