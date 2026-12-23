@@ -78,8 +78,8 @@ pub struct Service {
 pub enum Step {
     Started(Pid),
     Running,
-    /// The program ended and has been collected.
-    Ended(ChildExit),
+    /// The program ended.  `None`: it was collected elsewhere, so how is not known.
+    Ended(Option<ChildExit>),
     /// Not running; the delay before the next start is not over.
     Waiting,
     /// The program could not be started; tried again after a delay.
@@ -107,21 +107,22 @@ impl Service {
         if let Some(pid) = self.pid {
             // Processes the kernel starts are children of process 0.
             let exit = match proc::wait_child(0, WaitSelector::Pid(pid), WaitMode::REAP) {
-                WaitScan::Reaped(exit) => exit,
+                WaitScan::Reaped(exit) => Some(exit),
+                WaitScan::NoChild => None,
                 // `REAP` does not ask for state changes (`Changed`).
-                WaitScan::NotYet | WaitScan::NoChild | WaitScan::Changed(_) => return Step::Running,
+                WaitScan::NotYet | WaitScan::Changed(_) => return Step::Running,
             };
             self.pid = None;
             let ran = now.saturating_sub(self.started);
             self.back_off(now);
-            let (how, value) = if exit.term_signal != 0 {
-                ("by signal", exit.term_signal as i32)
-            } else {
-                ("with status", exit.exit_code)
+            let how = match exit {
+                Some(e) if e.term_signal != 0 => alloc::format!("by signal {}", e.term_signal),
+                Some(e) => alloc::format!("with status {}", e.exit_code),
+                None => String::from("(collected elsewhere)"),
             };
             crate::serial_println!(
-                "[SESSION] {} (PID {}) ended {} {} after {} ticks; earliest next start in {} ticks",
-                self.path, pid, how, value, ran, self.delay);
+                "[SESSION] {} (PID {}) ended {} after {} ticks; earliest next start in {} ticks",
+                self.path, pid, how, ran, self.delay);
             return Step::Ended(exit);
         }
         if now < self.not_before {

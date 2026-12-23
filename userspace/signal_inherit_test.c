@@ -202,6 +202,7 @@ static int caught_in_child(void)
             usleep(10 * 1000);
         _exit(usr1_ran == 1 ? SURVIVED : 0);
     }
+    if (pid < 0) return -1; /* kill(-1) is for every process */
     kill((pid_t)pid, SIGUSR1);
     got = outcome(pid);
     return usr1_ran == 0 ? got : 0;

@@ -7309,16 +7309,14 @@ fn fstat_with(fd_num: usize, stat_buf: u64, put: PutStat) -> i64 {
         None => return -9,
     };
 
-    if fd.is_console {
-        let st = crate::vfs::FileStat {
-            inode: fd.inode,
-            file_type: crate::vfs::FileType::CharDevice,
-            size: 0,
-            permissions: 0o666,
-            ..Default::default()
+    if fd.is_console && fd.open_path.is_empty() {
+        // One that a session starts with.  ttyname(3) finds the name in
+        // /proc/self/fd and compares st_dev and st_ino.
+        drop(procs);
+        return match crate::vfs::stat("/dev/console") {
+            Ok(st) => put(stat_buf, &st),
+            Err(e) => crate::subsys::linux::errno::vfs_err(e),
         };
-        drop(procs); // the page-fault handler needs it
-        return put(stat_buf, &st);
     }
     if let Some(object) = fd.object_stat() {
         drop(procs);
