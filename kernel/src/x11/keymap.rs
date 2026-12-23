@@ -149,7 +149,13 @@ impl InputState {
         mask
     }
 
-    pub fn set_buttons(&mut self, buttons: u8) { self.buttons = buttons & 0x07; }
+    /// Record that `button` (1 to 5) went down or up.  Returns whether it did.
+    pub fn button(&mut self, button: u8, pressed: bool) -> bool {
+        let bit = 1u8 << (button - 1);
+        if (self.buttons & bit != 0) == pressed { return false; }
+        self.buttons ^= bit;
+        true
+    }
 
     /// Record a key transition.  Returns whether it is an event at all: the
     /// release of a key that is not down is not (its press was never seen), nor

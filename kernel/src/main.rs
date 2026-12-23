@@ -711,8 +711,8 @@ unsafe extern "C" fn kernel_main_run() -> ! {
                 // Inject a synthetic MotionNotify to wake xeyes from poll(2)
                 // and trigger pupil redraw.  The pointer is placed at the
                 // centre of the default xeyes window (75, 50 in root space).
-                // inject_mouse_event() delivers the event to the focused window
-                // if it has PointerMotionMask in its event_mask.
+                // inject_mouse_event() delivers the event to the window there
+                // that has PointerMotionMask in its event_mask.
                 if elapsed >= next_motion_inject {
                     next_motion_inject = elapsed + 500;
                     crate::x11::inject_mouse_event(75, 50, 0, 0);

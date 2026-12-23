@@ -9,7 +9,7 @@
 //!   GetGeometry(14), QueryTree(15).
 //! - Atoms: InternAtom(16), GetAtomName(17).
 //! - Properties: ChangeProperty(18), DeleteProperty(19), GetProperty(20), ListProperties(21).
-//! - Input: SelectInput(25), Grab/Ungrab Pointer/Button/Keyboard(26-32), WarpPointer(41),
+//! - Input: SelectInput(25), grabs and AllowEvents(26-35), QueryPointer(38), WarpPointer(41),
 //!   SetInputFocus(42), GetInputFocus(43), QueryKeymap(44).
 //! - Fonts: OpenFont(45), CloseFont(46), QueryFont(47), ListFonts(49).
 //! - Pixmaps: CreatePixmap(53), FreePixmap(54).
@@ -27,6 +27,7 @@
 
 pub mod atoms;
 mod colors;
+mod input;
 pub mod keymap;
 pub mod proto;
 pub mod resource;
@@ -36,6 +37,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+
+pub use input::{claims_pointer, inject_key_event, inject_mouse_event, release_focus};
 
 use crate::net::unix;
 use spin::Mutex;
@@ -192,7 +195,10 @@ struct Server {
     /// Server-global input focus window.  Per X11 protocol §SetInputFocus,
     /// focus is a server-wide resource, not per-connection.  All clients share
     /// this value; the last SetInputFocus request wins.
+    /// 0 is None and 1 (the root) is PointerRoot.
     focus_window:    u32,
+    /// Pointer position, grabs and the rest of the input routing state.
+    seat:            input::Seat,
     /// Held keys, modifiers and pointer buttons.  One keyboard and one pointer
     /// serve every client.
     input:           keymap::InputState,
@@ -206,6 +212,7 @@ impl Server {
             root_properties: [const { None }; resource::MAX_PROPERTIES],
             selections:      [SelectionOwner::empty(); MAX_SELECTIONS],
             focus_window:    proto::ROOT_WINDOW_ID,
+            seat:            input::Seat::new(),
             input:           keymap::InputState::new(),
         }
     }
@@ -213,13 +220,13 @@ impl Server {
     /// Drop the client in `slot` and everything it owned, and close its socket.
     /// Its id range is handed to a later client, so nothing server-wide may go
     /// on naming one of its windows: a selection it owned has no owner now, and
-    /// the focus falls back to the root.
+    /// its grabs and the focus end as for any window that goes away.
     fn remove_client(&mut self, slot: usize) {
         let Some(c) = self.clients[slot].take() else { return };
         for s in self.selections.iter_mut() {
             if s.owner_fd == c.fd { *s = SelectionOwner::empty(); }
         }
-        if c.owns_id(self.focus_window) { self.focus_window = proto::ROOT_WINDOW_ID; }
+        input::client_gone(self, slot);
         glx_release_client(c.fd);
         unix::close(c.fd);
         // Its windows went with it: repaint what they covered.
@@ -425,57 +432,10 @@ pub fn init() {
     crate::serial_println!("[X11] Xastryx ready on /tmp/.X11-unix/X0 (fd={})", fd);
 }
 
-/// Inject a keyboard scancode event to the focused X11 client.
-///
-/// `keycode` is the X11 keycode (8–255).  Delivered to all connected clients
-/// whose focused window has selected `KeyPress` / `KeyRelease` events.
-/// Call from the input pump or test code.
-pub fn inject_key_event(keycode: u8, pressed: bool) {
-    let mut srv = SERVER.lock();
-    if !srv.initialized { return; }
-    let tick = crate::arch::x86_64::irq::get_ticks() as u32;
-    // `state` is the modifiers and buttons held just BEFORE this event (X
-    // protocol, KeyPress), so read it before recording the transition.
-    let state = srv.input.mask();
-    if !srv.input.key(keycode, pressed) { return; }
-    let mask_needed = if pressed {
-        proto::EVENT_MASK_KEY_PRESS
-    } else {
-        proto::EVENT_MASK_KEY_RELEASE
-    };
-    // Focus is server-global; all key events go to the single focused window.
-    let fw = srv.focus_window;
-    for slot in srv.clients.iter_mut() {
-        if let Some(c) = slot {
-            // Check whether the focused window has registered for this event.
-            let send_ev = {
-                let entries = &c.resources.entries;
-                entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == fw)
-                    .map(|r| match &r.body {
-                        resource::ResourceBody::Window(w) => w.event_mask & mask_needed != 0,
-                        _ => false,
-                    })
-                    .unwrap_or(false)
-            };
-            if send_ev {
-                let seq = c.seq; // an event does not advance the count
-                let ev = if pressed {
-                    event::encode_key_press(seq, fw, keycode, state, tick)
-                } else {
-                    event::encode_key_release(seq, fw, keycode, state, tick)
-                };
-                unix::write(c.fd, &ev);
-            }
-        }
-    }
-}
-
 /// Debug snapshot of the server pointer-routing state, for the kdb `mouse-state`
 /// op.  Returns `(initialized, client_count, focus_window,
-/// focus_selects_pointer_motion)` — i.e. whether [`inject_mouse_event`] would
-/// actually deliver a MotionNotify to the focused window (it only does so when
-/// that window's event mask includes `PointerMotion`).
+/// focus_selects_pointer_motion)`.  Pointer events do not depend on the focus;
+/// the last value is a hint for the common case of one window.
 pub fn debug_pointer_state() -> (bool, u32, u32, bool) {
     let srv = SERVER.lock();
     if !srv.initialized {
@@ -498,60 +458,6 @@ pub fn debug_pointer_state() -> (bool, u32, u32, bool) {
         }
     }
     (true, clients, fw, motion)
-}
-
-/// Inject a mouse motion / button event to X11 clients.
-///
-/// `rx`/`ry` are root-space coordinates.  `buttons` is a button-state bitmask
-/// (bit 0 = button 1, bit 1 = button 2, bit 2 = button 3).
-pub fn inject_mouse_event(rx: i16, ry: i16, buttons: u8, prev_buttons: u8) {
-    let mut srv = SERVER.lock();
-    if !srv.initialized { return; }
-    let tick = crate::arch::x86_64::irq::get_ticks() as u32;
-    // The motion comes first, then each button that changed; every event reports
-    // the modifiers and buttons held just before it (X protocol, ButtonPress).
-    srv.input.set_buttons(prev_buttons);
-    let state_before = srv.input.mask();
-    srv.input.set_buttons(buttons);
-    // Focus is server-global; pointer events are delivered to the focused window.
-    let fw = srv.focus_window;
-    for slot in srv.clients.iter_mut() {
-        if let Some(c) = slot {
-            let evmask = {
-                let entries = &c.resources.entries;
-                entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == fw)
-                    .map(|r| match &r.body {
-                        resource::ResourceBody::Window(w) => w.event_mask,
-                        _ => 0,
-                    })
-                    .unwrap_or(0)
-            };
-            let seq = c.seq; // events do not advance the count
-            let mut state = state_before;
-            if evmask & proto::EVENT_MASK_POINTER_MOTION != 0 {
-                unix::write(c.fd, &event::encode_motion_notify(seq, fw, rx, ry, state, tick));
-            }
-            for btn in 0u8..3 {
-                let mask = 1u8 << btn;
-                let btn_num = btn + 1;
-                if buttons & mask != 0 && prev_buttons & mask == 0 {
-                    if evmask & proto::EVENT_MASK_BUTTON_PRESS != 0 {
-                        unix::write(c.fd, &event::encode_button_press(
-                            seq, fw, btn_num, rx, ry, state, tick));
-                    }
-                } else if buttons & mask == 0 && prev_buttons & mask != 0 {
-                    if evmask & proto::EVENT_MASK_BUTTON_RELEASE != 0 {
-                        unix::write(c.fd, &event::encode_button_release(
-                            seq, fw, btn_num, rx, ry, state, tick));
-                    }
-                }
-                if (buttons ^ prev_buttons) & mask != 0 {
-                    state ^= (mask as u16) << keymap::BUTTON_SHIFT;
-                }
-            }
-        }
-    }
 }
 
 /// Resolve a window's absolute (screen-space) origin by summing the
@@ -607,9 +513,9 @@ fn rect_intersect_u(
 /// is correct and avoids both the clone and the per-pixel arithmetic.
 ///
 /// Called by the compositor holding the `COMPOSITOR` lock; this takes the X11
-/// `SERVER` lock — the established COMPOSITOR → SERVER order.  Resources iterate
-/// in creation order, so a parent precedes its children (children composite on
-/// top), matching the X11 stacking model.
+/// `SERVER` lock — the established COMPOSITOR → SERVER order.  The windows come
+/// in stacking order, each before its children, so what is painted on top is
+/// also what the pointer finds.
 pub fn blit_windows_to_backbuffer(
     backbuffer: &mut [u32],
     stride: u32,
@@ -619,9 +525,9 @@ pub fn blit_windows_to_backbuffer(
 ) {
     if !X11_INITIALIZED.load(Ordering::Acquire) || regions.is_empty() { return; }
     let srv = SERVER.lock();
-    for slot in srv.clients.iter() {
-        let client = match slot { Some(c) => c, None => continue };
-        for (rid, body) in client.resources.iter_all() {
+    for (slot, entry) in input::paint_order(&srv) {
+        let client = match &srv.clients[slot] { Some(c) => c, None => continue };
+        for (rid, body) in client.resources.entries[entry].iter().map(|r| (r.id, &r.body)) {
             let w = match body {
                 resource::ResourceBody::Window(ref w) => w,
                 _ => continue,
@@ -1290,23 +1196,19 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_GET_SELECTION_OWNER   => op_get_selection_owner(fd, data, seq),
         proto::OP_CONVERT_SELECTION     => op_convert_selection(fd, data, seq),
         proto::OP_SEND_EVENT            => op_send_event(fd, data, seq),
-        proto::OP_GRAB_POINTER          => op_grab_reply(fd, seq),
-        proto::OP_UNGRAB_POINTER        => {}
-        proto::OP_GRAB_BUTTON           => {}
-        proto::OP_UNGRAB_BUTTON         => {}
-        // The cursor argument of a grab, like CWCursor, is accepted and unused:
-        // the server draws one pointer shape.
-        proto::OP_CHANGE_ACTIVE_POINTER_GRAB => {}
-        proto::OP_GRAB_KEYBOARD         => op_grab_reply(fd, seq),
-        proto::OP_UNGRAB_KEYBOARD       => {}
-        proto::OP_ALLOW_EVENTS          => {}
+        proto::OP_GRAB_POINTER | proto::OP_GRAB_KEYBOARD => input::op_grab_device(fd, data, seq),
+        proto::OP_UNGRAB_POINTER | proto::OP_UNGRAB_KEYBOARD => input::op_ungrab_device(fd, data),
+        proto::OP_GRAB_BUTTON | proto::OP_GRAB_KEY => input::op_grab_passive(fd, data),
+        proto::OP_UNGRAB_BUTTON | proto::OP_UNGRAB_KEY => input::op_ungrab_passive(fd, data),
+        proto::OP_CHANGE_ACTIVE_POINTER_GRAB => input::op_change_active_pointer_grab(fd, data),
+        proto::OP_ALLOW_EVENTS          => input::op_allow_events(fd, data),
         proto::OP_GRAB_SERVER           => {}
         proto::OP_UNGRAB_SERVER         => {}
-        proto::OP_QUERY_POINTER         => op_query_pointer(fd, seq),
+        proto::OP_QUERY_POINTER         => input::op_query_pointer(fd, data, seq),
         proto::OP_TRANSLATE_COORDINATES => op_translate_coordinates(fd, data, seq),
         proto::OP_WARP_POINTER          => {}
-        proto::OP_SET_INPUT_FOCUS       => op_set_input_focus(fd, data),
-        proto::OP_GET_INPUT_FOCUS       => op_get_input_focus(fd, seq),
+        proto::OP_SET_INPUT_FOCUS       => input::op_set_input_focus(fd, data),
+        proto::OP_GET_INPUT_FOCUS       => input::op_get_input_focus(fd, seq),
         proto::OP_QUERY_KEYMAP          => op_query_keymap(fd, seq),
         proto::OP_OPEN_FONT             => op_open_font(fd, data),
         proto::OP_CLOSE_FONT            => op_free_gc(fd, data), // see op_open_font
@@ -1678,7 +1580,7 @@ fn op_create_window(fd: u64, data: &[u8], _seq: u16) {
     let class  = r16(data, 22);
     let visual = r32(data, 24);
     let vmask  = r32(data, 28);
-    let mut event_mask = 0u32; let mut bg_pixel = 0u32; let mut bg_pixmap = 0u32;
+    let mut event_mask = 0u32; let mut do_not_propagate = 0u32; let mut bg_pixel = 0u32; let mut bg_pixmap = 0u32;
     let mut override_redirect = false;
     let mut vi = 32usize;
     if vmask & proto::CW_BACK_PIXMAP       != 0 { bg_pixmap = r32(data, vi); vi += 4; }
@@ -1693,7 +1595,7 @@ fn op_create_window(fd: u64, data: &[u8], _seq: u16) {
     if vmask & proto::CW_OVERRIDE_REDIRECT != 0 { override_redirect = r32(data, vi) != 0; vi += 4; }
     if vmask & proto::CW_SAVE_UNDER        != 0 { vi += 4; }
     if vmask & proto::CW_EVENT_MASK        != 0 { event_mask = r32(data, vi); vi += 4; }
-    if vmask & proto::CW_DO_NOT_PROPAGATE  != 0 { vi += 4; }
+    if vmask & proto::CW_DO_NOT_PROPAGATE  != 0 { do_not_propagate = r32(data, vi); vi += 4; }
     if vmask & proto::CW_COLORMAP          != 0 { vi += 4; }
     if vmask & proto::CW_CURSOR            != 0 { let _ = vi; }
     with_client(fd, |c| {
@@ -1703,6 +1605,7 @@ fn op_create_window(fd: u64, data: &[u8], _seq: u16) {
             if depth == 0 { proto::ROOT_DEPTH } else { depth },
             bw, if class == 0 { 1 } else { class },
             if visual == 0 { proto::ROOT_VISUAL } else { visual });
+        w.do_not_propagate = do_not_propagate;
         w.event_mask = event_mask; w.background_pixel = bg_pixel;
         w.background_pixmap = bg_pixmap;
         w.override_redirect = override_redirect;
@@ -1759,7 +1662,7 @@ fn op_change_win_attrs(fd: u64, data: &[u8]) {
             if vmask & proto::CW_OVERRIDE_REDIRECT != 0 { w.override_redirect = r32(data, vi) != 0; vi += 4; }
             if vmask & proto::CW_SAVE_UNDER        != 0 { vi += 4; }
             if vmask & proto::CW_EVENT_MASK        != 0 { w.event_mask = r32(data, vi); vi += 4; }
-            if vmask & proto::CW_DO_NOT_PROPAGATE  != 0 { vi += 4; }
+            if vmask & proto::CW_DO_NOT_PROPAGATE  != 0 { w.do_not_propagate = r32(data, vi); vi += 4; }
             if vmask & proto::CW_COLORMAP          != 0 { vi += 4; }
             if vmask & proto::CW_CURSOR            != 0 { let _ = vi; }
         }
@@ -1799,13 +1702,18 @@ fn op_get_win_attrs(fd: u64, data: &[u8], seq: u16) {
 fn op_destroy_window(fd: u64, data: &[u8], seq: u16) {
     if data.len() < 8 { return; }
     let wid = r32(data, 4);
-    with_client(fd, |c| {
+    let srv = &mut *SERVER.lock();
+    let Some(slot) = srv.clients.iter().position(|c| c.as_ref().map_or(false, |c| c.fd == fd)) else { return };
+    let own = srv.clients[slot].as_mut().map_or(false, |c| c.resources.get_window_mut(wid).is_some());
+    if own { input::window_going(srv, wid); }
+    if let Some(c) = srv.clients[slot].as_mut() {
         if c.resources.has(wid) {
             let ev = event::encode_destroy_notify(seq, wid);
             c.send(&ev);
             c.resources.remove(wid);
         } else { c.send_error(proto::ERR_WINDOW, wid, proto::OP_DESTROY_WINDOW); }
-    });
+    }
+    if own { input::windows_changed_locked(srv); }
 }
 
 // ── Window viewability + exposure helpers ─────────────────────────────────────
@@ -1933,23 +1841,18 @@ fn op_map_window(fd: u64, data: &[u8], seq: u16) {
     if data.len() < 8 { return; }
     let wid = r32(data, 4);
     let mut to_paint: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-    // Set true inside the closure when this map should claim the server-global
-    // input focus (a top-level whose map drew a FocusIn).  The actual
-    // `SERVER.focus_window` write happens AFTER the `with_client` block: that
-    // block already holds the SERVER lock, and the lock is non-reentrant, so the
-    // focus update cannot be done inside it.
-    let mut claim_focus = false;
+    let mut newly_mapped = false;
     with_client(fd, |c| {
-        let (width, height, evmask, parent) = match c.resources.get_window_mut(wid) {
+        let (width, height, evmask) = match c.resources.get_window_mut(wid) {
             Some(w) => {
-                let dims = (w.width, w.height, w.event_mask, w.parent);
+                let dims = (w.width, w.height, w.event_mask);
+                newly_mapped = !w.mapped;
                 w.mapped = true;
                 w.ensure_pixels(); // Allocate pixel buffer for compositor
                 dims
             }
             None => { c.send_error(proto::ERR_WINDOW, wid, proto::OP_MAP_WINDOW); return; }
         };
-        let is_toplevel = parent == proto::ROOT_WINDOW_ID;
         // StructureNotify: MapNotify fires on the window's own map.  Per the
         // X11 core protocol §MapWindow, a ConfigureNotify is NOT generated by a
         // plain MapWindow — it is sent only when mapping actually changes the
@@ -1980,38 +1883,11 @@ fn op_map_window(fd: u64, data: &[u8], seq: u16) {
         // was unmapped) finally gets its Expose.  The returned ids are the
         // windows that just became viewable and need their backgrounds painted.
         to_paint = expose_viewable_subtree(c, wid, seq);
-        // EnterNotify + FocusIn: a real (no-WM) X server, after exposing a
-        // freshly-mapped top-level, delivers EnterNotify (the pointer is now in
-        // the new surface) and FocusIn (it holds the input focus).  These are
-        // TOP-LEVEL ONLY — a non-root/leaf child window must receive ONLY
-        // MapNotify + Expose so toolkit leaf widgets (e.g. the xeyes Eyes child)
-        // are not driven through a spurious crossing/focus pass.  Gated per-event
-        // on the window's selected mask.  Pointer position is reported at the
-        // window centre (root-relative for a top-level under the root).
-        if is_toplevel {
-            if evmask & proto::EVENT_MASK_ENTER_WINDOW != 0 {
-                let cx = (width / 2) as i16;
-                let cy = (height / 2) as i16;
-                c.send(&event::encode_enter_notify(seq, wid, proto::ROOT_WINDOW_ID, cx, cy));
-            }
-            if evmask & proto::EVENT_MASK_FOCUS_CHANGE != 0 {
-                c.send(&event::encode_focus_in(seq, wid));
-                claim_focus = true;
-            }
-        }
         crate::serial_println!("[X11] MapWindow {:#x} {}x{}", wid, width, height);
     });
-    // Claim the server-global input focus for the first top-level that drew a
-    // FocusIn (focus defaults to the root window).  Done after with_client
-    // releases the SERVER lock — the Mutex is non-reentrant.  Only the FIRST
-    // top-level claims it so a later map does not steal focus from an
-    // already-focused window.
-    if claim_focus {
-        let mut srv = SERVER.lock();
-        if srv.focus_window == proto::ROOT_WINDOW_ID {
-            srv.focus_window = wid;
-        }
-    }
+    // The pointer may be in the new window, and a new top-level gets the focus:
+    // EnterNotify and FocusIn, to whoever selected them, follow the Expose.
+    if newly_mapped { input::window_mapped(wid); }
     // Paint each newly-viewable window's background now (X core protocol: the
     // server paints the background when a window becomes viewable, before its
     // Expose-driven redraw runs).  Done AFTER the with_client block above
@@ -2095,6 +1971,7 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
     for &pwid in &to_paint {
         paint_window_background(fd, pwid, 0, 0, 0, 0, true);
     }
+    input::windows_changed();
 }
 
 // ── UnmapWindow (10) ──────────────────────────────────────────────────────────
@@ -2124,6 +2001,7 @@ fn op_unmap_window(fd: u64, data: &[u8], seq: u16) {
             }
         }
     });
+    input::windows_changed();
     crate::gui::compositor::note_damage();
     if let Some((x, y, w, h)) = vacated {
         crate::gui::compositor::damage_rect(x, y, w, h);
@@ -2161,6 +2039,13 @@ fn op_configure_window(fd: u64, data: &[u8], seq: u16) {
             if mask & proto::CW_Y      != 0 { w.y = r16(data, vi) as i16; vi += 4; }
             if mask & proto::CW_WIDTH  != 0 { w.width  = r16(data, vi).max(1); vi += 4; }
             if mask & proto::CW_HEIGHT != 0 { w.height = r16(data, vi).max(1); }
+            // Stack-mode Above (0) without a sibling, which is how a client
+            // raises a menu.  The value is the last in the list; the other modes
+            // are not implemented.
+            if mask & (proto::CW_SIBLING | proto::CW_STACK_MODE) == proto::CW_STACK_MODE {
+                let at = 12 + 4 * (mask & (proto::CW_STACK_MODE - 1)).count_ones() as usize;
+                if data.len() >= at + 4 && data[at] == 0 { w.stack = input::next_stack(); }
+            }
             let (x,y,width,height,bw,evmask) = (w.x,w.y,w.width,w.height,w.border_width,w.event_mask);
             if evmask & proto::EVENT_MASK_STRUCTURE_NOTIFY != 0 {
                 c.send(&event::encode_configure_notify(seq, wid, x, y, width, height, bw));
@@ -2176,6 +2061,7 @@ fn op_configure_window(fd: u64, data: &[u8], seq: u16) {
             }
         }
     });
+    input::windows_changed();
     crate::gui::compositor::note_damage();
     if let Some((x, y, w, h)) = old_rect { crate::gui::compositor::damage_rect(x, y, w, h); }
     if let Some((x, y, w, h)) = new_rect { crate::gui::compositor::damage_rect(x, y, w, h); }
@@ -2327,7 +2213,7 @@ fn op_change_property(fd: u64, data: &[u8]) {
 /// their interest by calling ChangeWindowAttributes(root, CWEventMask,
 /// PropertyChangeMask), which is recorded in `Client::root_event_mask`.
 fn deliver_property_notify(window: u32, atom: u32, deleted: bool) {
-    let tick = crate::arch::x86_64::irq::get_ticks() as u32;
+    let tick = input::server_time();
     let mut srv = SERVER.lock();
     for slot in srv.clients.iter_mut() {
         if let Some(c) = slot {
@@ -2527,7 +2413,7 @@ fn op_set_selection_owner(fd: u64, data: &[u8], _seq: u16) {
     let owner_win = r32(data, 4);
     let selection = r32(data, 8);
     let timestamp = r32(data, 12);
-    let tick = crate::arch::x86_64::irq::get_ticks() as u32;
+    let tick = input::server_time();
     let ts = if timestamp == 0 { tick } else { timestamp };
 
     let mut srv = SERVER.lock();
@@ -2592,7 +2478,7 @@ fn op_convert_selection(fd: u64, data: &[u8], _seq: u16) {
     let property   = r32(data, 12);
     let requestor  = r32(data, 16);
     let timestamp  = r32(data, 20);
-    let tick = crate::arch::x86_64::irq::get_ticks() as u32;
+    let tick = input::server_time();
     let ts = if timestamp == 0 { tick } else { timestamp };
 
     let (owner_win, owner_fd) = {
@@ -2643,8 +2529,7 @@ fn op_convert_selection(fd: u64, data: &[u8], _seq: u16) {
 // event-mask bits on the destination window.
 //
 // Special destination values per spec:
-//   0 (PointerWindow): treat as the window containing the pointer (unimplemented
-//     here — we fall back to root).
+//   0 (PointerWindow): the window containing the pointer.
 //   1 (InputFocus): deliver to the client whose input focus window matches.
 //
 // This is the mechanism ICCCM WM_DELETE_WINDOW uses: the WM sends a ClientMessage
@@ -2663,9 +2548,9 @@ fn op_send_event(fd: u64, data: &[u8], _seq: u16) {
     ev.copy_from_slice(&data[12..44]);
     ev[0] |= 0x80; // mark as synthetic per X11 protocol §SendEvent
 
-    // Resolve destination: 0=PointerWindow (root fallback), 1=InputFocus.
+    // Resolve destination: 0=PointerWindow, 1=InputFocus.
     let dest_window = match destination {
-        0 => proto::ROOT_WINDOW_ID, // PointerWindow — fall back to root
+        0 => SERVER.lock().pointer_window(),
         1 => {
             // InputFocus — deliver to the server-global focused window.
             SERVER.lock().focus_window
@@ -2735,19 +2620,6 @@ fn op_send_event(fd: u64, data: &[u8], _seq: u16) {
             }
         }
     }
-}
-
-// ── QueryPointer (38) ───────────────────────────────────────────────────────
-
-fn op_query_pointer(fd: u64, seq: u16) {
-    let mut b = [0u8;32]; b[0]=1; b[1]=1; // same-screen = True
-    w16(&mut b,2,seq);
-    w32(&mut b,8,proto::ROOT_WINDOW_ID);  // root window
-    // child=0, root_x/root_y=center, win_x/win_y=0
-    w16(&mut b,20, proto::SCREEN_WIDTH/2);  // root-x
-    w16(&mut b,22, proto::SCREEN_HEIGHT/2); // root-y
-    w16(&mut b,24, SERVER.lock().input.mask()); // modifiers and buttons held now
-    with_client(fd, |c| c.send(&b));
 }
 
 // ── TranslateCoordinates (40) ────────────────────────────────────────────────
@@ -2827,86 +2699,6 @@ fn op_translate_coordinates(fd: u64, data: &[u8], seq: u16) {
         w16(&mut b, 14, dst_y as i16 as u16);
         c.send(&b);
     });
-}
-
-// ── GrabPointer/GrabKeyboard reply ─────────────────────────────────────────
-
-fn op_grab_reply(fd: u64, seq: u16) {
-    let mut b = [0u8;32]; b[0]=1; w16(&mut b,2,seq);
-    with_client(fd, |c| c.send(&b));
-}
-
-// ── SetInputFocus (42) ──────────────────────────────────────────────────────
-//
-// Per X11 protocol §SetInputFocus: updates the input focus window.
-// We deliver FocusOut (10) to the previously focused window and FocusIn (9)
-// to the newly focused one, for every client that selected FocusChangeMask
-// (0x0020_0000) on the respective window.  This satisfies the ICCCM focus
-// model used by xterm, xclock, and toolkit input managers.
-
-fn op_set_input_focus(fd: u64, data: &[u8]) {
-    // data[1]  = revert-to (0=None, 1=PointerRoot, 2=Parent)
-    // data[4..8] = focus window XID
-    // data[8..12] = timestamp (CurrentTime = 0)
-    // TODO(revert-to): ignored; falls back to root on window destroy.
-    //   See X11 protocol §SetInputFocus.
-    if data.len() < 8 { return; }
-    let new_focus = r32(data, 4);
-
-    // Focus is a server-global resource.  Read and update atomically so that
-    // the old value and the write are consistent even with multiple clients.
-    let old_focus = {
-        let mut srv = SERVER.lock();
-        let prev = srv.focus_window;
-        srv.focus_window = new_focus;
-        prev
-    };
-
-    if old_focus == new_focus { return; }
-
-    // Deliver FocusOut to the old focus window's owner(s).
-    deliver_focus_event(old_focus, false);
-    // Deliver FocusIn to the new focus window's owner(s).
-    deliver_focus_event(new_focus, true);
-}
-
-/// Send a FocusIn or FocusOut event to all clients that own `window` and
-/// have selected FocusChangeMask on it.
-fn deliver_focus_event(window: u32, focus_in: bool) {
-    let tick = crate::arch::x86_64::irq::get_ticks() as u32;
-    let _ = tick; // timestamp not used in focus event wire format
-
-    let mut srv = SERVER.lock();
-    for slot in srv.clients.iter_mut() {
-        if let Some(c) = slot {
-            let has_mask = c.resources.entries.iter()
-                .filter_map(|s| s.as_ref())
-                .find(|r| r.id == window)
-                .map(|r| match &r.body {
-                    resource::ResourceBody::Window(w) =>
-                        w.event_mask & proto::EVENT_MASK_FOCUS_CHANGE != 0,
-                    _ => false,
-                })
-                .unwrap_or(false);
-            if has_mask {
-                // Per X11 protocol §11.1, events carry the last-request seq.
-                let ev = if focus_in {
-                    event::encode_focus_in(c.seq, window)
-                } else {
-                    event::encode_focus_out(c.seq, window)
-                };
-                unix::write(c.fd, &ev);
-            }
-        }
-    }
-}
-
-// ── GetInputFocus (43) ──────────────────────────────────────────────────────
-
-fn op_get_input_focus(fd: u64, seq: u16) {
-    let focus = SERVER.lock().focus_window;
-    let mut b = [0u8;32]; b[0]=1; b[1]=1; w16(&mut b,2,seq); w32(&mut b,8,focus);
-    with_client(fd, |c| c.send(&b));
 }
 
 // ── QueryKeymap (44) ────────────────────────────────────────────────────────

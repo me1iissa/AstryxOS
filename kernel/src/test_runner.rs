@@ -1666,6 +1666,42 @@ pub fn run() -> ! {
     if test_x11_extended_keys() { passed += 1; }
 
     total += 1;
+    if test_x11_pointer_event_window() { passed += 1; }
+
+    total += 1;
+    if test_x11_motion_masks() { passed += 1; }
+
+    total += 1;
+    if test_x11_crossing_events() { passed += 1; }
+
+    total += 1;
+    if test_x11_implicit_grab() { passed += 1; }
+
+    total += 1;
+    if test_x11_active_grabs() { passed += 1; }
+
+    total += 1;
+    if test_x11_passive_grabs() { passed += 1; }
+
+    total += 1;
+    if test_x11_synchronous_grabs() { passed += 1; }
+
+    total += 1;
+    if test_x11_key_routing() { passed += 1; }
+
+    total += 1;
+    if test_x11_focus_events() { passed += 1; }
+
+    total += 1;
+    if test_x11_click_to_focus() { passed += 1; }
+
+    total += 1;
+    if test_x11_menu_above_parent() { passed += 1; }
+
+    total += 1;
+    if test_x11_input_single_consumer() { passed += 1; }
+
+    total += 1;
     if test_x11_resource_ids() { passed += 1; }
 
     total += 1;
@@ -28514,6 +28550,7 @@ fn test_x11_map_burst_golden() -> bool {
                         | 0x00020000   // StructureNotify
                         | 0x00200000;  // FocusChange  → 0x00238010
     let mut top_req = [0u8; 48];
+    crate::x11::inject_mouse_event(100, 80, 0, 0); // the pointer is in the window-to-be
     create_window(&mut top_req[0..40], top_wid, 1, 200, 100, top_evmask);
     map_window(&mut top_req[40..48], top_wid);
     crate::net::unix::write(client, &top_req);
@@ -28946,8 +28983,9 @@ impl X11TestClient {
         self.req32(1, 0, &[id, 1, 0, 40 | 40 << 16, 1 << 16, 0, 0x0800, event_mask]);
     }
 
-    /// Create, map and focus a window.
+    /// Create, map and focus a window that has the pointer in it.
     fn focused_window(&mut self, id: u32, event_mask: u32) {
+        crate::x11::inject_mouse_event(5, 5, 0, 0);
         self.window(id, event_mask);
         self.req32(8, 0, &[id]);
         self.req32(42, 0, &[id, 0]);
@@ -29146,7 +29184,7 @@ fn test_x11_pointer_buttons() -> bool {
         const BUTTONS: &[(u8, u8, u16)] = &[(0x02, 3, 0x400), (0x04, 2, 0x200)];
         let mut c = x11_open()?;
         c.focused_window(c.base + 1, X11_INPUT_MASK);
-        let (x, y) = mouse::position();
+        let (x, y) = (5, 5); // in the window
         let pump = |buttons: u8| {
             mouse::set_state(x, y, buttons);
             crate::gui::input::pump_input();
@@ -29206,6 +29244,755 @@ fn test_x11_extended_keys() -> bool {
         Ok(())
     }
     x11_report(NAME, run())
+}
+
+// ── X11 — input routing, crossing events, grabs and focus ───────────────────
+
+/// Event-mask bits used below (X protocol, SETofEVENT).
+const X11_KEYS: u32 = 0x3;
+const X11_BUTTONS: u32 = 0xC;
+const X11_CROSSING: u32 = 0x30;
+const X11_MOTION: u32 = 0x40;
+const X11_FOCUS: u32 = 0x20_0000;
+
+impl X11TestClient {
+    /// Create and map a window; `n` is its number in this client's id range.
+    fn show(&mut self, n: u32, parent: u32, (x, y): (u32, u32), (w, h): (u32, u32), mask: u32) -> u32 {
+        let id = self.create(n, parent, (x, y), (w, h), mask);
+        self.req32(8, 0, &[id]);
+        id
+    }
+
+    fn create(&mut self, n: u32, parent: u32, (x, y): (u32, u32), (w, h): (u32, u32), mask: u32) -> u32 {
+        let id = self.base + n;
+        self.req32(1, 0, &[id, parent, x | y << 16, w | h << 16, 1 << 16, 0, 0x0800, mask]);
+        id
+    }
+
+    /// The input events sent since the last call, one line each:
+    ///   `press 1 w2>w3 30,40`      device event: detail, window>child, event-x,y
+    ///   `enter w2>- virtual grab`  crossing: window>child, detail, mode, "f" for focus
+    ///   `focusin w2 pointer`       focus: window, detail, mode
+    /// A number stands for a window of this client, `root` for the root.
+    fn log(&mut self) -> Result<alloc::string::String, alloc::string::String> {
+        const DETAIL: [&str; 8] = ["ancestor", "virtual", "inferior", "nonlinear",
+            "nonlinear-virtual", "pointer", "pointer-root", "none"];
+        const MODE: [&str; 4] = ["", " grab", " ungrab", " while-grabbed"];
+        self.sync_clean()?;
+        let base = self.base;
+        let name = |id: u32| match id {
+            0 => alloc::string::String::from("-"),
+            1 => alloc::string::String::from("root"),
+            _ => alloc::format!("w{}", id.wrapping_sub(base)),
+        };
+        let mut lines = alloc::vec::Vec::new();
+        for e in self.events.drain(..) {
+            let u32_at = |o| X11TestClient::u32_at(&e, o);
+            let i16_at = |o| X11TestClient::u16_at(&e, o) as i16;
+            let detail = DETAIL[e[1] as usize & 7];
+            lines.push(match e[0] {
+                2..=6 => {
+                    let kind = ["key", "keyup", "press", "release", "move"][e[0] as usize - 2];
+                    if e[30] != 1 { return Err(alloc::format!("same-screen is {}", e[30])); }
+                    alloc::format!("{} {} {}>{} {},{}", kind, e[1], name(u32_at(12)),
+                        name(u32_at(16)), i16_at(24), i16_at(26))
+                }
+                7 | 8 => alloc::format!("{} {}>{} {}{}{}", if e[0] == 7 { "enter" } else { "leave" },
+                    name(u32_at(12)), name(u32_at(16)), detail, MODE[e[30] as usize & 3],
+                    if e[31] & 1 != 0 { " f" } else { "" }),
+                9 | 10 => alloc::format!("{} {} {}{}", if e[0] == 9 { "focusin" } else { "focusout" },
+                    name(u32_at(4)), detail, MODE[e[8] as usize & 3]),
+                _ => continue,
+            });
+        }
+        Ok(lines.join("; "))
+    }
+
+    /// Compare `log` with `want`.
+    fn expect(&mut self, what: &str, want: &str) -> X11Check {
+        let got = self.log()?;
+        if got == want { return Ok(()); }
+        Err(alloc::format!("{}: got [{}], want [{}]", what, got, want))
+    }
+
+    /// GrabPointer (`mask`) or, without a mask, GrabKeyboard; returns the status.
+    fn grab(&mut self, window: u32, owner_events: bool, mask: Option<u32>, sync: bool, time: u32)
+        -> Result<u8, alloc::string::String> {
+        let modes = if sync { 0x0100 } else { 0x0101 }; // this device, other device
+        match mask {
+            Some(m) => self.req32(26, owner_events as u8, &[window, m | modes << 16, 0, 0, time]),
+            None => self.req32(31, owner_events as u8, &[window, time, if sync { 0x0001 } else { 0x0101 }]),
+        };
+        self.answer().filter(|r| r[0] == 1).map(|r| r[1]).ok_or_else(|| "no grab reply".into())
+    }
+
+    /// GetInputFocus as (revert-to, focus).
+    fn focus(&mut self) -> Result<(u8, u32), alloc::string::String> {
+        self.req(43, 0, &[]);
+        self.answer().filter(|r| r[0] == 1).map(|r| (r[1], Self::u32_at(&r, 8)))
+            .ok_or_else(|| "no GetInputFocus reply".into())
+    }
+}
+
+/// Move the pointer with the X buttons in `held` (bit 0 is button 1) down.
+fn x11_move(x: i16, y: i16, held: u8) { crate::x11::inject_mouse_event(x, y, held, held); }
+fn x11_press(x: i16, y: i16, button: u8) { crate::x11::inject_mouse_event(x, y, 1 << (button - 1), 0); }
+fn x11_release(x: i16, y: i16, button: u8) { crate::x11::inject_mouse_event(x, y, 0, 1 << (button - 1)); }
+fn x11_tap(keycode: u8) {
+    crate::x11::inject_key_event(keycode, true);
+    crate::x11::inject_key_event(keycode, false);
+}
+
+/// Pointer events go to the deepest window under the pointer or the nearest
+/// ancestor that selected them (X protocol, ButtonPress).
+fn test_x11_pointer_event_window() -> bool {
+    const NAME: &str = "X11 pointer events go to the window under the pointer, in its coordinates";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(500, 500, 0);
+        let mut c = x11_open()?;
+        let top = c.show(1, 1, (100, 100), (200, 200), X11_BUTTONS);
+        let mid = c.show(2, top, (20, 30), (100, 100), 0);
+        c.show(3, mid, (10, 10), (20, 20), 0);
+        c.show(4, top, (150, 0), (50, 50), X11_BUTTONS);
+        let other = c.show(5, 1, (400, 100), (50, 50), X11_KEYS);
+        c.req32(42, 0, &[other, 0]); // pointer events do not follow the focus
+        c.log()?;
+        x11_press(135, 145, 1);
+        c.sync_clean()?;
+        let e = c.events.iter().find(|e| e[0] == 4).copied().ok_or("no ButtonPress")?;
+        x11_want!(X11TestClient::u32_at(&e, 8) == 1 && X11TestClient::u16_at(&e, 20) == 135
+            && X11TestClient::u16_at(&e, 22) == 145, "wrong root or root coordinates: {:x?}", e);
+        c.expect("press in a grandchild", "press 1 w1>w2 35,45")?;
+        x11_release(135, 145, 1);
+        c.expect("release", "release 1 w1>w2 35,45")?;
+        x11_press(260, 110, 3); x11_release(260, 110, 3);
+        c.expect("press in a child that selects it", "press 3 w4>- 10,10; release 3 w4>- 10,10")?;
+        x11_press(410, 110, 1); x11_release(410, 110, 1);
+        x11_press(600, 600, 1); x11_release(600, 600, 1);
+        c.expect("presses nobody selected", "")?;
+        // QueryPointer, relative to a window and naming its child.
+        x11_move(135, 145, 0);
+        c.req32(38, 0, &[top]);
+        let r = c.answer().ok_or("no QueryPointer reply")?;
+        let at = |o| X11TestClient::u16_at(&r, o);
+        x11_want!(X11TestClient::u32_at(&r, 12) == mid && (at(16), at(18)) == (135, 145)
+            && (at(20), at(22)) == (35, 45), "QueryPointer: {:x?}", &r[8..26]);
+        // A do-not-propagate mask on the way up stops the search.
+        c.req32(2, 0, &[mid, 0x1000, X11_BUTTONS]);
+        x11_press(135, 145, 1); x11_release(135, 145, 1);
+        c.expect("do-not-propagate", "")?;
+        // A window of another client covers this one and is not its ancestor.
+        let mut d = x11_open()?;
+        let cover = d.show(1, 1, (240, 90), (60, 60), 0);
+        x11_press(260, 110, 1); x11_release(260, 110, 1);
+        c.expect("press on a covering window", "")?;
+        d.req32(10, 0, &[cover]);
+        x11_press(260, 110, 1); x11_release(260, 110, 1);
+        c.expect("press after it was unmapped", "press 1 w4>- 10,10; release 1 w4>- 10,10")?;
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// PointerMotion, ButtonMotion, Button1Motion to Button5Motion and
+/// PointerMotionHint (X protocol, MotionNotify).
+fn test_x11_motion_masks() -> bool {
+    const NAME: &str = "X11 motion events honour the button motion masks and the motion hint";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(110, 110, 0);
+        let mut c = x11_open()?;
+        let w = c.show(1, 1, (100, 100), (100, 100), X11_MOTION);
+        for (mask, want) in [
+            (X11_MOTION, "move 0 w1>- 11,11; move 0 w1>- 12,12; move 0 w1>- 13,13; \
+                move 0 w1>- 13,13; move 0 w1>- 13,13; move 0 w1>- 14,14; move 0 w1>- 14,14"),
+            (0x2000, "move 0 w1>- 13,13; move 0 w1>- 13,13; move 0 w1>- 14,14; move 0 w1>- 14,14"),
+            (0x0100, "move 0 w1>- 13,13; move 0 w1>- 13,13"), // Button1Motion
+            (0x0400, "move 0 w1>- 14,14; move 0 w1>- 14,14"), // Button3Motion
+            (0x0800, ""),
+        ] {
+            c.req32(2, 0, &[w, 0x0800, mask]);
+            c.log()?;
+            x11_move(111, 111, 0);
+            x11_press(112, 112, 1); x11_move(113, 113, 1); x11_release(113, 113, 1);
+            x11_press(113, 113, 3); x11_move(114, 114, 4); x11_release(114, 114, 3);
+            c.expect(&alloc::format!("event mask {:#x}", mask), want)?;
+        }
+        c.req32(2, 0, &[w, 0x0800, X11_MOTION | 0x80 | X11_BUTTONS]);
+        c.log()?;
+        x11_move(115, 115, 0); x11_move(116, 116, 0);
+        c.expect("motion hint", "move 1 w1>- 15,15")?;
+        c.req32(38, 0, &[w]);
+        c.answer().ok_or("no QueryPointer reply")?;
+        x11_move(117, 117, 0); x11_move(118, 118, 0);
+        c.expect("motion hint after QueryPointer", "move 1 w1>- 17,17")?;
+        x11_press(118, 118, 1); x11_release(119, 119, 1);
+        c.expect("motion hint after a button",
+            "press 1 w1>- 18,18; move 1 w1>- 19,19; release 1 w1>- 19,19")
+    }
+    x11_report(NAME, run())
+}
+
+/// EnterNotify and LeaveNotify (X protocol, "Pointer Window events").
+fn test_x11_crossing_events() -> bool {
+    const NAME: &str = "X11 crossing events follow the pointer and the windows under it";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(600, 600, 0);
+        let mut c = x11_open()?;
+        let top = c.show(1, 1, (100, 100), (200, 200), X11_CROSSING);
+        let a = c.show(2, top, (0, 0), (50, 50), X11_CROSSING);
+        c.show(3, a, (10, 10), (20, 20), X11_CROSSING);
+        c.show(4, top, (100, 0), (50, 50), X11_CROSSING);
+        c.req32(42, 1, &[a, 0]);
+        c.expect("mapping away from the pointer", "")?;
+        x11_move(115, 115, 0);
+        c.expect("from the root into a grandchild", "enter w1>w2 virtual; \
+            enter w2>w3 virtual f; enter w3>- ancestor f")?;
+        x11_move(101, 101, 0);
+        c.expect("up to the parent", "leave w3>- ancestor f; enter w2>- inferior f")?;
+        x11_move(180, 180, 0);
+        c.expect("up again", "leave w2>- ancestor f; enter w1>- inferior")?;
+        x11_move(115, 115, 0);
+        c.expect("down two levels", "leave w1>- inferior; enter w2>w3 virtual f; enter w3>- ancestor f")?;
+        x11_move(210, 110, 0);
+        c.expect("to a cousin", "leave w3>- nonlinear f; leave w2>w3 nonlinear-virtual f; \
+            enter w4>- nonlinear")?;
+        // The pointer rests; the windows change.
+        c.req32(10, 0, &[top + 3]);
+        c.expect("unmap", "leave w4>- ancestor; enter w1>- inferior")?;
+        c.req32(8, 0, &[top + 3]);
+        c.expect("map", "leave w1>- inferior; enter w4>- ancestor")?;
+        c.req32(12, 0, &[top + 3, 1, 140]); // ConfigureWindow x
+        c.expect("move away", "leave w4>- ancestor; enter w1>- inferior")?;
+        c.req32(12, 0, &[top + 3, 1, 90]);
+        c.expect("move back", "leave w1>- inferior; enter w4>- ancestor")?;
+        c.req32(4, 0, &[top + 3]);
+        let log = c.log()?;
+        x11_want!(log.ends_with("enter w1>- inferior"), "destroy: got [{}]", log);
+        x11_move(600, 600, 0);
+        c.expect("out", "leave w1>- ancestor")
+    }
+    x11_report(NAME, run())
+}
+
+/// A press grabs the pointer for the window that got it until the last button
+/// is up (X protocol, ButtonPress).
+fn test_x11_implicit_grab() -> bool {
+    const NAME: &str = "X11 a drag stays with the window that got the button press";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(110, 110, 0);
+        let mut c = x11_open()?;
+        const MASK: u32 = X11_BUTTONS | X11_MOTION | X11_CROSSING;
+        c.show(1, 1, (100, 100), (50, 50), MASK);
+        c.show(2, 1, (200, 100), (50, 50), MASK);
+        let mut d = x11_open()?;
+        d.show(1, 1, (300, 100), (50, 50), MASK);
+        c.req32(42, 0, &[0, 0]);
+        c.log()?; d.log()?;
+        x11_press(111, 111, 1);
+        x11_move(210, 110, 1);
+        x11_move(310, 110, 1);
+        crate::x11::inject_mouse_event(310, 110, 3, 1); // button 2 as well
+        crate::x11::inject_mouse_event(310, 110, 2, 3); // button 1 up
+        x11_move(210, 111, 2);
+        c.expect("drag", "move 0 w1>- 11,11; press 1 w1>- 11,11; \
+            leave w1>- nonlinear f; move 0 w1>- 110,10; move 0 w1>- 210,10; \
+            move 0 w1>- 210,10; press 2 w1>- 210,10; move 0 w1>- 210,10; release 1 w1>- 210,10; \
+            move 0 w1>- 110,11")?;
+        x11_release(210, 111, 2);
+        c.expect("end of the drag", "move 0 w1>- 110,11; release 2 w1>- 110,11; \
+            leave w1>- nonlinear ungrab f; enter w2>- nonlinear ungrab")?;
+        d.expect("the client the drag passed over", "")?;
+        x11_move(212, 112, 0);
+        c.expect("after the drag", "move 0 w2>- 12,12")?;
+        // The window goes away in the middle of a drag.
+        x11_press(212, 112, 1);
+        c.req32(4, 0, &[c.base + 2]);
+        c.log()?;
+        x11_move(310, 110, 1);
+        x11_release(310, 110, 1);
+        let log = d.log()?;
+        x11_want!(log.contains("enter w1>- ancestor") && log.ends_with("release 1 w1>- 10,10"),
+            "after the grab window was destroyed: got [{}]", log);
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// GrabPointer, ChangeActivePointerGrab, UngrabPointer, GrabKeyboard and
+/// UngrabKeyboard.
+fn test_x11_active_grabs() -> bool {
+    const NAME: &str = "X11 active pointer and keyboard grabs redirect input until they end";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const PTR: u32 = X11_BUTTONS | X11_CROSSING;
+        x11_move(210, 110, 0);
+        let mut c = x11_open()?;
+        let w1 = c.show(1, 1, (100, 100), (50, 50), PTR | X11_KEYS | X11_FOCUS);
+        let w2 = c.show(2, 1, (200, 100), (50, 50), PTR | X11_KEYS);
+        let hidden = c.create(3, 1, (0, 0), (10, 10), 0);
+        let mut d = x11_open()?;
+        let dw = d.show(1, 1, (300, 100), (50, 50), PTR | X11_KEYS);
+        c.req32(42, 0, &[w2, 0]);
+        c.log()?; d.log()?;
+
+        // Replies.
+        x11_want!(c.grab(hidden, false, Some(4), false, 0)? == 3, "grab of an unmapped window: want NotViewable");
+        x11_want!(c.grab(w1, false, Some(4), false, 0x7000_0000)? == 2, "grab in the future: want InvalidTime");
+        c.expect("refused grabs", "")?;
+        x11_want!(c.grab(w1, false, Some(PTR), false, 0)? == 0, "GrabPointer refused");
+        c.expect("start", "leave w2>- nonlinear grab f; enter w1>- nonlinear grab")?;
+        x11_want!(d.grab(dw, false, Some(4), false, 0)? == 1, "grab by a second client: want AlreadyGrabbed");
+        x11_press(310, 110, 1); x11_release(310, 110, 1);
+        d.expect("the window under the pointer", "")?;
+        c.expect("grabbed press", "press 1 w1>- 210,10; release 1 w1>- 210,10")?;
+        c.req32(30, 0, &[0, 0, 8]); // ChangeActivePointerGrab: ButtonRelease only
+        x11_press(310, 110, 1); x11_release(310, 110, 1);
+        c.expect("changed mask", "release 1 w1>- 210,10")?;
+        c.req32(27, 0, &[1]); // UngrabPointer with a time long past
+        x11_press(310, 110, 1); x11_release(310, 110, 1);
+        c.expect("ungrab with an old time", "release 1 w1>- 210,10")?;
+        c.req32(27, 0, &[0]);
+        d.expect("end", "enter w1>- nonlinear ungrab")?;
+        // Owner-events: the client's own windows get their events as usual.
+        x11_move(210, 110, 0);
+        c.log()?; d.log()?;
+        x11_want!(c.grab(w1, true, Some(4), false, 0)? == 0, "GrabPointer refused");
+        c.log()?;
+        x11_press(211, 111, 1); x11_release(311, 111, 1);
+        let log = c.log()?;
+        x11_want!(log.contains("press 1 w2>- 11,11") && !log.contains("release"), "owner-events: got [{}]", log);
+        // The grab ends with its window.
+        c.req32(10, 0, &[w1]);
+        x11_press(311, 111, 1); x11_release(311, 111, 1);
+        let log = d.log()?;
+        x11_want!(log.ends_with("press 1 w1>- 11,11; release 1 w1>- 11,11"),
+            "after the grab window was unmapped: got [{}]", log);
+        c.req32(8, 0, &[w1]);
+        c.req32(42, 0, &[w2, 0]);
+        x11_move(600, 600, 0);
+        c.log()?; d.log()?;
+
+        // Keyboard.
+        x11_want!(d.grab(dw, false, None, false, 0)? == 0, "GrabKeyboard refused");
+        x11_want!(c.grab(w1, false, None, false, 0)? == 1, "GrabKeyboard: want AlreadyGrabbed");
+        x11_tap(38);
+        c.expect("the focus window", "")?;
+        d.expect("grabbed key", "key 38 w1>- 300,500; keyup 38 w1>- 300,500")?;
+        d.req32(32, 0, &[0]);
+        x11_tap(38);
+        c.expect("after UngrabKeyboard", "key 38 w2>- 400,500; keyup 38 w2>- 400,500")?;
+        x11_want!(c.grab(w1, false, None, false, 0)? == 0, "GrabKeyboard refused");
+        c.expect("focus events of a grab", "focusin w1 nonlinear grab")?;
+        c.req32(32, 0, &[0]);
+        c.expect("focus events of its end", "focusout w1 nonlinear ungrab")?;
+
+        // Both grabs end with their client.
+        x11_want!(d.grab(dw, false, Some(12), false, 0)? == 0 && d.grab(dw, false, None, false, 0)? == 0,
+            "grab refused");
+        drop(d);
+        x11_tap(38);
+        x11_press(110, 110, 1); x11_release(110, 110, 1);
+        let log = c.log()?;
+        x11_want!(log.starts_with("key 38 w2>- 400,500; keyup 38 w2>- 400,500")
+            && log.contains("press 1 w1>- 10,10"), "after the grabbing client left: got [{}]", log);
+        // Errors: a mask that names a key event, an unknown window, a bad mode.
+        c.req32(26, 0, &[w1, 1 | 0x0101 << 16, 0, 0, 0]);
+        c.sync_error(2, 26, 1)?;
+        c.req32(31, 0, &[c.base + 99, 0, 0x0101]);
+        c.sync_error(3, 31, c.base + 99)?;
+        c.req32(35, 9, &[0]);
+        c.sync_error(2, 35, 9)
+    }
+    x11_report(NAME, run())
+}
+
+/// GrabButton, UngrabButton, GrabKey and UngrabKey.
+fn test_x11_passive_grabs() -> bool {
+    const NAME: &str = "X11 button and key grabs take effect at the press they name";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(110, 110, 0);
+        let mut c = x11_open()?;
+        let w = c.show(1, 1, (100, 100), (50, 50), X11_BUTTONS | X11_KEYS);
+        c.show(2, w, (0, 0), (20, 20), X11_BUTTONS);
+        let mut d = x11_open()?;
+        c.req32(42, 0, &[w, 0]);
+        c.log()?;
+        // Another client grabs button 1 with Control on c's window, and key 38
+        // on the root with any modifier.
+        let button = [w, 0x000C | 0x0101 << 16, 0, 0, 1 | 0x0004 << 16];
+        d.req32(28, 0, &button);
+        d.req32(33, 0, &[1, 0x8000 | 38 << 16 | 1 << 24, 1]);
+        d.sync_clean()?;
+        x11_press(110, 110, 1); x11_release(110, 110, 1);
+        c.expect("press without the modifier", "press 1 w2>- 10,10; release 1 w2>- 10,10")?;
+        crate::x11::inject_key_event(37, true); // Control
+        x11_press(110, 110, 1);
+        x11_move(300, 300, 1);
+        x11_release(300, 300, 1);
+        crate::x11::inject_key_event(37, false);
+        x11_tap(38);
+        x11_tap(39);
+        c.expect("the window's own client", "key 37 w1>w2 10,10; keyup 37 w1>- 200,200; \
+            key 39 w1>- 200,200; keyup 39 w1>- 200,200")?;
+        let off = w.wrapping_sub(d.base);
+        d.expect("the grabbing client", &alloc::format!("press 1 w{0}>w{1} 10,10; \
+            release 1 w{0}>- 200,200; key 38 root>- 300,300; keyup 38 root>- 300,300", off, off + 1))?;
+        // A second grab of a combination somebody has is refused.
+        c.req32(28, 0, &button);
+        c.sync_error(10, 28, 0)?;
+        c.req32(28, 0, &[w, 0x000C | 0x0101 << 16, 0, 0, 0x8000 << 16]);
+        c.sync_error(10, 28, 0)?;
+        c.req32(33, 0, &[1, 4 | 38 << 16 | 1 << 24, 1]);
+        c.sync_error(10, 33, 0)?;
+        d.req32(29, 1, &[w, 4]);
+        d.req32(34, 38, &[1, 0x8000]);
+        d.sync_clean()?;
+        x11_move(110, 110, 0);
+        crate::x11::inject_key_event(37, true);
+        x11_press(110, 110, 1); x11_release(110, 110, 1);
+        crate::x11::inject_key_event(37, false);
+        x11_tap(38);
+        d.expect("after the ungrabs", "")?;
+        c.expect("after the ungrabs", "key 37 w1>w2 10,10; press 1 w2>- 10,10; release 1 w2>- 10,10; \
+            keyup 37 w1>w2 10,10; key 38 w1>w2 10,10; keyup 38 w1>w2 10,10")
+    }
+    x11_report(NAME, run())
+}
+
+/// Synchronous grabs hold input back until AllowEvents.
+fn test_x11_synchronous_grabs() -> bool {
+    const NAME: &str = "X11 synchronous grabs hold input until AllowEvents, but not for ever";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(110, 110, 0);
+        let mut c = x11_open()?;
+        let w = c.show(1, 1, (100, 100), (50, 50), X11_BUTTONS | X11_KEYS);
+        c.req32(42, 0, &[w, 0]);
+        c.log()?;
+        // What a window manager does for click-to-focus: grab, look, replay.
+        let mut d = x11_open()?;
+        d.req32(28, 0, &[1, 0x0004 | 0x0100 << 16, 0, 0, 1 | 0x8000 << 16]);
+        d.sync_clean()?;
+        x11_press(110, 110, 1); x11_release(111, 111, 1);
+        d.expect("the press", &alloc::format!("press 1 root>w{} 110,110", w.wrapping_sub(d.base)))?;
+        c.expect("while the pointer is frozen", "")?;
+        x11_tap(38);
+        c.expect("the keyboard goes on", "key 38 w1>- 10,10; keyup 38 w1>- 10,10")?;
+        d.req32(35, 2, &[0]); // ReplayPointer
+        c.expect("after the replay", "press 1 w1>- 10,10; release 1 w1>- 11,11")?;
+        d.req32(29, 1, &[1, 0x8000]);
+        d.sync_clean()?;
+        // SyncPointer lets one button event through at a time, AsyncPointer all.
+        x11_want!(c.grab(w, false, Some(X11_BUTTONS), true, 0)? == 0, "GrabPointer refused");
+        x11_press(110, 110, 1); x11_release(110, 110, 1);
+        x11_press(110, 110, 2); x11_release(110, 110, 2);
+        c.expect("frozen by GrabPointer", "")?;
+        c.req32(35, 1, &[0]);
+        c.expect("SyncPointer", "press 1 w1>- 10,10")?;
+        c.req32(35, 0, &[0]);
+        c.expect("AsyncPointer", "release 1 w1>- 10,10; press 2 w1>- 10,10; release 2 w1>- 10,10")?;
+        c.req32(27, 0, &[0]);
+        // A frozen keyboard thaws when its grab ends ...
+        x11_want!(d.grab(1, false, None, true, 0)? == 0, "GrabKeyboard refused");
+        x11_tap(38);
+        c.expect("frozen by GrabKeyboard", "")?;
+        drop(d);
+        c.expect("the grabbing client left", "key 38 w1>- 10,10; keyup 38 w1>- 10,10")?;
+        // Input held by a grab of a window that is destroyed goes to the window
+        // that is there afterwards.
+        let gone = c.show(2, 1, (100, 100), (50, 50), X11_BUTTONS);
+        x11_want!(c.grab(gone, false, Some(X11_BUTTONS), true, 0)? == 0, "GrabPointer refused");
+        x11_press(110, 110, 1); x11_release(110, 110, 1);
+        c.expect("frozen before the window is destroyed", "")?;
+        c.req32(4, 0, &[gone]);
+        c.expect("the grab window was destroyed", "press 1 w1>- 10,10; release 1 w1>- 10,10")?;
+        c.req32(42, 0, &[w, 0]);
+        // ... and when the client never asks for the events.  The limit counts
+        // from the first event held, not from the grab.
+        let wait_ticks = |n: u64| {
+            let start = crate::arch::x86_64::irq::get_ticks();
+            crate::hal::enable_interrupts();
+            while crate::arch::x86_64::irq::get_ticks() - start < n { core::hint::spin_loop(); }
+        };
+        x11_want!(c.grab(w, false, None, true, 0)? == 0, "GrabKeyboard refused");
+        wait_ticks(600);
+        x11_tap(38);
+        c.expect("frozen again", "")?;
+        let start = crate::arch::x86_64::irq::get_ticks();
+        crate::hal::enable_interrupts();
+        for wait in 1.. {
+            while crate::arch::x86_64::irq::get_ticks() - start < wait * 50 { core::hint::spin_loop(); }
+            x11_tap(39);
+            if !c.log()?.is_empty() { break; }
+            x11_want!(wait < 30, "input frozen for 15 s");
+        }
+        c.req32(32, 0, &[0]);
+        // Motion alone, where each report replaces the one held before it.
+        x11_want!(c.grab(w, false, Some(X11_MOTION), true, 0)? == 0, "GrabPointer refused");
+        c.log()?;
+        for n in 0.. {
+            x11_move(110 + n % 2, 110, 0);
+            if !c.log()?.is_empty() { break; }
+            x11_want!(n < 30, "motion frozen for 15 s");
+            wait_ticks(50);
+        }
+        c.req32(27, 0, &[0]);
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Key events (X protocol, KeyPress) and the special focus values.
+fn test_x11_key_routing() -> bool {
+    const NAME: &str = "X11 keys go to the pointer's window inside the focus, else to the focus";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(600, 600, 0);
+        let mut c = x11_open()?;
+        let top = c.show(1, 1, (100, 100), (200, 200), X11_KEYS);
+        let mid = c.show(2, top, (0, 0), (100, 100), 0);
+        c.show(3, mid, (10, 10), (20, 20), X11_KEYS);
+        c.show(4, 1, (400, 100), (50, 50), X11_KEYS);
+        c.req32(42, 0, &[top, 0]);
+        c.log()?;
+        for (at, want) in [
+            ((115, 115), "key 38 w3>- 5,5; keyup 38 w3>- 5,5"),
+            ((105, 105), "key 38 w1>w2 5,5; keyup 38 w1>w2 5,5"),
+            ((410, 110), "key 38 w1>- 310,10; keyup 38 w1>- 310,10"),
+        ] {
+            x11_move(at.0, at.1, 0);
+            x11_tap(38);
+            c.expect(&alloc::format!("focus on the top-level, pointer at {:?}", at), want)?;
+        }
+        c.req32(42, 0, &[mid, 0]); // selects no keys: they do not go above it
+        x11_tap(38);
+        c.expect("focus window without a selection", "")?;
+        c.req32(42, 0, &[1, 0]); // PointerRoot: the window under the pointer
+        x11_tap(38);
+        c.expect("PointerRoot", "key 38 w4>- 10,10; keyup 38 w4>- 10,10")?;
+        c.req32(42, 0, &[0, 0]);
+        x11_tap(38);
+        c.expect("None", "")
+    }
+    x11_report(NAME, run())
+}
+
+/// SetInputFocus, GetInputFocus and FocusIn/FocusOut.
+fn test_x11_focus_events() -> bool {
+    const NAME: &str = "X11 focus changes are reported and a lost focus reverts";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(600, 600, 0);
+        let mut c = x11_open()?;
+        let top = c.show(1, 1, (100, 100), (200, 200), X11_FOCUS);
+        let a = c.show(2, top, (0, 0), (100, 100), X11_FOCUS);
+        let aa = c.show(3, a, (0, 0), (50, 50), X11_FOCUS);
+        let b = c.show(4, top, (100, 0), (100, 100), X11_FOCUS);
+        c.req32(42, 1, &[top, 0]);
+        c.log()?;
+        c.req32(42, 1, &[aa, 0]);
+        c.expect("to an inferior", "focusout w1 inferior; focusin w2 virtual; focusin w3 ancestor")?;
+        c.req32(42, 1, &[b, 0]);
+        c.expect("to a cousin", "focusout w3 nonlinear; focusout w2 nonlinear-virtual; \
+            focusin w4 nonlinear")?;
+        x11_move(110, 110, 0); // into w3
+        c.req32(42, 1, &[top, 0]);
+        c.expect("to an ancestor that has the pointer",
+            "focusout w4 ancestor; focusin w1 inferior; focusin w2 pointer; focusin w3 pointer")?;
+        // On one line with the pointer at its end nobody is told "pointer".
+        c.req32(42, 1, &[a, 0]);
+        c.expect("to an inferior that has the pointer", "focusout w1 inferior; focusin w2 ancestor")?;
+        c.req32(42, 1, &[top, 0]);
+        c.expect("and back", "focusout w2 ancestor; focusin w1 inferior")?;
+        c.req32(42, 1, &[b, 0]);
+        c.expect("from an ancestor that has the pointer",
+            "focusout w3 pointer; focusout w2 pointer; focusout w1 inferior; focusin w4 ancestor")?;
+        c.req32(42, 1, &[top, 0]);
+        c.log()?;
+        c.req32(42, 1, &[0, 0]);
+        c.expect("to None", "focusout w3 pointer; focusout w2 pointer; focusout w1 nonlinear")?;
+        c.req32(42, 1, &[1, 0]);
+        c.expect("to PointerRoot", "focusin w1 pointer; focusin w2 pointer; focusin w3 pointer")?;
+
+        // The focus window becomes unviewable.
+        for (revert, want, then) in [(0u8, 0u32, 0u8), (1, 1, 1), (2, top, 0)] {
+            c.req32(42, revert, &[aa, 0]);
+            x11_want!(c.focus()? == (revert, aa), "GetInputFocus after SetInputFocus: {:x?}", c.focus()?);
+            c.req32(10, 0, &[a]);
+            let got = c.focus()?;
+            x11_want!(got == (then, want), "focus with revert-to {} after an ancestor was unmapped: \
+                {:x?}, want {:x?}", revert, got, (then, want));
+            c.req32(8, 0, &[a]);
+        }
+        c.log()?;
+        // Errors, and a time before the last change.
+        let hidden = c.create(5, 1, (0, 0), (10, 10), 0);
+        c.req32(42, 0, &[hidden, 0]);
+        c.sync_error(8, 42, 0)?;
+        c.req32(42, 3, &[top, 0]);
+        c.sync_error(2, 42, 3)?;
+        c.req32(42, 0, &[c.base + 99, 0]);
+        c.sync_error(3, 42, c.base + 99)?;
+        c.req32(42, 0, &[b, 1]);
+        x11_want!(c.focus()?.1 == top, "SetInputFocus with an old time took effect");
+        c.req32(42, 1, &[b, 0]);
+        c.req32(4, 0, &[top]);
+        x11_want!(c.focus()? == (1, 1), "focus after its window was destroyed: {:x?}", c.focus()?);
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// Without a window manager a press in a top-level focuses and raises it.
+fn test_x11_click_to_focus() -> bool {
+    const NAME: &str = "X11 a click focuses and raises a top-level when no window manager runs";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        x11_move(600, 600, 0);
+        let mut c = x11_open()?;
+        const MASK: u32 = X11_BUTTONS | X11_KEYS | X11_FOCUS;
+        let low = c.show(1, 1, (100, 100), (100, 100), MASK);
+        c.show(2, low, (0, 0), (20, 20), 0);
+        let mut d = x11_open()?;
+        let high = d.show(1, 1, (150, 100), (100, 100), X11_BUTTONS | X11_KEYS); // no FocusChange
+        x11_want!(d.focus()?.1 == high, "a new top-level did not get the focus");
+        c.log()?;
+        x11_press(110, 110, 1); x11_release(110, 110, 1);
+        c.expect("click", "focusin w1 nonlinear; press 1 w1>w2 10,10; release 1 w1>w2 10,10")?;
+        x11_want!(c.focus()?.1 == low, "the click did not move the focus");
+        // Raised: the overlap now belongs to the lower window.
+        x11_press(160, 110, 1); x11_release(160, 110, 1);
+        c.expect("press in the overlap", "press 1 w1>- 60,10; release 1 w1>- 60,10")?;
+        x11_press(220, 110, 1); x11_release(220, 110, 1);
+        x11_want!(d.focus()?.1 == high, "a window that did not select FocusChange got no focus");
+        c.expect("focus lost", "focusout w1 nonlinear")?;
+        x11_tap(38);
+        let log = d.log()?;
+        x11_want!(log.ends_with("key 38 w1>- 70,10; keyup 38 w1>- 70,10"), "keys: got [{}]", log);
+        // Menus (override-redirect) are left alone.
+        c.req32(1, 0, &[c.base + 3, 1, 400, 50 | 50 << 16, 1 << 16, 0, 0x0A00, 1, X11_BUTTONS]);
+        c.req32(8, 0, &[c.base + 3]);
+        x11_press(410, 10, 1); x11_release(410, 10, 1);
+        x11_want!(c.focus()?.1 == high, "an override-redirect window took the focus");
+        c.expect("press in a menu", "press 1 w3>- 10,10; release 1 w3>- 10,10")?;
+        // A window manager decides for itself.
+        let mut wm = x11_open()?;
+        wm.req32(2, 0, &[1, 0x0800, 0x10_0000]); // SubstructureRedirect on the root
+        wm.sync_clean()?;
+        x11_press(110, 110, 1); x11_release(110, 110, 1);
+        x11_want!(c.focus()?.1 == high, "the server moved the focus under a window manager");
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// Raising a top-level must not leave its own menu underneath it: a menu is on
+/// top when it is raised (ConfigureWindow, stack-mode Above) or just mapped.
+fn test_x11_menu_above_parent() -> bool {
+    const NAME: &str = "X11 a menu opens above its parent after the parent was raised";
+    test_header!(NAME);
+    const COLOUR: u32 = 0x00_12_34_56;
+    /// The menu, `w2`, gets a click at its place and is what is painted there.
+    fn on_top(c: &mut X11TestClient, what: &str) -> X11Check {
+        c.log()?;
+        x11_press(130, 130, 1); x11_release(130, 130, 1);
+        c.expect(what, "press 1 w2>- 10,10; release 1 w2>- 10,10")?;
+        let mut screen = alloc::vec![0u32; 200 * 140];
+        crate::x11::blit_windows_to_backbuffer(&mut screen, 200, 200, 140, &[(130, 130, 1, 1)]);
+        let got = screen[130 * 200 + 130] & 0xFF_FFFF;
+        x11_want!(got == COLOUR, "{}: painted {:#x} at the menu, want {:#x}", what, got, COLOUR);
+        Ok(())
+    }
+    fn run() -> X11Check {
+        x11_move(600, 600, 0);
+        let mut c = x11_open()?;
+        let (parent, menu) = (c.base + 1, c.base + 2);
+        c.create(1, 1, (100, 100), (200, 200), X11_BUTTONS);
+        // Back-pixel, override-redirect, event mask.
+        c.req32(1, 0, &[menu, 1, 120 | 120 << 16, 50 | 50 << 16, 1 << 16, 0, 0x0A02,
+            COLOUR, 1, X11_BUTTONS]);
+        c.req32(8, 0, &[parent]); // raises the parent above the menu created later
+        c.req32(8, 0, &[menu]);
+        on_top(&mut c, "menu created before its parent was mapped")?;
+        c.req32(10, 0, &[menu]);
+
+        let mut d = x11_open()?;
+        d.show(1, 1, (400, 100), (50, 50), X11_BUTTONS);
+        x11_press(250, 250, 1); x11_release(250, 250, 1); // back to the first program
+        c.req32(12, 0, &[menu, 0x40, 0]);
+        c.req32(8, 0, &[menu]);
+        on_top(&mut c, "menu opened again after a click raised its parent")?;
+
+        // Raising alone, of a window that is mapped, together with a move.
+        x11_press(410, 110, 1); x11_release(410, 110, 1);
+        x11_press(250, 250, 1); x11_release(250, 250, 1);
+        c.log()?;
+        x11_press(130, 130, 1); x11_release(130, 130, 1);
+        c.expect("the raised parent covers it", "press 1 w1>- 30,30; release 1 w1>- 30,30")?;
+        c.req32(12, 0, &[menu, 0x43, 120, 120, 0]);
+        on_top(&mut c, "menu raised while mapped")
+    }
+    x11_report(NAME, run())
+}
+
+/// A click or key acts on an X window or on a native one, never on both.
+fn test_x11_input_single_consumer() -> bool {
+    const NAME: &str = "X11 and native windows do not both act on one click or key";
+    test_header!(NAME);
+    fn run(native: u64) -> X11Check {
+        use crate::msg::{message::{WM_KEYDOWN, WM_LBUTTONDOWN}, queue};
+        let pump = |x: i32, y: i32, buttons: u8| {
+            crate::drivers::mouse::set_state(x, y, buttons);
+            crate::gui::input::pump_input();
+        };
+        let click = |x, y| { pump(x, y, 0); pump(x, y, 1); pump(x, y, 0); };
+        let key = || crate::gui::input::test_feed_scancodes(&[0x1E, 0x9E]);
+        let posted = |msg: u32| {
+            let mut n = 0;
+            while let Some(m) = queue::get_message(native) { n += (m.msg == msg) as u32; }
+            n
+        };
+        pump(700, 700, 0);
+        let mut c = x11_open()?;
+        c.show(1, 1, (320, 320), (60, 60), X11_BUTTONS | X11_KEYS);
+        c.log()?;
+        posted(0);
+        click(340, 340); // on the X window, which lies over the native one
+        x11_want!(posted(WM_LBUTTONDOWN) == 0, "a click on an X window reached the native window under it");
+        c.expect("click on the X window", "press 1 w1>- 20,20; release 1 w1>- 20,20")?;
+        key();
+        x11_want!(posted(WM_KEYDOWN) == 0, "a key for an X window reached the native window");
+        c.expect("key for the X window", "key 38 w1>- 20,20; keyup 38 w1>- 20,20")?;
+        click(450, 450); // on the native window only
+        x11_want!(posted(WM_LBUTTONDOWN) == 1, "a click on the native window did not reach it");
+        key();
+        x11_want!(posted(WM_KEYDOWN) == 1, "a key did not reach the active native window");
+        c.expect("native click and key", "")?;
+        click(340, 340);
+        key();
+        x11_want!(posted(WM_KEYDOWN) == 0, "a key went to the native window after a click on X");
+        let log = c.log()?;
+        x11_want!(log.ends_with("key 38 w1>- 20,20; keyup 38 w1>- 20,20"), "after a click back: got [{}]", log);
+        // A drag belongs to where it began.
+        pump(340, 340, 1); pump(450, 450, 1); pump(450, 450, 0);
+        x11_want!(posted(WM_LBUTTONDOWN) == 0, "a drag out of an X window pressed the native window");
+        c.expect("drag out of the X window", "press 1 w1>- 20,20; release 1 w1>- 130,130")
+    }
+    let native = crate::wm::window::create_window("Default", "X11 routing test", 300, 300, 300, 300,
+        crate::wm::window::WindowStyle::borderless(), None);
+    crate::msg::queue::create_queue(native);
+    crate::wm::window::show_window(native, true);
+    let result = run(native);
+    crate::drivers::mouse::set_state(700, 700, 0);
+    crate::gui::input::pump_input();
+    crate::msg::queue::destroy_queue(native);
+    crate::wm::window::destroy_window(native);
+    x11_report(NAME, result)
 }
 
 /// Each connection has a range of resource ids to itself, and what a client
@@ -29312,6 +30099,7 @@ fn test_x11_cursors() -> bool {
         c.req32(96, 0, &[glyph, 0, 0xFFFF_0000, 0xFFFF_FFFF]);              // RecolorCursor
         c.req32(1, 0, &[win, 1, 0, 40 | 40 << 16, 1 << 16, 0, 0x4000, glyph]); // CWCursor
         c.req32(2, 0, &[win, 0x4000, bitmap]);
+        c.req32(8, 0, &[win]); // only a viewable window can be grabbed
         c.sync_clean()?;
         c.req32(26, 0, &[win, 1 << 16 | 0x4C, 0, glyph, 0]);                // GrabPointer
         let r = c.answer().ok_or("no GrabPointer reply")?;
@@ -35720,7 +36508,21 @@ fn test_253_focus_in_out_events() -> bool {
         crate::x11::poll();
     }
 
-    // SetInputFocus to window A (from root / default).
+    // Only a viewable window can have the focus.
+    for &wid in &[wid_a, wid_b] {
+        let mut req = [0u8; 8];
+        req[0] = proto::OP_MAP_WINDOW;
+        req[2] = 2;
+        proto::write_u32le(&mut req, 4, wid);
+        unix::write(cfd, &req);
+        crate::x11::poll();
+    }
+    // Mapping gave them the focus in turn: start again from None.
+    unix::write(cfd, &[proto::OP_SET_INPUT_FOCUS, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    crate::x11::poll();
+    while unix::read(cfd, &mut drain) > 0 {}
+
+    // SetInputFocus to window A (from None).
     // Wire format: opcode(1) revert-to(1) length(2) focus-window(4) time(4) = 12 bytes = 3 words.
     {
         let mut req = [0u8; 12];
