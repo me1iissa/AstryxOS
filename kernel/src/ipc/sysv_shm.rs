@@ -66,12 +66,14 @@ pub struct ShmSegment {
     pub segsz:      u64,   // in bytes, as the creating shmget asked for
     pub phys_base:  u64,   // physical base of backing pages
     pub refcount:   u32,   // number of active shmat mappings
+    pub pins:       u32,   // number of live SegmentPins
+    pub removed:    bool,  // IPC_RMID came while pinned; the last pin frees it
     pub in_use:     bool,
 }
 
 impl ShmSegment {
     const fn empty() -> Self {
-        Self { id: 0, key: 0, size: 0, segsz: 0, phys_base: 0, refcount: 0, in_use: false }
+        Self { id: 0, key: 0, size: 0, segsz: 0, phys_base: 0, refcount: 0, pins: 0, removed: false, in_use: false }
     }
 }
 
@@ -95,7 +97,7 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
 
     if key != IPC_PRIVATE {
         // Look for existing segment with this key
-        if let Some(seg) = segs.iter().find(|s| s.in_use && s.key == key) {
+        if let Some(seg) = segs.iter().find(|s| s.in_use && !s.removed && s.key == key) {
             if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
                 return -17; // EEXIST
             }
@@ -144,6 +146,8 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
         segsz: size,
         phys_base,
         refcount: 0,
+        pins: 0,
+        removed: false,
         in_use: true,
     };
 
@@ -161,7 +165,7 @@ pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
     let pid = crate::proc::current_pid();
     let (size, phys_base) = {
         let mut segs = SEGMENTS.lock();
-        let seg = match segs.iter_mut().find(|s| s.in_use && s.id == shmid) {
+        let seg = match segs.iter_mut().find(|s| s.in_use && !s.removed && s.id == shmid) {
             Some(s) => s,
             None => return -22, // EINVAL (bad shmid)
         };
@@ -343,14 +347,10 @@ pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
     match cmd {
         IPC_RMID => {
             let mut segs = SEGMENTS.lock();
-            if let Some(seg) = segs.iter_mut().find(|s| s.in_use && s.id == shmid) {
+            if let Some(seg) = segs.iter_mut().find(|s| s.in_use && !s.removed && s.id == shmid) {
                 if seg.refcount == 0 {
-                    // Free physical pages
-                    let n_pages = (seg.size / PAGE_SIZE) as usize;
-                    for i in 0..n_pages {
-                        crate::mm::pmm::free_page(seg.phys_base + i as u64 * PAGE_SIZE);
-                    }
-                    *seg = ShmSegment::empty();
+                    // While the kernel reads the segment its frames must stay.
+                    if seg.pins > 0 { seg.removed = true; } else { free_segment(seg); }
                     crate::serial_println!("[SHM] shmctl IPC_RMID id={}", shmid);
                 }
                 // If refcount > 0, mark for deferred deletion (we just return 0)
@@ -363,7 +363,7 @@ pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
             // Built under the lock, copied out after it: a fault on `buf` may
             // block, and must not do so with the table locked.
             let ds = SEGMENTS.lock().iter()
-                .find(|s| s.in_use && s.id == shmid)
+                .find(|s| s.in_use && !s.removed && s.id == shmid)
                 .map(shmid_ds_bytes);
             match ds {
                 Some(ds) => match crate::mm::uaccess::copy_out_user(buf, &ds) {
@@ -374,6 +374,50 @@ pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
             }
         }
         _ => 0, // Ignore unknown cmds
+    }
+}
+
+/// Give the frames of a segment back and empty its slot.
+fn free_segment(seg: &mut ShmSegment) {
+    for i in 0..seg.size / PAGE_SIZE {
+        crate::mm::pmm::free_page(seg.phys_base + i * PAGE_SIZE);
+    }
+    *seg = ShmSegment::empty();
+}
+
+/// Keeps the frames of a segment allocated while the kernel uses them: an
+/// IPC_RMID in the meantime takes effect when the last pin is dropped.  The table
+/// is not locked in between.
+pub struct SegmentPin { id: u32, base: *const u8, size: usize }
+
+impl SegmentPin {
+    /// Pin the segment `shmid`; `None` if there is none.
+    pub fn new(shmid: u32) -> Option<Self> {
+        let mut segs = SEGMENTS.lock();
+        let seg = segs.iter_mut().find(|s| s.in_use && !s.removed && s.id == shmid)?;
+        seg.pins += 1;
+        Some(SegmentPin { id: shmid, base: phys_to_kvirt(seg.phys_base), size: seg.size as usize })
+    }
+
+    /// `len` bytes from `offset`, or `None` if they do not lie in the segment.
+    /// Programs that have the segment attached may change them at any time.
+    pub fn bytes(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        if offset.checked_add(len)? > self.size { return None; }
+        // SAFETY: the segment is `size` contiguous bytes behind `base` in the
+        // direct map, which stays mapped, and the range was just checked.  The
+        // frames are not freed before this pin is dropped, which the borrow of
+        // `self` rules out while the slice is in use.
+        Some(unsafe { core::slice::from_raw_parts(self.base.add(offset), len) })
+    }
+}
+
+impl Drop for SegmentPin {
+    fn drop(&mut self) {
+        let mut segs = SEGMENTS.lock();
+        if let Some(seg) = segs.iter_mut().find(|s| s.in_use && s.id == self.id) {
+            seg.pins -= 1;
+            if seg.pins == 0 && seg.removed { free_segment(seg); }
+        }
     }
 }
 
@@ -388,7 +432,7 @@ pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
 pub fn segment_phys(shmid: u32) -> Option<(u64, u64)> {
     let segs = SEGMENTS.lock();
     segs.iter()
-        .find(|s| s.in_use && s.id == shmid)
+        .find(|s| s.in_use && !s.removed && s.id == shmid)
         .map(|s| (s.phys_base, s.size))
 }
 
@@ -397,9 +441,9 @@ pub fn segment_phys(shmid: u32) -> Option<(u64, u64)> {
 ///
 /// `virt_base` is the segment's physical base mapped through the kernel's
 /// higher-half direct map (`PHYS_OFF + phys`), so it is dereferenceable from
-/// kernel mode regardless of where the frame lives in physical memory.  Used
-/// by the in-kernel X server's MIT-SHM `ShmPutImage` / `CopyArea` paths to read
-/// client pixel data straight from the segment without a per-frame copy.
+/// kernel mode regardless of where the frame lives in physical memory.  Nothing
+/// keeps the frames allocated: to read a segment that a program may remove, use
+/// [`SegmentPin`].
 /// Returns `None` if no in-use segment has that id.
 ///
 /// Per Intel SDM Vol. 3A §4.5, the higher-half direct map is the only mapping
@@ -408,7 +452,7 @@ pub fn segment_phys(shmid: u32) -> Option<(u64, u64)> {
 pub fn segment_kvirt(shmid: u32) -> Option<(u64, u64)> {
     let segs = SEGMENTS.lock();
     segs.iter()
-        .find(|s| s.in_use && s.id == shmid)
+        .find(|s| s.in_use && !s.removed && s.id == shmid)
         .map(|s| (phys_to_kvirt(s.phys_base) as u64, s.size))
 }
 

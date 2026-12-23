@@ -77,6 +77,8 @@ pub const OP_FREE_PIXMAP:            u8 = 54;
 pub const OP_CREATE_GC:              u8 = 55;
 pub const OP_CHANGE_GC:              u8 = 56;
 pub const OP_COPY_GC:                u8 = 57;
+pub const OP_SET_DASHES:             u8 = 58;
+pub const OP_SET_CLIP_RECTANGLES:    u8 = 59;
 pub const OP_FREE_GC:                u8 = 60;
 pub const OP_CLEAR_AREA:             u8 = 61;
 pub const OP_COPY_AREA:              u8 = 62;
@@ -89,6 +91,7 @@ pub const OP_FILL_POLY:              u8 = 69;
 pub const OP_POLY_FILL_RECTANGLE:    u8 = 70;
 pub const OP_POLY_FILL_ARC:          u8 = 71;
 pub const OP_PUT_IMAGE:              u8 = 72;
+pub const OP_GET_IMAGE:              u8 = 73;
 pub const OP_IMAGE_TEXT8:            u8 = 76;
 pub const OP_IMAGE_TEXT16:           u8 = 77;
 pub const OP_CREATE_COLORMAP:        u8 = 78;
@@ -102,6 +105,7 @@ pub const OP_CREATE_CURSOR:          u8 = 93;
 pub const OP_CREATE_GLYPH_CURSOR:    u8 = 94;
 pub const OP_FREE_CURSOR:            u8 = 95;
 pub const OP_RECOLOR_CURSOR:         u8 = 96;
+pub const OP_QUERY_BEST_SIZE:        u8 = 97;
 pub const OP_QUERY_EXTENSION:        u8 = 98;
 pub const OP_LIST_EXTENSIONS:        u8 = 99;
 pub const OP_CHANGE_KEYBOARD_MAPPING:u8 = 100;
@@ -125,6 +129,8 @@ pub const EVENT_LEAVE_NOTIFY:      u8 = 8;
 pub const EVENT_FOCUS_IN:          u8 = 9;
 pub const EVENT_FOCUS_OUT:         u8 = 10;
 pub const EVENT_EXPOSE:            u8 = 12;
+pub const EVENT_GRAPHICS_EXPOSE:   u8 = 13;
+pub const EVENT_NO_EXPOSE:         u8 = 14;
 pub const EVENT_VISIBILITY_NOTIFY: u8 = 15;
 pub const EVENT_CONFIGURE_NOTIFY:  u8 = 22;
 pub const EVENT_MAP_NOTIFY:        u8 = 19;
@@ -171,13 +177,6 @@ pub const CW_EVENT_MASK:        u32 = 0x0800;
 pub const CW_DO_NOT_PROPAGATE:  u32 = 0x1000;
 pub const CW_COLORMAP:          u32 = 0x2000;
 pub const CW_CURSOR:            u32 = 0x4000;
-
-// ── GC value-list masks ───────────────────────────────────────────────────────
-pub const GC_FUNCTION:          u32 = 0x0001;
-pub const GC_FOREGROUND:        u32 = 0x0004;
-pub const GC_BACKGROUND:        u32 = 0x0008;
-pub const GC_LINE_WIDTH:        u32 = 0x0010;
-pub const GC_FONT:              u32 = 0x4000;
 
 // ── ConfigureWindow value-list masks ─────────────────────────────────────────
 pub const CW_X:      u16 = 0x0001;
@@ -332,7 +331,11 @@ pub const RANDR_FIRST_EVENT:     u8 = 89;  pub const RANDR_FIRST_ERROR:     u8 =
 pub const DAMAGE_FIRST_EVENT:    u8 = 91;  pub const DAMAGE_FIRST_ERROR:    u8 = 152;
 pub const SYNC_FIRST_EVENT:      u8 = 92;  pub const SYNC_FIRST_ERROR:      u8 = 153;
 pub const RENDER_FIRST_EVENT:    u8 = 0;   pub const RENDER_FIRST_ERROR:    u8 = 142;
+/// Errors of the RENDER extension, counted from its first.
+pub const RENDER_ERR_PICTURE:    u8 = RENDER_FIRST_ERROR + 1;
+pub const RENDER_ERR_GLYPH_SET:  u8 = RENDER_FIRST_ERROR + 3;
 pub const SHM_FIRST_EVENT:       u8 = 65;  pub const SHM_FIRST_ERROR:       u8 = 128;
+pub const SHM_ERR_SEG:           u8 = SHM_FIRST_ERROR; // the only one: BadShmSeg
 // GLX defines 14 errors (GLXBadContext..GLXBadProfileARB) and 0 events; per the
 // GLX X-protocol encoding (OpenGL GLX extension §Protocol Encoding) first_event
 // is 0 for an extension with no events.  We allocate the 14-error block at 156..

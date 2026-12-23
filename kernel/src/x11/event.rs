@@ -44,6 +44,32 @@ pub fn encode_expose(seq: u16, window: u32,
     b
 }
 
+// ── GraphicsExpose (13) and NoExpose (14) events ─────────────────────────────
+//
+//   [4-7] drawable
+//   GraphicsExpose: [8-9] x  [10-11] y  [12-13] width  [14-15] height
+//                   [16-17] minor-opcode  [18-19] count  [20] major-opcode
+//   NoExpose:       [8-9] minor-opcode  [10] major-opcode
+//
+// Sent to the client that made the copy, which stamps the sequence number.
+
+pub fn encode_graphics_expose(drawable: u32, (x, y, w, h): (i16, i16, u16, u16),
+                              count: u16, major: u8) -> [u8; 32] {
+    let mut b = encode_expose(0, drawable, x, y, w, h);
+    b[0] = proto::EVENT_GRAPHICS_EXPOSE;
+    w16(&mut b, 18, count);
+    b[20] = major;
+    b
+}
+
+pub fn encode_no_expose(drawable: u32, major: u8) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    b[0] = proto::EVENT_NO_EXPOSE;
+    w32(&mut b, 4, drawable);
+    b[10] = major;
+    b
+}
+
 // ── VisibilityNotify event (15) ───────────────────────────────────────────────
 //
 // Per X11 protocol (Appendix B, §Events):

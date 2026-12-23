@@ -1247,6 +1247,12 @@ pub fn writable(id: u64) -> bool {
     peer.recv_space() > 0
 }
 
+/// Bytes a `write()` on stream socket `id` would take right now.
+pub fn write_space(id: u64) -> usize {
+    let t = TABLE.lock();
+    t.0.get(id as usize).and_then(|s| t.0.get(s.peer_id as usize)).map_or(0, |p| p.recv_space())
+}
+
 pub fn bytes_available(id: u64) -> usize {
     if id as usize >= MAX_UNIX_SOCKETS { return 0; }
     let t = TABLE.lock();

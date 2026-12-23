@@ -12,10 +12,11 @@
 //! - Input: SelectInput(25), grabs and AllowEvents(26-35), QueryPointer(38), WarpPointer(41),
 //!   SetInputFocus(42), GetInputFocus(43), QueryKeymap(44).
 //! - Fonts: OpenFont(45), CloseFont(46), QueryFont(47), ListFonts(49).
-//! - Pixmaps: CreatePixmap(53), FreePixmap(54).
-//! - GCs: CreateGC(55), ChangeGC(56), CopyGC(57), FreeGC(60).
-//! - Drawing: ClearArea(61), CopyArea(62), PolyFillRectangle(70), PutImage(72),
-//!   ImageText8(76), ImageText16(77).
+//! - Pixmaps: CreatePixmap(53), FreePixmap(54), QueryBestSize(97).
+//! - GCs: CreateGC(55), ChangeGC(56), CopyGC(57), SetDashes(58),
+//!   SetClipRectangles(59), FreeGC(60).
+//! - Drawing (see `draw`): ClearArea(61), CopyArea(62), PolyPoint(64) to
+//!   PolyFillArc(71), PutImage(72), GetImage(73), ImageText8(76), ImageText16(77).
 //! - Colormaps: CreateColormap(78), FreeColormap(79), AllocColor(84), AllocNamedColor(85),
 //!   FreeColors(88), QueryColors(91), LookupColor(92).
 //! - Cursors: CreateCursor(93), CreateGlyphCursor(94), FreeCursor(95), RecolorCursor(96).
@@ -28,6 +29,7 @@
 pub mod atoms;
 mod colors;
 mod input;
+pub mod draw;
 pub mod keymap;
 pub mod proto;
 pub mod resource;
@@ -43,7 +45,7 @@ pub use input::{claims_pointer, inject_key_event, inject_mouse_event, release_fo
 use crate::net::unix;
 use spin::Mutex;
 use core::sync::atomic::{AtomicBool, Ordering};
-use resource::{ResourceBody, ResourceTable, WindowData, PixmapData, GcData, PictureData, GlyphSet, GlyphInfo};
+use resource::{ResourceBody, ResourceTable, WindowData, PixmapData, PictureData, GlyphSet, GlyphInfo, INPUT_ONLY};
 
 /// Set to true once `init()` completes. Checked in `poll()` without taking
 /// the SERVER mutex so the fast path (not yet initialized) is zero-cost.
@@ -68,7 +70,9 @@ const SOCKET_PATH:      &[u8] = b"/tmp/.X11-unix/X0\0";
 /// protocol requires.
 const RESOURCE_ID_BITS: u32   = 22;
 const RESOURCE_ID_MASK: u32   = (1 << RESOURCE_ID_BITS) - 1;
-const FONT_ID_FIXED:    u32   = 0xF001;
+/// How long one client is served before the next has its turn, in clock ticks.
+/// The CPU is not preempted here, and a client can send work without end.
+const PASS_TICKS:       u64   = 25;
 
 // ── Per-connection state ─────────────────────────────────────────────────────
 
@@ -93,6 +97,8 @@ struct Client {
     /// Guards against two concurrent `service_fd` calls (poll() can run on more
     /// than one CPU) draining the same client's `recv` buffer simultaneously.
     servicing:       bool,
+    /// `recv` holds complete requests: the client's turn ended before them.
+    more:            bool,
     resources:       Box<ResourceTable>,
 }
 
@@ -103,7 +109,7 @@ impl Client {
                  id_base: (slot as u32 + 1) << RESOURCE_ID_BITS,
                  root_event_mask: 0,
                  recv: alloc::vec::Vec::new(),
-                 servicing: false,
+                 servicing: false, more: false,
                  resources: Box::new(ResourceTable::new()) }
     }
     /// Whether `id` lies in the range assigned to this client.
@@ -222,6 +228,7 @@ impl Server {
     /// on naming one of its windows: a selection it owned has no owner now, and
     /// its grabs and the focus end as for any window that goes away.
     fn remove_client(&mut self, slot: usize) {
+        draw::destroy_windows_of(self, slot);
         let Some(c) = self.clients[slot].take() else { return };
         for s in self.selections.iter_mut() {
             if s.owner_fd == c.fd { *s = SelectionOwner::empty(); }
@@ -229,8 +236,6 @@ impl Server {
         input::client_gone(self, slot);
         glx_release_client(c.fd);
         unix::close(c.fd);
-        // Its windows went with it: repaint what they covered.
-        crate::gui::compositor::damage();
     }
 }
 unsafe impl Send for Server {}
@@ -242,7 +247,7 @@ static SERVER: Mutex<Server> = Mutex::new(Server::new());
 // SysV shared-memory segment (the integer `shmid` the client got from
 // `shmget`).  ShmPutImage then references the `shmseg`; the server resolves it
 // to the `shmid`, looks up the segment's kernel-readable base via
-// `sysv_shm::segment_kvirt` (higher-half direct map), and reads pixel data
+// `sysv_shm::SegmentPin` (higher-half direct map), and reads pixel data
 // directly.  Attachments are
 // few (a compositor uses a handful of back-buffers), so a small fixed table
 // shared across all clients is sufficient.
@@ -513,9 +518,9 @@ fn rect_intersect_u(
 /// is correct and avoids both the clone and the per-pixel arithmetic.
 ///
 /// Called by the compositor holding the `COMPOSITOR` lock; this takes the X11
-/// `SERVER` lock — the established COMPOSITOR → SERVER order.  The windows come
-/// in stacking order, each before its children, so what is painted on top is
-/// also what the pointer finds.
+/// `SERVER` lock — the established COMPOSITOR → SERVER order.  Windows are taken
+/// bottom to top in stacking order, children above their parent and clipped to
+/// it, so what is painted on top is also what the pointer finds.
 pub fn blit_windows_to_backbuffer(
     backbuffer: &mut [u32],
     stride: u32,
@@ -525,24 +530,19 @@ pub fn blit_windows_to_backbuffer(
 ) {
     if !X11_INITIALIZED.load(Ordering::Acquire) || regions.is_empty() { return; }
     let srv = SERVER.lock();
-    for (slot, entry) in input::paint_order(&srv) {
-        let client = match &srv.clients[slot] { Some(c) => c, None => continue };
-        for (rid, body) in client.resources.entries[entry].iter().map(|r| (r.id, &r.body)) {
-            let w = match body {
-                resource::ResourceBody::Window(ref w) => w,
-                _ => continue,
-            };
-            if !(w.mapped && !w.pixels.is_empty() && w.width > 0 && w.height > 0) {
-                continue;
-            }
-            let (ax, ay) = absolute_origin(client, rid);
-            let ww = w.width as u32;
-            let wh = w.height as u32;
-            // Window screen bounds clipped to the surface.
-            let wsx0 = ax.max(0) as u32;
-            let wsy0 = ay.max(0) as u32;
-            let wsx1 = ((ax + ww as i32).max(0) as u32).min(screen_w);
-            let wsy1 = ((ay + wh as i32).max(0) as u32).min(screen_h);
+    for s in draw::shown(&srv) {
+        let (ax, ay, seen) = (s.rect.x0, s.rect.y0, s.clip);
+        for w in srv.clients.iter().flatten().filter(|c| c.owns_id(s.id)).flat_map(|c| c.resources.iter_all())
+            .filter_map(|(id, b)| match b { ResourceBody::Window(w) if id == s.id => Some(w), _ => None }) {
+            if w.pixels.is_empty() { continue; }
+            // The surface may hold only a part of a very large window.
+            let held = w.area.shift(ax, ay);
+            let (ax, ay, seen, ww) = (held.x0, held.y0, seen.and(held), held.w() as u32);
+            // The part its ancestors let through, clipped to the surface.
+            let wsx0 = seen.x0.max(0) as u32;
+            let wsy0 = seen.y0.max(0) as u32;
+            let wsx1 = (seen.x1.max(0) as u32).min(screen_w);
+            let wsy1 = (seen.y1.max(0) as u32).min(screen_h);
             if wsx1 <= wsx0 || wsy1 <= wsy0 { continue; }
             let win_rect = (wsx0, wsy0, wsx1 - wsx0, wsy1 - wsy0);
             for &region in regions {
@@ -558,6 +558,14 @@ pub fn blit_windows_to_backbuffer(
                     let dst_idx = (sy * stride + ix) as usize;
                     if src_byte + npix * 4 > w.pixels.len() { continue; }
                     if dst_idx + npix > backbuffer.len() { continue; }
+                    if w.holes {
+                        // What was never painted shows what lies beneath.
+                        let src = w.pixels[src_byte..src_byte + npix * 4].chunks_exact(4);
+                        for (d, p) in backbuffer[dst_idx..dst_idx + npix].iter_mut().zip(src) {
+                            if p[3] != 0 { *d = u32::from_le_bytes([p[0], p[1], p[2], p[3]]); }
+                        }
+                        continue;
+                    }
                     // SAFETY: bounds checked above; disjoint src (Vec<u8>) and
                     // dst (backbuffer slice) regions.
                     unsafe {
@@ -570,62 +578,6 @@ pub fn blit_windows_to_backbuffer(
                 }
             }
         }
-    }
-}
-
-/// Report on-screen damage for a window-local rectangle that was drawn into a
-/// window's persistent surface, converting it to screen space via the window's
-/// absolute origin and forwarding it to the compositor.  Always marks the op as
-/// damage-accounted (suppressing the dispatch's coarse full-surface fallback),
-/// but pushes a damage rectangle only when `win_id` is a *mapped window*: a draw
-/// into an off-screen pixmap (or an unmapped window) changes nothing visible.
-fn mark_window_damage(fd: u64, win_id: u32, lx: i32, ly: i32, lw: i32, lh: i32) {
-    crate::gui::compositor::note_damage();
-    if lw <= 0 || lh <= 0 { return; }
-    let rect = {
-        let srv = SERVER.lock();
-        srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-            .and_then(|c| {
-                let mapped_window = c.resources.entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == win_id)
-                    .map(|r| matches!(r.body, resource::ResourceBody::Window(ref w) if w.mapped))
-                    .unwrap_or(false);
-                if !mapped_window { return None; }
-                let (ax, ay) = absolute_origin(c, win_id);
-                Some((ax + lx, ay + ly, lw, lh))
-            })
-    };
-    if let Some((sx, sy, w, h)) = rect {
-        crate::gui::compositor::damage_rect(sx, sy, w, h);
-    }
-}
-
-/// Report whole-window on-screen damage for `win_id` (used by draw paths whose
-/// exact sub-rectangle is not available, e.g. the generic software rasteriser).
-/// Always marks the op damage-accounted; pushes a rectangle only for a mapped
-/// window.
-fn mark_window_damage_full(fd: u64, win_id: u32) {
-    crate::gui::compositor::note_damage();
-    let dims = {
-        let srv = SERVER.lock();
-        srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-            .and_then(|c| {
-                c.resources.entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == win_id)
-                    .and_then(|r| match r.body {
-                        resource::ResourceBody::Window(ref w) if w.mapped => {
-                            Some((w.width as i32, w.height as i32))
-                        }
-                        _ => None,
-                    })
-                    .map(|(ww, wh)| {
-                        let (ax, ay) = absolute_origin(c, win_id);
-                        (ax, ay, ww, wh)
-                    })
-            })
-    };
-    if let Some((sx, sy, w, h)) = dims {
-        crate::gui::compositor::damage_rect(sx, sy, w, h);
     }
 }
 
@@ -674,7 +626,7 @@ pub fn window_debug_summary() -> Vec<WindowDebug> {
                 let mut chrome_colored = 0usize;
                 let mut content_colored = 0usize;
                 let mut content_white = 0usize;
-                let ww = w.width as usize;
+                let ww = w.area.w() as usize;
                 let px = &w.pixels;
                 let npix = px.len() / 4;
                 for p in 0..npix {
@@ -683,7 +635,7 @@ pub fn window_debug_summary() -> Vec<WindowDebug> {
                     if b != 0 || g != 0 || r != 0 { nonzero += 1; }
                     let is_white = b == 0xFF && g == 0xFF && r == 0xFF;
                     let is_black = b == 0 && g == 0 && r == 0;
-                    let y = if ww > 0 { (p / ww) as i32 } else { 0 };
+                    let y = if ww > 0 { (p / ww) as i32 + w.area.y0 } else { 0 };
                     if y < CHROME_STRIP_H {
                         if !is_white && !is_black { chrome_colored += 1; }
                     } else if is_white {
@@ -728,8 +680,9 @@ pub fn test_read_window_pixel(win_id: u32, x: u32, y: u32) -> Option<[u8; 4]> {
             if let Some(r) = sl {
                 if r.id == win_id {
                     if let resource::ResourceBody::Window(ref w) = r.body {
-                        if x >= w.width as u32 || y >= w.height as u32 { return None; }
-                        let off = ((y * w.width as u32 + x) * 4) as usize;
+                        let (x, y) = (x as i32 - w.area.x0, y as i32 - w.area.y0);
+                        if x < 0 || y < 0 || x >= w.area.w() || y >= w.area.h() { return None; }
+                        let off = ((y * w.area.w() + x) * 4) as usize;
                         if off + 4 > w.pixels.len() { return None; }
                         return Some([w.pixels[off], w.pixels[off + 1],
                                      w.pixels[off + 2], w.pixels[off + 3]]);
@@ -804,11 +757,22 @@ pub fn poll() {
               // profile").
               #[cfg(any(feature = "firefox-test-trace", feature = "xeyes-test"))]
               if hd { crate::serial_println!("[X11POLL] svc_fd={} has_data=true avail={}", c.fd, unix::bytes_available(c.fd)); }
-              if hd { pending[i] = c.fd; }
+              if hd || c.more { pending[i] = c.fd; }
           }
       }
     }
-    for &fd in &pending { if fd != u64::MAX { service_fd(fd); } }
+    // The caller's CPU is not preempted either, so all turns together have an end
+    // too.  The next call goes on with the client after the last one served.
+    static FIRST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let (first, start) = (FIRST.load(Ordering::Relaxed), crate::arch::x86_64::irq::get_ticks());
+    for i in (0..MAX_CLIENTS).map(|k| (first + k) % MAX_CLIENTS) {
+        if pending[i] == u64::MAX { continue; }
+        service_fd(pending[i]);
+        if crate::arch::x86_64::irq::get_ticks() - start >= 8 * PASS_TICKS {
+            FIRST.store((i + 1) % MAX_CLIENTS, Ordering::Relaxed);
+            break;
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -821,11 +785,13 @@ fn service_fd(fd: u64) {
     // read loop.  Moving `recv` out (rather than holding SERVER across the parse
     // loop) is mandatory: per-op handlers re-take SERVER via `with_client`, so
     // holding it across dispatch would deadlock.
+    let mut more;
     let mut recv = {
         let mut srv = SERVER.lock();
         match srv.clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd) {
             Some(c) if !c.servicing => {
                 c.servicing = true;
+                more = c.more;
                 core::mem::take(&mut c.recv)
             }
             _ => return,
@@ -840,7 +806,9 @@ fn service_fd(fd: u64) {
     // could never be fully delivered.
     let mut chunk = [0u8; 4096];
     let mut overflow = false;
-    loop {
+    // What is left from the last turn comes first; the socket, which then fills,
+    // makes a client wait that sends faster than it can be served.
+    while !more {
         let n = unix::read(fd, &mut chunk);
         if n <= 0 { break; } // -EAGAIN (empty) / EOF / error → stop draining
         let n = n as usize;
@@ -879,6 +847,7 @@ fn service_fd(fd: u64) {
     };
 
     let mut off = 0usize;
+    more = false;
     if !setup {
         // The first message (ClientHello) may itself span reads.  Only consume
         // it once fully buffered; otherwise retain everything for the next read.
@@ -898,7 +867,9 @@ fn service_fd(fd: u64) {
         // Request-stream parse loop over the persistent buffer.  Dispatch every
         // COMPLETE request and advance `off`; stop (retaining the tail) at the
         // first request that is not yet fully buffered.
+        let start = crate::arch::x86_64::irq::get_ticks();
         while off + 4 <= recv.len() {
+            if off > 0 && crate::arch::x86_64::irq::get_ticks() - start >= PASS_TICKS { more = true; break; }
             let data = &recv[..];
             // X11 core request length is a 16-bit count of 4-byte units
             // (§Requests).  Under the BIG-REQUESTS extension a length field of 0
@@ -971,6 +942,7 @@ fn service_fd(fd: u64) {
         // its reassembly buffer and clear the guard.
         c.recv = recv;
         c.servicing = false;
+        c.more = more;
     }
     // If the client vanished (closed concurrently), `recv` is simply dropped.
 }
@@ -1163,9 +1135,14 @@ fn handle_request(fd: u64, data: &[u8]) {
     let seq = { let mut srv = SERVER.lock();
         match srv.clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd) {
             Some(c) => c.next_seq(), None => return } };
+    if !draw::length_ok(data) {
+        let minor = if opcode >= 128 { data[1] } else { 0 };
+        with_client(fd, |c| c.send_error_minor(proto::ERR_LENGTH, 0, minor, opcode));
+        return;
+    }
     if new_id_refused(fd, data) { return; }
     // Snapshot the compositor's damage-accounted counter: a handler that reports
-    // fine per-rectangle damage (via `mark_window_damage`) advances it, which
+    // fine per-rectangle damage (see `draw`) advances it, which
     // suppresses the coarse full-surface fallback below.  Handlers we have not
     // yet taught fine damage leave it unchanged and so still fall back to a
     // correct (if conservative) full-surface repaint.
@@ -1174,16 +1151,14 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_CREATE_WINDOW         => op_create_window(fd, data, seq),
         proto::OP_CHANGE_WINDOW_ATTRS   => op_change_win_attrs(fd, data),
         proto::OP_GET_WINDOW_ATTRS      => op_get_win_attrs(fd, data, seq),
-        proto::OP_DESTROY_WINDOW        => op_destroy_window(fd, data, seq),
-        proto::OP_DESTROY_SUBWINDOWS    => {} // best-effort no-op (no children tracked)
+        proto::OP_DESTROY_WINDOW | proto::OP_DESTROY_SUBWINDOWS
+        | proto::OP_UNMAP_WINDOW | proto::OP_UNMAP_SUBWINDOWS => draw::remove_windows(fd, data),
         proto::OP_CHANGE_SAVE_SET       => {} // ICCCM bookkeeping; ignored
         proto::OP_REPARENT_WINDOW       => {} // no WM hierarchy beyond root
         proto::OP_MAP_WINDOW            => op_map_window(fd, data, seq),
         proto::OP_MAP_SUBWINDOWS        => op_map_subwindows(fd, data, seq),
-        proto::OP_UNMAP_WINDOW          => op_unmap_window(fd, data, seq),
-        proto::OP_UNMAP_SUBWINDOWS      => {} // no-op
         proto::OP_CIRCULATE_WINDOW      => {} // no Z-order beyond top window
-        proto::OP_CONFIGURE_WINDOW      => op_configure_window(fd, data, seq),
+        proto::OP_CONFIGURE_WINDOW      => draw::configure_window(fd, data),
         proto::OP_GET_GEOMETRY          => op_get_geometry(fd, data, seq),
         proto::OP_QUERY_TREE            => op_query_tree(fd, data, seq),
         proto::OP_INTERN_ATOM           => op_intern_atom(fd, data, seq),
@@ -1211,17 +1186,17 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_GET_INPUT_FOCUS       => input::op_get_input_focus(fd, seq),
         proto::OP_QUERY_KEYMAP          => op_query_keymap(fd, seq),
         proto::OP_OPEN_FONT             => op_open_font(fd, data),
-        proto::OP_CLOSE_FONT            => op_free_gc(fd, data), // see op_open_font
+        proto::OP_CLOSE_FONT | proto::OP_FREE_PIXMAP | proto::OP_FREE_GC => draw::free(fd, data),
         proto::OP_QUERY_FONT            => op_query_font(fd, seq),
         proto::OP_LIST_FONTS            => op_list_fonts(fd, seq),
-        proto::OP_CREATE_PIXMAP         => op_create_pixmap(fd, data),
-        proto::OP_FREE_PIXMAP           => op_free_pixmap(fd, data),
-        proto::OP_CREATE_GC             => op_create_gc(fd, data),
-        proto::OP_CHANGE_GC             => op_change_gc(fd, data),
-        proto::OP_COPY_GC               => op_copy_gc(fd, data),
-        proto::OP_FREE_GC               => op_free_gc(fd, data),
-        proto::OP_CLEAR_AREA            => op_clear_area(fd, data),
-        proto::OP_COPY_AREA             => op_copy_area(fd, data),
+        proto::OP_CREATE_PIXMAP         => draw::create_pixmap(fd, data),
+        proto::OP_CREATE_GC             => draw::create_gc(fd, data),
+        proto::OP_CHANGE_GC             => draw::change_gc(fd, data),
+        proto::OP_COPY_GC               => draw::copy_gc(fd, data),
+        proto::OP_SET_DASHES            => draw::set_dashes(fd, data),
+        proto::OP_SET_CLIP_RECTANGLES   => draw::set_clip_rectangles(fd, data),
+        proto::OP_CLEAR_AREA            => draw::clear_area(fd, data),
+        proto::OP_COPY_AREA             => draw::copy_area(fd, data),
         proto::RENDER_MAJOR_OPCODE      => op_render(fd, data, seq),
         proto::SHM_MAJOR_OPCODE        => op_shm(fd, data, seq),
         proto::BIGREQ_MAJOR_OPCODE     => op_bigreq(fd, data, seq),
@@ -1240,15 +1215,12 @@ fn handle_request(fd: u64, data: &[u8]) {
         // §PolyFillArc / §FillPoly / §PolyLine / §PolySegment / §PolyPoint /
         // §PolyRectangle — no reply; the request carries (drawable, gc,
         // [coords...]) and is rasterised into the drawable's pixel buffer.
-        proto::OP_POLY_POINT            => op_poly_point(fd, data),
-        proto::OP_POLY_LINE             => op_poly_line(fd, data),
-        proto::OP_POLY_SEGMENT          => op_poly_segment(fd, data),
-        proto::OP_POLY_RECTANGLE        => op_poly_rectangle(fd, data),
-        proto::OP_POLY_ARC              => op_poly_arc(fd, data),
-        proto::OP_FILL_POLY             => {} // filled polygons: not used by xeyes
-        proto::OP_POLY_FILL_RECTANGLE   => op_poly_fill_rect(fd, data),
-        proto::OP_POLY_FILL_ARC         => op_poly_fill_arc(fd, data),
-        proto::OP_PUT_IMAGE             => op_put_image(fd, data),
+        proto::OP_POLY_POINT | proto::OP_POLY_LINE | proto::OP_POLY_SEGMENT
+        | proto::OP_POLY_RECTANGLE | proto::OP_POLY_ARC | proto::OP_FILL_POLY
+        | proto::OP_POLY_FILL_RECTANGLE | proto::OP_POLY_FILL_ARC => draw::poly(fd, data),
+        proto::OP_PUT_IMAGE             => draw::put_image(fd, data),
+        proto::OP_GET_IMAGE             => draw::get_image(fd, data, seq),
+        proto::OP_QUERY_BEST_SIZE       => draw::query_best_size(fd, data, seq),
         proto::OP_IMAGE_TEXT8           => op_image_text8(fd, data),
         proto::OP_IMAGE_TEXT16          => {}
         proto::OP_CREATE_COLORMAP       => op_create_colormap(fd, data),
@@ -1284,7 +1256,7 @@ fn handle_request(fd: u64, data: &[u8]) {
     // compositor's source of truth (it composites them each frame), but unlike
     // the native GDI accessors the X11 draw path does not go through
     // `compositor::screen_*`, so nothing else reports damage.  Drawing handlers
-    // that have been taught fine damage call `mark_window_damage` (advancing the
+    // that have been taught fine damage go through `draw` (advancing the
     // accounted counter), so the compositor repaints only the changed
     // rectangles.  For any screen-changing request whose handler reported no
     // fine damage, fall back here to a coarse full-surface repaint so the result
@@ -1325,246 +1297,6 @@ fn with_client<F: FnOnce(&mut Client)>(fd: u64, f: F) {
     if let Some(c) = srv.clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd) { f(c); }
 }
 
-// ── Window-destination drawing helpers ───────────────────────────────────────
-//
-// The compositor's source of truth for a mapped client window is its
-// persistent per-window pixel buffer `WindowData::pixels` (BGRA, row-major,
-// stride = width*4, window-local coordinates).  `compositor::compose()` refills
-// the backbuffer with the root gradient and re-blits every window's `pixels`
-// each frame, so any draw-op that targets a window MUST write into that buffer
-// — writing the transient screen backbuffer directly is erased on the next
-// frame.  All window-destination op handlers route through the helpers below so
-// the screen backbuffer is never the destination for window content.
-
-/// Fill a window-local rectangle in `w.pixels` with a solid BGRA colour.
-/// Coordinates are window-relative; the rectangle is clipped to window bounds.
-fn window_fill_pixels(fd: u64, win_id: u32, x: i32, y: i32, w: i32, h: i32, bgra: [u8; 4]) {
-    if w <= 0 || h <= 0 { return; }
-    with_client(fd, |c| {
-        if let Some(win) = c.resources.get_window_mut(win_id) {
-            win.ensure_pixels();
-            let ww = win.width as i32;
-            let wh = win.height as i32;
-            for py in y.max(0)..((y + h).min(wh)) {
-                for px in x.max(0)..((x + w).min(ww)) {
-                    let off = ((py * ww + px) * 4) as usize;
-                    if off + 4 <= win.pixels.len() {
-                        win.pixels[off..off + 4].copy_from_slice(&bgra);
-                    }
-                }
-            }
-        }
-    });
-    // Solid-fill path (RenderFillRectangles / ClearArea / viewable background):
-    // report the filled rectangle as on-screen damage.
-    mark_window_damage(fd, win_id, x, y, w, h);
-}
-
-/// Paint a window-local region to the window's background, honouring the X core
-/// protocol `background-pixmap` attribute: if the window has a background pixmap
-/// set, the pixmap is tiled (origin at the window's top-left) into the region;
-/// otherwise the region is filled with the solid `background-pixel`.  `(x,y,w,h)`
-/// is window-local; `w`/`h` of 0 mean "to the window's right/bottom edge" per
-/// the ClearArea semantics.  Used on ClearArea and MapWindow so that clients
-/// (e.g. the xeyes Eyes widget) which draw static content into a background
-/// pixmap and rely on the server to paint it become visible.
-/// Paint a window's background (background_pixel or background_pixmap) into its
-/// persistent `pixels` surface.
-///
-/// `full_window` distinguishes the two callers:
-///   - `true`  — the implicit "window became viewable" background paint issued
-///     on MapWindow / MapSubwindows.  Per the X core protocol the server paints
-///     the background ONCE when the window first becomes viewable; afterwards,
-///     client draws (RENDER Composite, core arcs, PutImage) layer on top and
-///     must persist.  This path is therefore idempotent: it is gated on the
-///     `bg_painted` flag so a second MapWindow over already-drawn content cannot
-///     clobber it.  (Was the #581 `x11_render_d` regression: a MapWindow after a
-///     Composite re-painted black over the red.)
-///   - `false` — an explicit ClearArea request.  ClearArea is a deliberate
-///     erase-to-background of a client-specified region and always paints.
-fn paint_window_background(fd: u64, win_id: u32, x: i32, y: i32, rw: i32, rh: i32,
-                           full_window: bool) {
-    // Resolve background pixmap id + window size, then (if a pixmap) snapshot it.
-    let (bg_pixmap, ww, wh, bg_pixel, already_painted) = {
-        let srv = SERVER.lock();
-        match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-            .and_then(|c| c.resources.entries.iter().filter_map(|s| s.as_ref())
-                .find(|r| r.id == win_id)
-                .and_then(|r| if let ResourceBody::Window(ref w) = r.body {
-                    Some((w.background_pixmap, w.width as i32, w.height as i32,
-                          w.background_pixel, w.bg_painted))
-                } else { None })) {
-            Some(v) => v,
-            None => return,
-        }
-    };
-    // Idempotent viewable-time background paint: if the surface already had its
-    // background applied (and possibly subsequent client draws layered on top),
-    // a repeat full-window paint must NOT overwrite that content.
-    if full_window && already_painted { return; }
-    let region_w = if rw == 0 { ww - x } else { rw };
-    let region_h = if rh == 0 { wh - y } else { rh };
-    if region_w <= 0 || region_h <= 0 { return; }
-
-    // bg_pixmap: 0 = None (solid background-pixel), 1 = ParentRelative (treat as
-    // solid for our flat hierarchy), other = a Pixmap id to tile.
-    if bg_pixmap <= 1 {
-        let bgra = [(bg_pixel & 0xFF) as u8, ((bg_pixel >> 8) & 0xFF) as u8,
-                    ((bg_pixel >> 16) & 0xFF) as u8, 0xFF];
-        window_fill_pixels(fd, win_id, x, y, region_w, region_h, bgra);
-        if full_window { mark_bg_painted(fd, win_id); }
-        return;
-    }
-
-    // Snapshot the background pixmap (clone to drop the lock before drawing).
-    let snap = {
-        let srv = SERVER.lock();
-        srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-            .and_then(|c| c.resources.get_pixmap(bg_pixmap)
-                .map(|p| (p.pixels.clone(), p.width as i32, p.height as i32)))
-    };
-    let (px, pw, ph) = match snap { Some(v) => v, None => return };
-    if pw <= 0 || ph <= 0 { return; }
-
-    with_client(fd, |c| {
-        if let Some(win) = c.resources.get_window_mut(win_id) {
-            win.ensure_pixels();
-            let dww = win.width as i32;
-            let dwh = win.height as i32;
-            for py in y.max(0)..((y + region_h).min(dwh)) {
-                // Tile: source row wraps the pixmap height (background tiling
-                // is relative to the window origin per X core protocol).
-                let sy = py.rem_euclid(ph);
-                for dx in x.max(0)..((x + region_w).min(dww)) {
-                    let sx = dx.rem_euclid(pw);
-                    let so = ((sy * pw + sx) * 4) as usize;
-                    let dofs = ((py * dww + dx) * 4) as usize;
-                    if so + 4 <= px.len() && dofs + 4 <= win.pixels.len() {
-                        win.pixels[dofs..dofs + 4].copy_from_slice(&px[so..so + 4]);
-                    }
-                }
-            }
-            if full_window { win.bg_painted = true; }
-        }
-    });
-}
-
-/// Mark a window's persistent surface as having had its viewable-time
-/// background painted, so a subsequent full-window background paint becomes a
-/// no-op (later client draws must persist).  Used by the solid-fill path of
-/// `paint_window_background`, which routes through `window_fill_pixels` and so
-/// does not itself touch the `bg_painted` flag.
-fn mark_bg_painted(fd: u64, win_id: u32) {
-    with_client(fd, |c| {
-        if let Some(win) = c.resources.get_window_mut(win_id) {
-            win.bg_painted = true;
-        }
-    });
-}
-
-/// Draw an 8×16 VGA-font string into a window's `w.pixels` (compositor source
-/// of truth).  `fg`/`bg` are 0x00RRGGBB; the glyph cell background is filled
-/// with `bg` (X11 ImageText8 semantics) and foreground pixels with `fg`.
-/// `(tx, ty)` is the window-local baseline-top-left of the first glyph.
-fn window_draw_text_pixels(fd: u64, win_id: u32, tx: i32, ty: i32, text: &str, fg: u32, bg: u32) {
-    use crate::gui::compositor::VGA_FONT_8X16;
-    const FW: i32 = 8;
-    const FH: i32 = 16;
-    let to_bgra = |c: u32| -> [u8; 4] {
-        [(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, 0xFF]
-    };
-    let fg_bgra = to_bgra(fg);
-    let bg_bgra = to_bgra(bg);
-    with_client(fd, |c| {
-        if let Some(win) = c.resources.get_window_mut(win_id) {
-            win.ensure_pixels();
-            let ww = win.width as i32;
-            let wh = win.height as i32;
-            let mut cx = tx;
-            for ch in text.chars() {
-                let cc = ch as u32;
-                // ImageText8 draws over a solid background cell.
-                for row in 0..FH {
-                    let py = ty + row;
-                    if py < 0 || py >= wh { continue; }
-                    let glyph_byte = if (0x20..=0x7E).contains(&cc) {
-                        VGA_FONT_8X16[((cc - 0x20) as usize) * 16 + row as usize]
-                    } else { 0 };
-                    for col in 0..FW {
-                        let px = cx + col;
-                        if px < 0 || px >= ww { continue; }
-                        let off = ((py * ww + px) * 4) as usize;
-                        if off + 4 > win.pixels.len() { continue; }
-                        let bit = (glyph_byte >> (7 - col)) & 1 != 0;
-                        win.pixels[off..off + 4].copy_from_slice(if bit { &fg_bgra } else { &bg_bgra });
-                    }
-                }
-                cx += FW;
-            }
-        }
-    });
-    // Report the text run's bounding box as on-screen damage (8×16 cells).
-    mark_window_damage(fd, win_id, tx, ty, text.len() as i32 * FW, 16);
-}
-
-/// Composite a window-local BGRA source rectangle into `w.pixels`.
-///
-/// `src` is a tightly packed BGRA buffer of `src_w × src_h` pixels; the region
-/// `[(0,0)..(rw,rh)]` of `src` is placed at window-local `(dx,dy)`.  `op` is the
-/// X Render PictOp: SRC/CLEAR copy the source; OVER (and any other value, which
-/// the X Render protocol treats here as the default OVER for our purposes)
-/// performs straight-alpha Porter-Duff "over" using the source alpha channel.
-/// Both source and destination are clipped to their respective bounds.
-fn window_composite_pixels(
-    fd: u64, win_id: u32,
-    dx: i32, dy: i32, rw: i32, rh: i32,
-    src: &[u8], src_w: i32, src_h: i32, op: u8,
-) {
-    if rw <= 0 || rh <= 0 || src_w <= 0 || src_h <= 0 { return; }
-    with_client(fd, |c| {
-        if let Some(win) = c.resources.get_window_mut(win_id) {
-            win.ensure_pixels();
-            let ww = win.width as i32;
-            let wh = win.height as i32;
-            for row in 0..rh {
-                let py = dy + row;
-                if py < 0 || py >= wh || row >= src_h { continue; }
-                for col in 0..rw {
-                    let px = dx + col;
-                    if px < 0 || px >= ww || col >= src_w { continue; }
-                    let so = ((row * src_w + col) * 4) as usize;
-                    let do_ = ((py * ww + px) * 4) as usize;
-                    if so + 4 > src.len() || do_ + 4 > win.pixels.len() { continue; }
-                    let sa = src[so + 3] as u32;
-                    match op {
-                        proto::RENDER_OP_SRC | proto::RENDER_OP_CLEAR => {
-                            win.pixels[do_..do_ + 4].copy_from_slice(&src[so..so + 4]);
-                        }
-                        // RENDER_OP_OVER and default: straight-alpha "over".
-                        _ => {
-                            if sa == 255 {
-                                win.pixels[do_..do_ + 4].copy_from_slice(&src[so..so + 4]);
-                            } else if sa > 0 {
-                                let ia = 255 - sa;
-                                win.pixels[do_]     = ((src[so]     as u32 * sa + win.pixels[do_]     as u32 * ia) / 255) as u8;
-                                win.pixels[do_ + 1] = ((src[so + 1] as u32 * sa + win.pixels[do_ + 1] as u32 * ia) / 255) as u8;
-                                win.pixels[do_ + 2] = ((src[so + 2] as u32 * sa + win.pixels[do_ + 2] as u32 * ia) / 255) as u8;
-                                win.pixels[do_ + 3] = (sa + win.pixels[do_ + 3] as u32 * ia / 255) as u8;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-    // The window's persistent surface changed: report the composited rectangle
-    // as on-screen damage (screen-space conversion + the mapped-window gate live
-    // in `mark_window_damage`).  This helper funnels both core PutImage(window)
-    // and MIT-SHM ShmPutImage — the windowed-Firefox content paint path — so a
-    // small present (spinner, caret) damages a small rectangle, not the screen.
-    mark_window_damage(fd, win_id, dx, dy, rw, rh);
-}
-
 // ── CreateWindow (1) ──────────────────────────────────────────────────────────
 
 fn op_create_window(fd: u64, data: &[u8], _seq: u16) {
@@ -1574,20 +1306,22 @@ fn op_create_window(fd: u64, data: &[u8], _seq: u16) {
     let parent = r32(data, 8);
     let x      = r16(data, 12) as i16;
     let y      = r16(data, 14) as i16;
-    let width  = r16(data, 16).max(1);
-    let height = r16(data, 18).max(1);
+    let width  = r16(data, 16);
+    let height = r16(data, 18);
     let bw     = r16(data, 20);
-    let class  = r16(data, 22);
+    let Some(class) = draw::new_window_class(fd, data) else { return };
     let visual = r32(data, 24);
     let vmask  = r32(data, 28);
     let mut event_mask = 0u32; let mut do_not_propagate = 0u32; let mut bg_pixel = 0u32; let mut bg_pixmap = 0u32;
+    let mut bg_none = true; let mut bit_gravity = 0u8;
     let mut override_redirect = false;
     let mut vi = 32usize;
-    if vmask & proto::CW_BACK_PIXMAP       != 0 { bg_pixmap = r32(data, vi); vi += 4; }
-    if vmask & proto::CW_BACK_PIXEL        != 0 { bg_pixel = r32(data, vi); vi += 4; }
+    if vmask & proto::CW_BACK_PIXMAP       != 0 { bg_pixmap = r32(data, vi); bg_none = bg_pixmap == 0; vi += 4; }
+    // A background-pixel overrides a background-pixmap.
+    if vmask & proto::CW_BACK_PIXEL        != 0 { bg_pixel = r32(data, vi); bg_pixmap = 0; bg_none = false; vi += 4; }
     if vmask & proto::CW_BORDER_PIXMAP     != 0 { vi += 4; }
     if vmask & proto::CW_BORDER_PIXEL      != 0 { vi += 4; }
-    if vmask & proto::CW_BIT_GRAVITY       != 0 { vi += 4; }
+    if vmask & proto::CW_BIT_GRAVITY       != 0 { bit_gravity = r32(data, vi) as u8; vi += 4; }
     if vmask & proto::CW_WIN_GRAVITY       != 0 { vi += 4; }
     if vmask & proto::CW_BACKING_STORE     != 0 { vi += 4; }
     if vmask & proto::CW_BACKING_PLANES    != 0 { vi += 4; }
@@ -1600,14 +1334,16 @@ fn op_create_window(fd: u64, data: &[u8], _seq: u16) {
     if vmask & proto::CW_CURSOR            != 0 { let _ = vi; }
     with_client(fd, |c| {
         let mut w = WindowData::new(
-            if parent == 0 { proto::ROOT_WINDOW_ID } else { parent },
+            parent,
             x, y, width, height,
             if depth == 0 { proto::ROOT_DEPTH } else { depth },
-            bw, if class == 0 { 1 } else { class },
+            bw, class,
             if visual == 0 { proto::ROOT_VISUAL } else { visual });
         w.do_not_propagate = do_not_propagate;
         w.event_mask = event_mask; w.background_pixel = bg_pixel;
         w.background_pixmap = bg_pixmap;
+        w.background_none = bg_none;
+        w.bit_gravity = bit_gravity;
         w.override_redirect = override_redirect;
         if !c.resources.insert(wid, ResourceBody::Window(w)) {
             c.send_error(proto::ERR_ALLOC, wid, proto::OP_CREATE_WINDOW);
@@ -1650,11 +1386,11 @@ fn op_change_win_attrs(fd: u64, data: &[u8]) {
             // `bg_painted` so the next viewable-time background paint re-applies
             // the new background (a window whose background changed has not yet
             // had THAT background painted).
-            if vmask & proto::CW_BACK_PIXMAP       != 0 { w.background_pixmap = r32(data, vi); w.bg_painted = false; vi += 4; }
-            if vmask & proto::CW_BACK_PIXEL        != 0 { w.background_pixel = r32(data, vi); w.background_pixmap = 0; w.bg_painted = false; vi += 4; }
+            if vmask & proto::CW_BACK_PIXMAP       != 0 { w.background_pixmap = r32(data, vi); w.background_none = w.background_pixmap == 0; w.bg_painted = false; vi += 4; }
+            if vmask & proto::CW_BACK_PIXEL        != 0 { w.background_pixel = r32(data, vi); w.background_pixmap = 0; w.background_none = false; w.bg_painted = false; vi += 4; }
             if vmask & proto::CW_BORDER_PIXMAP     != 0 { vi += 4; }
             if vmask & proto::CW_BORDER_PIXEL      != 0 { vi += 4; }
-            if vmask & proto::CW_BIT_GRAVITY       != 0 { vi += 4; }
+            if vmask & proto::CW_BIT_GRAVITY       != 0 { w.bit_gravity = r32(data, vi) as u8; vi += 4; }
             if vmask & proto::CW_WIN_GRAVITY       != 0 { vi += 4; }
             if vmask & proto::CW_BACKING_STORE     != 0 { vi += 4; }
             if vmask & proto::CW_BACKING_PLANES    != 0 { vi += 4; }
@@ -1695,25 +1431,6 @@ fn op_get_win_attrs(fd: u64, data: &[u8], seq: u16) {
         w32(&mut b,32,evmask); w32(&mut b,36,evmask);
         c.send(&b);
     });
-}
-
-// ── DestroyWindow (4) ────────────────────────────────────────────────────────
-
-fn op_destroy_window(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 8 { return; }
-    let wid = r32(data, 4);
-    let srv = &mut *SERVER.lock();
-    let Some(slot) = srv.clients.iter().position(|c| c.as_ref().map_or(false, |c| c.fd == fd)) else { return };
-    let own = srv.clients[slot].as_mut().map_or(false, |c| c.resources.get_window_mut(wid).is_some());
-    if own { input::window_going(srv, wid); }
-    if let Some(c) = srv.clients[slot].as_mut() {
-        if c.resources.has(wid) {
-            let ev = event::encode_destroy_notify(seq, wid);
-            c.send(&ev);
-            c.resources.remove(wid);
-        } else { c.send_error(proto::ERR_WINDOW, wid, proto::OP_DESTROY_WINDOW); }
-    }
-    if own { input::windows_changed_locked(srv); }
 }
 
 // ── Window viewability + exposure helpers ─────────────────────────────────────
@@ -1778,7 +1495,7 @@ fn is_viewable(c: &Client, wid: u32) -> bool {
 /// background when it first becomes viewable, BEFORE delivering its Expose, so
 /// the client's Expose-driven redraw lands on the initialised background rather
 /// than an uninitialised (black) surface.  The caller paints these backgrounds
-/// after releasing the SERVER lock — `paint_window_background` re-acquires it,
+/// after releasing the SERVER lock — `draw::first_paint` re-acquires it,
 /// so it cannot run inside the `with_client` block that wraps this call.
 fn expose_viewable_subtree(c: &Client, root_wid: u32, seq: u16) -> alloc::vec::Vec<u32> {
     // Collect the subtree (root + transitive descendants) from the flat table.
@@ -1805,15 +1522,18 @@ fn expose_viewable_subtree(c: &Client, root_wid: u32, seq: u16) -> alloc::vec::V
         crate::serial_println!("[X11EXPOSE] subtree wid={:#x} mapped={} evmask={:#x} exposure={} viewable={}",
             wi.id, wi.mapped, wi.evmask,
             wi.evmask & proto::EVENT_MASK_EXPOSURE != 0, viewable);
-        if wi.mapped && viewable {
+        let visible = c.resources.iter_all().any(|(id, b)| id == wi.id
+            && matches!(b, ResourceBody::Window(w) if w.class != INPUT_ONLY));
+        if wi.mapped && viewable && visible {
             // Every newly-viewable window (root, container, or leaf widget such
             // as the Eyes child) needs its background painted so an Expose-driven
             // redraw has an initialised surface to draw over.  Collect it for the
             // caller's post-lock paint pass.  Exposure delivery below is a
             // separate, ExposureMask-gated decision.
             to_paint.push(wi.id);
+            // The rectangle is relative to the window itself.
             if wi.evmask & proto::EVENT_MASK_EXPOSURE != 0 {
-                c.send(&event::encode_expose(seq, wi.id, wi.x, wi.y, wi.w, wi.h));
+                c.send(&event::encode_expose(seq, wi.id, 0, 0, wi.w, wi.h));
             }
         }
     }
@@ -1844,11 +1564,16 @@ fn op_map_window(fd: u64, data: &[u8], seq: u16) {
     let mut newly_mapped = false;
     with_client(fd, |c| {
         let (width, height, evmask) = match c.resources.get_window_mut(wid) {
+            Some(w) if w.mapped => return, // no effect
             Some(w) => {
                 let dims = (w.width, w.height, w.event_mask);
-                newly_mapped = !w.mapped;
+                // Allocate pixel buffer for compositor
+                if w.class != INPUT_ONLY && !w.ensure_pixels() {
+                    c.send_error(proto::ERR_ALLOC, wid, proto::OP_MAP_WINDOW);
+                    return;
+                }
+                newly_mapped = true;
                 w.mapped = true;
-                w.ensure_pixels(); // Allocate pixel buffer for compositor
                 dims
             }
             None => { c.send_error(proto::ERR_WINDOW, wid, proto::OP_MAP_WINDOW); return; }
@@ -1891,19 +1616,14 @@ fn op_map_window(fd: u64, data: &[u8], seq: u16) {
     // Paint each newly-viewable window's background now (X core protocol: the
     // server paints the background when a window becomes viewable, before its
     // Expose-driven redraw runs).  Done AFTER the with_client block above
-    // because paint_window_background re-acquires the SERVER lock — calling it
-    // inside would deadlock.  `full_window=true`: idempotent viewable-time paint
-    // gated on `bg_painted`, so a second MapWindow over content already drawn
-    // into a surface (e.g. a prior RENDER Composite or core-arc draw) is a
+    // because draw::first_paint re-acquires the SERVER lock — calling it
+    // inside would deadlock.  It paints once, gated on
+    // `bg_painted`, so a second MapWindow over content already drawn into
+    // a surface (e.g. a prior RENDER Composite or core-arc draw) is a
     // no-op.  This covers the CHILD widget windows (e.g. the xeyes Eyes child),
     // whose backgrounds were previously never painted — leaving the Eyes child
     // an uninitialised black rectangle even after its Expose drove a redraw.
-    for &pwid in &to_paint {
-        paint_window_background(fd, pwid, 0, 0, 0, 0, true);
-    }
-    // A newly-mapped window is a geometry change: damage its whole screen rect
-    // so the compositor paints it (and any newly-viewable area) this frame.
-    mark_window_damage_full(fd, wid);
+    draw::first_paint(&to_paint);
 }
 
 // ── MapSubwindows (9) ─────────────────────────────────────────────────────────
@@ -1937,8 +1657,11 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
             let (width, height, evmask) = match c.resources.get_window_mut(cid) {
                 Some(w) => {
                     let dims = (w.width, w.height, w.event_mask);
+                    if w.class != INPUT_ONLY && !w.ensure_pixels() {
+                        c.send_error(proto::ERR_ALLOC, cid, proto::OP_MAP_SUBWINDOWS);
+                        continue;
+                    }
                     w.mapped = true;
-                    w.ensure_pixels();
                     dims
                 }
                 None => continue,
@@ -1968,103 +1691,8 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
     // mapped via MapSubwindows under an already-viewable parent never had its
     // background initialised, so its Expose-driven redraw drew onto a black
     // surface.
-    for &pwid in &to_paint {
-        paint_window_background(fd, pwid, 0, 0, 0, 0, true);
-    }
+    draw::first_paint(&to_paint);
     input::windows_changed();
-}
-
-// ── UnmapWindow (10) ──────────────────────────────────────────────────────────
-
-fn op_unmap_window(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 8 { return; }
-    let wid = r32(data, 4);
-    // The region the window vacates is now exposed (background or lower windows)
-    // and must be repainted.  Capture its last screen-space rect *before*
-    // clearing the mapped flag (after which it no longer contributes pixels).
-    let mut vacated: Option<(i32, i32, i32, i32)> = None;
-    with_client(fd, |c| {
-        let info = c.resources.get_window_mut(wid)
-            .map(|w| (w.width as i32, w.height as i32, w.mapped));
-        let (ww, wh, was_mapped) = match info { Some(v) => v, None => return };
-        if was_mapped {
-            // dims already copied out, so this immutable walk does not overlap
-            // the mutable window borrow.
-            let (ax, ay) = absolute_origin(c, wid);
-            vacated = Some((ax, ay, ww, wh));
-        }
-        if let Some(w) = c.resources.get_window_mut(wid) {
-            w.mapped = false;
-            let em = w.event_mask;
-            if em & proto::EVENT_MASK_STRUCTURE_NOTIFY != 0 {
-                c.send(&event::encode_unmap_notify(seq, wid));
-            }
-        }
-    });
-    input::windows_changed();
-    crate::gui::compositor::note_damage();
-    if let Some((x, y, w, h)) = vacated {
-        crate::gui::compositor::damage_rect(x, y, w, h);
-    }
-}
-
-// ── ConfigureWindow (12) ──────────────────────────────────────────────────────
-
-fn op_configure_window(fd: u64, data: &[u8], seq: u16) {
-    if data.len() < 12 { return; }
-    let wid  = r32(data, 4);
-    let mask = r16(data, 8);
-    // A geometry change damages both the old and the new screen rect (the old
-    // rect exposes whatever was beneath; the new rect must be repainted).
-    let mut old_rect: Option<(i32, i32, i32, i32)> = None;
-    let mut new_rect: Option<(i32, i32, i32, i32)> = None;
-    with_client(fd, |c| {
-        // Old screen rect (only if currently mapped — else nothing was shown).
-        let old = c.resources.get_window_mut(wid)
-            .map(|w| (w.width as i32, w.height as i32, w.mapped));
-        let mapped = match old {
-            Some((ow, oh, m)) => {
-                if m {
-                    let (ax, ay) = absolute_origin(c, wid);
-                    old_rect = Some((ax, ay, ow, oh));
-                }
-                m
-            }
-            None => return,
-        };
-        // Apply the requested geometry.
-        if let Some(w) = c.resources.get_window_mut(wid) {
-            let mut vi = 12usize;
-            if mask & proto::CW_X      != 0 { w.x = r16(data, vi) as i16; vi += 4; }
-            if mask & proto::CW_Y      != 0 { w.y = r16(data, vi) as i16; vi += 4; }
-            if mask & proto::CW_WIDTH  != 0 { w.width  = r16(data, vi).max(1); vi += 4; }
-            if mask & proto::CW_HEIGHT != 0 { w.height = r16(data, vi).max(1); }
-            // Stack-mode Above (0) without a sibling, which is how a client
-            // raises a menu.  The value is the last in the list; the other modes
-            // are not implemented.
-            if mask & (proto::CW_SIBLING | proto::CW_STACK_MODE) == proto::CW_STACK_MODE {
-                let at = 12 + 4 * (mask & (proto::CW_STACK_MODE - 1)).count_ones() as usize;
-                if data.len() >= at + 4 && data[at] == 0 { w.stack = input::next_stack(); }
-            }
-            let (x,y,width,height,bw,evmask) = (w.x,w.y,w.width,w.height,w.border_width,w.event_mask);
-            if evmask & proto::EVENT_MASK_STRUCTURE_NOTIFY != 0 {
-                c.send(&event::encode_configure_notify(seq, wid, x, y, width, height, bw));
-            }
-        }
-        // New screen rect.
-        if mapped {
-            let new = c.resources.get_window_mut(wid)
-                .map(|w| (w.width as i32, w.height as i32));
-            if let Some((nw, nh)) = new {
-                let (ax, ay) = absolute_origin(c, wid);
-                new_rect = Some((ax, ay, nw, nh));
-            }
-        }
-    });
-    input::windows_changed();
-    crate::gui::compositor::note_damage();
-    if let Some((x, y, w, h)) = old_rect { crate::gui::compositor::damage_rect(x, y, w, h); }
-    if let Some((x, y, w, h)) = new_rect { crate::gui::compositor::damage_rect(x, y, w, h); }
 }
 
 // ── GetGeometry (14) ──────────────────────────────────────────────────────────
@@ -2714,7 +2342,9 @@ fn op_query_keymap(fd: u64, seq: u16) {
 fn op_open_font(fd: u64, data: &[u8]) {
     if data.len() < 12 { return; }
     let fid = r32(data, 4);
-    with_client(fd, |c| { c.resources.insert(fid, ResourceBody::Gc(GcData { font: FONT_ID_FIXED, ..GcData::default() })); });
+    with_client(fd, |c| if !c.resources.insert(fid, ResourceBody::Font) {
+        c.send_error(proto::ERR_ALLOC, fid, proto::OP_OPEN_FONT);
+    });
 }
 
 // ── QueryFont (47) ────────────────────────────────────────────────────────────
@@ -2748,623 +2378,25 @@ fn op_list_fonts(fd: u64, seq: u16) {
     with_client(fd, |c| c.send(&rep));
 }
 
-// ── CreatePixmap (53) ────────────────────────────────────────────────────────
-
-fn op_create_pixmap(fd: u64, data: &[u8]) {
-    if data.len() < 16 { return; }
-    let depth = data[1]; let pid = r32(data, 4);
-    let w_ = r16(data, 12).max(1); let h_ = r16(data, 14).max(1);
-    with_client(fd, |c| { c.resources.insert(pid, ResourceBody::Pixmap(PixmapData::new(w_, h_, depth))); });
-}
-
-// ── FreePixmap (54) ──────────────────────────────────────────────────────────
-
-fn op_free_pixmap(fd: u64, data: &[u8]) {
-    if data.len() < 8 { return; }
-    let pid = r32(data, 4);
-    with_client(fd, |c| { c.resources.remove(pid); });
-}
-
-// ── CreateGC (55) ────────────────────────────────────────────────────────────
-
-fn op_create_gc(fd: u64, data: &[u8]) {
-    if data.len() < 16 { return; }
-    let gcid = r32(data, 4); let mask = r32(data, 12);
-    let mut gc = GcData::default();
-    if data.len() > 16 { gc.apply_value_list(mask, &data[16..]); }
-    with_client(fd, |c| { c.resources.insert(gcid, ResourceBody::Gc(gc)); });
-}
-
-// ── ChangeGC (56) ────────────────────────────────────────────────────────────
-
-fn op_change_gc(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let gcid = r32(data, 4); let mask = r32(data, 8);
-    with_client(fd, |c| {
-        if let Some(gc) = c.resources.get_gc_mut(gcid) {
-            if data.len() > 12 { gc.apply_value_list(mask, &data[12..]); }
-        }
-    });
-}
-
-// ── CopyGC (57) ──────────────────────────────────────────────────────────────
-
-fn op_copy_gc(fd: u64, data: &[u8]) {
-    if data.len() < 16 { return; }
-    let src = r32(data, 4); let dst = r32(data, 8); let mask = r32(data, 12);
-    with_client(fd, |c| {
-        let sg = c.resources.get_gc_mut(src).map(|g| g.clone());
-        if let (Some(s), Some(d)) = (sg, c.resources.get_gc_mut(dst)) {
-            if mask & proto::GC_FUNCTION   != 0 { d.function   = s.function;   }
-            if mask & proto::GC_FOREGROUND != 0 { d.foreground = s.foreground; }
-            if mask & proto::GC_BACKGROUND != 0 { d.background = s.background; }
-            if mask & proto::GC_LINE_WIDTH != 0 { d.line_width = s.line_width; }
-            if mask & proto::GC_FONT       != 0 { d.font       = s.font;       }
-        }
-    });
-}
-
-// ── FreeGC (60) ──────────────────────────────────────────────────────────────
-
-fn op_free_gc(fd: u64, data: &[u8]) {
-    if data.len() < 8 { return; }
-    with_client(fd, |c| { c.resources.remove(r32(data, 4)); });
-}
-
-// ── ClearArea (61) ────────────────────────────────────────────────────────────
-
-fn op_clear_area(fd: u64, data: &[u8]) {
-    if data.len() < 16 { return; }
-    let draw = r32(data, 4);
-    let x = r16(data, 8) as i32; let y = r16(data, 10) as i32;
-    let w = r16(data, 12) as i32; let h = r16(data, 14) as i32;
-    // Check if target is a pixmap — zero its region; for windows clear to background
-    let is_pixmap = SERVER.lock().clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-        .map_or(false, |c| matches!(c.resources.entries.iter()
-            .filter_map(|s| s.as_ref()).find(|r| r.id == draw),
-            Some(r) if matches!(r.body, ResourceBody::Pixmap(_))));
-    if is_pixmap {
-        with_client(fd, |c| {
-            if let Some(pix) = c.resources.get_pixmap_mut(draw) {
-                let pw = if w == 0 { pix.width as i32 } else { w };
-                let ph = if h == 0 { pix.height as i32 } else { h };
-                pix.fill_rect(x, y, pw, ph, 0xFF000000); // clear to opaque black
-            }
-        });
-    } else {
-        // ClearArea on a window resets the region to the window's background,
-        // honouring `background-pixmap` (tiled) or `background-pixel` (solid).
-        // w/h == 0 means "to the right/bottom edge of the window" per the X core
-        // protocol; paint_window_background applies that and clamps to bounds.
-        // `full_window=false`: ClearArea is an explicit client-requested erase
-        // and always paints the requested region (it is not the idempotent
-        // viewable-time background paint).
-        paint_window_background(fd, draw, x, y, w, h, false);
-    }
-}
-
-// ── CopyArea (62) ────────────────────────────────────────────────────────────
-//
-// Copies a rectangle from src-drawable to dst-drawable.
-// Supported cases:
-//   pixmap → window : blit pixmap pixels to screen
-//   pixmap → pixmap : pixel-copy between buffers
-//   window → *      : not supported (no screen readback)
-
-fn op_copy_area(fd: u64, data: &[u8]) {
-    if data.len() < 28 { return; }
-    let src_id  = r32(data, 4);
-    let dst_id  = r32(data, 8);
-    // gc at [12] — ignored for simple copy
-    let src_x   = r16(data, 16) as i32;
-    let src_y   = r16(data, 18) as i32;
-    let dst_x   = r16(data, 20) as i32;
-    let dst_y   = r16(data, 22) as i32;
-    let width   = r16(data, 24) as i32;
-    let height  = r16(data, 26) as i32;
-    if width <= 0 || height <= 0 { return; }
-
-    // A window destination reports a precise rect via `window_composite_pixels`;
-    // a pixmap destination changes nothing on-screen.  Either way the op is
-    // accounted, so it must not trip the dispatch's coarse full-surface fallback.
-    crate::gui::compositor::note_damage();
-
-    // Determine src and dst drawable types
-    let (src_is_pixmap, dst_is_pixmap) = {
-        let srv = SERVER.lock();
-        let c = srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd);
-        match c {
-            None => return,
-            Some(c) => {
-                let src_pix = c.resources.entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == src_id)
-                    .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_)));
-                let dst_pix = c.resources.entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == dst_id)
-                    .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_)));
-                (src_pix, dst_pix)
-            }
-        }
-    };
-
-    match (src_is_pixmap, dst_is_pixmap) {
-        (true, true) => {
-            // pixmap → pixmap: copy pixels directly
-            // We need to clone the src pixels to avoid borrow conflict
-            let src_pixels: alloc::vec::Vec<u8> = {
-                let srv = SERVER.lock();
-                let c = srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd);
-                match c.and_then(|c| c.resources.get_pixmap(src_id)) {
-                    Some(p) => {
-                        // Extract the relevant sub-rectangle
-                        let sw = p.width as i32;
-                        let sh = p.height as i32;
-                        let x0 = src_x.max(0); let y0 = src_y.max(0);
-                        let x1 = (src_x + width).min(sw);
-                        let y1 = (src_y + height).min(sh);
-                        let rw = (x1 - x0).max(0) as usize;
-                        let rh = (y1 - y0).max(0) as usize;
-                        let mut buf = alloc::vec![0u8; rw * rh * 4];
-                        for row in 0..rh {
-                            for col in 0..rw {
-                                let so = (((y0 + row as i32) * sw + x0 + col as i32) * 4) as usize;
-                                let bo = (row * rw + col) * 4;
-                                // SHM-backed sources have an empty owned `Vec`;
-                                // pixmap→pixmap from a live segment is not a path
-                                // FF uses, so leave those pixels zero rather than
-                                // index out of bounds.
-                                if so + 4 > p.pixels.len() { continue; }
-                                buf[bo..bo+4].copy_from_slice(&p.pixels[so..so+4]);
-                            }
-                        }
-                        buf
-                    }
-                    None => return,
-                }
-            };
-            let rw = width as u32;
-            let rh = height as u32;
-            with_client(fd, |c| {
-                if let Some(dst) = c.resources.get_pixmap_mut(dst_id) {
-                    let dw = dst.width as i32;
-                    let dh = dst.height as i32;
-                    let stride = rw as i32;
-                    for row in 0..rh as i32 {
-                        let dy = dst_y + row;
-                        if dy < 0 || dy >= dh { continue; }
-                        for col in 0..rw as i32 {
-                            let dx = dst_x + col;
-                            if dx < 0 || dx >= dw { continue; }
-                            let so = ((row * stride + col) * 4) as usize;
-                            let do_ = ((dy * dw + dx) * 4) as usize;
-                            dst.pixels[do_..do_+4].copy_from_slice(&src_pixels[so..so+4]);
-                        }
-                    }
-                }
-            });
-        }
-        (true, false) => {
-            // pixmap → window: copy into the window's persistent pixel buffer
-            // (the compositor source of truth), NOT the transient screen
-            // backbuffer.  Build a tightly packed BGRA buffer of the clipped
-            // source rectangle and record the clip offset so the copy lands at
-            // the correct window-local position.  Two source backings are
-            // supported: a server-owned pixel `Vec`, and an MIT-SHM-backed
-            // pixmap whose pixels live in an attached SysV-SHM segment (read
-            // LIVE here, so the frame the client just drew is the one copied).
-            let extracted = {
-                let srv = SERVER.lock();
-                let c = srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd);
-                match c.and_then(|c| c.resources.get_pixmap(src_id)) {
-                    Some(p) => {
-                        let sw = p.width as i32;
-                        let sh = p.height as i32;
-                        let x0 = src_x.max(0); let y0 = src_y.max(0);
-                        let x1 = (src_x + width).min(sw);
-                        let y1 = (src_y + height).min(sh);
-                        let rw = (x1 - x0).max(0) as usize;
-                        let rh = (y1 - y0).max(0) as usize;
-                        let mut buf = alloc::vec![0u8; rw * rh * 4];
-                        let ok = if p.is_shm_backed() {
-                            // Resolve the segment's kernel-readable virtual base
-                            // (higher-half direct map) and copy the clipped
-                            // rectangle from it.  Row stride is the SHM image
-                            // stride (scanline-padded), not sw*4.
-                            match crate::ipc::sysv_shm::segment_kvirt(p.shm_shmid) {
-                                Some((virt_base, seg_size)) => {
-                                    let stride = p.shm_stride as usize;
-                                    let base = virt_base as usize + p.shm_offset as usize;
-                                    // Last byte the loop touches must lie inside the
-                                    // segment (guards against a truncated/detached
-                                    // segment between CreatePixmap and CopyArea).
-                                    let last = (y0 + rh as i32 - 1).max(0) as usize * stride
-                                        + (x0 + rw as i32 - 1).max(0) as usize * 4 + 4;
-                                    if rw == 0 || rh == 0
-                                        || (p.shm_offset as u64 + last as u64) > seg_size {
-                                        false
-                                    } else {
-                                        // SAFETY: `virt_base` is the higher-half
-                                        // direct-map address of a physically
-                                        // contiguous SysV segment (see
-                                        // sysv_shm::segment_kvirt); the bound check
-                                        // above keeps every read inside the segment.
-                                        for row in 0..rh {
-                                            for col in 0..rw {
-                                                let so = base
-                                                    + (y0 + row as i32) as usize * stride
-                                                    + (x0 + col as i32) as usize * 4;
-                                                let bo = (row * rw + col) * 4;
-                                                let px = unsafe {
-                                                    core::slice::from_raw_parts(so as *const u8, 4)
-                                                };
-                                                buf[bo..bo+4].copy_from_slice(px);
-                                            }
-                                        }
-                                        true
-                                    }
-                                }
-                                None => false,
-                            }
-                        } else {
-                            // Server-owned pixmap: source stride is sw*4.
-                            if rw == 0 || rh == 0 { false } else {
-                                for row in 0..rh {
-                                    for col in 0..rw {
-                                        let so = (((y0 + row as i32) * sw + x0 + col as i32) * 4) as usize;
-                                        let bo = (row * rw + col) * 4;
-                                        if so + 4 > p.pixels.len() { continue; }
-                                        buf[bo..bo+4].copy_from_slice(&p.pixels[so..so+4]);
-                                    }
-                                }
-                                true
-                            }
-                        };
-                        // Window-local destination shifts by the amount the
-                        // source origin was clipped (x0 - src_x, y0 - src_y).
-                        if ok { Some((buf, rw as i32, rh as i32, x0 - src_x, y0 - src_y)) }
-                        else { None }
-                    }
-                    None => None,
-                }
-            };
-            let (pixels, rw, rh, off_x, off_y) = match extracted {
-                Some(v) => v,
-                None => return,
-            };
-            // CopyArea is a plain copy (RENDER_OP_SRC) of opaque pixels.
-            window_composite_pixels(
-                fd, dst_id,
-                dst_x + off_x, dst_y + off_y, rw, rh,
-                &pixels, rw, rh, proto::RENDER_OP_SRC);
-        }
-        _ => {} // window→* not supported
-    }
-}
-
-// ── PolyFillRectangle (70) ───────────────────────────────────────────────────
-
-fn op_poly_fill_rect(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let draw = r32(data, 4); let gcid = r32(data, 8);
-
-    let (fg, is_pixmap) = {
-        let srv = SERVER.lock();
-        let c = srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd);
-        match c {
-            None => return,
-            Some(c) => {
-                let fg = c.resources.entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == gcid)
-                    .and_then(|r| if let ResourceBody::Gc(ref g) = r.body { Some(g.foreground) } else { None })
-                    .unwrap_or(0);
-                let is_pix = c.resources.entries.iter().filter_map(|s| s.as_ref())
-                    .find(|r| r.id == draw)
-                    .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_)));
-                (fg, is_pix)
-            }
-        }
-    };
-
-    if is_pixmap {
-        // Draw rectangles into the pixmap's pixel buffer (off-screen: accounted
-        // but no on-screen damage).
-        crate::gui::compositor::note_damage();
-        let color = 0xFF000000 | (fg & 0x00FFFFFF); // set full alpha
-        let mut i = 12usize;
-        while i + 8 <= data.len() {
-            let rx = r16(data, i) as i32; let ry = r16(data, i+2) as i32;
-            let rw = r16(data, i+4) as i32; let rh = r16(data, i+6) as i32;
-            i += 8;
-            with_client(fd, |c| {
-                if let Some(pix) = c.resources.get_pixmap_mut(draw) {
-                    pix.fill_rect(rx, ry, rw, rh, color);
-                }
-            });
-        }
-    } else {
-        // Draw into the window's pixel buffer for compositor + direct to screen
-        let color_bgra = {
-            let r = ((fg >> 16) & 0xFF) as u8;
-            let g = ((fg >> 8) & 0xFF) as u8;
-            let b = (fg & 0xFF) as u8;
-            [b, g, r, 0xFF]
-        };
-        let mut i = 12usize;
-        while i + 8 <= data.len() {
-            let rx = r16(data, i) as i32; let ry = r16(data, i+2) as i32;
-            let rw = r16(data, i+4) as i32; let rh = r16(data, i+6) as i32;
-            i += 8;
-            // Write to the window's pixel buffer
-            with_client(fd, |c| {
-                if let Some(w) = c.resources.get_window_mut(draw) {
-                    w.ensure_pixels();
-                    let ww = w.width as i32;
-                    let wh = w.height as i32;
-                    for py in ry.max(0)..((ry + rh).min(wh)) {
-                        for px in rx.max(0)..((rx + rw).min(ww)) {
-                            let off = ((py * ww + px) * 4) as usize;
-                            if off + 3 < w.pixels.len() {
-                                w.pixels[off..off+4].copy_from_slice(&color_bgra);
-                            }
-                        }
-                    }
-                }
-            });
-            // Report the filled rectangle as on-screen damage.
-            mark_window_damage(fd, draw, rx, ry, rw, rh);
-        }
-    }
-}
-
-// ── Geometry ops (PolyPoint/Line/Segment/Rectangle/Arc/FillArc) ───────────────
-//
-// All share the same request prologue: [4-7] drawable, [8-11] gc, then a list
-// of op-specific coordinate records.  Each rasterises into the drawable's
-// pixel buffer (window or pixmap) via the `resource::raster` software
-// rasteriser, using the GC's foreground colour.  The compositor re-blits every
-// window's `pixels` each frame, so no explicit dirty flag is needed.
-
-/// Resolve the GC foreground (as 0x00RRGGBB) and whether `draw` is a pixmap.
-fn gc_fg_and_target(fd: u64, draw: u32, gcid: u32) -> Option<(u32, bool)> {
-    let srv = SERVER.lock();
-    let c = srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)?;
-    let fg = c.resources.entries.iter().filter_map(|s| s.as_ref())
-        .find(|r| r.id == gcid)
-        .and_then(|r| if let ResourceBody::Gc(ref g) = r.body { Some(g.foreground) } else { None })
-        .unwrap_or(0);
-    let is_pix = c.resources.entries.iter().filter_map(|s| s.as_ref())
-        .find(|r| r.id == draw)
-        .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_)));
-    Some((fg & 0x00FF_FFFF, is_pix))
-}
-
-/// Run `f(pixels, width, height)` against the pixel buffer of drawable `draw`,
-/// allocating the window buffer if needed.  `f` is the rasteriser body.
-fn with_drawable_pixels<F: FnMut(&mut [u8], i32, i32)>(fd: u64, draw: u32, is_pix: bool, mut f: F) {
-    with_client(fd, |c| {
-        if is_pix {
-            if let Some(p) = c.resources.get_pixmap_mut(draw) {
-                let (w, h) = (p.width as i32, p.height as i32);
-                f(&mut p.pixels, w, h);
-            }
-        } else if let Some(w) = c.resources.get_window_mut(draw) {
-            w.ensure_pixels();
-            let (ww, wh) = (w.width as i32, w.height as i32);
-            f(&mut w.pixels, ww, wh);
-        }
-    });
-    // Generic raster path (PolyFill/PolyLine/PolyArc/PolyPoint/ImageText/…): the
-    // exact sub-rectangle is not threaded through here, so report whole-window
-    // damage when the target is a window.  Off-screen pixmap draws change
-    // nothing visible but are still accounted (suppressing the coarse fallback).
-    if is_pix {
-        crate::gui::compositor::note_damage();
-    } else {
-        mark_window_damage_full(fd, draw);
-    }
-}
-
-// PolyFillArc (71): list of ARC {x:i16,y:i16,w:u16,h:u16,a1:i16,a2:i16} (12 B).
-fn op_poly_fill_arc(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let draw = r32(data, 4); let gcid = r32(data, 8);
-    let (fg, is_pix) = match gc_fg_and_target(fd, draw, gcid) { Some(v) => v, None => return };
-    #[cfg(feature = "xeyes-test")]
-    crate::serial_println!("[X11DRAW] PolyFillArc draw={:#x} is_pixmap={} fg={:#x} narcs={}",
-        draw, is_pix, fg, (data.len().saturating_sub(12)) / 12);
-    let mut i = 12usize;
-    while i + 12 <= data.len() {
-        let ax = r16(data, i) as i16 as i32;
-        let ay = r16(data, i + 2) as i16 as i32;
-        let aw = r16(data, i + 4) as i32;
-        let ah = r16(data, i + 6) as i32;
-        let a1 = r16(data, i + 8) as i16 as i32;
-        let a2 = r16(data, i + 10) as i16 as i32;
-        i += 12;
-        with_drawable_pixels(fd, draw, is_pix, |px, w, h| {
-            resource::raster::fill_arc(px, w, h, ax, ay, aw, ah, a1, a2, fg);
-        });
-    }
-}
-
-// PolyArc (68): same ARC record list, outline stroke.
-fn op_poly_arc(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let draw = r32(data, 4); let gcid = r32(data, 8);
-    let (fg, is_pix) = match gc_fg_and_target(fd, draw, gcid) { Some(v) => v, None => return };
-    let mut i = 12usize;
-    while i + 12 <= data.len() {
-        let ax = r16(data, i) as i16 as i32;
-        let ay = r16(data, i + 2) as i16 as i32;
-        let aw = r16(data, i + 4) as i32;
-        let ah = r16(data, i + 6) as i32;
-        let a1 = r16(data, i + 8) as i16 as i32;
-        let a2 = r16(data, i + 10) as i16 as i32;
-        i += 12;
-        with_drawable_pixels(fd, draw, is_pix, |px, w, h| {
-            resource::raster::stroke_arc(px, w, h, ax, ay, aw, ah, a1, a2, fg);
-        });
-    }
-}
-
-// PolySegment (70): list of SEGMENT {x1:i16,y1:i16,x2:i16,y2:i16} (8 B).
-fn op_poly_segment(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let draw = r32(data, 4); let gcid = r32(data, 8);
-    let (fg, is_pix) = match gc_fg_and_target(fd, draw, gcid) { Some(v) => v, None => return };
-    let mut i = 12usize;
-    while i + 8 <= data.len() {
-        let x1 = r16(data, i) as i16 as i32;
-        let y1 = r16(data, i + 2) as i16 as i32;
-        let x2 = r16(data, i + 4) as i16 as i32;
-        let y2 = r16(data, i + 6) as i16 as i32;
-        i += 8;
-        with_drawable_pixels(fd, draw, is_pix, |px, w, h| {
-            resource::raster::line(px, w, h, x1, y1, x2, y2, fg);
-        });
-    }
-}
-
-// PolyLine (65): polyline of POINT {x:i16,y:i16} (4 B); coordinate-mode in
-// data[1] (0=Origin, 1=Previous).  Connected segments between consecutive pts.
-fn op_poly_line(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let relative = data[1] == 1;
-    let draw = r32(data, 4); let gcid = r32(data, 8);
-    let (fg, is_pix) = match gc_fg_and_target(fd, draw, gcid) { Some(v) => v, None => return };
-    let mut pts: alloc::vec::Vec<(i32, i32)> = alloc::vec::Vec::new();
-    let mut i = 12usize;
-    let (mut cx, mut cy) = (0i32, 0i32);
-    let mut first = true;
-    while i + 4 <= data.len() {
-        let px = r16(data, i) as i16 as i32;
-        let py = r16(data, i + 2) as i16 as i32;
-        i += 4;
-        if relative && !first { cx += px; cy += py; } else { cx = px; cy = py; }
-        first = false;
-        pts.push((cx, cy));
-    }
-    with_drawable_pixels(fd, draw, is_pix, |buf, w, h| {
-        for win in pts.windows(2) {
-            resource::raster::line(buf, w, h, win[0].0, win[0].1, win[1].0, win[1].1, fg);
-        }
-    });
-}
-
-// PolyPoint (64): list of POINT {x:i16,y:i16} (4 B).
-fn op_poly_point(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let relative = data[1] == 1;
-    let draw = r32(data, 4); let gcid = r32(data, 8);
-    let (fg, is_pix) = match gc_fg_and_target(fd, draw, gcid) { Some(v) => v, None => return };
-    let mut i = 12usize;
-    let (mut cx, mut cy) = (0i32, 0i32);
-    let mut first = true;
-    while i + 4 <= data.len() {
-        let px = r16(data, i) as i16 as i32;
-        let py = r16(data, i + 2) as i16 as i32;
-        i += 4;
-        if relative && !first { cx += px; cy += py; } else { cx = px; cy = py; }
-        first = false;
-        let (dx, dy) = (cx, cy);
-        with_drawable_pixels(fd, draw, is_pix, |buf, w, h| {
-            resource::raster::plot(buf, w, h, dx, dy, fg);
-        });
-    }
-}
-
-// PolyRectangle (67): list of RECTANGLE {x:i16,y:i16,w:u16,h:u16} (8 B) — outline.
-fn op_poly_rectangle(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let draw = r32(data, 4); let gcid = r32(data, 8);
-    let (fg, is_pix) = match gc_fg_and_target(fd, draw, gcid) { Some(v) => v, None => return };
-    let mut i = 12usize;
-    while i + 8 <= data.len() {
-        let rx = r16(data, i) as i16 as i32;
-        let ry = r16(data, i + 2) as i16 as i32;
-        let rw = r16(data, i + 4) as i32;
-        let rh = r16(data, i + 6) as i32;
-        i += 8;
-        with_drawable_pixels(fd, draw, is_pix, |buf, w, h| {
-            resource::raster::line(buf, w, h, rx, ry, rx + rw, ry, fg);
-            resource::raster::line(buf, w, h, rx, ry + rh, rx + rw, ry + rh, fg);
-            resource::raster::line(buf, w, h, rx, ry, rx, ry + rh, fg);
-            resource::raster::line(buf, w, h, rx + rw, ry, rx + rw, ry + rh, fg);
-        });
-    }
-}
-
-// ── PutImage (72) ────────────────────────────────────────────────────────────
-
-fn op_put_image(fd: u64, data: &[u8]) {
-    if data.len() < 24 { return; }
-    let fmt    = data[1]; let draw = r32(data, 4);
-    let width  = r16(data, 12) as u32; let height = r16(data, 14) as u32;
-    let dx     = r16(data, 16) as i32; let dy = r16(data, 18) as i32;
-    let depth  = data[21];
-    if fmt != proto::IMAGE_FORMAT_ZPIXMAP || depth < 24 { return; }
-    let px_len = (width * height * 4) as usize;
-    if data.len() < 24 + px_len { return; }
-
-    // Account for this op's damage: the window branch reports a precise rect via
-    // `window_composite_pixels`; the pixmap branch changes nothing on-screen but
-    // must still suppress the dispatch's coarse full-surface fallback.
-    crate::gui::compositor::note_damage();
-
-    // Determine if target is a pixmap or a window
-    let is_pixmap = {
-        let srv = SERVER.lock();
-        srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-            .map_or(false, |c| c.resources.entries.iter().filter_map(|s| s.as_ref())
-                .find(|r| r.id == draw)
-                .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_))))
-    };
-
-    if is_pixmap {
-        let pixels = &data[24..24+px_len];
-        with_client(fd, |c| {
-            if let Some(pix) = c.resources.get_pixmap_mut(draw) {
-                let pw = pix.width as i32;
-                let ph = pix.height as i32;
-                for row in 0..height as i32 {
-                    let py = dy + row;
-                    if py < 0 || py >= ph { continue; }
-                    for col in 0..width as i32 {
-                        let px = dx + col;
-                        if px < 0 || px >= pw { continue; }
-                        let so = ((row * width as i32 + col) * 4) as usize;
-                        let do_ = ((py * pw + px) * 4) as usize;
-                        pix.pixels[do_..do_+4].copy_from_slice(&pixels[so..so+4]);
-                    }
-                }
-            }
-        });
-    } else {
-        // PutImage into a window writes the window's persistent pixel buffer
-        // (compositor source of truth), not the transient screen backbuffer.
-        // ZPixmap data is a packed width×height BGRA image; a plain copy.
-        window_composite_pixels(
-            fd, draw, dx, dy, width as i32, height as i32,
-            &data[24..24 + px_len], width as i32, height as i32,
-            proto::RENDER_OP_SRC);
-    }
-}
-
 // ── ImageText8 (76) ──────────────────────────────────────────────────────────
 
 fn op_image_text8(fd: u64, data: &[u8]) {
     if data.len() < 16 { return; }
     let nc = data[1] as usize; let draw = r32(data, 4); let gcid = r32(data, 8);
-    let tx = r16(data, 12) as i32; let ty = r16(data, 14) as i32;
-    if data.len() < 16+nc { return; }
-    let text = core::str::from_utf8(&data[16..16+nc]).unwrap_or("");
-    let (fg,bg) = SERVER.lock().clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd)
-        .and_then(|c| c.resources.get_gc_mut(gcid).map(|g| (g.foreground,g.background)))
-        .unwrap_or((0,0xFFFFFF));
-    // ImageText8 into a window writes the window's persistent pixel buffer
-    // (compositor source of truth), not the transient screen backbuffer.
-    // Coordinates are window-local; w.pixels is the window-local surface.
-    window_draw_text_pixels(fd, draw, tx, ty, text, fg & 0xFFFFFF, bg & 0xFFFFFF);
+    let tx = r16(data, 12) as i16 as i32; let ty = r16(data, 14) as i16 as i32;
+    let text = &data[16..16 + nc];
+    draw::paint(fd, (proto::OP_IMAGE_TEXT8, 0), draw, gcid, |p, gc| {
+        p.ignore_function();
+        for (i, &ch) in text.iter().enumerate() {
+            let glyph = (ch as usize).checked_sub(0x20).filter(|g| *g <= 0x5E).map(|g| g * 16);
+            let (x0, y0) = (tx + i as i32 * 8, ty);
+            p.draw(draw::Rect::new(x0, y0, 8, 16), |x, y| {
+                let row = glyph.map_or(0, |g| crate::gui::compositor::VGA_FONT_8X16[g + (y - y0) as usize]);
+                if row >> (7 - (x - x0)) & 1 != 0 { gc.foreground() } else { gc.background() }
+            });
+        }
+        Ok(())
+    });
 }
 
 /// Return the (x,y) screen-space origin of a window resource, or (0,0).
@@ -3627,13 +2659,13 @@ fn op_render(fd: u64, data: &[u8], seq: u16) {
         proto::RENDER_QUERY_PICT_FORMATS  => op_render_query_pict_formats(fd, seq),
         proto::RENDER_CREATE_PICTURE      => op_render_create_picture(fd, data),
         proto::RENDER_CHANGE_PICTURE      => {} // no-op: we don't track picture attrs
-        proto::RENDER_FREE_PICTURE        => op_render_free_picture(fd, data),
-        proto::RENDER_COMPOSITE           => op_render_composite(fd, data),
+        proto::RENDER_FREE_PICTURE        => draw::free(fd, data),
+        proto::RENDER_COMPOSITE           => draw::render_composite(fd, data),
         // Recorded so that FreeCursor knows them.
         proto::RENDER_CREATE_CURSOR       => op_create_cursor(fd, data, 16),
         proto::RENDER_CREATE_ANIM_CURSOR  => op_create_cursor(fd, data, 8),
         proto::RENDER_CREATE_GLYPH_SET    => op_render_create_glyphset(fd, data),
-        proto::RENDER_FREE_GLYPH_SET      => op_render_free_glyphset(fd, data),
+        proto::RENDER_FREE_GLYPH_SET      => draw::free(fd, data),
         proto::RENDER_ADD_GLYPHS          => op_render_add_glyphs(fd, data),
         proto::RENDER_FREE_GLYPHS         => op_render_free_glyphs(fd, data),
         proto::RENDER_COMPOSITE_GLYPHS8   => op_render_composite_glyphs(fd, data, 1),
@@ -3752,161 +2784,10 @@ fn op_render_create_picture(fd: u64, data: &[u8]) {
     let drawable = r32(data, 8);
     let format   = r32(data, 12);
     with_client(fd, |c| {
-        c.resources.insert(pic_id, ResourceBody::Picture(PictureData { drawable, format }));
+        if !c.resources.insert(pic_id, ResourceBody::Picture(PictureData { drawable, format })) {
+            c.send_error_minor(proto::ERR_ALLOC, pic_id, data[1], data[0]);
+        }
     });
-}
-
-// ── RenderFreePicture (minor 7) ───────────────────────────────────────────────
-
-fn op_render_free_picture(fd: u64, data: &[u8]) {
-    if data.len() < 8 { return; }
-    let pic_id = r32(data, 4);
-    with_client(fd, |c| { c.resources.remove(pic_id); });
-}
-
-// ── RenderComposite (minor 8) ─────────────────────────────────────────────────
-//
-// Request:
-//   [4]     op (PictOp)
-//   [8-11]  src picture
-//   [12-15] mask picture (0 = no mask — mask ignored for now)
-//   [16-19] dst picture
-//   [20-21] src-x, [22-23] src-y
-//   [24-25] mask-x (ignored), [26-27] mask-y (ignored)
-//   [28-29] dst-x, [30-31] dst-y
-//   [32-33] width, [34-35] height
-
-fn op_render_composite(fd: u64, data: &[u8]) {
-    if data.len() < 36 { return; }
-    let op     = data[4];
-    let src_id = r32(data, 8);
-    let dst_id = r32(data, 16);
-    let src_x  = r16(data, 20) as i32;
-    let src_y  = r16(data, 22) as i32;
-    let dst_x  = r16(data, 28) as i32;
-    let dst_y  = r16(data, 30) as i32;
-    let width  = r16(data, 32) as i32;
-    let height = r16(data, 34) as i32;
-    if width <= 0 || height <= 0 { return; }
-
-    // A window destination reports a precise rect via `window_composite_pixels`;
-    // a pixmap (off-screen Picture) destination changes nothing on-screen.
-    // Account for the op either way so it does not trip the coarse fallback.
-    crate::gui::compositor::note_damage();
-
-    // Resolve picture → drawable IDs
-    let (src_draw, dst_draw) = {
-        let srv = SERVER.lock();
-        let c = match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd) {
-            Some(c) => c, None => return,
-        };
-        let src_draw = c.resources.picture_drawable(src_id).unwrap_or(src_id);
-        let dst_draw = c.resources.picture_drawable(dst_id).unwrap_or(dst_id);
-        (src_draw, dst_draw)
-    };
-
-    // Determine drawable types
-    let (src_is_pixmap, dst_is_pixmap) = {
-        let srv = SERVER.lock();
-        let c = match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd) {
-            Some(c) => c, None => return,
-        };
-        let sp = c.resources.entries.iter().filter_map(|s| s.as_ref())
-            .find(|r| r.id == src_draw)
-            .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_)));
-        let dp = c.resources.entries.iter().filter_map(|s| s.as_ref())
-            .find(|r| r.id == dst_draw)
-            .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_)));
-        (sp, dp)
-    };
-    #[cfg(feature = "xeyes-test")]
-    crate::serial_println!("[X11RENDER] Composite op={} src_pic={:#x}->draw={:#x}(pix={}) dst_pic={:#x}->draw={:#x}(pix={}) dst_xy=({},{}) wh=({},{})",
-        op, src_id, src_draw, src_is_pixmap, dst_id, dst_draw, dst_is_pixmap,
-        dst_x, dst_y, width, height);
-
-    // Clone src pixels (needed to avoid simultaneous mutable borrow of client)
-    let src_pixels: alloc::vec::Vec<u8> = if src_is_pixmap {
-        let srv = SERVER.lock();
-        let c = match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd) {
-            Some(c) => c, None => return,
-        };
-        match c.resources.get_pixmap(src_draw) {
-            Some(p) => p.pixels.clone(),
-            None    => return,
-        }
-    } else {
-        return; // window → * not supported as src
-    };
-
-    // Get src dimensions
-    let (src_w, src_h) = {
-        let srv = SERVER.lock();
-        let c = match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd) {
-            Some(c) => c, None => return,
-        };
-        match c.resources.get_pixmap(src_draw) {
-            Some(p) => (p.width as i32, p.height as i32),
-            None    => return,
-        }
-    };
-
-    if dst_is_pixmap {
-        with_client(fd, |c| {
-            if let Some(dst) = c.resources.get_pixmap_mut(dst_draw) {
-                let dw = dst.width as i32;
-                let dh = dst.height as i32;
-                for row in 0..height {
-                    let sy = src_y + row;
-                    let dy = dst_y + row;
-                    if sy < 0 || sy >= src_h || dy < 0 || dy >= dh { continue; }
-                    for col in 0..width {
-                        let sx = src_x + col;
-                        let dx = dst_x + col;
-                        if sx < 0 || sx >= src_w || dx < 0 || dx >= dw { continue; }
-                        let so = ((sy * src_w + sx) * 4) as usize;
-                        let do_ = ((dy * dw + dx) * 4) as usize;
-                        let sa = src_pixels[so + 3] as u32;
-                        match op {
-                            proto::RENDER_OP_SRC | proto::RENDER_OP_CLEAR => {
-                                dst.pixels[do_..do_+4].copy_from_slice(&src_pixels[so..so+4]);
-                            }
-                            proto::RENDER_OP_OVER | _ => {
-                                if sa == 255 {
-                                    dst.pixels[do_..do_+4].copy_from_slice(&src_pixels[so..so+4]);
-                                } else if sa > 0 {
-                                    let ia = 255 - sa;
-                                    dst.pixels[do_]     = ((src_pixels[so]     as u32 * sa + dst.pixels[do_]     as u32 * ia) / 255) as u8;
-                                    dst.pixels[do_ + 1] = ((src_pixels[so + 1] as u32 * sa + dst.pixels[do_ + 1] as u32 * ia) / 255) as u8;
-                                    dst.pixels[do_ + 2] = ((src_pixels[so + 2] as u32 * sa + dst.pixels[do_ + 2] as u32 * ia) / 255) as u8;
-                                    dst.pixels[do_ + 3] = (sa + dst.pixels[do_ + 3] as u32 * ia / 255) as u8;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    } else {
-        // dst is a window — composite into the window's persistent pixel buffer
-        // (compositor source of truth), preserving the PictOp.  Build a packed
-        // width×height BGRA buffer (alpha carried from the source picture) so
-        // the OVER blend in window_composite_pixels has correct per-pixel alpha.
-        let mut out = alloc::vec![0u8; (width * height * 4) as usize];
-        for row in 0..height {
-            let sy = src_y + row;
-            if sy < 0 || sy >= src_h { continue; }
-            for col in 0..width {
-                let sx = src_x + col;
-                if sx < 0 || sx >= src_w { continue; }
-                let so = ((sy * src_w + sx) * 4) as usize;
-                let oo = ((row * width + col) * 4) as usize;
-                out[oo..oo+4].copy_from_slice(&src_pixels[so..so+4]);
-            }
-        }
-        window_composite_pixels(
-            fd, dst_draw, dst_x, dst_y, width, height,
-            &out, width, height, op);
-    }
 }
 
 // ── RenderFillRectangles (minor 26) ──────────────────────────────────────────
@@ -3929,56 +2810,14 @@ fn op_render_fill_rectangles(fd: u64, data: &[u8]) {
     let cg = (r16(data, 14) >> 8) as u8;
     let cb = (r16(data, 16) >> 8) as u8;
     let ca = (r16(data, 18) >> 8) as u8;
-    // ARGB color for fill_rect: 0xAARRGGBB
-    let color = ((ca as u32) << 24) | ((cr as u32) << 16) | ((cg as u32) << 8) | (cb as u32);
-
-    // Resolve picture → drawable
-    let dst_draw = {
-        let srv = SERVER.lock();
-        let c = match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd) {
-            Some(c) => c, None => return,
-        };
-        c.resources.picture_drawable(dst_id).unwrap_or(dst_id)
-    };
-
-    let is_pixmap = {
-        let srv = SERVER.lock();
-        srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd)
-            .map_or(false, |c| c.resources.entries.iter().filter_map(|s| s.as_ref())
-                .find(|r| r.id == dst_draw)
-                .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_))))
-    };
-
-    let mut i = 20usize;
-    while i + 8 <= data.len() {
-        let rx = r16(data, i) as i16 as i32;
-        let ry = r16(data, i+2) as i16 as i32;
-        let rw = r16(data, i+4) as i32;
-        let rh = r16(data, i+6) as i32;
-        i += 8;
-
-        if is_pixmap {
-            let fill_color = match op {
-                proto::RENDER_OP_CLEAR => 0u32,
-                _ => color,
-            };
-            with_client(fd, |c| {
-                if let Some(pix) = c.resources.get_pixmap_mut(dst_draw) {
-                    pix.fill_rect(rx, ry, rw, rh, fill_color);
-                }
-            });
-        } else {
-            // RENDER fill into a window writes the window's persistent pixel
-            // buffer (compositor source of truth), not the screen backbuffer.
-            // CLEAR yields fully transparent black; any other op fills the
-            // solid colour with its alpha.
-            let bgra = match op {
-                proto::RENDER_OP_CLEAR => [0u8, 0, 0, 0],
-                _ => [cb, cg, cr, ca],
-            };
-            window_fill_pixels(fd, dst_draw, rx, ry, rw, rh, bgra);
-        }
-    }
+    // CLEAR yields transparent black; any other op fills with the solid colour.
+    let color = if op == proto::RENDER_OP_CLEAR { 0 } else { u32::from_le_bytes([cb, cg, cr, ca]) };
+    let mut dst = dst_id;
+    with_client(fd, |c| dst = c.resources.picture_drawable(dst_id).unwrap_or(dst_id));
+    draw::paint_plain(fd, (data[0], data[1]), dst, |p, _| for r in data[20..].chunks_exact(8) {
+        p.fill(draw::Rect::new(r16(r, 0) as i16 as i32, r16(r, 2) as i16 as i32,
+            r16(r, 4) as i32, r16(r, 6) as i32), color);
+    });
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -4024,26 +2863,27 @@ fn op_shm(fd: u64, data: &[u8], seq: u16) {
 //   [8..12]  shmid   (SysV shmid the client created via shmget)
 //   [12]     read_only BOOL
 fn op_shm_attach(fd: u64, data: &[u8]) {
-    if data.len() < 13 { return; }
-    let shmseg = r32(data, 4);
-    let shmid  = r32(data, 8);
-    let mut tbl = SHM_ATTACH.lock();
-    // Replace an existing record for this shmseg, else take a free slot.
-    let idx = tbl.iter().position(|a| a.shmseg == shmseg)
-        .or_else(|| tbl.iter().position(|a| a.shmseg == 0));
-    if let Some(i) = idx {
-        tbl[i] = ShmAttach { shmseg, shmid, fd };
+    let (shmseg, shmid) = (r32(data, 4), r32(data, 8));
+    let op = (data[0], data[1]);
+    if crate::ipc::sysv_shm::segment_phys(shmid).is_none() {
+        return draw::refuse(fd, op, proto::ERR_ACCESS, shmid);
     }
+    let mut tbl = SHM_ATTACH.lock();
+    // A shmseg in use was refused as a new id already.
+    let free = tbl.iter_mut().find(|a| a.shmseg == 0);
+    let attached = free.map(|slot| *slot = ShmAttach { shmseg, shmid, fd }).is_some();
+    drop(tbl);
+    if !attached { draw::refuse(fd, op, proto::ERR_ALLOC, shmseg); }
 }
 
 // ShmDetach request: [4..8] shmseg.
 fn op_shm_detach(fd: u64, data: &[u8]) {
-    if data.len() < 8 { return; }
     let shmseg = r32(data, 4);
     let mut tbl = SHM_ATTACH.lock();
-    if let Some(slot) = tbl.iter_mut().find(|a| a.shmseg == shmseg && a.fd == fd) {
-        *slot = ShmAttach::empty();
-    }
+    let slot = tbl.iter_mut().find(|a| shmseg != 0 && a.shmseg == shmseg && a.fd == fd);
+    let known = slot.map(|slot| *slot = ShmAttach::empty()).is_some();
+    drop(tbl);
+    if !known { draw::refuse(fd, (data[0], data[1]), proto::SHM_ERR_SEG, shmseg); }
 }
 
 /// Resolve a `shmseg` X resource id (owned by `fd`) to its SysV `shmid`.
@@ -4071,36 +2911,33 @@ fn shm_lookup(fd: u64, shmseg: u32) -> Option<u32> {
 // the scanline-padded byte width — for depth 24/32 at 32 bits-per-pixel this is
 // `width * 4` (4-byte scanline pad makes the pad a no-op at 32 bpp).
 fn op_shm_create_pixmap(fd: u64, data: &[u8]) {
-    if data.len() < 28 { return; }
     let pid    = r32(data, 4);
     let width  = r16(data, 12);
     let height = r16(data, 14);
     let depth  = data[16];
     let shmseg = r32(data, 20);
     let offset = r32(data, 24);
+    let fail = |code, value| draw::refuse(fd, (data[0], data[1]), code, value);
 
-    if width == 0 || height == 0 { return; }
+    if width == 0 || height == 0 { return fail(proto::ERR_VALUE, 0); }
     // Only the 32-bpp ZPixmap depths the server composites are honoured; the
     // CopyArea reader assumes a 4-byte BGRA pixel.
-    if depth < 24 { return; }
+    if !matches!(depth, 24 | 32) { return fail(proto::ERR_VALUE, depth as u32); }
 
-    // The shmseg must be a live attachment owned by this client; resolve it to a
-    // SysV shmid and validate the requested image region fits in the segment
-    // before creating the resource (so a later CopyArea never reads out of range).
-    let shmid = match shm_lookup(fd, shmseg) { Some(id) => id, None => return };
-    let (_phys_base, seg_size) = match crate::ipc::sysv_shm::segment_phys(shmid) {
-        Some(v) => v, None => return,
+    // The shmseg must be a live attachment owned by this client, and the image must
+    // lie in the segment (looked at again whenever the pixmap is read).
+    let Some((shmid, (_, seg_size))) = shm_lookup(fd, shmseg)
+        .and_then(|id| Some((id, crate::ipc::sysv_shm::segment_phys(id)?))) else {
+        return fail(proto::SHM_ERR_SEG, shmseg);
     };
     let stride  = width as u64 * 4;
-    let img_len = stride * height as u64;
-    if (offset as u64).saturating_add(img_len) > seg_size { return; }
+    if offset as u64 + stride * height as u64 > seg_size { return fail(proto::ERR_ACCESS, offset); }
 
     with_client(fd, |c| {
-        c.resources.insert(
-            pid,
-            ResourceBody::Pixmap(PixmapData::new_shm_backed(
-                width, height, depth, shmid, offset, stride as u32)),
-        );
+        let p = PixmapData::new_shm_backed(width, height, depth, shmid, offset, stride as u32);
+        if !c.resources.insert(pid, ResourceBody::Pixmap(p)) {
+            c.send_error_minor(proto::ERR_ALLOC, pid, data[1], data[0]);
+        }
     });
 }
 
@@ -4120,7 +2957,6 @@ fn op_shm_create_pixmap(fd: u64, data: &[u8]) {
 // sub-rectangle into the destination window — mirroring `op_put_image`'s
 // window-buffer write so the compositor's source-of-truth surface is updated.
 fn op_shm_put_image(fd: u64, data: &[u8]) {
-    if data.len() < 40 { return; }
     let draw   = r32(data, 4);
     let total_w = r16(data, 12) as i32;
     let total_h = r16(data, 14) as i32;
@@ -4128,53 +2964,39 @@ fn op_shm_put_image(fd: u64, data: &[u8]) {
     let src_y   = r16(data, 18) as i32;
     let src_w   = r16(data, 20) as i32;
     let src_h   = r16(data, 22) as i32;
-    let dst_x   = r16(data, 24) as i32;
-    let dst_y   = r16(data, 26) as i32;
+    let dst_x   = r16(data, 24) as i16 as i32;
+    let dst_y   = r16(data, 26) as i16 as i32;
     let depth   = data[28];
     let format  = data[29];
     let shmseg  = r32(data, 32);
     let offset  = r32(data, 36) as u64;
 
-    // Only ZPixmap, depth ≥ 24 (BGRA32) is composited; other formats are ignored
-    // (the same conservative guard as core PutImage).
-    if format != proto::IMAGE_FORMAT_ZPIXMAP || depth < 24 { return; }
-    if total_w <= 0 || total_h <= 0 || src_w <= 0 || src_h <= 0 { return; }
-
-    let shmid = match shm_lookup(fd, shmseg) { Some(id) => id, None => return };
-    let (virt_base, seg_size) = match crate::ipc::sysv_shm::segment_kvirt(shmid) {
-        Some(v) => v, None => return,
+    let fail = |code, value| draw::refuse(fd, (data[0], data[1]), code, value);
+    if format > proto::IMAGE_FORMAT_ZPIXMAP { return fail(proto::ERR_VALUE, format as u32); }
+    // The segment stays allocated while it is read, whatever its owner does.
+    let Some(pin) = shm_lookup(fd, shmseg).and_then(crate::ipc::sysv_shm::SegmentPin::new) else {
+        return fail(proto::SHM_ERR_SEG, shmseg);
     };
-
-    // The image occupies total_w*total_h*4 bytes from `offset`.  Validate the
-    // whole image region (plus the sub-rectangle's last byte) fits in the
-    // segment before reading any physical memory.
-    let stride  = total_w as u64 * 4;
-    let img_len = stride * total_h as u64;
-    if offset.saturating_add(img_len) > seg_size { return; }
     // Sub-rectangle must lie inside the image.
-    if src_x < 0 || src_y < 0
-        || src_x + src_w > total_w || src_y + src_h > total_h { return; }
+    if src_x + src_w > total_w { return fail(proto::ERR_VALUE, src_x as u32); }
+    if src_y + src_h > total_h { return fail(proto::ERR_VALUE, src_y as u32); }
+    // Only ZPixmap, depth 24 or 32 (BGRA32) is composited; other formats are
+    // accepted and ignored (the same as in core PutImage).
+    if format != proto::IMAGE_FORMAT_ZPIXMAP || depth < 24 { return; }
 
-    // SAFETY: `virt_base` is the higher-half direct-map address of a
-    // physically-contiguous SysV segment (see sysv_shm::segment_kvirt).  The
-    // bounds checks above guarantee `[offset, offset+img_len)` is within the
-    // segment, so the slice never reads past the backing pages.
-    let src: &[u8] = unsafe {
-        core::slice::from_raw_parts(
-            (virt_base + offset) as *const u8,
-            img_len as usize,
-        )
+    // The whole image must lie in the segment.
+    let stride = total_w as usize * 4;
+    let Some(src) = pin.bytes(offset as usize, stride * total_h as usize) else {
+        return fail(proto::ERR_ACCESS, offset as u32);
     };
+    if src_w == 0 || src_h == 0 { return; }
 
-    // Composite the sub-rectangle (src_x,src_y,src_w,src_h) of the shm image
-    // into the window at (dst_x,dst_y).  The source slice is the full image
-    // (stride = total_w*4); `window_composite_pixels` indexes rows from the
-    // slice origin, so offset into the sub-rectangle's first row/col here.
-    let sub_origin = (src_y as u64 * stride + src_x as u64 * 4) as usize;
-    if sub_origin >= src.len() { return; }
-    window_composite_pixels(
-        fd, draw, dst_x, dst_y, src_w, src_h,
-        &src[sub_origin..], total_w, src_h, proto::RENDER_OP_SRC);
+    // Draw the sub-rectangle (src_x,src_y,src_w,src_h) of the shm image at
+    // (dst_x,dst_y).  The source slice is the full image, so start at the
+    // sub-rectangle's first pixel.
+    let sub_origin = src_y as usize * stride + src_x as usize * 4;
+    draw::put_pixels(fd, (proto::SHM_MAJOR_OPCODE, proto::SHM_PUT_IMAGE), draw, r32(data, 8),
+        draw::Rect::new(dst_x, dst_y, src_w, src_h), &src[sub_origin..], stride);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -5028,16 +3850,11 @@ fn op_render_create_glyphset(fd: u64, data: &[u8]) {
     let gsid   = r32(data, 4);
     let format = r32(data, 8);
     with_client(fd, |c| {
-        let gs = GlyphSet { format, glyphs: alloc::vec::Vec::new() };
-        c.resources.insert(gsid, ResourceBody::GlyphSet(alloc::boxed::Box::new(gs)));
+        let gs = GlyphSet { format, glyphs: Default::default() };
+        if !c.resources.insert(gsid, ResourceBody::GlyphSet(alloc::boxed::Box::new(gs))) {
+            c.send_error_minor(proto::ERR_ALLOC, gsid, data[1], data[0]);
+        }
     });
-}
-
-// ── RenderFreeGlyphSet (minor 19) ────────────────────────────────────────────
-// Request: [4-7] gsid
-fn op_render_free_glyphset(fd: u64, data: &[u8]) {
-    if data.len() < 8 { return; }
-    with_client(fd, |c| { c.resources.remove(r32(data, 4)); });
 }
 
 // ── RenderAddGlyphs (minor 20) ───────────────────────────────────────────────
@@ -5052,7 +3869,10 @@ fn op_render_add_glyphs(fd: u64, data: &[u8]) {
     let ids_off    = 12;
     let infos_off  = ids_off + nglyphs * 4;
     let pixels_off = infos_off + nglyphs * 12;
-    if data.len() < pixels_off { return; }
+    if data.len() < pixels_off {
+        with_client(fd, |c| c.send_error_minor(proto::ERR_LENGTH, 0, proto::RENDER_ADD_GLYPHS, proto::RENDER_MAJOR_OPCODE));
+        return;
+    }
 
     // Collect IDs and GlyphInfos first (avoid holding mutable borrow)
     let mut ids:   alloc::vec::Vec<u32>       = alloc::vec::Vec::with_capacity(nglyphs);
@@ -5072,34 +3892,21 @@ fn op_render_add_glyphs(fd: u64, data: &[u8]) {
     }
     let n = infos.len();
 
-    // Collect pixel data
-    let mut pixel_bufs: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::with_capacity(n);
+    // Each mask is width × height bytes, padded to 4; all of them must be there.
+    let fail = |code| with_client(fd, |c|
+        c.send_error_minor(code, 0, proto::RENDER_ADD_GLYPHS, proto::RENDER_MAJOR_OPCODE));
+    let mut pixel_bufs: alloc::vec::Vec<draw::PixelBuf> = alloc::vec::Vec::with_capacity(n);
     let mut pix_cur = pixels_off;
-    for i in 0..n {
-        let nbytes = (infos[i].width as usize) * (infos[i].height as usize); // A8 = 1B/pixel
-        let nbytes_aligned = (nbytes + 3) & !3;
-        let pixels = if data.len() >= pix_cur + nbytes {
-            data[pix_cur..pix_cur + nbytes].to_vec()
-        } else {
-            alloc::vec![0u8; nbytes]
-        };
-        pix_cur += nbytes_aligned;
-        pixel_bufs.push(pixels);
+    for info in &infos {
+        let nbytes = (info.width as usize) * (info.height as usize); // A8 = 1B/pixel
+        let Some(mask) = data.get(pix_cur..pix_cur + nbytes) else { return fail(proto::ERR_LENGTH) };
+        let Some(buf) = draw::PixelBuf::copy_of(mask) else { return fail(proto::ERR_ALLOC) };
+        pixel_bufs.push(buf);
+        pix_cur += (nbytes + 3) & !3;
     }
 
-    with_client(fd, |c| {
-        if let Some(gs) = c.resources.get_glyphset_mut(gsid) {
-            for i in 0..n {
-                let gid = ids[i];
-                let info = infos[i];
-                let pixels = pixel_bufs[i].clone();
-                if let Some(pos) = gs.glyphs.iter().position(|(id, _, _)| *id == gid) {
-                    gs.glyphs[pos] = (gid, info, pixels);
-                } else {
-                    gs.glyphs.push((gid, info, pixels));
-                }
-            }
-        }
+    with_client(fd, |c| if let Some(gs) = c.resources.get_glyphset_mut(gsid) {
+        gs.glyphs.extend(ids.into_iter().zip(infos.into_iter().zip(pixel_bufs)));
     });
 }
 
@@ -5112,8 +3919,7 @@ fn op_render_free_glyphs(fd: u64, data: &[u8]) {
         if let Some(gs) = c.resources.get_glyphset_mut(gsid) {
             let mut off = 8;
             while off + 4 <= data.len() {
-                let gid = r32(data, off);
-                gs.glyphs.retain(|(id, _, _)| *id != gid);
+                gs.glyphs.remove(&r32(data, off));
                 off += 4;
             }
         }
@@ -5137,36 +3943,25 @@ fn op_render_free_glyphs(fd: u64, data: &[u8]) {
 // GlyphSetElt: 0xFF(1)  pad(3) new_gsid(4)
 fn op_render_composite_glyphs(fd: u64, data: &[u8], elem_size: u8) {
     if data.len() < 28 { return; }
-    // The final window write funnels through `window_composite_pixels` (precise
-    // per-run damage); account here so an off-screen (pixmap) glyph target does
-    // not trip the dispatch's coarse full-surface fallback.
-    crate::gui::compositor::note_damage();
-    let op     = data[4];
     let src_id = r32(data, 8);
     let dst_id = r32(data, 12);
-    let mut cur_gsid = r32(data, 20);
     let init_x = r16(data, 24) as i16 as i32;
     let init_y = r16(data, 26) as i16 as i32;
 
-    // Phase 1: collect glyph render commands + src color + dst drawable
-    // Each cmd: (alpha_pixels: Vec<u8>, glyph_w: u16, glyph_h: u16, dst_x: i32, dst_y: i32)
-    let mut cmds: alloc::vec::Vec<(alloc::vec::Vec<u8>, u16, u16, i32, i32)> = alloc::vec::Vec::new();
-    let (src_bgra, dst_draw) = {
-        let srv = SERVER.lock();
-        let c = match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd) {
-            Some(c) => c,
-            None    => return,
-        };
-        // src Picture → read 1×1 solid-color pixmap as BGRA bytes
+    // The source colour is the first pixel of the source picture's pixmap; the
+    // PictOp is taken as OVER.
+    let mut found = None;
+    with_client(fd, |c| {
         let src_draw = c.resources.picture_drawable(src_id).unwrap_or(src_id);
-        let src_bgra = if let Some(p) = c.resources.get_pixmap(src_draw) {
-            if p.pixels.len() >= 4 {
-                [p.pixels[0], p.pixels[1], p.pixels[2], p.pixels[3]]
-            } else { [0u8, 0, 0, 255] }
-        } else { [0u8, 0, 0, 255] }; // opaque black fallback
+        let color = c.resources.get_pixmap(src_draw).filter(|p| p.pixels.len() >= 4)
+            .map_or(0xFF00_0000, |p| r32(&p.pixels, 0)); // opaque black fallback
+        found = Some((color, c.resources.picture_drawable(dst_id).unwrap_or(dst_id)));
+    });
+    let Some((color, dst_draw)) = found else { return };
 
-        let dst_draw = c.resources.picture_drawable(dst_id).unwrap_or(dst_id);
-
+    draw::paint_plain(fd, (data[0], data[1]), dst_draw, |p, srv| {
+        let Some(c) = srv.clients.iter().flatten().find(|c| c.fd == fd) else { return };
+        let mut glyphs = c.resources.get_glyphset(r32(data, 20));
         // Parse item list
         let mut pen_x = init_x;
         let mut pen_y = init_y;
@@ -5181,7 +3976,8 @@ fn op_render_composite_glyphs(fd: u64, data: &[u8], elem_size: u8) {
             if count == 0xFF {
                 // GlyphSetElt: change active GlyphSet
                 if data.len() - pos < 4 { break; }
-                cur_gsid = r32(data, pos);
+                if !p.spend(draw::LOOKUP_WORK) { break; }
+                glyphs = c.resources.get_glyphset(r32(data, pos));
                 pos += 4;
                 continue;
             }
@@ -5190,115 +3986,32 @@ fn op_render_composite_glyphs(fd: u64, data: &[u8], elem_size: u8) {
             if data.len() - pos < 4 { break; }
             let dx = r16(data, pos) as i16 as i32; pos += 2;
             let dy = r16(data, pos) as i16 as i32; pos += 2;
-            pen_x += dx;
-            pen_y += dy;
+            pen_x = pen_x.wrapping_add(dx);
+            pen_y = pen_y.wrapping_add(dy);
 
             let ids_bytes   = count * elem_size as usize;
             let ids_padded  = (ids_bytes + 3) & !3;
             if data.len() - pos < ids_padded { break; }
 
-            if let Some(gs) = c.resources.get_glyphset(cur_gsid) {
+            // Also those that are not in the set.
+            if !p.spend(draw::FILL_WORK * count as i64) { break; }
+            if let Some(gs) = glyphs {
                 for i in 0..count {
                     let gid: u32 = match elem_size {
                         1 => if pos + i     < data.len() { data[pos + i]            as u32 } else { 0 },
                         2 => if pos + i*2+1 < data.len() { r16(data, pos + i*2)     as u32 } else { 0 },
                         _ => if pos + i*4+3 < data.len() { r32(data, pos + i*4)           } else { 0 },
                     };
-                    if let Some((_, info, alpha)) = gs.glyphs.iter().find(|(id, _, _)| *id == gid) {
-                        let gx = pen_x + info.x_off as i32;
-                        let gy = pen_y + info.y_off as i32;
-                        cmds.push((alpha.clone(), info.width, info.height, gx, gy));
-                        pen_x += info.x_adv as i32;
-                        pen_y += info.y_adv as i32;
+                    if let Some((info, alpha)) = gs.glyphs.get(&gid) {
+                        let at = draw::Rect::new(pen_x.wrapping_add(info.x_off as i32),
+                            pen_y.wrapping_add(info.y_off as i32), info.width as i32, info.height as i32);
+                        draw::blend_mask(p, at, alpha, color);
+                        pen_x = pen_x.wrapping_add(info.x_adv as i32);
+                        pen_y = pen_y.wrapping_add(info.y_adv as i32);
                     }
                 }
             }
             pos += ids_padded;
         }
-        (src_bgra, dst_draw)
-    };
-
-    if cmds.is_empty() { return; }
-    let _ = op; // Porter-Duff op; treat all as OVER for glyph rendering
-
-    // Phase 2: composite glyphs into dst
-    let dst_is_pix = {
-        let srv = SERVER.lock();
-        let c = match srv.clients.iter().filter_map(|s| s.as_ref()).find(|c| c.fd == fd) {
-            Some(c) => c, None => return,
-        };
-        c.resources.entries.iter().filter_map(|s| s.as_ref())
-            .find(|r| r.id == dst_draw)
-            .map_or(false, |r| matches!(r.body, ResourceBody::Pixmap(_)))
-    };
-
-    if dst_is_pix {
-        with_client(fd, |c| {
-            if let Some(dst) = c.resources.get_pixmap_mut(dst_draw) {
-                let dw = dst.width  as i32;
-                let dh = dst.height as i32;
-                for (alpha, gw, gh, gx, gy) in &cmds {
-                    for row in 0..(*gh as i32) {
-                        let dy = gy + row;
-                        if dy < 0 || dy >= dh { continue; }
-                        for col in 0..(*gw as i32) {
-                            let dx = gx + col;
-                            if dx < 0 || dx >= dw { continue; }
-                            let ai = (row * *gw as i32 + col) as usize;
-                            if ai >= alpha.len() { continue; }
-                            let a  = alpha[ai] as u32;
-                            if a == 0 { continue; }
-                            let ia = 255 - a;
-                            let do_ = ((dy * dw + dx) * 4) as usize;
-                            // Porter-Duff OVER: src_color × a + dst × (1-a)
-                            dst.pixels[do_]   = ((src_bgra[0] as u32 * a + dst.pixels[do_]   as u32 * ia) / 255) as u8;
-                            dst.pixels[do_+1] = ((src_bgra[1] as u32 * a + dst.pixels[do_+1] as u32 * ia) / 255) as u8;
-                            dst.pixels[do_+2] = ((src_bgra[2] as u32 * a + dst.pixels[do_+2] as u32 * ia) / 255) as u8;
-                            dst.pixels[do_+3] = (a + dst.pixels[do_+3] as u32 * ia / 255) as u8;
-                        }
-                    }
-                }
-            }
-        });
-    } else {
-        // Window destination — composite glyphs into the window's persistent
-        // pixel buffer (compositor source of truth), not the screen backbuffer.
-        // Find bounding box of all glyphs
-        let (mut min_x, mut min_y, mut max_x, mut max_y) =
-            (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for (_, gw, gh, gx, gy) in &cmds {
-            min_x = min_x.min(*gx);
-            min_y = min_y.min(*gy);
-            max_x = max_x.max(gx + *gw as i32);
-            max_y = max_y.max(gy + *gh as i32);
-        }
-        if min_x >= max_x || min_y >= max_y { return; }
-        let bw = (max_x - min_x) as usize;
-        let bh = (max_y - min_y) as usize;
-        if bw > 4096 || bh > 4096 { return; } // sanity check
-        // Build BGRA buffer (transparent background = 0x00 → let compositor blend)
-        let mut out = alloc::vec![0u8; bw * bh * 4];
-        for (alpha, gw, gh, gx, gy) in &cmds {
-            for row in 0..(*gh as i32) {
-                for col in 0..(*gw as i32) {
-                    let ai = (row * *gw as i32 + col) as usize;
-                    if ai >= alpha.len() { continue; }
-                    let a = alpha[ai] as u32;
-                    if a == 0 { continue; }
-                    let ia  = 255 - a;
-                    let ox  = (gx - min_x + col) as usize;
-                    let oy  = (gy - min_y + row) as usize;
-                    if ox >= bw || oy >= bh { continue; }
-                    let oo  = (oy * bw + ox) * 4;
-                    out[oo]   = ((src_bgra[0] as u32 * a + out[oo]   as u32 * ia) / 255) as u8;
-                    out[oo+1] = ((src_bgra[1] as u32 * a + out[oo+1] as u32 * ia) / 255) as u8;
-                    out[oo+2] = ((src_bgra[2] as u32 * a + out[oo+2] as u32 * ia) / 255) as u8;
-                    out[oo+3] = (a + out[oo+3] as u32 * ia / 255) as u8;
-                }
-            }
-        }
-        window_composite_pixels(
-            fd, dst_draw, min_x, min_y, bw as i32, bh as i32,
-            &out, bw as i32, bh as i32, proto::RENDER_OP_OVER);
-    }
+    });
 }
