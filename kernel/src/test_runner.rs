@@ -1713,6 +1713,47 @@ pub fn run() -> ! {
     total += 1;
     if test_x11_many_atoms() { passed += 1; }
 
+    // ── X11 drawing: clipping, graphics contexts, copies and exposure ─────────
+
+    total += 1;
+    if test_x11_signed_coordinates() { passed += 1; }
+
+    total += 1;
+    if test_x11_graphics_context() { passed += 1; }
+
+    total += 1;
+    if test_x11_copy_area() { passed += 1; }
+
+    total += 1;
+    if test_x11_expose_events() { passed += 1; }
+
+    total += 1;
+    if test_x11_windows_on_screen() { passed += 1; }
+
+    total += 1;
+    if test_x11_get_image() { passed += 1; }
+
+    total += 1;
+    if test_x11_malformed_drawing_requests() { passed += 1; }
+
+    total += 1;
+    if test_x11_stack_modes() { passed += 1; }
+
+    total += 1;
+    if test_x11_very_large_window() { passed += 1; }
+
+    total += 1;
+    if test_x11_window_tree_is_kept_whole() { passed += 1; }
+
+    total += 1;
+    if test_x11_request_work_is_bounded() { passed += 1; }
+
+    total += 1;
+    if test_x11_work_without_pixels_is_bounded() { passed += 1; }
+
+    total += 1;
+    if test_shm_segment_pin() { passed += 1; }
+
     // ── Test 68: X11 RENDER extension — QueryExtension + QueryVersion ─────────
 
     total += 1;
@@ -30197,6 +30238,961 @@ fn test_x11_many_atoms() -> bool {
     x11_report(NAME, run())
 }
 
+/// CreateGC with default values, for tests that write their requests by hand.
+fn x11_create_gc(fd: u64, gc: u32, drawable: u32) {
+    let mut r = [0u8; 16];
+    r[0] = 55; r[2] = 4;
+    r[4..8].copy_from_slice(&gc.to_le_bytes());
+    r[8..12].copy_from_slice(&drawable.to_le_bytes());
+    crate::net::unix::write(fd, &r);
+    crate::x11::poll();
+}
+
+/// Two 16-bit values in one word of a request.
+fn x11_pair(a: i32, b: i32) -> u32 { a as u16 as u32 | (b as u16 as u32) << 16 }
+
+/// CreateWindow at `[x, y, width, height]`; `values` go with the bits of `mask`.
+fn x11_window(c: &mut X11TestClient, id: u32, parent: u32, at: [i32; 4], class: u32,
+              mask: u32, values: &[u32]) {
+    let mut w = alloc::vec![id, parent, x11_pair(at[0], at[1]), x11_pair(at[2], at[3]),
+                            class << 16, 0, mask];
+    w.extend_from_slice(values);
+    c.req32(1, 0, &w);
+}
+
+/// Colour of a pixel of a window; `u32::MAX` if there is none.
+fn x11_pixel(id: u32, x: u32, y: u32) -> u32 {
+    crate::x11::test_read_window_pixel(id, x, y)
+        .map_or(u32::MAX, |p| u32::from_le_bytes(p) & 0xFF_FFFF)
+}
+
+/// PolyFillRectangle with one rectangle.
+fn x11_fill(c: &mut X11TestClient, draw: u32, gc: u32, r: [i32; 4]) {
+    c.req32(70, 0, &[draw, gc, x11_pair(r[0], r[1]), x11_pair(r[2], r[3])]);
+}
+
+/// Colour the screen has before windows are drawn in `x11_screen`.
+const X11_DESKTOP: u32 = 0x123456;
+
+/// Compose the X windows onto an empty 1024x768 screen.
+fn x11_screen() -> alloc::vec::Vec<u32> {
+    let mut s = alloc::vec![X11_DESKTOP; 1024 * 768];
+    crate::x11::blit_windows_to_backbuffer(&mut s, 1024, 1024, 768, &[(0, 0, 1024, 768)]);
+    for p in s.iter_mut() { *p &= 0xFF_FFFF; }
+    s
+}
+
+/// Fail unless every pixel in the list has the colour given with it.
+fn x11_pixels(what: &str, id: u32, want: &[(u32, u32, u32)]) -> X11Check {
+    for &(x, y, v) in want {
+        let got = x11_pixel(id, x, y);
+        x11_want!(got == v, "{}: pixel ({},{}) is {:#x}, want {:#x}", what, x, y, got, v);
+    }
+    Ok(())
+}
+
+/// Positions are INT16: what is drawn partly outside a window is clipped.
+fn test_x11_signed_coordinates() -> bool {
+    const NAME: &str = "X11 drawing at negative positions is clipped, not lost";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (win, gc, pix) = (c.base + 1, c.base + 2, c.base + 3);
+        x11_window(&mut c, win, 1, [0, 0, 40, 40], 1, 2, &[0]);
+        c.req32(8, 0, &[win]);
+        c.req32(55, 0, &[gc, win, 4, 0xA1]);
+        x11_fill(&mut c, win, gc, [-10, -10, 20, 20]);
+        x11_pixels("PolyFillRectangle", win, &[(0, 0, 0xA1), (9, 9, 0xA1), (10, 9, 0), (9, 10, 0)])?;
+        c.req32(61, 0, &[win, x11_pair(-5, -5), x11_pair(10, 10)]);
+        x11_pixels("ClearArea", win, &[(0, 0, 0), (4, 4, 0), (5, 5, 0xA1)])?;
+        c.req32(65, 0, &[win, gc, x11_pair(-20, 20), x11_pair(60, 20)]);
+        x11_pixels("PolyLine", win, &[(0, 20, 0xA1), (39, 20, 0xA1), (0, 21, 0)])?;
+        c.req32(66, 0, &[win, gc, x11_pair(-30, -10), x11_pair(30, 50)]);
+        x11_pixels("PolySegment", win, &[(0, 20, 0xA1), (10, 30, 0xA1), (19, 39, 0xA1), (11, 30, 0)])?;
+        c.req32(72, 2, &[win, gc, x11_pair(2, 2), x11_pair(-1, 24), 24 << 8, 1, 2, 3, 4]);
+        x11_pixels("PutImage", win, &[(0, 24, 2), (0, 25, 4), (1, 24, 0)])?;
+        c.req32(53, 24, &[pix, win, x11_pair(10, 10)]);
+        x11_fill(&mut c, pix, gc, [0, 0, 10, 10]);
+        c.req32(62, 0, &[pix, win, gc, 0, x11_pair(-5, 28), x11_pair(10, 10)]);
+        x11_pixels("CopyArea", win, &[(0, 28, 0xA1), (4, 37, 0xA1), (5, 28, 0)])?;
+        c.req32(71, 0, &[win, gc, x11_pair(30, -10), x11_pair(20, 20), x11_pair(0, 360 * 64)]);
+        x11_pixels("PolyFillArc", win, &[(39, 0, 0xA1), (39, 8, 0xA1), (29, 0, 0)])?;
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// CreateGC, ChangeGC, CopyGC, SetDashes and SetClipRectangles.
+fn test_x11_graphics_context() -> bool {
+    const NAME: &str = "X11 graphics contexts: value lists, functions, plane mask and clip";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (win, gc, plain, pix, kid) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 5);
+        x11_window(&mut c, win, 1, [0, 0, 40, 40], 1, 2, &[0]);
+        c.req32(8, 0, &[win]);
+        c.req32(53, 24, &[pix, win, x11_pair(40, 40)]);
+        c.req32(55, 0, &[plain, win, 0]);
+        // Every field, in mask order: xor, planes 0x00FF00, foreground 0x00FFFF,
+        // tile and stipple, a font, no exposures, no clip mask, dashes.
+        c.req32(55, 0, &[gc, win, 0x7F_FFFF, 6, 0xFF00, 0xFFFF, 0x77, 3, 1, 2, 1, 0, 1,
+                         pix, pix, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0]);
+        c.sync_clean()?;
+        x11_fill(&mut c, win, gc, [0, 0, 8, 8]);
+        x11_pixels("xor through a plane mask", win, &[(0, 0, 0xFF00), (7, 7, 0xFF00), (8, 0, 0)])?;
+        x11_fill(&mut c, win, gc, [0, 0, 8, 8]);
+        x11_pixels("the same xor again", win, &[(0, 0, 0)])?;
+
+        // function, result for source 0b0011 and destination 0b0101
+        for (function, want) in [(0u32, 0u32), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7),
+                                 (8, 0xFF_FFF8), (9, 0xFF_FFF9), (10, 0xFF_FFFA), (11, 0xFF_FFFB),
+                                 (12, 0xFF_FFFC), (13, 0xFF_FFFD), (14, 0xFF_FFFE), (15, 0xFF_FFFF)] {
+            c.req32(56, 0, &[plain, 5, 3, 5]);
+            x11_fill(&mut c, win, plain, [0, 0, 1, 1]);
+            c.req32(56, 0, &[plain, 5, function, 3]);
+            x11_fill(&mut c, win, plain, [0, 0, 1, 1]);
+            x11_pixels("function", win, &[(0, 0, want)])?;
+        }
+
+        // CopyGC takes only the fields named: foreground, not function.
+        c.req32(56, 0, &[plain, 5, 3, 0xB0]);
+        c.req32(57, 0, &[gc, plain, 4]);
+        x11_fill(&mut c, win, plain, [0, 0, 2, 2]);
+        x11_pixels("CopyGC", win, &[(0, 0, 0xFFFF)])?;
+
+        // Clip rectangles are relative to the clip origin and hold for every
+        // kind of drawing.
+        c.req32(56, 0, &[plain, 4, 0xC1]);
+        c.req32(59, 0, &[plain, x11_pair(5, 5), 0, x11_pair(4, 4), x11_pair(10, 0), x11_pair(4, 4)]);
+        let clipped = [(5, 5, 0xC1), (8, 8, 0xC1), (15, 5, 0xC1), (4, 5, 0), (9, 5, 0), (5, 9, 0), (19, 5, 0)];
+        let image: alloc::vec::Vec<u32> = [win, plain, x11_pair(40, 40), 0, 24 << 8].into_iter()
+            .chain([0xC1; 1600]).collect();
+        x11_fill(&mut c, pix, gc, [0, 0, 40, 40]);
+        let wide = [win, plain, 0, x11_pair(40, 40)];
+        for (what, op, detail, words) in [
+            ("clipped PolyFillRectangle", 70, 0, &wide[..]),
+            ("clipped PutImage", 72, 2, &image[..]),
+            ("clipped FillPoly", 69, 0, &[win, plain, 0, 0, x11_pair(40, 0), x11_pair(40, 40), x11_pair(0, 40)][..]),
+        ] {
+            c.req32(61, 0, &[win, 0, 0]);
+            c.req32(op, detail, words);
+            x11_pixels(what, win, &clipped)?;
+        }
+        c.req32(61, 0, &[win, 0, 0]);
+        c.req32(62, 0, &[pix, win, plain, 0, 0, x11_pair(40, 40)]);
+        x11_pixels("clipped CopyArea", win, &[(5, 5, 0xFF00), (4, 5, 0), (9, 5, 0)])?;
+        c.req32(61, 0, &[win, 0, 0]);
+        c.req32(56, 0, &[plain, 1 << 17, 6]);
+        x11_fill(&mut c, win, plain, [0, 0, 40, 40]);
+        x11_pixels("moved clip origin", win, &[(5, 5, 0), (6, 5, 0xC1), (9, 5, 0xC1)])?;
+        c.req32(61, 0, &[win, 0, 0]);
+        c.req32(59, 0, &[plain, 0]);
+        x11_fill(&mut c, win, plain, [0, 0, 40, 40]);
+        x11_pixels("empty clip list", win, &[(0, 0, 0), (20, 20, 0)])?;
+        c.req32(56, 0, &[plain, 1 << 19, 0]);
+        x11_fill(&mut c, win, plain, [0, 0, 40, 40]);
+        x11_pixels("clip-mask None", win, &[(0, 0, 0xC1), (39, 39, 0xC1)])?;
+
+        // A child hides its parent's drawing unless inferiors are included.
+        x11_window(&mut c, kid, win, [10, 10, 10, 10], 1, 2, &[0xD1]);
+        c.req32(8, 0, &[kid]);
+        x11_fill(&mut c, win, plain, [0, 0, 40, 40]);
+        x11_pixels("ClipByChildren", kid, &[(0, 0, 0xD1)])?;
+        c.req32(56, 0, &[plain, 1 << 15, 1]);
+        x11_fill(&mut c, win, plain, [0, 0, 15, 40]);
+        x11_pixels("IncludeInferiors", kid, &[(0, 0, 0xC1), (4, 9, 0xC1), (5, 0, 0xD1)])?;
+
+        c.req(58, 0, &[&plain.to_le_bytes()[..], &[0, 0, 2, 0, 4, 2]].concat());
+        c.sync_clean()?;
+        c.req32(56, 0, &[plain, 1, 16]);
+        c.sync_error(2, 56, 16)?;
+        c.req32(59, 4, &[plain, 0]);
+        c.sync_error(2, 59, 4)?;
+        c.req32(59, 0, &[win, 0]);
+        c.sync_error(13, 59, win)
+    }
+    x11_report(NAME, run())
+}
+
+/// CopyArea between windows and pixmaps, and what it reports.
+fn test_x11_copy_area() -> bool {
+    const NAME: &str = "X11 CopyArea scrolls, saves windows and reports exposures";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (win, gc, pix, other, quiet) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 5);
+        x11_window(&mut c, win, 1, [0, 0, 40, 40], 1, 2, &[0xE0]);
+        c.req32(8, 0, &[win]);
+        c.req32(55, 0, &[gc, win, 0]);
+        c.req32(55, 0, &[quiet, win, 1 << 16, 0]);
+        for y in 0..40 {
+            c.req32(56, 0, &[gc, 4, y as u32 + 1]);
+            x11_fill(&mut c, win, gc, [0, y, 40, 1]);
+        }
+        c.sync_clean()?;
+        c.events.clear();
+        // Up by ten rows, then down by five: source and destination overlap.
+        c.req32(62, 0, &[win, win, gc, x11_pair(0, 10), 0, x11_pair(40, 30)]);
+        x11_pixels("scroll up", win, &[(0, 0, 11), (39, 1, 12), (0, 29, 40), (0, 30, 31)])?;
+        c.req32(62, 0, &[win, win, gc, 0, x11_pair(0, 5), x11_pair(40, 35)]);
+        x11_pixels("scroll down", win, &[(0, 4, 15), (0, 5, 11), (0, 6, 12), (0, 34, 40), (0, 39, 35)])?;
+        c.sync_clean()?;
+        let kinds: alloc::vec::Vec<(u8, u32, u8)> = c.events.drain(..)
+            .map(|e| (e[0], X11TestClient::u32_at(&e, 4), e[10])).collect();
+        x11_want!(kinds == [(14, win, 62); 2], "events after two complete copies: {:?}", kinds);
+
+        // Window to pixmap and back into another window.
+        c.req32(53, 24, &[pix, win, x11_pair(40, 40)]);
+        x11_window(&mut c, other, 1, [50, 0, 40, 40], 1, 2, &[0xE1]);
+        c.req32(8, 0, &[other]);
+        c.req32(62, 0, &[win, pix, quiet, 0, 0, x11_pair(40, 40)]);
+        c.req32(62, 0, &[pix, other, quiet, x11_pair(0, 5), x11_pair(3, 0), x11_pair(20, 20)]);
+        x11_pixels("window to pixmap to window", other, &[(3, 0, 11), (22, 19, 30), (2, 0, 0xE1), (23, 0, 0xE1)])?;
+        c.sync_clean()?;
+        x11_want!(c.events.is_empty(), "events with graphics-exposures off: {:?}", c.events);
+
+        // Ten of twenty columns have a source.
+        c.req32(62, 0, &[win, other, gc, x11_pair(30, 0), 0, x11_pair(20, 10)]);
+        c.sync_clean()?;
+        x11_pixels("partial copy", other, &[(9, 5, 11), (10, 5, 0xE1), (19, 9, 0xE1)])?;
+        x11_want!(c.events.len() == 1, "partial copy sent {} events", c.events.len());
+        let e = c.events.remove(0);
+        let got: alloc::vec::Vec<u16> = (4..10).map(|i| X11TestClient::u16_at(&e, i * 2)).collect();
+        x11_want!(e[0] == 13 && X11TestClient::u32_at(&e, 4) == other && got == [10, 0, 10, 10, 0, 0] && e[20] == 62,
+            "GraphicsExpose is {:?}", e);
+
+        c.req32(53, 8, &[c.base + 6, win, x11_pair(4, 4)]);
+        c.sync_clean()?;
+        c.req32(62, 0, &[c.base + 6, win, gc, 0, 0, x11_pair(4, 4)]);
+        c.sync_error(8, 62, win)
+    }
+    x11_report(NAME, run())
+}
+
+/// The Expose events a client has received, as (window, [x, y, w, h], count).
+fn x11_exposed(c: &mut X11TestClient)
+    -> Result<alloc::vec::Vec<(u32, [u16; 4], u16)>, alloc::string::String> {
+    c.sync_clean()?;
+    Ok(c.events.drain(..).filter(|e| e[0] == 12).map(|e| {
+        let v = |o| X11TestClient::u16_at(&e, o);
+        (X11TestClient::u32_at(&e, 4), [v(8), v(10), v(12), v(14)], v(16))
+    }).collect())
+}
+
+/// Expose is sent when part of a window becomes visible, and says which part.
+fn test_x11_expose_events() -> bool {
+    const NAME: &str = "X11 Expose on map, uncover, enlarge and ClearArea";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const BLUE: u32 = 0xAA;
+        let mut a = x11_open()?;
+        let win = a.base + 1;
+        let gc = a.base + 2;
+        // background-pixel, bit-gravity NorthWest, event-mask Exposure
+        x11_window(&mut a, win, 1, [100, 100, 60, 60], 1, 0x812, &[BLUE, 1, 0x8000]);
+        a.req32(55, 0, &[gc, win, 4, 0xF1]);
+        a.req32(8, 0, &[win]);
+        let got = x11_exposed(&mut a)?;
+        x11_want!(got == [(win, [0, 0, 60, 60], 0)], "map: {:?}", got);
+
+        // Another client covers part of it, and goes away in every way there is.
+        for how in ["unmap", "destroy", "move", "disconnect", "lower"] {
+            let mut b = x11_open()?;
+            let top = b.base + 1;
+            x11_window(&mut b, top, 1, [110, 120, 20, 20], 1, 2, &[0xBB]);
+            b.req32(8, 0, &[top]);
+            let got = x11_exposed(&mut a)?;
+            x11_want!(got.is_empty(), "{}: covering exposed {:?}", how, got);
+            x11_fill(&mut a, win, gc, [0, 0, 60, 60]);
+            match how {
+                "unmap" => { b.req32(10, 0, &[top]); }
+                "destroy" => { b.req32(4, 0, &[top]); }
+                "move" => { b.req32(12, 0, &[top, 3, 400, 400]); }
+                "lower" => { b.req32(12, 0, &[top, 0x40, 1]); }
+                _ => {}
+            }
+            if how == "disconnect" { drop(b); } else { b.sync_clean()?; }
+            let got = x11_exposed(&mut a)?;
+            x11_want!(got == [(win, [10, 20, 20, 20], 0)], "{}: {:?}", how, got);
+            x11_pixels(how, win, &[(10, 20, BLUE), (29, 39, BLUE), (9, 20, 0xF1), (30, 20, 0xF1)])?;
+        }
+
+        // A client goes with two windows of one size, one below and one above `win`.
+        let mut b = x11_open()?;
+        for id in [b.base + 1, b.base + 2] {
+            x11_window(&mut b, id, 1, [100, 100, 60, 60], 1, 2, &[0xBB]);
+            b.req32(8, 0, &[id]);
+        }
+        b.sync_clean()?;
+        a.req32(12, 0, &[win, 0x40, 0]);
+        a.sync_clean()?;
+        let top = b.base + 2;
+        b.req32(12, 0, &[top, 0x40, 0]);
+        b.sync_clean()?;
+        x11_exposed(&mut a)?;
+        x11_want!(x11_screen()[100 * 1024 + 100] == 0xBB, "`win` is not covered");
+        drop(b);
+        let got = x11_exposed(&mut a)?;
+        x11_want!(got == [(win, [0, 0, 60, 60], 0)], "between the windows of a client that left: {:?}", got);
+
+        // A diagonal move uncovers an L: two rectangles, counted down.
+        let mut b = x11_open()?;
+        let top = b.base + 1;
+        x11_window(&mut b, top, 1, [110, 120, 20, 20], 1, 2, &[0xBB]);
+        b.req32(8, 0, &[top]);
+        b.req32(12, 0, &[top, 3, 115, 125]);
+        b.sync_clean()?;
+        let got = x11_exposed(&mut a)?;
+        x11_want!(got == [(win, [10, 20, 20, 5], 1), (win, [10, 25, 5, 15], 0)], "diagonal move: {:?}", got);
+        drop(b);
+        x11_exposed(&mut a)?;
+
+        x11_fill(&mut a, win, gc, [0, 0, 60, 60]);
+        a.req32(12, 0, &[win, 4, 80]);
+        let got = x11_exposed(&mut a)?;
+        x11_want!(got == [(win, [60, 0, 20, 60], 0)], "enlarge: {:?}", got);
+        x11_pixels("enlarge", win, &[(59, 59, 0xF1), (60, 0, BLUE), (79, 59, BLUE)])?;
+
+        a.req32(61, 1, &[win, x11_pair(70, 50), 0]);
+        a.req32(61, 0, &[win, 0, 0]);
+        let got = x11_exposed(&mut a)?;
+        x11_want!(got == [(win, [70, 50, 10, 10], 0)], "ClearArea: {:?}", got);
+        a.req32(8, 0, &[win]);
+        let got = x11_exposed(&mut a)?;
+        x11_want!(got.is_empty(), "mapping a mapped window: {:?}", got);
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// What the window tree looks like on the screen.
+fn test_x11_windows_on_screen() -> bool {
+    const NAME: &str = "X11 windows are clipped to their parents and leave nothing behind";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const RED: u32 = 0xAA0000;
+        let before = x11_screen();
+        let mut c = x11_open()?;
+        let id = |n: u32| c.base + n;
+        let (top, child, none, input, inner, gc) = (id(1), id(2), id(3), id(4), id(5), id(6));
+        x11_window(&mut c, top, 1, [200, 200, 100, 100], 1, 2, &[RED]);
+        x11_window(&mut c, child, top, [-10, 80, 40, 40], 1, 2, &[0xBB]);
+        x11_window(&mut c, inner, child, [0, 0, 200, 5], 1, 2, &[0xCC]);
+        x11_window(&mut c, none, top, [50, 0, 20, 20], 1, 0, &[]);
+        x11_window(&mut c, input, top, [0, 0, 30, 30], 2, 0, &[]);
+        c.req32(55, 0, &[gc, top, 4, 0xDD]);
+        c.req32(9, 0, &[child]);
+        c.req32(9, 0, &[top]);
+        c.req32(8, 0, &[top]);
+        c.sync_clean()?;
+        let look = |what: &str, want: &[(usize, usize, u32)]| -> X11Check {
+            let s = x11_screen();
+            for &(x, y, v) in want {
+                x11_want!(s[y * 1024 + x] == v, "{}: screen ({},{}) is {:#x}, want {:#x}",
+                    what, x, y, s[y * 1024 + x], v);
+            }
+            Ok(())
+        };
+        let out = |x: usize, y: usize| (x, y, before[y * 1024 + x]);
+        look("tree", &[(200, 200, RED), (255, 5 + 200, RED), (200, 290, 0xBB), (229, 299, 0xBB),
+                       (230, 290, RED), (200, 280, 0xCC), (229, 284, 0xCC), (230, 282, RED),
+                       out(199, 290), out(200, 300), out(199, 282), out(300, 282)])?;
+        x11_fill(&mut c, none, gc, [0, 0, 5, 5]);
+        look("drawn into background None", &[(250, 200, 0xDD), (255, 205, RED)])?;
+        x11_fill(&mut c, input, gc, [0, 0, 5, 5]);
+        c.sync_error(8, 70, input)?;
+        look("InputOnly", &[(200, 200, RED)])?;
+        // DestroySubwindows takes the inferiors and their entries away.
+        c.req32(5, 0, &[top]);
+        look("DestroySubwindows", &[(200, 290, RED), (250, 200, RED), (200, 280, RED)])?;
+        c.sync_clean()?;
+        c.req32(8, 0, &[inner]);
+        c.sync_error(3, 8, inner)?;
+        c.req32(10, 0, &[top]);
+        x11_want!(x11_screen() == before, "an unmapped window is still on the screen");
+        c.req32(8, 0, &[top]);
+        c.req32(4, 0, &[top]);
+        x11_want!(x11_screen() == before, "a destroyed window is still on the screen");
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// GetImage and QueryBestSize.
+fn test_x11_get_image() -> bool {
+    const NAME: &str = "X11 GetImage reads windows and pixmaps";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (win, gc, pix, deep) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4);
+        x11_window(&mut c, win, 1, [0, 0, 40, 40], 1, 2, &[0x010203]);
+        c.req32(55, 0, &[gc, win, 4, 0xA0B0C0]);
+        let area = [win, x11_pair(3, 3), x11_pair(3, 2), !0];
+        c.req32(73, 2, &area);
+        c.sync_error(8, 73, win)?; // not viewable
+        c.req32(8, 0, &[win]);
+        x11_fill(&mut c, win, gc, [4, 4, 10, 10]);
+        let n = c.req32(73, 2, &area);
+        let r = c.answer().ok_or("no GetImage reply")?;
+        let words = |r: &[u8]| -> alloc::vec::Vec<u32> {
+            r[32..].chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect()
+        };
+        x11_want!(r[0] == 1 && r[1] == 24 && X11TestClient::u16_at(&r, 2) == n
+            && X11TestClient::u32_at(&r, 8) != 0, "GetImage reply starts {:?}", &r[..12.min(r.len())]);
+        let (bg, fg) = (0x010203, 0xA0B0C0);
+        x11_want!(words(&r) == [bg, bg, bg, bg, fg, fg], "GetImage pixels {:x?}", words(&r));
+        c.req32(73, 2, &[win, x11_pair(4, 4), x11_pair(1, 1), 0xFF00]);
+        let r = c.answer().ok_or("no GetImage reply")?;
+        x11_want!(words(&r) == [0xB000], "GetImage with a plane mask {:x?}", words(&r));
+
+        c.req32(53, 24, &[pix, win, x11_pair(8, 8)]);
+        x11_fill(&mut c, pix, gc, [0, 0, 8, 8]);
+        c.req32(73, 2, &[pix, 0, x11_pair(8, 8), !0]);
+        let r = c.answer().ok_or("no GetImage reply for a pixmap")?;
+        x11_want!(words(&r) == [fg; 64] && X11TestClient::u32_at(&r, 8) == 0, "GetImage of a pixmap");
+        c.req32(53, 32, &[deep, win, x11_pair(2, 1)]);
+        c.req32(72, 2, &[deep, gc, x11_pair(2, 1), 0, 32 << 8, 0x8011_2233, 7]);
+        c.req32(73, 2, &[deep, 0, x11_pair(2, 1), !0]);
+        let r = c.answer().ok_or("no GetImage reply for depth 32")?;
+        x11_want!(r[1] == 32 && words(&r) == [0x8011_2233, 7], "GetImage at depth 32 {:x?}", words(&r));
+
+        for (drawable, at, size) in [(win, x11_pair(39, 0), x11_pair(2, 1)), (win, x11_pair(-1, 0), x11_pair(2, 1)),
+                                     (pix, x11_pair(0, 8), x11_pair(1, 1))] {
+            c.req32(73, 2, &[drawable, at, size, !0]);
+            c.sync_error(8, 73, drawable)?;
+        }
+        c.req32(12, 0, &[win, 1, (-5i32) as u32]);
+        c.req32(73, 2, &[win, 0, x11_pair(10, 1), !0]);
+        c.sync_error(8, 73, win)?; // partly off the screen
+        for (class, ask, want) in [(0, (200, 16), (64, 16)), (1, (17, 9), (17, 9)), (2, (8, 8), (8, 8))] {
+            c.req32(97, class, &[win, x11_pair(ask.0, ask.1)]);
+            let r = c.answer().ok_or("no QueryBestSize reply")?;
+            let got = (X11TestClient::u16_at(&r, 8) as i32, X11TestClient::u16_at(&r, 10) as i32);
+            x11_want!(r[0] == 1 && got == want, "QueryBestSize class {}: {:?}", class, got);
+        }
+        c.req32(97, 3, &[win, 0]);
+        c.sync_error(2, 97, 3)?;
+        // A reply that does not fit in the socket is refused, not cut.
+        c.req32(53, 24, &[pix + 100, win, x11_pair(200, 200)]);
+        c.req32(73, 2, &[pix + 100, 0, x11_pair(200, 200), !0]);
+        c.sync_error(11, 73, 0)
+    }
+    x11_report(NAME, run())
+}
+
+/// Requests with extreme values or a length that does not fit get their protocol
+/// error or are clipped; the server and the windows next door are unharmed.
+fn test_x11_malformed_drawing_requests() -> bool {
+    const NAME: &str = "X11 malformed and extreme drawing requests are contained";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const LOW: u32 = 0x8000_8000; // x = y = -32768
+        const HIGH: u32 = 0x7FFF_7FFF;
+        const MAX: u32 = 0xFFFF_FFFF;
+        const NONE: u8 = 0;
+        let mut c = x11_open()?;
+        let id = |n: u32| c.base + n;
+        let (win, gc, pix, near, big, new, pic, set, clip, bit, seg) =
+            (id(1), id(2), id(3), id(4), id(5), id(6), id(7), id(8), id(9), id(10), id(11));
+        let render = crate::x11::proto::RENDER_MAJOR_OPCODE;
+        x11_window(&mut c, win, 1, [0, 0, 40, 40], 1, 2, &[0]);
+        x11_window(&mut c, near, 1, [40, 0, 40, 40], 1, 2, &[0x5A5A5A]);
+        for w in [win, near] { c.req32(8, 0, &[w]); }
+        c.req32(55, 0, &[gc, win, 4, 9]);
+        c.req32(55, 0, &[clip, win, 4, 9]);
+        c.req32(53, 32, &[pix, win, x11_pair(3, 3)]);
+        c.req32(53, 1, &[bit, win, x11_pair(40, 40)]);
+        c.req32(render, 4, &[pic, pix, crate::x11::proto::PICT_FORMAT_ARGB32, 0]);
+        c.req32(render, 17, &[set, 1]);
+        use crate::ipc::sysv_shm;
+        let shm = crate::x11::proto::SHM_MAJOR_OPCODE;
+        let shmid = sysv_shm::shmget(sysv_shm::IPC_PRIVATE, 4096, 0) as u32;
+        c.req32(shm, 1, &[seg, shmid, 0]);
+        c.sync_clean()?;
+        let (render_error, shm_error) =
+            (crate::x11::proto::RENDER_FIRST_ERROR, crate::x11::proto::SHM_FIRST_ERROR);
+        let (unit, z24) = (x11_pair(1, 1), 24 | 2 << 8); // 1x1; depth 24, ZPixmap
+        let shape = x11_pair(0, 360 * 64);
+        // (what, opcode, second byte, body, error code or NONE)
+        let table: &[(&str, u8, u8, &[u32], u8)] = &[
+            ("pixmap 0x5", 53, 24, &[new, win, x11_pair(0, 5)], 2),
+            ("pixmap of depth 7", 53, 7, &[new, win, x11_pair(5, 5)], 2),
+            ("largest pixmap", 53, 32, &[new, win, MAX], 11),
+            ("rectangles, extreme", 70, 0, &[win, gc, LOW, MAX, HIGH, MAX, 0, 0, MAX, MAX], NONE),
+            ("rectangles into a pixmap", 70, 0, &[pix, gc, LOW, MAX, 0, MAX, HIGH, MAX], NONE),
+            ("one and a half rectangles", 70, 0, &[win, gc, 0, 0, 0], 16),
+            ("outlines, extreme", 67, 0, &[win, gc, LOW, MAX, HIGH, MAX, 0, 0], NONE),
+            ("lines, extreme", 65, 0, &[win, gc, LOW, HIGH, 0x7FFF_8000, 0x8000_7FFF, 0], NONE),
+            ("relative lines that wrap", 65, 1, &[win, gc, HIGH, HIGH, HIGH, LOW, LOW], NONE),
+            ("segments into a pixmap", 66, 0, &[pix, gc, LOW, HIGH, 0x7FFF_8000, 0x8000_7FFF], NONE),
+            ("half a segment", 66, 0, &[win, gc, 0], 16),
+            ("points, extreme", 64, 0, &[win, gc, LOW, HIGH, MAX, x11_pair(40, 40)], NONE),
+            ("bad coordinate mode", 64, 2, &[win, gc, 0], 2),
+            ("arcs, extreme", 68, 0, &[win, gc, LOW, MAX, shape, HIGH, MAX, MAX], NONE),
+            ("filled arcs, extreme", 71, 0, &[win, gc, LOW, MAX, shape, HIGH, MAX, LOW, 0, 0, 0], NONE),
+            ("filled arcs into a pixmap", 71, 0, &[pix, gc, LOW, MAX, shape, 0, MAX, shape], NONE),
+            ("arc cut short", 71, 0, &[win, gc, 0, MAX], 16),
+            ("polygon, extreme", 69, 0, &[win, gc, 0, LOW, 0x7FFF_8000, HIGH, 0x8000_7FFF], NONE),
+            ("polygon without points", 69, 0, &[win, gc, 0], NONE),
+            ("image without its pixels", 72, 2, &[win, gc, MAX, 0, 24 << 8], 16),
+            ("image one pixel short", 72, 2, &[win, gc, x11_pair(2, 2), 0, 24 << 8, 1, 2, 3], 16),
+            ("image with a pixel too many", 72, 2, &[win, gc, x11_pair(1, 1), 0, 24 << 8, 1, 2], 16),
+            ("image without a header", 72, 2, &[win, gc], 16),
+            ("bitmap one row short", 72, 0, &[bit, gc, x11_pair(33, 2), 0, 1 << 8, 0, 0, 0], 16),
+            ("small image in an unannounced layout", 72, 2, &[bit, gc, x11_pair(33, 1), 0, 1 << 8, 0, 0, 0, 0, 0], NONE),
+            ("image at the far corner", 72, 2, &[win, gc, x11_pair(2, 1), HIGH, 24 << 8, 1, 2], NONE),
+            ("image of another depth", 72, 2, &[win, gc, x11_pair(1, 1), 0, 32 << 8, 1], 8),
+            ("copy, everything maximal", 62, 0, &[pix, pix, gc, HIGH, LOW, MAX], NONE),
+            ("copy from far away", 62, 0, &[win, win, gc, LOW, HIGH, MAX], NONE),
+            ("copy without a size", 62, 0, &[win, win, gc, 0, 0], 16),
+            ("clear, extreme", 61, 1, &[win, LOW, MAX], NONE),
+            ("clear at the far corner", 61, 1, &[win, HIGH, 0], NONE),
+            ("clear a pixmap", 61, 0, &[pix, 0, 0], 3),
+            ("largest image back", 73, 2, &[win, 0, MAX, MAX], 8),
+            ("empty image back", 73, 2, &[pix, 0, 0, MAX], 8),
+            ("image back in no format", 73, 3, &[pix, 0, x11_pair(1, 1), MAX], 2),
+            ("context with missing values", 55, 0, &[new, win, 0x7F_FFFF, 3], 16),
+            ("context with an unknown field", 55, 0, &[new, win, 1 << 23], 2),
+            ("change with missing values", 56, 0, &[gc, 0xC, 3], 16),
+            ("half a clip rectangle", 59, 0, &[gc, 0, 0], 16),
+            ("extreme clip", 59, 0, &[clip, LOW, LOW, MAX, HIGH, MAX, 0, MAX], NONE),
+            ("drawing through it", 70, 0, &[win, clip, LOW, MAX, 0, MAX], NONE),
+            ("dash count too large", 58, 0, &[gc, 0xFFFF_0000], 16),
+            ("no dashes", 58, 0, &[gc, 0], 2),
+            ("unknown drawable", 70, 0, &[new, gc, 0, MAX], 9),
+            ("unknown context", 70, 0, &[win, new, 0, MAX], 13),
+            ("a context as drawable", 70, 0, &[gc, gc, 0, MAX], 9),
+            ("text cut short", 76, 200, &[win, gc, 0], 16),
+            ("text at the far corner", 76, 4, &[win, gc, HIGH, 0x41414141], NONE),
+            ("composite, extreme", render, 8, &[3, pic, 0, pic, HIGH, 0, LOW, MAX], NONE),
+            ("composite from far away", render, 8, &[1, pic, 0, pic, LOW, 0, HIGH, MAX], NONE),
+            ("composite cut short", render, 8, &[3, pic, 0, pic], 16),
+            ("fill by RENDER, extreme", render, 26, &[1, pic, MAX, MAX, LOW, MAX, HIGH, MAX], NONE),
+            ("glyph without its mask", render, 20, &[set, 1, 65, MAX, 0, 0], 16),
+            ("more glyphs than sent", render, 20, &[set, MAX, 65], 16),
+            ("window 0x0", 1, 0, &[new, 1, 0, 0, 1 << 16, 0, 0], 2),
+            ("window with a missing value", 1, 0, &[new, 1, 0, MAX, 1 << 16, 0, 0x802, 0], 16),
+            ("window in no window", 1, 0, &[new, clip, 0, MAX, 1 << 16, 0, 0], 3),
+            ("window inside itself", 1, 0, &[new, new, 0, MAX, 1 << 16, 0, 0], 3),
+            ("window of class 3", 1, 0, &[new, 1, 0, MAX, 3 << 16, 0, 0], 2),
+            ("window of depth 9", 1, 9, &[new, 1, 0, MAX, 1 << 16, 0, 0], 8),
+            ("largest window", 1, 0, &[big, 1, LOW, MAX, 1 << 16, 0, 0], NONE),
+            ("map it", 8, 0, &[big], NONE),
+            ("draw into it", 70, 0, &[big, gc, LOW, MAX, HIGH, MAX], NONE),
+            ("resize to nothing", 12, 0, &[win, 0xC, 0, 0], 2),
+            ("resize to the largest size", 12, 0, &[win, 0xC, 0xFFFF, 0xFFFF], NONE),
+            ("copy within it", 62, 0, &[win, win, gc, HIGH, LOW, MAX], NONE),
+            ("and back to its size", 12, 0, &[win, 0xC, 40, 40], NONE),
+            ("resize with missing values", 12, 0, &[win, 0xC, 5], 16),
+            ("place next to no sibling", 12, 0, &[win, 0x60, new, 0], 8),
+            ("place next to itself", 12, 0, &[win, 0x60, win, 0], 8),
+            ("a window freed as pixmap", 54, 0, &[win], 4),
+            ("a window freed as context", 60, 0, &[win], 13),
+            ("a window closed as font", 46, 0, &[win], 7),
+            ("a window freed as picture", render, 7, &[win], render_error + 1),
+            ("a window freed as glyph set", render, 19, &[win], render_error + 3),
+            ("a context freed as pixmap", 54, 0, &[gc], 4),
+            ("picture cut short", render, 4, &[new, pix, 0], 16),
+            ("picture with a missing value", render, 4, &[new, pix, 0, 1], 16),
+            ("glyph set cut short", render, 17, &[new], 16),
+            ("text of glyphs cut short", render, 23, &[3, pic, pic, 0], 16),
+            ("segment that does not exist", shm, 1, &[new, MAX, 0], 10),
+            ("attach cut short", shm, 1, &[new, shmid], 16),
+            ("detach what is not attached", shm, 2, &[new], shm_error),
+            ("shared pixmap cut short", shm, 5, &[new], 16),
+            ("shared pixmap 0x5", shm, 5, &[new, win, x11_pair(0, 5), 24, seg, 0], 2),
+            ("shared pixmap of depth 25", shm, 5, &[new, win, x11_pair(5, 5), 25, seg, 0], 2),
+            ("shared pixmap in no segment", shm, 5, &[new, win, x11_pair(5, 5), 24, new, 0], shm_error),
+            ("largest shared pixmap", shm, 5, &[new, win, MAX, 24, seg, 0], 10),
+            ("shared pixmap far behind the end", shm, 5, &[new, win, x11_pair(1, 1), 24, seg, MAX], 10),
+            ("shared image cut short", shm, 3, &[win, gc], 16),
+            ("shared image far behind the end", shm, 3, &[win, gc, unit, 0, unit, 0, z24, seg, MAX], 10),
+            ("largest shared image", shm, 3, &[win, gc, MAX, 0, MAX, LOW, z24, seg, 0], 10),
+            ("part outside the shared image", shm, 3, &[win, gc, unit, unit, unit, 0, z24, seg, 0], 2),
+            ("shared image in no format", shm, 3, &[win, gc, unit, 0, unit, 0, 24 | 3 << 8, seg, 0], 2),
+            ("shared image in no segment", shm, 3, &[win, gc, unit, 0, unit, 0, z24, new, 0], shm_error),
+            ("move out of sight", 12, 0, &[near, 3, 0x8000, 0x8000], NONE),
+            ("and back", 12, 0, &[near, 3, 40, 0], NONE),
+        ];
+        for &(what, op, detail, body, want) in table {
+            c.req32(op, detail, body);
+            let errors = c.sync().map_err(|e| alloc::format!("{}: {}", what, e))?;
+            let got: alloc::vec::Vec<(u8, u8)> = errors.iter().map(|e| (e[1], e[10])).collect();
+            x11_want!(if want == NONE { got.is_empty() } else { got == [(want, op)] },
+                "{}: errors (code, opcode) {:?}, want {}", what, got, want);
+        }
+        c.req32(shm, 2, &[seg]);
+        c.sync_clean()?;
+        sysv_shm::shmctl(shmid, sysv_shm::IPC_RMID, 0);
+        x11_pixels("the window next to it", near, &[(0, 0, 0x5A5A5A), (39, 39, 0x5A5A5A)])?;
+
+        // One client cannot take all memory, and gets its share back.
+        for round in 0..2 {
+            let mut refused = 0;
+            for i in 0..12 {
+                c.req32(53, 24, &[c.base + 100 + i, win, x11_pair(2048, 2048)]);
+                refused += c.sync()?.iter().filter(|e| e[1] == 11).count();
+            }
+            x11_want!(refused > 0 && refused < 12, "round {}: {} of 12 pixmaps refused", round, refused);
+            for i in 0..12 { c.req32(54, 0, &[c.base + 100 + i]); }
+            c.sync()?;
+        }
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// ConfigureWindow stack-modes, and ConfigureNotify only for a change.
+fn test_x11_stack_modes() -> bool {
+    const NAME: &str = "X11 stack-modes look at what overlaps; ConfigureNotify means a change";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (parent, a, b, far) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4);
+        x11_window(&mut c, parent, 1, [0, 0, 100, 100], 1, 2, &[0]);
+        // a and b overlap around (15, 15); `far` touches neither.
+        for (w, x, color) in [(a, 0, 0xA), (b, 10, 0xB), (far, 60, 0xF)] {
+            x11_window(&mut c, w, parent, [x, x, 20, 20], 1, 0x802, &[color, 1 << 17]);
+            c.req32(8, 0, &[w]);
+        }
+        c.req32(8, 0, &[parent]);
+        c.sync_clean()?;
+        c.events.clear();
+        const ABOVE: u32 = 0;
+        const BELOW: u32 = 1;
+        const TOP_IF: u32 = 2;
+        const BOTTOM_IF: u32 = 3;
+        const OPPOSITE: u32 = 4;
+        // (window, sibling or 0, mode, colour at (15, 15) after it, windows told)
+        for (step, &(w, sibling, mode, color, told)) in [
+            (b, 0, TOP_IF, 0xB, 0),         // nothing hides b
+            (b, a, BOTTOM_IF, 0xA, 1),      // b hides a
+            (b, 0, BOTTOM_IF, 0xA, 0),      // and now it hides nothing
+            (b, far, TOP_IF, 0xA, 0),       // `far` does not hide it
+            (b, a, TOP_IF, 0xB, 1),
+            (b, 0, OPPOSITE, 0xA, 1),       // hides a: to the bottom
+            (b, 0, OPPOSITE, 0xB, 1),       // hidden by a: to the top
+            (far, 0, OPPOSITE, 0xB, 0),     // neither
+            (a, b, ABOVE, 0xA, 1),
+            (a, b, BELOW, 0xB, 1),
+            (a, b, BELOW, 0xB, 0),          // it is there already
+        ].iter().enumerate() {
+            if sibling == 0 { c.req32(12, 0, &[w, 0x40, mode]); }
+            else { c.req32(12, 0, &[w, 0x60, sibling, mode]); }
+            c.sync_clean()?;
+            let got = x11_screen()[15 * 1024 + 15];
+            x11_want!(got == color, "step {}: {:#x} is on top, want {:#x}", step, got, color);
+            let events: alloc::vec::Vec<(u8, u32)> = c.events.drain(..)
+                .map(|e| (e[0], X11TestClient::u32_at(&e, 4))).collect();
+            x11_want!(events == alloc::vec![(22, w); told], "step {}: events {:?}", step, events);
+        }
+        // The overlap counts where the window will be.
+        c.req32(12, 0, &[a, 0x43, 60, 60, TOP_IF]);
+        c.req32(12, 0, &[a, 0x43, 60, 60, TOP_IF]);
+        c.sync_clean()?;
+        x11_want!(x11_screen()[65 * 1024 + 65] == 0xA && c.events.len() == 1,
+            "moved under `far`: {:#x}, {} events", x11_screen()[65 * 1024 + 65], c.events.len());
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// A window with more pixels than the server keeps: a long list in a viewport.
+fn test_x11_very_large_window() -> bool {
+    const NAME: &str = "X11 windows larger than any surface can be mapped, drawn and scrolled";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const BACK: u32 = 0x202020;
+        let mut c = x11_open()?;
+        let (view, list, gc) = (c.base + 1, c.base + 2, c.base + 3);
+        x11_window(&mut c, view, 1, [100, 100, 200, 200], 1, 2, &[0xEE]);
+        x11_window(&mut c, list, view, [0, 0, 600, 20000], 1, 0x802, &[BACK, 0x8000]);
+        c.req32(55, 0, &[gc, view, 4, 0xC0]);
+        c.req32(8, 0, &[list]);
+        c.req32(8, 0, &[view]);
+        x11_exposed(&mut c)?;
+        x11_fill(&mut c, list, gc, [0, 150, 600, 100]);
+        let look = |what: &str, want: &[(usize, usize, u32)]| -> X11Check {
+            let s = x11_screen();
+            for &(x, y, v) in want {
+                x11_want!(s[y * 1024 + x] == v, "{}: screen ({},{}) is {:#x}, want {:#x}",
+                    what, x, y, s[y * 1024 + x], v);
+            }
+            Ok(())
+        };
+        look("drawn", &[(100, 249, BACK), (100, 250, 0xC0), (299, 299, 0xC0), (300, 250, X11_DESKTOP), (100, 300, X11_DESKTOP)])?;
+        // Scrolled by 100: the upper half is still there, the lower one is new.
+        c.req32(12, 0, &[list, 2, (-100i32) as u32]);
+        let got = x11_exposed(&mut c)?;
+        x11_want!(got == [(list, [0, 200, 200, 100], 0)], "scroll by 100: {:?}", got);
+        look("scrolled", &[(100, 149, BACK), (100, 150, 0xC0), (100, 199, 0xC0), (100, 200, BACK), (100, 299, BACK)])?;
+        c.req32(12, 0, &[list, 2, (-19900i32) as u32]);
+        let got = x11_exposed(&mut c)?;
+        x11_want!(got == [(list, [0, 19900, 200, 100], 0)], "scroll to the end: {:?}", got);
+        look("at the end", &[(100, 100, BACK), (100, 199, BACK), (100, 200, 0xEE)])?;
+        // Small enough to be kept whole again.
+        c.req32(12, 0, &[list, 0xA, 0, 300]);
+        let got = x11_exposed(&mut c)?;
+        x11_want!(got == [(list, [0, 0, 600, 300], 0)], "made small: {:?}", got);
+        x11_fill(&mut c, list, gc, [0, 0, 600, 300]);
+        x11_pixels("made small", list, &[(599, 299, 0xC0)])?;
+        c.sync_clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// No request takes a window out of the tree but those that destroy it, and the
+/// root cannot be destroyed.
+fn test_x11_window_tree_is_kept_whole() -> bool {
+    const NAME: &str = "X11 window tree: only DestroyWindow removes windows, and not the root";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let (mut c, mut other) = (x11_open()?, x11_open()?);
+        let (top, child, theirs) = (c.base + 1, c.base + 2, other.base + 1);
+        x11_window(&mut other, theirs, 1, [50, 0, 40, 40], 1, 2, &[0xAB]);
+        other.req32(8, 0, &[theirs]);
+        for request in [4, 10] {
+            c.req32(request, 0, &[1]);
+            c.sync_clean()?;
+            other.sync_clean()?;
+            x11_want!(x11_pixel(theirs, 0, 0) == 0xAB && x11_screen()[50] == 0xAB,
+                "request {} on the root took another client's window", request);
+        }
+        x11_window(&mut c, top, 1, [0, 0, 40, 40], 1, 2, &[0]);
+        x11_window(&mut c, child, top, [0, 0, 40, 40], 1, 2, &[0]);
+        for w in [child, top] { c.req32(8, 0, &[w]); }
+        c.sync_clean()?;
+        c.req32(54, 0, &[top]);
+        c.sync_error(4, 54, top)?;
+        x11_window(&mut c, top, child, [0, 0, 40, 40], 1, 2, &[0]);
+        c.sync_error(14, 1, top)?; // the id is still in use
+        c.req32(4, 0, &[top]);
+        c.sync_clean()?;
+        for w in [top, child] {
+            c.req32(8, 0, &[w]);
+            c.sync_error(3, 8, w)?;
+        }
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// Send one request of any length in the BIG-REQUESTS form.  Returns the clock
+/// ticks the server spent on it once all of it had arrived.
+fn x11_big(c: &mut X11TestClient, op: u8, detail: u8, words: &[u32]) -> u64 {
+    let mut r = alloc::vec::Vec::with_capacity(8 + words.len() * 4);
+    r.extend_from_slice(&[op, detail, 0, 0]);
+    r.extend_from_slice(&(words.len() as u32 + 2).to_le_bytes());
+    for w in words { r.extend_from_slice(&w.to_le_bytes()); }
+    let last = (r.len() - 1) / 4096 * 4096;
+    let mut off = 0;
+    while off < last {
+        off += crate::net::unix::write(c.fd, &r[off..last.min(off + 16384)]).max(0) as usize;
+        crate::x11::poll();
+    }
+    crate::net::unix::write(c.fd, &r[last..]);
+    c.seq = c.seq.wrapping_add(1);
+    let start = crate::arch::x86_64::irq::get_ticks();
+    crate::x11::poll();
+    crate::arch::x86_64::irq::get_ticks() - start
+}
+
+/// The CPU is not preempted while the server works, so one request, and one turn of
+/// a client, must come to an end soon, whatever is asked for.
+fn test_x11_request_work_is_bounded() -> bool {
+    const NAME: &str = "X11 the work of one request and of one turn is bounded";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        // A quarter of what the scheduler's watchdog allows; an emulated CPU needs
+        // a small part of it.
+        const LIMIT: u64 = 3000;
+        const ALLOC: u8 = 11;
+        let mut c = x11_open()?;
+        let (win, gc, clip, pix, set) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 5);
+        let render = crate::x11::proto::RENDER_MAJOR_OPCODE;
+        x11_window(&mut c, win, 1, [0, 0, 1920, 1080], 1, 2, &[0]);
+        c.req32(8, 0, &[win]);
+        c.req32(55, 0, &[gc, win, 5, 6, 1]); // xor with 1
+        c.req32(55, 0, &[clip, win, 4, 9]);
+        c.req32(53, 32, &[pix, win, x11_pair(32767, 255)]);
+        c.req32(render, 17, &[set, 1]);
+        c.sync_clean()?;
+        let list = |head: &[u32], n: usize, f: &dyn Fn(i32) -> alloc::vec::Vec<u32>| {
+            let mut words = head.to_vec();
+            for i in 0..n { words.extend(f(i as i32)); }
+            words
+        };
+        let screen = x11_pair(1920, 1080);
+        let cases: [(&str, u8, u8, alloc::vec::Vec<u32>, Option<u8>); 9] = [
+            ("thirty full rectangles", 70, 0, list(&[win, gc], 30, &|_| alloc::vec![0, screen]), None),
+            ("a thousand small arcs", 68, 0, list(&[win, gc], 1000, &|i|
+                alloc::vec![x11_pair(i, i % 1000), x11_pair(12, 12), x11_pair(0, 360 * 64)]), None),
+            ("half a million clip rectangles", 59, 0, list(&[clip, 0], 500_000, &|i|
+                alloc::vec![x11_pair(i % 16000 * 2, i / 16000 * 2), x11_pair(1, 1)]), None),
+            ("long lines through them", 66, 0, list(&[pix, clip], 8, &|_|
+                alloc::vec![0, x11_pair(32766, 254)]), None),
+            ("too many full rectangles", 70, 0, list(&[win, gc], 100_000, &|_| alloc::vec![0, screen]), Some(ALLOC)),
+            ("too many large arcs", 68, 0, list(&[win, gc], 100_000, &|_|
+                alloc::vec![0, screen, x11_pair(0, 360 * 64)]), Some(ALLOC)),
+            ("a polygon with too many edges", 69, 0, list(&[win, gc, 0], 200_000, &|i|
+                alloc::vec![x11_pair(i % 1900, (i & 1) * 1080)]), Some(ALLOC)),
+            ("a hundred thousand glyphs", render, 20, {
+                let mut words = list(&[set, 100_000], 100_000, &|i| alloc::vec![i as u32]);
+                words.resize(words.len() + 300_000, 0);
+                words
+            }, None),
+            ("which are freed", render, 22, list(&[set], 100_000, &|i| alloc::vec![i as u32]), None),
+        ];
+        for (what, op, detail, words, want) in cases {
+            let ticks = x11_big(&mut c, op, detail, &words);
+            let errors: alloc::vec::Vec<u8> = c.sync()?.iter().map(|e| e[1]).collect();
+            test_println!("  {}: {} ticks, errors {:?}", what, ticks, errors);
+            x11_want!(ticks < LIMIT, "{} took {} ticks", what, ticks);
+            x11_want!(errors.iter().copied().eq(want), "{}: errors {:?}, want {:?}", what, errors, want);
+        }
+
+        // Many requests at once: another client is served before all are done, and
+        // none is lost.
+        x11_fill(&mut c, win, clip, [0, 0, 0, 0]);
+        c.req32(61, 0, &[win, 0, 0]);
+        let mut other = x11_open()?;
+        let mut batch = alloc::vec::Vec::new();
+        for _ in 0..501 {
+            for w in [70 | 5 << 16, win, gc, 0, screen] { batch.extend_from_slice(&w.to_le_bytes()); }
+            c.seq = c.seq.wrapping_add(1);
+        }
+        crate::net::unix::write(c.fd, &batch);
+        let start = crate::arch::x86_64::irq::get_ticks();
+        other.sync_clean()?;
+        let ticks = crate::arch::x86_64::irq::get_ticks() - start;
+        let last = c.req(43, 0, &[]);
+        let mut turns = 1;
+        let reply = loop {
+            if let Some(r) = c.answer() { break r; }
+            turns += 1;
+            x11_want!(turns < 5000, "the requests are never done");
+            crate::x11::poll();
+        };
+        test_println!("  batch: first turn {} ticks, {} turns", ticks, turns);
+        x11_want!(reply[0] == 1 && X11TestClient::u16_at(&reply, 2) == last, "answer {:?}", &reply[..8]);
+        x11_want!(ticks < 500, "another client waited {} ticks", ticks);
+        x11_pixels("after an odd number of xor fills", win, &[(0, 0, 1), (1919, 1079, 1)])
+    }
+    x11_report(NAME, run())
+}
+
+/// Work that touches no pixel is work too: finding out that a list lies outside
+/// every window, and giving many windows their background back.
+fn test_x11_work_without_pixels_is_bounded() -> bool {
+    const NAME: &str = "X11 requests that draw little are bounded as well";
+    test_header!(NAME);
+    const LIMIT: u64 = 3000; // see test_x11_request_work_is_bounded
+    const ALLOC: u8 = 11;
+    /// Many windows with a large background pixmap reappear in many pieces.
+    fn uncover() -> X11Check {
+        const WINDOWS: u32 = 440;
+        let mut c = x11_open()?;
+        let (tile, gc, cover) = (c.base + 1, c.base + 2, c.base + 3);
+        let (win, strip) = (c.base + 10, c.base + 600);
+        c.req32(53, 24, &[tile, 1, x11_pair(4096, 1920)]);
+        c.req32(55, 0, &[gc, tile, 4, 7]);
+        x11_fill(&mut c, tile, gc, [0, 0, 4096, 1920]);
+        c.req32(56, 0, &[gc, 4, 9]);
+        for i in 0..WINDOWS {
+            x11_window(&mut c, win + i, 1, [0, i as i32, 64, 1], 1, 0x801, &[tile, 0x8000]);
+            c.req32(8, 0, &[win + i]);
+            x11_fill(&mut c, win + i, gc, [0, 0, 64, 1]);
+            c.sync_clean()?;
+        }
+        for i in 0..31 {
+            x11_window(&mut c, strip + i, 1, [2 * i as i32 + 1, 0, 1, 500], 1, 2, &[0]);
+            c.req32(8, 0, &[strip + i]);
+        }
+        x11_window(&mut c, cover, 1, [0, 0, 64, 500], 1, 2, &[0]);
+        c.req32(8, 0, &[cover]);
+        c.sync_clean()?;
+        c.events.clear();
+        let start = crate::arch::x86_64::irq::get_ticks();
+        c.req32(10, 0, &[cover]);
+        let ticks = crate::arch::x86_64::irq::get_ticks() - start;
+        test_println!("  {} windows uncovered in 32 pieces each: {} ticks", WINDOWS, ticks);
+        x11_want!(ticks < LIMIT, "uncovering took {} ticks", ticks);
+        while c.answer().is_some() {}
+        x11_want!(c.events.iter().filter(|e| e[0] == 12).count() >= 32, "{} events", c.events.len());
+        // Background where the window is seen again, contents where it is not.
+        for id in [win, win + WINDOWS - 1] {
+            x11_pixels("uncovered", id, &[(0, 0, 7), (1, 0, 9), (2, 0, 7), (61, 0, 9), (63, 0, 7)])?;
+        }
+        Ok(())
+    }
+    /// Long lists beside the window, gone through for each of its inferiors.
+    fn beside() -> X11Check {
+        let mut c = x11_open()?;
+        let (win, gc) = (c.base + 1, c.base + 2);
+        x11_window(&mut c, win, 1, [0, 0, 100, 100], 1, 2, &[0]);
+        c.req32(8, 0, &[win]);
+        for child in win + 9..win + 489 {
+            let i = (child - win) as i32;
+            x11_window(&mut c, child, win, [i % 100, i / 100, 1, 1], 1, 2, &[0]);
+            c.req32(8, 0, &[child]);
+            c.sync_clean()?;
+        }
+        c.req32(55, 0, &[gc, win, 1 << 15, 1]); // IncludeInferiors
+        let far = |i: i32| x11_pair(2000 + (i & 1) * 1000, 2000 + (i & 1) * 999);
+        // Across the rows of the windows, but to the right of them.
+        let right = |i: i32| x11_pair(2000 + i % 1000, (i & 1) * 200 - 50);
+        let render = crate::x11::proto::RENDER_MAJOR_OPCODE;
+        let cases: [(&str, u8, u8, &[u32], i32, &dyn Fn(i32) -> u32); 7] = [
+            ("points", 64, 0, &[win, gc], 1_000_000, &far),
+            ("a line", 65, 0, &[win, gc], 1_000_000, &far),
+            ("segments", 66, 0, &[win, gc], 1_000_000, &far),
+            ("a polygon", 69, 0, &[win, gc, 0], 1_000_000, &far),
+            ("a polygon in the same rows", 69, 0, &[win, gc, 0], 1_000_000, &right),
+            ("arcs without a size", 71, 0, &[win, gc], 999_999, &|_| 0),
+            // The window is the destination; none of the glyph sets exists.
+            ("changes of the glyph set", render, 23, &[3, 0, win, 0, 0, 0], 1_000_000,
+                &|i| if i & 1 == 0 { 0xFF } else { 1 }),
+        ];
+        for (what, op, detail, head, n, word) in cases {
+            let mut words = head.to_vec();
+            words.extend((0..n).map(word));
+            let ticks = x11_big(&mut c, op, detail, &words);
+            let errors: alloc::vec::Vec<u8> = c.sync()?.iter().map(|e| e[1]).collect();
+            test_println!("  {}: {} ticks, errors {:?}", what, ticks, errors);
+            x11_want!(ticks < LIMIT, "{} took {} ticks", what, ticks);
+            x11_want!(errors == [ALLOC], "{}: errors {:?}, want Alloc", what, errors);
+        }
+        Ok(())
+    }
+    let (uncovered, listed) = (uncover(), beside());
+    x11_report(NAME, uncovered.and(listed))
+}
+
+/// The X server reads shared memory through a pin: a segment removed meanwhile
+/// keeps its frames until the pin is gone, and cannot be used any more.
+fn test_shm_segment_pin() -> bool {
+    const NAME: &str = "SysV shm: a pinned segment is freed when the last pin goes";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::ipc::sysv_shm::*;
+        let id = shmget(IPC_PRIVATE, 8192, 0) as u32;
+        let (phys, _) = segment_phys(id).ok_or("no segment")?;
+        let free = |phys: u64| !crate::mm::pmm::is_page_used_for_test((phys / 4096) as usize);
+        let (a, b) = (SegmentPin::new(id).ok_or("no pin")?, SegmentPin::new(id).ok_or("no pin")?);
+        x11_want!(a.bytes(0, 8192).map_or(false, |s| s.iter().all(|&v| v == 0)), "contents");
+        x11_want!(a.bytes(8192, 1).is_none() && a.bytes(usize::MAX, 2).is_none(), "bytes behind the end");
+        x11_want!(shmctl(id, IPC_RMID, 0) == 0, "IPC_RMID failed");
+        x11_want!(segment_phys(id).is_none() && SegmentPin::new(id).is_none() && shmat(id, 0, 0) == -22
+            && shmctl(id, IPC_RMID, 0) == -22, "a removed segment can still be used");
+        drop(a);
+        x11_want!(!free(phys), "freed while pinned");
+        drop(b);
+        x11_want!(free(phys) && free(phys + 4096), "not freed after the last pin");
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
 // ── Test 68: X11 RENDER — QueryExtension + QueryVersion + QueryPictFormats ───
 
 fn test_x11_render_query() -> bool {
@@ -30566,6 +31562,9 @@ fn test_x11_shm_put_image() -> bool {
         let _ = crate::net::unix::read(client, &mut drain);
     }
 
+    const GCID: u32 = 0x0074_0002;
+    x11_create_gc(client, GCID, WID);
+
     // ShmAttach: shmseg=0x00740100, shmid, read_only=0.
     const SHMSEG: u32 = 0x0074_0100;
     {
@@ -30587,7 +31586,7 @@ fn test_x11_shm_put_image() -> bool {
         req[1] = crate::x11::proto::SHM_PUT_IMAGE;
         req[2] = 10; // 10 words
         req[4..8].copy_from_slice(&WID.to_le_bytes());        // drawable
-        // gc at [8..12] is unused by our compositor (left 0).
+        req[8..12].copy_from_slice(&GCID.to_le_bytes());      // gc
         req[12..14].copy_from_slice(&(W as u16).to_le_bytes()); // total_width
         req[14..16].copy_from_slice(&(H as u16).to_le_bytes()); // total_height
         // src_x/src_y = 0
@@ -30714,6 +31713,9 @@ fn test_x11_shm_create_pixmap() -> bool {
         let _ = crate::net::unix::read(client, &mut drain);
     }
 
+    const GCID: u32 = 0x0075_0002;
+    x11_create_gc(client, GCID, WID);
+
     // ShmAttach: shmseg=0x00750100.
     const SHMSEG: u32 = 0x0075_0100;
     {
@@ -30763,7 +31765,7 @@ fn test_x11_shm_create_pixmap() -> bool {
         req[2] = 7;
         req[4..8].copy_from_slice(&PIXID.to_le_bytes());   // src = shm pixmap
         req[8..12].copy_from_slice(&WID.to_le_bytes());    // dst = window
-        // gc at [12..16] unused
+        req[12..16].copy_from_slice(&GCID.to_le_bytes());  // gc
         // src_x/src_y = 0, dst_x/dst_y = 0
         req[24..26].copy_from_slice(&(W as u16).to_le_bytes());  // width
         req[26..28].copy_from_slice(&(H as u16).to_le_bytes());  // height
@@ -30986,6 +31988,8 @@ fn test_x11_request_reassembly() -> bool {
     crate::x11::poll();
     let mut ev = [0u8; 64];
     let _ = crate::net::unix::read(client, &mut ev);
+    const GCID: u32 = 0x0071_0502;
+    x11_create_gc(client, GCID, WID);
     test_println!("  created + mapped 64×64 window ✓");
 
     const W: u32 = 64; const H: u32 = 64;
@@ -31000,6 +32004,7 @@ fn test_x11_request_reassembly() -> bool {
         r[1] = crate::x11::proto::IMAGE_FORMAT_ZPIXMAP;
         r[2] = units as u8; r[3] = (units >> 8) as u8;
         r[4..8].copy_from_slice(&WID.to_le_bytes());
+        r[8..12].copy_from_slice(&GCID.to_le_bytes());
         r[12] = W as u8; r[13] = (W >> 8) as u8;
         r[14] = H as u8; r[15] = (H >> 8) as u8;
         r[20] = 0;                                      // left-pad
@@ -31021,6 +32026,7 @@ fn test_x11_request_reassembly() -> bool {
         r[2] = 0; r[3] = 0;                            // 16-bit length = 0 → big
         r[4..8].copy_from_slice(&units.to_le_bytes()); // 32-bit length (units)
         r[8..12].copy_from_slice(&WID.to_le_bytes());  // drawable (body+0)
+        r[12..16].copy_from_slice(&GCID.to_le_bytes()); // gc (body+4)
         r[16] = W as u8; r[17] = (W >> 8) as u8;       // width  (body+8)
         r[18] = H as u8; r[19] = (H >> 8) as u8;       // height (body+10)
         r[24] = 0;                                      // left-pad (body+16)

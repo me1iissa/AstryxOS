@@ -21,7 +21,6 @@
 
 use super::*;
 use alloc::collections::VecDeque;
-use core::sync::atomic::AtomicI64;
 use proto::ROOT_WINDOW_ID as ROOT;
 
 /// Index of the pointer and the keyboard in [`Seat::dev`].
@@ -77,20 +76,13 @@ pub(super) fn server_time() -> u32 {
 /// Whether time `a` is later than `b`; server time wraps around.
 fn later(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) > 0 }
 
-/// Position for a new or raised window: above all its siblings.
-pub fn next_stack() -> i64 {
-    static NEXT: AtomicI64 = AtomicI64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 // ── Window tree snapshot ─────────────────────────────────────────────────────
 
 struct Node {
     id:       u32,
     parent:   u32,
-    /// Place of the window: client slot and index in its resource table.
+    /// Client slot.
     slot:     usize,
-    entry:    usize,
     stack:    i64,
     /// Position in the parent, then on the screen.
     rel:      (i32, i32),
@@ -113,24 +105,27 @@ struct Node {
 struct Tree(Vec<Node>);
 
 impl Tree {
-    /// `doomed` is a window about to be destroyed, or 0.
-    fn build(srv: &Server, doomed: u32) -> Tree {
+    fn build(srv: &Server) -> Tree { Tree::without(srv, &[]) }
+
+    /// The windows once those in `doomed` (sorted) are about to be destroyed.
+    fn without(srv: &Server, doomed: &[u32]) -> Tree {
         let mut t = Tree(vec![Node {
-            id: ROOT, parent: 0, slot: usize::MAX, entry: 0, stack: 0, rel: (0, 0), abs: (0, 0),
+            id: ROOT, parent: 0, slot: usize::MAX, stack: 0, rel: (0, 0), abs: (0, 0),
             size: (proto::SCREEN_WIDTH as i32, proto::SCREEN_HEIGHT as i32),
             mask: 0, no_propagate: 0, mapped: true, viewable: true, doomed: false, managed: false,
             popup: false,
         }]);
         for (slot, c) in srv.clients.iter().enumerate() {
             let Some(c) = c else { continue };
-            for (entry, r) in c.resources.entries.iter().enumerate() {
-                let Some(resource::Resource { id, body: ResourceBody::Window(w) }) = r else { continue };
+            for r in c.resources.entries.iter().flatten() {
+                let resource::Resource { id, body: ResourceBody::Window(w) } = r else { continue };
+                let going = doomed.binary_search(id).is_ok();
                 t.0.push(Node {
-                    id: *id, parent: w.parent, slot, entry, stack: w.stack,
+                    id: *id, parent: w.parent, slot, stack: w.stack,
                     rel: (w.x as i32, w.y as i32), abs: (0, 0),
                     size: (w.width as i32, w.height as i32),
                     mask: w.event_mask, no_propagate: w.do_not_propagate,
-                    mapped: w.mapped && *id != doomed, viewable: false, doomed: *id == doomed,
+                    mapped: w.mapped && !going, viewable: false, doomed: going,
                     managed: !w.override_redirect && w.class != 2, popup: w.override_redirect,
                 });
             }
@@ -182,29 +177,6 @@ impl Tree {
         }
         path
     }
-}
-
-/// Client slot and table index of every window, in the order in which they are
-/// painted: lower siblings first, and a window before its children.  This is
-/// the order the pointer looks through from the other end.
-pub(super) fn paint_order(srv: &Server) -> Vec<(usize, usize)> {
-    let t = Tree::build(srv, 0);
-    let mut order = Vec::with_capacity(t.0.len());
-    // Siblings together, the topmost first: `todo` is worked off from its end.
-    // A window whose parent is unknown is painted as if it were a top-level.
-    let parent = |n: &Node| if t.index(n.parent).is_some() { n.parent } else { ROOT };
-    let mut windows: Vec<(u32, &Node)> = t.0[1..].iter().map(|n| (parent(n), n)).collect();
-    windows.sort_unstable_by_key(|(p, n)| (*p, core::cmp::Reverse(n.stack)));
-    let children = |id: u32| {
-        let first = windows.partition_point(|(p, _)| *p < id);
-        windows[first..].iter().take_while(move |(p, _)| *p == id).map(|(_, n)| *n)
-    };
-    let mut todo: Vec<&Node> = children(ROOT).collect();
-    while let Some(n) = todo.pop() {
-        order.push((n.slot, n.entry));
-        todo.extend(children(n.id));
-    }
-    order
 }
 
 // ── Crossing and focus sequences ─────────────────────────────────────────────
@@ -600,20 +572,22 @@ impl Server {
 
     /// Give the focus to a top-level window and raise it, unless a window
     /// manager decides about that or the focus is in the window already.
-    /// Whether the window selected FocusChange plays no part.
-    fn focus_top_level(&mut self, t: &Tree, top: u32) -> Option<(Vec<Step>, u8)> {
+    /// Whether the window selected FocusChange plays no part.  `new` says that it
+    /// has just been mapped.
+    fn focus_top_level(&mut self, t: &Tree, top: u32, new: bool) -> Option<(Vec<Step>, u8)> {
         let n = t.get(top).filter(|n| n.managed && n.viewable && n.parent == ROOT)?;
         if self.has_window_manager() || self.focus_path().get(1) == Some(&top) { return None; }
-        self.raise(n);
+        if new { self.put_on_top(n); } else { draw::raise(self, top); }
         // The time of the last focus change stays: a client's own SetInputFocus
         // with the time of the event that caused this must still count.
         Some(self.move_focus(vec![ROOT, top], REVERT_POINTER_ROOT))
     }
 
-    /// Put a window above its siblings.
-    fn raise(&mut self, n: &Node) {
+    /// Put a window that has just been mapped above its siblings.  All of it was
+    /// exposed by that, so nothing more is due (see [`draw::raise`]).
+    fn put_on_top(&mut self, n: &Node) {
         if let Some(w) = self.clients[n.slot].as_mut().and_then(|c| c.resources.get_window_mut(n.id)) {
-            w.stack = next_stack();
+            w.stack = draw::next_stack();
         }
         crate::gui::compositor::damage_rect(n.abs.0, n.abs.1, n.size.0, n.size.1);
     }
@@ -723,7 +697,7 @@ impl Server {
 
     fn move_pointer(&mut self, x: i16, y: i16, state: u16, time: u32) {
         self.seat.pointer = (x, y);
-        let t = Tree::build(self, 0);
+        let t = Tree::build(self);
         // A move into another window is reported by the crossing events instead
         // of a MotionNotify.  A grab window is told in any case: it may have
         // selected no crossing events, and it has to learn where a drag ends.
@@ -751,13 +725,13 @@ impl Server {
             _           => (proto::EVENT_KEY_RELEASE, proto::EVENT_MASK_KEY_RELEASE),
         };
         let ev = event::Input::device(kind, detail, state, r.time);
-        let mut t = Tree::build(self, 0);
+        let mut t = Tree::build(self);
         if down && self.seat.dev[d].grab.is_none() {
             if d == PTR {
                 let top = self.pointer_path().get(1).copied().unwrap_or(0);
-                if let Some((steps, mode)) = self.focus_top_level(&t, top) {
+                if let Some((steps, mode)) = self.focus_top_level(&t, top, false) {
                     self.send_focus(&t, steps, mode);
-                    t = Tree::build(self, 0); // raised
+                    t = Tree::build(self); // raised
                 }
             }
             let grab = if d == KBD || state & BUTTONS == 0 {
@@ -843,7 +817,7 @@ pub fn inject_mouse_event(rx: i16, ry: i16, buttons: u8, prev_buttons: u8) {
 pub fn claims_pointer(x: i32, y: i32) -> bool {
     let srv = SERVER.lock();
     srv.initialized
-        && (srv.seat.dev[PTR].grab.is_some() || Tree::build(&srv, 0).hit(x, y).len() > 1)
+        && (srv.seat.dev[PTR].grab.is_some() || Tree::build(&srv).hit(x, y).len() > 1)
 }
 
 /// The user has turned to one of the desktop's own windows: X has no focus
@@ -851,7 +825,7 @@ pub fn claims_pointer(x: i32, y: i32) -> bool {
 pub fn release_focus() {
     let mut srv = SERVER.lock();
     if !srv.initialized || srv.focus_window == 0 { return; }
-    let t = Tree::build(&srv, 0);
+    let t = Tree::build(&srv);
     let (steps, mode) = srv.move_focus(Vec::new(), 0);
     srv.send_focus(&t, steps, mode);
 }
@@ -862,7 +836,7 @@ pub fn release_focus() {
 pub(super) fn windows_changed() { windows_changed_locked(&mut SERVER.lock()); }
 
 pub(super) fn windows_changed_locked(srv: &mut Server) {
-    let t = Tree::build(srv, 0);
+    let t = Tree::build(srv);
     srv.settle(&t);
     srv.drain();
 }
@@ -873,21 +847,22 @@ pub(super) fn windows_changed_locked(srv: &mut Server) {
 /// menu was created.
 pub(super) fn window_mapped(window: u32) {
     let mut srv = SERVER.lock();
-    let mut t = Tree::build(&srv, 0);
-    let focus = srv.focus_top_level(&t, window);
+    let mut t = Tree::build(&srv);
+    let focus = srv.focus_top_level(&t, window, true);
     let popup = t.get(window).filter(|n| n.popup && n.parent == ROOT && !srv.has_window_manager());
-    if let Some(n) = popup { srv.raise(n); }
-    if focus.is_some() || popup.is_some() { t = Tree::build(&srv, 0); }
+    if let Some(n) = popup { srv.put_on_top(n); }
+    if focus.is_some() || popup.is_some() { t = Tree::build(&srv); }
     srv.settle(&t);
     if let Some((steps, mode)) = focus { srv.send_focus(&t, steps, mode); }
     srv.drain();
 }
 
-/// A window is about to be destroyed, which begins with unmapping it.  The caller
-/// removes it and calls [`windows_changed_locked`], all under one lock: input that
-/// is processed in between, held or new, would find the window still there.
-pub(super) fn window_going(srv: &mut Server, window: u32) {
-    let t = Tree::build(srv, window);
+/// Windows (sorted by id) are about to be destroyed with their inferiors, which
+/// begins with unmapping them.  The caller removes them and calls
+/// [`windows_changed_locked`], all under one lock: input that is processed in
+/// between, held or new, would find the windows still there.
+pub(super) fn windows_going(srv: &mut Server, windows: &[u32]) {
+    let t = Tree::without(srv, windows);
     srv.settle(&t);
 }
 
@@ -896,7 +871,7 @@ pub(super) fn window_going(srv: &mut Server, window: u32) {
 pub(super) fn client_gone(srv: &mut Server, slot: usize) {
     srv.seat.passive.retain(|g| g.slot != slot);
     if srv.seat.hinted.map_or(false, |(i, _)| i == slot) { srv.seat.hinted = None; }
-    let t = Tree::build(srv, 0);
+    let t = Tree::build(srv);
     for d in [PTR, KBD] { if srv.seat.holds(d, slot) { srv.release(&t, d); } }
     srv.settle(&t);
     if srv.clients.iter().all(|c| c.is_none()) {
@@ -944,7 +919,7 @@ fn effective_time(time: u32, last: u32) -> Option<u32> {
 pub(super) fn op_grab_device(fd: u64, data: &[u8], seq: u16) {
     let d = if data[0] == proto::OP_GRAB_POINTER { PTR } else { KBD };
     request(fd, data, if d == PTR { 24 } else { 16 }, |srv, slot| {
-        let t = Tree::build(srv, 0);
+        let t = Tree::build(srv);
         let window = r32(data, 4);
         let (mask, confine_to, time, modes) = if d == PTR {
             (r16(data, 8), r32(data, 12), r32(data, 20), sync_modes(data[10], data[11])?)
@@ -980,7 +955,7 @@ pub(super) fn op_ungrab_device(fd: u64, data: &[u8]) {
         if srv.seat.holds(d, slot)
             && effective_time(r32(data, 4), srv.seat.dev[d].last_grab).is_some()
         {
-            let t = Tree::build(srv, 0);
+            let t = Tree::build(srv);
             srv.release(&t, d);
             srv.drain();
         }
@@ -992,7 +967,7 @@ pub(super) fn op_ungrab_device(fd: u64, data: &[u8]) {
 pub(super) fn op_grab_passive(fd: u64, data: &[u8]) {
     let d = if data[0] == proto::OP_GRAB_BUTTON { PTR } else { KBD };
     request(fd, data, if d == PTR { 24 } else { 16 }, |srv, slot| {
-        let t = Tree::build(srv, 0);
+        let t = Tree::build(srv);
         let window = r32(data, 4);
         let (mask, sync, confine_to, detail, modifiers) = if d == PTR {
             (r16(data, 8), sync_modes(data[10], data[11])?, r32(data, 12), data[20], r16(data, 22))
@@ -1046,7 +1021,7 @@ pub(super) fn op_ungrab_passive(fd: u64, data: &[u8]) {
     let d = if data[0] == proto::OP_UNGRAB_BUTTON { PTR } else { KBD };
     request(fd, data, 12, |srv, slot| {
         let (detail, window, modifiers) = (data[1], r32(data, 4), r16(data, 8));
-        known_window(&Tree::build(srv, 0), window)?;
+        known_window(&Tree::build(srv), window)?;
         check_combination(d, detail, modifiers)?;
         srv.seat.passive.retain(|g| !(g.slot == slot && covers(d, window, detail, modifiers, g)));
         Ok(())
@@ -1098,7 +1073,7 @@ pub(super) fn op_allow_events(fd: u64, data: &[u8]) {
                 }
                 2 if held => if let Some((r, state)) = srv.seat.dev[d].froze_on.take() {
                     let below = srv.seat.dev[d].grab.as_ref().map(|g| g.window());
-                    let t = Tree::build(srv, 0);
+                    let t = Tree::build(srv);
                     srv.release(&t, d);
                     srv.transition(r, state, below);
                 },
@@ -1115,7 +1090,7 @@ pub(super) fn op_set_input_focus(fd: u64, data: &[u8]) {
     request(fd, data, 12, |srv, _| {
         let (revert_to, focus) = (data[1], r32(data, 4));
         if revert_to > REVERT_PARENT { return Err((proto::ERR_VALUE, revert_to as u32)); }
-        let t = Tree::build(srv, 0);
+        let t = Tree::build(srv);
         // The path of None (0) is empty, like that of an unknown window.
         if focus != 0 && !known_window(&t, focus)?.viewable { return Err((proto::ERR_MATCH, 0)); }
         if let Some(time) = effective_time(r32(data, 8), srv.seat.last_focus) {
@@ -1138,7 +1113,7 @@ pub(super) fn op_get_input_focus(fd: u64, seq: u16) {
 /// QueryPointer (38).
 pub(super) fn op_query_pointer(fd: u64, data: &[u8], seq: u16) {
     request(fd, data, 8, |srv, slot| {
-        let t = Tree::build(srv, 0);
+        let t = Tree::build(srv);
         let window = r32(data, 4);
         let (x, y) = srv.seat.pointer;
         let (ax, ay) = known_window(&t, window)?.abs;
