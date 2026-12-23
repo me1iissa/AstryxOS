@@ -324,8 +324,8 @@ pub const GLX_MAJOR_OPCODE:       u8 = 146; // GLX
 // these dynamically as extensions initialise; we use fixed, non-overlapping bases
 // above the 64 core event codes, matching the per-extension event/error counts
 // from each extension's published protocol (SHAPE: 1 event; XInput: events +
-// 5 errors; XKEYBOARD: 1 event, 1 error; XFIXES: 1 event, 1 error; RANDR: 2
-// events, 4 errors; DAMAGE: 1 event, 1 error; SYNC: 2 events, 2 errors; RENDER:
+// 5 errors; XKEYBOARD: 1 event, 1 error; XFIXES: 2 events, 2 errors; RANDR: 2
+// events, 5 errors; DAMAGE: 1 event, 1 error; SYNC: 2 events, 3 errors; RENDER:
 // 0 events, 5 errors).  Extensions with no events use first_event 0.
 pub const SHAPE_FIRST_EVENT:     u8 = 64;  pub const SHAPE_FIRST_ERROR:     u8 = 0;
 pub const XINPUT_FIRST_EVENT:    u8 = 66;  pub const XINPUT_FIRST_ERROR:    u8 = 129;
@@ -340,11 +340,13 @@ pub const RENDER_ERR_PICTURE:    u8 = RENDER_FIRST_ERROR + 1;
 pub const RENDER_ERR_GLYPH_SET:  u8 = RENDER_FIRST_ERROR + 3;
 pub const SHM_FIRST_EVENT:       u8 = 65;  pub const SHM_FIRST_ERROR:       u8 = 128;
 pub const SHM_ERR_SEG:           u8 = SHM_FIRST_ERROR; // the only one: BadShmSeg
-// GLX defines 14 errors (GLXBadContext..GLXBadProfileARB) and 0 events; per the
-// GLX X-protocol encoding (OpenGL GLX extension §Protocol Encoding) first_event
-// is 0 for an extension with no events.  We allocate the 14-error block at 156..
-// (SYNC ends at 154, leaving 155 free; start at 156 for a one-code margin).
-pub const GLX_FIRST_EVENT:       u8 = 0;   pub const GLX_FIRST_ERROR:       u8 = 156;
+// GLX defines 17 event codes and 14 errors (__GLX_NUMBER_EVENTS and
+// __GLX_NUMBER_ERRORS in the published header GL/glxproto.h).  A GL client
+// library installs its event converter on all 17 codes from first_event, even
+// though this server sends no GLX events; a base of 0 would hand it the core
+// key, button, motion, crossing, focus and Expose events, which it discards.
+// Events 94..=110 follow SYNC (92..=93); errors 156..=169 follow SYNC (153..=155).
+pub const GLX_FIRST_EVENT:       u8 = 94;  pub const GLX_FIRST_ERROR:       u8 = 156;
 
 // ── MIT-SHM minor opcodes ──────────────────────────────────────────────────────
 pub const SHM_QUERY_VERSION:  u8 = 0;
