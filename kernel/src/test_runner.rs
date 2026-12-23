@@ -1214,6 +1214,9 @@ pub fn run() -> ! {
     total += 1;
     if test_damage_region() { passed += 1; }
 
+    total += 1;
+    if test_compositor_partial_frame_keeps_stacking() { passed += 1; }
+
     // ── Test 206: /proc/self/{mountinfo,cgroup,oom_score_adj} — Mozilla sandbox unblock
     //
     // Placed BEFORE Test 40 (Desktop Launch) which has pre-existing flakiness
@@ -1239,6 +1242,21 @@ pub fn run() -> ! {
 
     total += 1;
     if test_desktop_launch() { passed += 1; }
+
+    // Both need the desktop windows the test above has just made.
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_desktop_runs_started_programs() { passed += 1; }
+
+        total += 1;
+        if test_desktop_program_that_prints_beside_busy_ones() { passed += 1; }
+
+        total += 1;
+        if test_desktop_launch_refusals_stay_visible() { passed += 1; }
+    }
+    total += 1;
+    if test_ps2_mouse_packet_decoding() { passed += 1; }
 
     total += 1;
     if test_console_not_given_away_by_desktop() { passed += 1; }
@@ -16993,6 +17011,62 @@ fn test_damage_region() -> bool {
     ok
 }
 
+/// A frame that repaints only parts of the screen must leave overlapping native
+/// windows as a full frame shows them.  A window drawn beyond the part it is
+/// repainted for would cover an upper window: in a part repainted earlier in the
+/// same frame, which reaches the screen, or in the rest of the backbuffer.
+fn test_compositor_partial_frame_keeps_stacking() -> bool {
+    use crate::gui::compositor::{compose, damage, with_compositor};
+    use crate::wm::{window::{self, WindowStyle}, zorder};
+    const LOW: u32 = 0xFF11_1111;
+    const TOP: u32 = 0xFF22_2222;
+    test_header!("Compositor partial frame keeps the window stacking");
+
+    let make = |title: &str, x: i32, y: i32, size: u32, color: u32| {
+        let w = window::create_window("Default", title, x, y, size, size,
+            WindowStyle::borderless(), None);
+        window::with_window_mut(w, |w| w.surface.fill(color));
+        window::show_window(w, true);
+        zorder::bring_to_front(w);
+        w
+    };
+    let low = make("lower", 300, 300, 300, LOW);
+    let top = make("upper", 400, 400, 100, TOP);
+    let pixel = |x: usize, y: usize| with_compositor(|c|
+        c.backbuffer.get(y * c.screen_width as usize + x).copied()).flatten().unwrap_or(0);
+    let pointer = |x: i32, y: i32| {
+        crate::drivers::mouse::set_state(x, y, 0);
+        crate::gui::input::pump_input();
+    };
+
+    // The pointer goes from the overlap to the lower window alone: two damaged
+    // cells, repainted in this order.
+    pointer(450, 450);
+    damage();
+    compose();
+    let full = (pixel(480, 480), pixel(350, 350));
+    pointer(320, 320);
+    compose();
+    let left = pixel(455, 455);  // in the cell the pointer left
+    let apart = pixel(480, 480); // in neither cell
+
+    pointer(5, 5);
+    window::destroy_window(top);
+    window::destroy_window(low);
+    damage();
+    compose();
+
+    let ok = full == (TOP, LOW) && left == TOP && apart == TOP;
+    if ok {
+        test_pass!("Compositor partial frame keeps the window stacking");
+    } else {
+        test_fail!("compositor partial frame",
+            "full frame {:x?}, then in the cell the pointer left {:#x}, apart from both cells {:#x}; want {:#x} on top",
+            full, left, apart, TOP);
+    }
+    ok
+}
+
 // ── Test 728: mouse position-update zero screen dims guard ──────────────────
 
 /// Regression test for a startup-race panic: `gui::desktop::init` calls
@@ -17113,6 +17187,321 @@ fn test_desktop_launch() -> bool {
     }
 
     if ok { test_pass!("Desktop Launch"); }
+    ok
+}
+
+/// Post the key messages for `line` and Enter to the terminal window, as the
+/// input pump does.  Lower-case letters, digits, '/' and ' ' only.
+#[cfg(feature = "test-mode")]
+fn type_in_desktop_terminal(line: &str) {
+    use crate::msg::message::{WM_KEYDOWN, WM_KEYUP};
+    let Some(hwnd) = crate::gui::terminal::terminal_handle() else { return };
+    for b in line.bytes().chain(core::iter::once(b'\r')) {
+        let vk = match b { b'/' => 0xBF, b => b.to_ascii_uppercase() as u64 };
+        crate::msg::queue::post_message(hwnd, WM_KEYDOWN, vk, 0);
+        crate::msg::queue::post_message(hwnd, WM_KEYUP, vk, 0);
+    }
+}
+
+/// Two programs typed one after the other into the desktop's Terminal window
+/// run to their end while the desktop loop runs, and their output shows while
+/// they run.  Beside them the loop serves input promptly, answers an X client,
+/// and does not run for traffic that is none of its business.
+///
+/// The desktop loop runs in kernel mode, which the timer does not preempt, so
+/// a loop that only halts between passes keeps the program from ever running.
+#[cfg(feature = "test-mode")]
+fn test_desktop_runs_started_programs() -> bool {
+    use crate::gui::terminal::{self, drain_thread_owns_pipe};
+
+    test_header!("desktop loop runs programs started from its terminal");
+    if terminal::terminal_handle().is_none() || drain_thread_owns_pipe() || terminal::exec_pid() != 0 {
+        test_fail!("desktop_runs_programs", "no terminal window, or a program is already attached");
+        return false;
+    }
+    crate::x11::init(); // the programs are X clients too; a second call is harmless
+    let was_active = crate::sched::is_active();
+    let mut result = Ok(());
+    for word in ["alpha", "bravo"] {
+        result = desktop_run_one(word);
+        if result.is_err() { break; }
+    }
+    if result.is_ok() && !terminal::test_grid_text().contains("alpha end\n") {
+        result = Err(alloc::format!("typing the second command erased the output of the \
+            first:\n{}", terminal::test_grid_text()));
+    }
+
+    let stopped = detach_desktop_terminal();
+    if !was_active { crate::sched::disable(); }
+
+    match result {
+        Err(why) => { test_fail!("desktop_runs_programs", "{}", why); false }
+        Ok(()) if !stopped => {
+            test_fail!("desktop_runs_programs", "the output drain thread did not stop"); false
+        }
+        Ok(()) => { test_pass!("desktop loop runs programs started from its terminal"); true }
+    }
+}
+
+/// Leave no program, pipe or drain thread behind a desktop terminal test,
+/// whatever happened in it.  Returns whether the drain thread stopped.  The
+/// scheduler is on afterwards.
+#[cfg(feature = "test-mode")]
+fn detach_desktop_terminal() -> bool {
+    use crate::gui::terminal::{self, drain_probe, drain_thread_owns_pipe};
+    if !crate::sched::is_active() { crate::sched::enable(); }
+    let pid = terminal::exec_pid();
+    if pid != 0 {
+        crate::proc::exit_group_pid(pid, -9);
+        tick_wait(500, || { terminal::poll_output(); terminal::exec_pid() == 0 });
+        terminal::reset_exec_tracking();
+    }
+    !drain_thread_owns_pipe() || {
+        drain_probe::request_stop();
+        tick_wait(500, || !drain_thread_owns_pipe()).met()
+    }
+}
+
+/// Type one `desktopecho WORD`, run the desktop loop until it has ended, and
+/// check what the loop did in each of the program's phases.
+#[cfg(feature = "test-mode")]
+fn desktop_run_one(word: &str) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    use crate::arch::x86_64::irq::get_ticks;
+    use crate::gui::{desktop, terminal};
+
+    const LIMIT_TICKS: u64 = 2000; // 20 s; the program itself takes about 1 s
+    // The lines the program prints, one after each of its phases.
+    let lines = ["begin", "computed", "piped", "drew", "end"].map(|l| format!("{} {}", word, l));
+    // (tick, pass) at which each line was first seen in the window.
+    let mut seen: [Option<(u64, u64)>; 5] = [None; 5];
+    let start = get_ticks();
+    let (mut passes, mut launched) = (0u64, false);
+    let inputs_before = desktop::test_input::made();
+    type_in_desktop_terminal(&format!("/disk/bin/desktopecho {}", word));
+    desktop::run_desktop_until(|| {
+        passes += 1;
+        let running = terminal::exec_pid() != 0;
+        launched |= running;
+        let text = terminal::test_grid_text();
+        for (line, at) in lines.iter().zip(seen.iter_mut()) {
+            if at.is_none() && text.contains(line.as_str()) {
+                *at = Some((get_ticks(), passes));
+            }
+        }
+        // While the program computes, every timer tick stands in for a key.
+        desktop::test_input::every_tick(running && seen[0].is_some() && seen[1].is_none());
+        (launched && !running) || get_ticks() - start > LIMIT_TICKS
+    });
+    desktop::test_input::every_tick(false);
+    let inputs = desktop::test_input::made() - inputs_before;
+
+    let elapsed = get_ticks() - start;
+    let text = terminal::test_grid_text();
+    test_println!("  '{}': {} ticks, {} passes, {} inputs, lines first seen at (tick, pass) {:?}",
+        word, elapsed, passes, inputs, seen.map(|at| at.map(|(t, p)| (t - start, p))));
+    if !launched {
+        return Err(format!("'{}' was not started; the window shows:\n{}", word, text));
+    }
+    if terminal::exec_pid() != 0 {
+        return Err(format!("'{}' did not end within {} ticks (output seen: {})",
+            word, LIMIT_TICKS, seen[0].is_some()));
+    }
+    let code = terminal::exec_exit_status();
+    if code != terminal::ExecExit::Clean {
+        return Err(format!("'{}' ended with {:?}", word, code));
+    }
+    let [Some(begin), Some(computed), Some(piped), Some(drew), Some(_)] = seen else {
+        return Err(format!("output of '{}' is missing from the window:\n{}", word, text));
+    };
+
+    // Input is served at the next tick even while a program computes, not when
+    // its time slice (5 ticks) is over.
+    let served = computed.1 - begin.1;
+    if inputs < 5 || served * 2 < inputs {
+        return Err(format!("{} desktop passes for {} inputs while '{}' computed",
+            served, inputs, word));
+    }
+    // A program's own pipe is no reason to run the desktop: with no input, the
+    // tick paces it.
+    let (ticks, idle_passes) = (piped.0 - computed.0, piped.1 - computed.1);
+    if idle_passes > 2 * ticks + 10 {
+        return Err(format!("{} desktop passes in {} ticks while '{}' used a private pipe",
+            idle_passes, ticks, word));
+    }
+    // An X client that waits for a reply gets it at once, not at the desktop's
+    // next tick.
+    let ticks = drew.0 - piped.0;
+    if ticks >= 40 {
+        return Err(format!("50 X11 round trips of '{}' took {} ticks", word, ticks));
+    }
+    Ok(())
+}
+
+/// A program that prints many short lines keeps its share of the CPU beside
+/// two older processes that never wait, like the two an ordinary boot starts.
+///
+/// It is the first program started, so the output drain thread comes after it
+/// in the thread table and the two others before it.  A drain thread that a
+/// write wakes takes the CPU from the writer, and the scheduler then prefers
+/// the older processes: a few lines per second.
+#[cfg(feature = "test-mode")]
+fn test_desktop_program_that_prints_beside_busy_ones() -> bool {
+    use crate::arch::x86_64::irq::get_ticks;
+    use crate::gui::{desktop, terminal};
+    use alloc::format;
+    const NAME: &str = "desktop_program_prints";
+    const LINES: u32 = 20_000;
+    const LIMIT_TICKS: u64 = 6000;
+
+    test_header!("a desktop program that prints runs beside two busy processes");
+    if terminal::terminal_handle().is_none() || terminal::drain_thread_owns_pipe()
+        || terminal::exec_pid() != 0
+    {
+        test_fail!(NAME, "no terminal window, or a program is already attached");
+        return false;
+    }
+    let elf = match crate::vfs::read_file("/disk/bin/desktopecho") {
+        Ok(elf) => elf,
+        Err(e) => { test_fail!(NAME, "cannot read desktopecho: {:?}", e); return false; }
+    };
+    let was_active = crate::sched::is_active();
+    let busy: alloc::vec::Vec<_> = (0..2).filter_map(|_| {
+        crate::proc::usermode::create_user_process_with_args(
+            "desktopecho", &elf, &["desktopecho", "busy"], &[]).ok()
+    }).collect();
+
+    let (mut launched, start) = (false, get_ticks());
+    type_in_desktop_terminal(&format!("/disk/bin/desktopecho golf {}", LINES));
+    desktop::run_desktop_until(|| {
+        let running = terminal::exec_pid() != 0;
+        launched |= running;
+        (launched && !running) || get_ticks() - start > LIMIT_TICKS
+    });
+    let elapsed = get_ticks() - start;
+    let ended = launched && terminal::exec_pid() == 0;
+    let text = terminal::test_grid_text();
+    let last = text.lines().rev().find(|l| l.parse::<u32>().is_ok()).unwrap_or("none");
+    test_println!("  {} ticks, ended={}, last line number shown: {}", elapsed, ended, last);
+
+    let result = if busy.len() != 2 {
+        Err(format!("only {} of 2 busy processes started", busy.len()))
+    } else if !ended {
+        Err(format!("{} lines not written within {} ticks (launched: {}, last shown: {})",
+            LINES, LIMIT_TICKS, launched, last))
+    } else if terminal::exec_exit_status() != terminal::ExecExit::Clean {
+        Err(format!("the program ended with {:?}", terminal::exec_exit_status()))
+    } else if !text.contains("20000\ngolf end\n") {
+        Err(format!("the end of the output is missing from the window:\n{}", text))
+    } else { Ok(()) };
+
+    for &pid in &busy { crate::proc::exit_group_pid(pid, -9); }
+    let stopped = detach_desktop_terminal();
+    let mut left = busy;
+    let reaped = tick_wait(500, || {
+        left.retain(|&pid| crate::proc::waitpid(0, pid as i64).is_none());
+        left.is_empty()
+    }).met();
+    if !was_active { crate::sched::disable(); }
+
+    match result {
+        Err(why) => { test_fail!(NAME, "{}", why); false }
+        Ok(()) if !stopped || !reaped => {
+            test_fail!(NAME, "left behind: drain thread {}, busy processes {:?}", !stopped, left);
+            false
+        }
+        Ok(()) => {
+            test_pass!("a desktop program that prints runs beside two busy processes"); true
+        }
+    }
+}
+
+/// What `launch_process` (the start menu's way in) writes when it cannot start
+/// a program is painted, is followed by a prompt, and survives further typing.
+#[cfg(feature = "test-mode")]
+fn test_desktop_launch_refusals_stay_visible() -> bool {
+    use crate::gui::terminal;
+    use crate::msg::message::WM_KEYDOWN;
+
+    test_header!("a refused launch stays visible in the desktop terminal");
+    if terminal::terminal_handle().is_none() || terminal::exec_pid() != 0 {
+        test_fail!("desktop_launch_refusals", "no terminal window, or a program is attached");
+        return false;
+    }
+    let mut ok = true;
+    // (path, message, a program is already running)
+    for (path, message, busy) in [
+        ("/disk/bin/nosuchprog", "Error: exec: /disk/bin/nosuchprog", false),
+        ("/disk/bin/desktopecho", "[busy", true),
+    ] {
+        terminal::re_render();
+        let _ = terminal::take_repainted();
+        // A command typed ahead, so that the prompt's row is remembered.
+        terminal::handle_key(WM_KEYDOWN, b'Q' as u64, 0);
+        let before = terminal::test_grid_text().matches(message).count();
+        let _ = terminal::take_repainted();
+        if busy { terminal::test_set_exec_pid(u64::MAX); }
+        terminal::launch_process(path);
+        let painted = terminal::take_repainted();
+        if busy { terminal::reset_exec_tracking(); }
+        terminal::handle_key(WM_KEYDOWN, b'Z' as u64, 0);
+        let text = terminal::test_grid_text();
+        let kept = text.matches(message).count() == before + 1;
+        let prompt = text.trim_end().ends_with("> qz");
+        terminal::handle_key(WM_KEYDOWN, 0x1B, 0); // Escape: clear the input line
+        if !(painted && kept && prompt) {
+            test_println!("  FAIL: {}: painted={} kept={} prompt={}; the window shows:\n{}",
+                path, painted, kept, prompt, text);
+            ok = false;
+        }
+    }
+    if ok { test_pass!("a refused launch stays visible in the desktop terminal"); }
+    else { test_fail!("desktop_launch_refusals", "see FAIL lines above"); }
+    ok
+}
+
+/// PS/2 movement packets: 9-bit two's-complement counts, overflow bits, the Y
+/// axis pointing up, and a stream that starts or breaks off mid-packet.
+fn test_ps2_mouse_packet_decoding() -> bool {
+    use crate::drivers::mouse::{decode_packet, Motion, PacketAssembler};
+
+    test_header!("PS/2 mouse packet decoding");
+    let mut ok = true;
+    let cases: [([u8; 3], (i32, i32, u8)); 11] = [
+        ([0x08, 0, 0], (0, 0, 0)),
+        ([0x08, 20, 0], (20, 0, 0)),         // right
+        ([0x18, 0xEC, 0], (-20, 0, 0)),      // left
+        ([0x08, 0, 20], (0, -20, 0)),        // up the desk = up the screen
+        ([0x28, 0, 0xEC], (0, 20, 0)),       // down
+        ([0x08, 0xFF, 0xFF], (255, -255, 0)),
+        ([0x38, 0, 0], (-256, 256, 0)),      // sign bit with a zero low byte
+        ([0x39, 0xFF, 0xFF], (-1, 1, 1)),    // left button
+        ([0x48, 100, 5], (0, -5, 0)),        // X overflow: X count dropped only
+        ([0x9A, 0xFE, 100], (-2, 0, 2)),     // Y overflow, right button
+        ([0xFC, 1, 1], (0, 0, 4)),           // both, middle button
+    ];
+    for (packet, (dx, dy, buttons)) in cases {
+        let (got, want) = (decode_packet(packet), Motion { dx, dy, buttons });
+        if got != want {
+            test_println!("  FAIL: {:02x?} decoded as {:?}, expected {:?}", packet, got, want);
+            ok = false;
+        }
+    }
+
+    // Stray bytes that cannot start a packet are skipped, and a partial packet
+    // whose rest never came does not shift the packet after it.
+    let mut a = PacketAssembler::new();
+    let mut feed = |bytes: &[u8], tick: u64| bytes.iter().filter_map(|&b| a.push(b, tick)).last();
+    let skipped = feed(&[0x00, 0x07, 0x08, 20, 0], 10);
+    let partial = feed(&[0xFA], 20);
+    let resynced = feed(&[0x08, 1, 2], 1000);
+    if skipped != Some([0x08, 20, 0]) || partial.is_some() || resynced != Some([0x08, 1, 2]) {
+        test_println!("  FAIL: assembled {:02x?}, {:02x?}, {:02x?}", skipped, partial, resynced);
+        ok = false;
+    }
+
+    if ok { test_pass!("PS/2 mouse packet decoding"); }
+    else { test_fail!("ps2_mouse_decoding", "see FAIL lines above"); }
     ok
 }
 
@@ -51320,36 +51709,46 @@ fn terminal_drain_step_cases() -> Result<(), alloc::string::String> {
         return Err(format!("(a) 100 buffered bytes drained as {:?}, {:?}", first, second));
     }
 
-    // (b) Empty with a writer open: the step parks, and the write ends the
-    // park, not the 100-tick resync.
-    static WRITER_PIPE: AtomicU64 = AtomicU64::new(0);
-    static WROTE_AT: AtomicU64 = AtomicU64::new(0);
-    fn writer_entry() {
+    // (b) Empty with a writer open: the step sleeps and returns by itself.  It
+    // is never on the pipe's wait list, where each write would wake it and take
+    // the CPU from the writer.
+    static WATCHED: AtomicU64 = AtomicU64::new(0);
+    static WAITERS_SEEN: AtomicU64 = AtomicU64::new(0);
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    static WATCHER_DONE: AtomicU64 = AtomicU64::new(0);
+    fn watcher_entry() {
         crate::hal::enable_interrupts();
-        let p = WRITER_PIPE.load(Ordering::SeqCst);
-        if tick_wait(300, || pipe::debug_reader_waiter_count(p) == 1).met() {
-            WROTE_AT.store(get_ticks(), Ordering::SeqCst);
-            let _ = pipe::pipe_write(p, b"wake");
-            pipe::wake_readers_all(p);
-        }
+        let p = WATCHED.load(Ordering::SeqCst);
+        tick_wait(500, || {
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+            WAITERS_SEEN.fetch_max(pipe::debug_reader_waiter_count(p) as u64, Ordering::SeqCst);
+            WATCHED.load(Ordering::SeqCst) == 0
+        });
+        WATCHER_DONE.store(1, Ordering::SeqCst);
         crate::proc::exit_thread(0);
     }
-    WRITER_PIPE.store(p, Ordering::SeqCst);
-    WROTE_AT.store(0, Ordering::SeqCst);
-    crate::proc::create_kernel_process("drain_step_writer", writer_entry as *const () as u64);
-    // The writer may need more than one resync period to get to run.
-    let mut parked = DrainStep::DataArrived;
-    for _ in 0..5 {
-        parked = drain_step(p, &mut raw);
-        if parked != DrainStep::Parked || pipe::pipe_has_data(p) { break; }
+    for c in [&WAITERS_SEEN, &LOOKS, &WATCHER_DONE] { c.store(0, Ordering::SeqCst); }
+    WATCHED.store(p, Ordering::SeqCst);
+    crate::proc::create_kernel_process("drain_step_watcher", watcher_entry as *const () as u64);
+    drain_probe::reset();
+    let start = get_ticks();
+    let all_empty = (0..20).all(|_| drain_step(p, &mut raw) == DrainStep::Empty);
+    let slept = get_ticks() - start;
+    let (_, streak) = drain_probe::counts();
+    WATCHED.store(0, Ordering::SeqCst);
+    let watcher_done = tick_wait(500, || WATCHER_DONE.load(Ordering::SeqCst) == 1).met();
+    let (looks, waiters) = (LOOKS.load(Ordering::SeqCst), WAITERS_SEEN.load(Ordering::SeqCst));
+    test_println!("  empty with a writer: 20 steps in {} ticks, {} looks saw at most {} waiters",
+        slept, looks, waiters);
+    if !all_empty || slept < 20 || streak != 1 || !watcher_done || looks == 0 || waiters != 0 {
+        return Err(format!("(b) empty pipe with a writer: all empty {}, {} ticks for 20 steps, \
+            {} reads in a row without a block, {} looks (done {}) saw {} waiters",
+            all_empty, slept, streak, looks, watcher_done, waiters));
     }
-    let woke_after = get_ticks().saturating_sub(WROTE_AT.load(Ordering::SeqCst));
+    let _ = pipe::pipe_write(p, b"wake");
     let after = drain_step(p, &mut raw);
-    if parked != DrainStep::Parked || after != DrainStep::Drained(4) || raw[..4] != *b"wake" {
-        return Err(format!("(b) empty pipe with a writer: {:?}, then {:?}", parked, after));
-    }
-    if woke_after >= 90 {
-        return Err(format!("(b) the step returned {} ticks after the write", woke_after));
+    if after != DrainStep::Drained(4) || raw[..4] != *b"wake" {
+        return Err(format!("(b) a write after the pipe was empty: {:?}", after));
     }
 
     // (d) Written, then the last writer closes: the bytes come out first.
@@ -51461,8 +51860,8 @@ fn terminal_drain_thread_at_eof(ended: u64, next: u64) -> Result<(), alloc::stri
     // Still alive, and still following the published pipe.
     let _ = pipe::pipe_write(next, b"next child");
     drain_probe::attach_thread(next);
-    let followed = tick_wait(300, || pipe::debug_reader_waiter_count(next) == 1);
-    if !followed.met() || pipe::pipe_has_data(next) {
+    let followed = tick_wait(300, || !pipe::pipe_has_data(next));
+    if !followed.met() {
         return Err(format!("the drain thread did not move on to the next pipe (data left: {}): {}",
             pipe::pipe_has_data(next), followed.why()));
     }

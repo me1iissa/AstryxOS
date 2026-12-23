@@ -293,6 +293,12 @@ static STARVATION_BURST: [AtomicU64; MAX_CPUS] =
 static STARVATION_LAST_TID: [AtomicU64; MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 
+/// Per-CPU tick at which a wait was last added to [`STARVATION_BURST`].  The
+/// threshold stands for time (one wait per tick), but a CPU that spins instead
+/// of halting (`irq::idle_bare_hlt_ok`) waits thousands of times per tick.
+static STARVATION_LAST_TICK: [AtomicU64; MAX_CPUS] =
+    [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
+
 /// Total number of times the starvation threshold has been crossed since
 /// boot.  Each increment names one diagnostic emission; the counter is
 /// monotone so downstream tooling can compute "did the scheduler starve
@@ -595,6 +601,11 @@ fn note_picker_hlt(current_tid: u64) -> bool {
         STARVATION_BURST[cpu].store(1, Ordering::Relaxed);
         return false;
     }
+    // Count at most one wait per tick, so the burst measures elapsed time.
+    let now = crate::arch::x86_64::irq::get_ticks();
+    if STARVATION_LAST_TICK[cpu].swap(now, Ordering::Relaxed) == now {
+        return false;
+    }
     let new_burst = STARVATION_BURST[cpu].fetch_add(1, Ordering::Relaxed) + 1;
     let threshold = STARVATION_BURST_THRESHOLD as u64;
     // Initial crossing: new_burst == threshold.
@@ -724,6 +735,8 @@ pub fn timer_tick_schedule() {
     } else {
         TICKS_REMAINING[cpu].store(remaining - 1, Ordering::Relaxed);
     }
+    #[cfg(feature = "test-mode")]
+    crate::gui::desktop::test_input::tick(cpu);
 }
 
 /// Perform one due-wake pass over an already-locked thread table.
@@ -3265,7 +3278,7 @@ pub fn yield_cpu() {
     schedule();
 }
 
-/// One idle step of a loop on the boot thread (kernel shell, desktop, session
+/// One idle step of a loop on the boot thread (kernel shell, session
 /// supervisor): hand the CPU to whoever is ready and, if nobody is, sleep until
 /// the next interrupt.  Kernel code is not preempted, so a loop there that only
 /// halts keeps its CPU from every program.

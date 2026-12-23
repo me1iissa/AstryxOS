@@ -6983,9 +6983,10 @@ fn pipe_write_blocking(pid: u64, fd: usize, pipe_id: u64, data: &[u8]) -> i64 {
         //
         // The read end of the kernel-owned console pipe (a child's stdout/stderr
         // wired up at launch in `gui::terminal`) is normally drained by the
-        // dedicated `gui::terminal::output_drain_thread`, which is woken
-        // DIRECTLY by this write and frees ring space AND wakes this parked
-        // writer (`pipe_read_and_wake`) WITHOUT discarding the bytes.  When that
+        // dedicated `gui::terminal::output_drain_thread`, which looks at the
+        // pipe once per timer tick (no write wakes it), frees ring space AND
+        // wakes this parked writer (`pipe_read_and_wake`) WITHOUT discarding
+        // the bytes.  When that
         // thread owns the pipe we therefore prefer to PARK below (a
         // byte-preserving wake) over the historical drain-and-*discard* here,
         // which throws the child's diagnostics away and each cycle costs a

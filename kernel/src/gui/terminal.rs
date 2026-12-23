@@ -81,6 +81,15 @@ static LAST_EXEC_EXIT_CODE: core::sync::atomic::AtomicI64 =
 static LAST_RENDER_TICK: AtomicU64 = AtomicU64::new(0);
 static RENDER_DIRTY: AtomicBool = AtomicBool::new(false);
 
+/// Set whenever the terminal redraws its window surface; the desktop loop
+/// takes it to know that the window must be composited again.
+static REPAINTED: AtomicBool = AtomicBool::new(false);
+
+/// True if the terminal has redrawn its surface since the last call.
+pub fn take_repainted() -> bool {
+    REPAINTED.swap(false, Ordering::AcqRel)
+}
+
 /// One-shot guard and single source of truth for drain OWNERSHIP of the
 /// launcher pipe.
 ///
@@ -121,15 +130,15 @@ pub fn drain_thread_owns_pipe() -> bool {
 /// loss for anyone reading the child's stdout/stderr).
 ///
 /// This thread provides a REAL, byte-preserving drain decoupled from the
-/// reactor: it parks on the pipe's reader wait-list (`wait_readable`), is woken
-/// DIRECTLY by the child's `write(2)` (`wake_readers_all`), and drains via
+/// reactor: while a child is attached it empties the pipe once per timer tick
+/// (see [`DRAIN_COLLECT_TICKS`] for why it is not woken by the writes).  It uses
 /// `pipe_read_and_wake` — which both frees ring space and wakes any parked
 /// writer (so a blocked `writev(fd=2)` is never wedged) WITHOUT throwing the
 /// bytes away.  Drained text is mirrored to serial (for the harness) and, when
 /// a terminal window exists, appended to the grid; the throttled repaint stays
 /// with `poll_output()` via `RENDER_DIRTY`.
 ///
-/// Every pass that moves no bytes gives up the CPU (see [`drain_step`]): kernel
+/// Every pass that does not fill its buffer gives up the CPU: kernel
 /// code is not preempted, so a pass that neither drains nor blocks would keep
 /// this CPU from every other thread, the reactor that detaches the pipe
 /// included.
@@ -155,9 +164,24 @@ fn output_drain_thread() {
             });
             continue;
         }
-        drain_step(pipe_id, &mut raw);
+        if matches!(drain_step(pipe_id, &mut raw), DrainStep::Drained(n) if n < raw.len()) {
+            // The pipe is empty now; let output collect.
+            crate::proc::sleep_ticks(DRAIN_COLLECT_TICKS);
+        }
     }
 }
+
+/// How long the drain thread sleeps when it has emptied the pipe and a writer is
+/// still there, in timer ticks.
+///
+/// It does not wait on the pipe, because then every write(2) that finds it
+/// waiting would wake it with a priority boost and hand it the CPU.  The
+/// scheduler breaks ties by table position after the thread that ran last, so a
+/// program that writes line by line beside busy processes older than itself
+/// would get the CPU back only through its waiting bonus (some 20 ticks), for
+/// one line.  One tick is well under the repaint interval, and a writer that
+/// fills the 1 MiB pipe meanwhile blocks for no longer than that.
+const DRAIN_COLLECT_TICKS: u64 = 1;
 
 /// How long [`drain_step`] sleeps at end-of-file, in timer ticks (100 ms).
 /// Also how late the drain thread can notice the next launch's pipe.  That
@@ -165,22 +189,15 @@ fn output_drain_thread() {
 /// blocks, and [`drain_at_reap`] takes the rest if the child is reaped first.
 pub(crate) const DRAIN_EOF_IDLE_TICKS: u64 = 10;
 
-/// Longest [`drain_step`] parks on an empty pipe before looking again, so an
-/// exec swap or a missed wake cannot strand the drain thread.
-const DRAIN_PARK_TICKS: u64 = 100;
-
-/// What one [`drain_step`] did.  The drain loop ignores it; tests read it.
+/// What one [`drain_step`] did.  The drain loop acts on `Drained` only; tests
+/// read the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "test-mode"), allow(dead_code))]
 pub(crate) enum DrainStep {
     /// Took this many bytes (now at the start of the caller's buffer).
     Drained(usize),
-    /// Found the pipe empty, but data arrived before the thread could park.
-    /// Nothing was consumed and the thread did not block; the next step drains.
-    DataArrived,
-    /// Empty with a writer still open: blocked until a write, the last close,
-    /// or the [`DRAIN_PARK_TICKS`] resync.
-    Parked,
+    /// Empty with a writer still open: slept [`DRAIN_COLLECT_TICKS`].
+    Empty,
     /// Empty with no writer left (or the pipe is gone): slept
     /// [`DRAIN_EOF_IDLE_TICKS`].
     EndOfFile,
@@ -200,8 +217,9 @@ fn deliver_output(bytes: &[u8]) {
     // (windowed Firefox runs with `TERMINAL == None`, in which case
     // only the serial mirror + the load-bearing drain happen).
     if let Some(state) = TERMINAL.lock().as_mut() {
-        let text = core::str::from_utf8(bytes).unwrap_or("\u{FFFD}");
-        state.write_ansi_str(text);
+        // Lossy: a read can end inside a multi-byte character, and that must
+        // not cost the rest of the chunk.
+        state.write_ansi_str(&String::from_utf8_lossy(bytes));
     }
     RENDER_DIRTY.store(true, Ordering::Release);
 }
@@ -220,16 +238,12 @@ fn drain_at_reap(pipe_id: u64, raw: &mut [u8]) {
     }
 }
 
-/// One pass of the drain loop over `pipe_id`: take what is buffered, or block.
+/// One pass of the drain loop over `pipe_id`: take what is buffered, or sleep.
 ///
-/// End-of-file needs its own arm.  `wait_readable` answers `Ready` there, as
-/// read(2) and poll(2) need: a read of an empty pipe with no writers returns 0
-/// at once (POSIX.1-2017 read(); pipe(7)) and poll(2) reports `POLLHUP`.  A
-/// read(2) caller takes that 0 and leaves.  This thread stays attached until
-/// `poll_output()` reaps the child, so retrying on `Ready` would loop without
-/// ever blocking, and on the reactor's CPU the reap would never happen.
+/// End-of-file is told apart from "nothing yet": this thread stays attached
+/// until `poll_output()` reaps the child, and nothing more will come.
 pub(crate) fn drain_step(pipe_id: u64, raw: &mut [u8]) -> DrainStep {
-    use crate::ipc::pipe::{self, WaitOutcome};
+    use crate::ipc::pipe;
 
     // REAL drain: frees ring space AND wakes any writer parked on a full
     // pipe (POSIX write(2); man 7 pipe) — WITHOUT discarding the bytes.
@@ -243,28 +257,20 @@ pub(crate) fn drain_step(pipe_id: u64, raw: &mut [u8]) -> DrainStep {
     #[cfg(feature = "test-mode")]
     drain_probe::zero_read();
 
-    // Empty: park until the child's next write wakes us.
-    let now = crate::arch::x86_64::irq::get_ticks();
-    let step = match pipe::wait_readable(pipe_id, now + DRAIN_PARK_TICKS) {
-        WaitOutcome::Enqueued => {
-            crate::sched::schedule();
-            pipe::waiter_cleanup_reader(pipe_id, crate::proc::current_tid());
-            DrainStep::Parked
-        }
-        // `pipe_is_eof` is false while bytes are buffered, so output written
-        // just before the last close is drained before the thread idles.
-        WaitOutcome::Ready if !pipe::pipe_is_eof(pipe_id) => return DrainStep::DataArrived,
-        WaitOutcome::Ready | WaitOutcome::Gone => {
-            // A plain sleep, not the poll bell.  The next child's first write
-            // would ring the bell, but so does all other pipe, socket and
-            // eventfd traffic, and waiting out the sleep loses no output (see
-            // `DRAIN_EOF_IDLE_TICKS`).
-            crate::proc::sleep_ticks(DRAIN_EOF_IDLE_TICKS);
-            DrainStep::EndOfFile
-        }
+    // Plain sleeps, not the poll bell: all other pipe, socket and eventfd
+    // traffic rings that too, and waiting out a sleep loses no output.
+    // `pipe_is_eof` is false while bytes are buffered, so output written just
+    // before the last close is drained at the next step.
+    let (step, ticks) = if pipe::pipe_is_eof(pipe_id) {
+        (DrainStep::EndOfFile, DRAIN_EOF_IDLE_TICKS)
+    } else {
+        (DrainStep::Empty, DRAIN_COLLECT_TICKS)
     };
     #[cfg(feature = "test-mode")]
-    drain_probe::note_block(step, now);
+    let now = crate::arch::x86_64::irq::get_ticks();
+    crate::proc::sleep_ticks(ticks);
+    #[cfg(feature = "test-mode")]
+    drain_probe::note_block(ticks, now);
     step
 }
 
@@ -297,13 +303,11 @@ pub(crate) mod drain_probe {
 
     pub(super) fn end_streak() { STREAK.store(0, Ordering::Relaxed); }
 
-    /// End the streak if `step`, begun at tick `since`, waited out its time.
-    /// The clock decides, not the arm taken, so an arm that has lost its
-    /// blocking call still counts as a spin.  A park cut short by a write is
-    /// left to the read that follows it, which ends the streak itself.
-    pub(super) fn note_block(step: DrainStep, since: u64) {
-        let full = if step == DrainStep::Parked { DRAIN_PARK_TICKS } else { DRAIN_EOF_IDLE_TICKS };
-        if crate::arch::x86_64::irq::get_ticks().wrapping_sub(since) >= full { end_streak(); }
+    /// End the streak if a sleep of `ticks`, begun at tick `since`, was waited
+    /// out.  The clock decides, so a sleep that has stopped blocking still
+    /// counts as a spin.
+    pub(super) fn note_block(ticks: u64, since: u64) {
+        if crate::arch::x86_64::irq::get_ticks().wrapping_sub(since) >= ticks { end_streak(); }
     }
 
     /// Zero the counters.  Call it with no drain step in progress.
@@ -447,6 +451,9 @@ struct TerminalState {
     /// Running async child process (pid, pipe read-end id).
     /// Set when `exec` is dispatched asynchronously; cleared on child exit.
     running_exec: Option<(u64, u64)>,
+    /// Row of `lines` the current prompt starts on; `None` once a command or a
+    /// program has written below it.
+    prompt_row: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -493,6 +500,7 @@ pub fn init(handle: WindowHandle) {
         esc_buf: [0u8; 32],
         esc_len: 0,
         running_exec: None,
+        prompt_row: None,
     };
 
     // Write welcome banner
@@ -606,6 +614,7 @@ pub fn handle_key(msg: u32, wparam: u64, _lparam: u64) {
             let cmd = state.input.clone();
             // Echo the newline
             state.put_char('\n');
+            state.prompt_row = None;
             state.input.clear();
             state.input_cursor = 0;
 
@@ -852,6 +861,7 @@ impl TerminalState {
 
     /// Write a string that may contain ANSI escape sequences.
     fn write_ansi_str(&mut self, s: &str) {
+        self.prompt_row = None;
         for byte in s.bytes() {
             match self.esc_state {
                 EscState::Normal => {
@@ -931,68 +941,38 @@ impl TerminalState {
 
     /// Draw the shell prompt at the current cursor position.
     fn draw_prompt(&mut self) {
+        self.prompt_row = Some(self.cursor_row);
         let cwd = String::from(self.shell.cwd());
         self.write_str_colored("astryx", ANSI_COLORS[10]); // bright green
         self.write_str_colored(&cwd, ANSI_COLORS[4]);      // blue
         self.write_str_colored("> ", DEFAULT_FG);
     }
 
-    /// Redraw the current input line (after editing).
-    /// Erases the old input from the grid and redraws it.
-    fn redraw_input_line(&mut self) {
-        // Find the prompt row — it's the row where the prompt was drawn.
-        // We need to figure out where the prompt ends and input starts.
-        // The prompt is "astryx<cwd>> " which has a known length.
-        let prompt_len = 6 + self.shell.cwd().len() + 2; // "astryx" + cwd + "> "
-        
-        // Calculate the row where the prompt started
-        // Walk backward from cursor to find prompt start  
-        let total_chars = prompt_len + self.input.len();
-        let _start_row = if total_chars > 0 {
-            self.cursor_row.saturating_sub((self.cursor_col + self.input.len()) / self.cols)
-        } else {
-            self.cursor_row
-        };
-        
-        // Find the prompt row: back up from cursor_row
-        // Actually, simplest approach: clear from prompt position and redraw
-        let prompt_row = self.lines.len().saturating_sub(1);
-        // Find where the prompt starts on this line
-        let _pr = prompt_row;
-        // Walk back to find a row that starts with prompt (heuristic: look for 'a' of 'astryx')
-        // Simpler: just track the prompt start position
-        
-        // Clear from the prompt output row to EOL
-        // We know the prompt was the last thing written before input. 
-        // The grid's last line(s) contain: prompt + old input
-        // We need to erase the old input and write the new one.
-        
-        // Strategy: erase the entire last line(s) that contain prompt+input, redraw prompt+input
-        // Calculate how many rows the prompt+old_input spans. Actually we don't know old input len.
-        // Safest: find the line that has the prompt, clear it + subsequent lines, redraw.
-        
-        // Simplest correct approach: remember the row where prompt starts.
-        // For now, overwrite: clear the last few rows and redraw prompt + input.
-        let clear_rows = (total_chars / self.cols) + 2;
-        let clear_start = self.lines.len().saturating_sub(clear_rows);
-        
-        // Truncate lines to the prompt start row
-        self.lines.truncate(clear_start.max(1));
-        self.cursor_row = self.lines.len().saturating_sub(1);
-        // Make sure we end on a fresh line
-        if self.cursor_col != 0 || self.lines.is_empty() {
-            self.lines.push(vec![Cell::blank(); self.cols]);
-            self.cursor_row = self.lines.len() - 1;
+    /// Start writing a message that is not the answer to the input line: keep
+    /// the line on screen, and let the next redraw go below the message.
+    fn leave_input_line(&mut self) {
+        if self.prompt_row.take().is_some() && !self.input.is_empty() {
+            self.put_char('\n');
         }
+    }
+
+    /// Redraw the prompt and the input line (after editing), leaving every line
+    /// above them alone.  If something was written since the last prompt, they
+    /// go on a fresh line below it.
+    fn redraw_input_line(&mut self) {
+        let row = self.prompt_row
+            .unwrap_or(self.cursor_row + usize::from(self.cursor_col != 0));
+        self.lines.truncate(row);
+        self.ensure_row(row);
+        self.cursor_row = row;
         self.cursor_col = 0;
-        
-        // Redraw prompt + input
+
         self.draw_prompt();
         let input_copy = self.input.clone();
         for ch in input_copy.chars() {
             self.put_char(ch);
         }
-        
+
         self.scroll_offset = 0;
         self.render_to_surface();
     }
@@ -1073,6 +1053,7 @@ impl TerminalState {
         }
 
         // Write surface to window
+        REPAINTED.store(true, Ordering::Release);
         window::with_window_mut(self.handle, |w| {
             w.surface = surface;
         });
@@ -1499,12 +1480,22 @@ fn spawn_async(cmd: &str) -> Result<(u64, u64), alloc::string::String> {
 
 /// Launch an external ELF process asynchronously, wiring its stdout to the
 /// terminal widget.  Prints any error to the terminal on failure.
-/// Safe to call even when another exec is running (will show busy message).
+/// Refused with the busy message while another program is running: replacing
+/// its tracking would leave it unreaped and its output unread.
 pub fn launch_process(path: &str) {
+    if EXEC_RUNNING.load(Ordering::Acquire) {
+        if let Some(state) = TERMINAL.lock().as_mut() {
+            state.leave_input_line();
+            state.write_str_colored("[busy — process running]\n", ANSI_COLORS[3]);
+            state.redraw_input_line();
+        }
+        return;
+    }
     // Show a "launching..." message in the terminal first.
     {
         let mut guard = TERMINAL.lock();
         if let Some(ref mut state) = *guard {
+            state.leave_input_line();
             let msg = alloc::format!("Launching {}...\n", path);
             state.write_str_colored(&msg, ANSI_COLORS[2]); // green
         }
@@ -1519,6 +1510,7 @@ pub fn launch_process(path: &str) {
             let mut guard = TERMINAL.lock();
             if let Some(ref mut state) = *guard {
                 state.running_exec = Some((pid, pipe_id));
+                state.render_to_surface();
             }
         }
         Err(msg) => {
@@ -1526,6 +1518,7 @@ pub fn launch_process(path: &str) {
             if let Some(ref mut state) = *guard {
                 let err = alloc::format!("Error: {}\n", msg);
                 state.write_str_colored(&err, ANSI_COLORS[1]); // red
+                state.redraw_input_line();
             }
         }
     }
@@ -1682,6 +1675,20 @@ pub fn console_drain_pipe_id() -> u64 {
     EXEC_STDOUT_PIPE.load(Ordering::Acquire)
 }
 
+/// Test-only: the text of the terminal grid, one line per row.
+#[cfg(feature = "test-mode")]
+pub fn test_grid_text() -> String {
+    let mut text = String::new();
+    if let Some(state) = TERMINAL.lock().as_ref() {
+        for line in &state.lines {
+            text.extend(line.iter().map(|cell| cell.ch));
+            text.truncate(text.trim_end_matches(' ').len());
+            text.push('\n');
+        }
+    }
+    text
+}
+
 /// Test-only: install a synthetic EXEC_PID and mark an exec "running" so
 /// `exec_exit_status()` resolves against a hand-built PROCESS_TABLE record.
 /// Clears the latched exit code so step 3 (the Zombie scan) is exercised.
@@ -1818,8 +1825,7 @@ pub fn poll_output() {
     const RENDER_THROTTLE_TICKS: u64 = 5; // ≥ 50 ms between repaints (≤ 20 fps)
     if let Some(state) = TERMINAL.lock().as_mut() {
         for chunk in &chunks {
-            let text = core::str::from_utf8(chunk).unwrap_or("\u{FFFD}");
-            state.write_ansi_str(text);
+            state.write_ansi_str(&String::from_utf8_lossy(chunk));
         }
         let now = crate::arch::x86_64::irq::get_ticks();
         if RENDER_DIRTY.load(Ordering::Acquire)
@@ -1863,9 +1869,9 @@ pub fn poll_output() {
                 state2.write_str_colored("\r\n", DEFAULT_FG);
             }
             state2.running_exec = None;
-            state2.draw_prompt();
-            state2.scroll_offset = 0;
-            state2.render_to_surface();
+            // With whatever was typed ahead while the program ran.
+            state2.prompt_row = None;
+            state2.redraw_input_line();
         }
     }
 }

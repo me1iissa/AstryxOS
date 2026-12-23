@@ -222,6 +222,8 @@ impl Server {
         if c.owns_id(self.focus_window) { self.focus_window = proto::ROOT_WINDOW_ID; }
         glx_release_client(c.fd);
         unix::close(c.fd);
+        // Its windows went with it: repaint what they covered.
+        crate::gui::compositor::damage();
     }
 }
 unsafe impl Send for Server {}
