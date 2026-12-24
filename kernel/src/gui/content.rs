@@ -56,10 +56,7 @@ pub fn handle_start_menu_click(screen_x: i32, screen_y: i32) -> bool {
         (c.screen_width, c.screen_height)
     }).unwrap_or((1024, 768));
 
-    let popup_w: i32 = 200;
-    let popup_h: i32 = 300;
-    let popup_x: i32 = 4;
-    let popup_y: i32 = sh as i32 - crate::gui::desktop::TASKBAR_HEIGHT as i32 - popup_h - 2;
+    let (popup_x, popup_y, popup_w, popup_h) = start_menu_rect(sh);
 
     // Check if click is inside the popup
     if screen_x < popup_x || screen_x >= popup_x + popup_w
@@ -137,8 +134,29 @@ pub fn handle_start_menu_click(screen_x: i32, screen_y: i32) -> bool {
 
 /// Toggle the start menu open/closed.
 pub fn toggle_start_menu() {
-    let mut open = START_MENU_OPEN.lock();
-    *open = !*open;
+    {
+        let mut open = START_MENU_OPEN.lock();
+        *open = !*open;
+    }
+    start_menu_changed();
+}
+
+/// Owe the repaint of the place of the start menu.  This is done here and not by
+/// those who open or close it: a click that closes it can be for something that
+/// has nothing else to repaint, like the bare desktop or the frame of an X window.
+///
+/// Called after the change and with START_MENU_OPEN unlocked: the compositor
+/// reads it with its own lock held.
+fn start_menu_changed() {
+    let (x, y, w, h) = start_menu_rect(crate::wm::desktop::screen_size().1);
+    crate::gui::compositor::damage_rect(x, y, w, h);
+}
+
+/// Position and size of the start menu on a screen of this height.
+fn start_menu_rect(screen_height: u32) -> (i32, i32, i32, i32) {
+    const W: i32 = 200;
+    const H: i32 = 300;
+    (4, screen_height as i32 - crate::gui::desktop::TASKBAR_HEIGHT as i32 - H - 2, W, H)
 }
 
 /// Returns true if the start menu popup is currently open.
@@ -148,7 +166,8 @@ pub fn is_start_menu_open() -> bool {
 
 /// Close the start menu if it is open.
 pub fn close_start_menu() {
-    *START_MENU_OPEN.lock() = false;
+    let was_open = core::mem::replace(&mut *START_MENU_OPEN.lock(), false);
+    if was_open { start_menu_changed(); }
 }
 
 /// Render the start menu popup overlay directly to the hardware framebuffer.
@@ -263,19 +282,15 @@ pub fn render_start_menu_overlay(taskbar_handle: WindowHandle) {
 
 /// Draw the start menu popup into the compositor backbuffer (no flicker).
 pub fn render_start_menu_to_backbuffer(buf: &mut [u32], sw: u32, sh: u32) {
-    let popup_w: u32 = 200;
-    let popup_h: u32 = 300;
+    let (popup_x, popup_y, popup_w, popup_h) = start_menu_rect(sh);
     let popup_bg: u32 = 0xFF1E1E2E;
     let popup_border: u32 = 0xFF444466;
-
-    let popup_x: i32 = 4;
-    let popup_y: i32 = sh as i32 - crate::gui::desktop::TASKBAR_HEIGHT as i32 - popup_h as i32 - 2;
 
     let stride = sw as usize;
 
     // Draw popup background
-    for row in 0..popup_h as i32 {
-        for col in 0..popup_w as i32 {
+    for row in 0..popup_h {
+        for col in 0..popup_w {
             let px = popup_x + col;
             let py = popup_y + row;
             if px >= 0 && px < sw as i32 && py >= 0 && py < sh as i32 {
@@ -286,8 +301,8 @@ pub fn render_start_menu_to_backbuffer(buf: &mut [u32], sw: u32, sh: u32) {
     }
 
     // Border
-    for col in 0..popup_w as i32 {
-        for &row in &[0i32, popup_h as i32 - 1] {
+    for col in 0..popup_w {
+        for &row in &[0i32, popup_h - 1] {
             let px = popup_x + col;
             let py = popup_y + row;
             if px >= 0 && px < sw as i32 && py >= 0 && py < sh as i32 {
@@ -296,8 +311,8 @@ pub fn render_start_menu_to_backbuffer(buf: &mut [u32], sw: u32, sh: u32) {
             }
         }
     }
-    for row in 0..popup_h as i32 {
-        for &col in &[0i32, popup_w as i32 - 1] {
+    for row in 0..popup_h {
+        for &col in &[0i32, popup_w - 1] {
             let px = popup_x + col;
             let py = popup_y + row;
             if px >= 0 && px < sw as i32 && py >= 0 && py < sh as i32 {

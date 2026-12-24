@@ -30278,6 +30278,7 @@ impl XwmTest {
 impl Drop for XwmTest {
     fn drop(&mut self) {
         *crate::gui::interaction::TEST_MEANWHILE.lock() = None;
+        crate::gui::content::close_start_menu();
         xwm_pointer(1900, 5, 0);
         crate::x11::poll();
         crate::x11::frame::set_enabled(false);
@@ -30649,6 +30650,28 @@ fn test_xwm_stacking_focus() -> bool {
             x11_want!(c.focus()?.1 == win && active() == Some(frame), "the title bar took the focus away");
             let log = c.log()?;
             x11_want!(!log.contains("press") && !log.contains("focus"), "events of a press on the title bar: [{}]", log);
+
+            // The start menu goes away from the screen with a click elsewhere: on
+            // the bare desktop, and on the title bar of the window that is active.
+            let menu_at = (100, crate::wm::desktop::screen_size().1 as i32 - 80);
+            let bare = xwm_screen(&[menu_at]);
+            for (at, on) in [((900, 600), None), ((450, 180), Some(frame))] {
+                let found = crate::wm::zorder::window_from_point(at.0, at.1);
+                x11_want!(found == on, "at {:?} is window {:?}, want {:?}", at, found, on);
+                crate::gui::content::toggle_start_menu();
+                crate::gui::compositor::damage();
+                let open = xwm_screen(&[menu_at]);
+                x11_want!(open == [0x1E1E2E] && open != bare, "the open start menu: {:x?}, without it {:x?}", open, bare);
+                xwm_click(at.0, at.1);
+                x11_want!(crate::drivers::mouse::position() == at, "{:?} is not on the screen", at);
+                x11_want!(!crate::gui::content::is_start_menu_open(), "a click at {:?} left the start menu open", at);
+                // With nothing owed at all everything would be painted.
+                crate::gui::compositor::damage_rect(5, 5, 1, 1);
+                let got = xwm_screen(&[menu_at]);
+                x11_want!(got == bare, "a click at {:?} left the picture of the start menu: {:x?}", at, got);
+            }
+            x11_want!(c.focus()?.1 == win && active() == Some(frame), "closing the menu took the focus away");
+            c.log()?;
 
             xwm_click(120, 350);
             x11_want!(active() == Some(a.0) && c.focus()?.1 == 0, "a click on A: active {:?}", active());
