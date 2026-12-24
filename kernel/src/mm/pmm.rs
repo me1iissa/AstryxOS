@@ -558,6 +558,9 @@ pub fn init(boot_info: &BootInfo) {
     // `memory_map.entries[]` (CWE-787, Out-of-Bounds Write of allocator
     // metadata into a structurally live but un-reserved region).
     //
+    // This protects BootInfo only until the heap is up: the heap's own range,
+    // reserved as a whole, covers these pages.  `_start` reads a copy.
+    //
     // Compute the inclusive page span: every page from
     // `BOOT_INFO_PHYS_BASE / PAGE_SIZE` through
     // `(BOOT_INFO_PHYS_BASE + size_of::<BootInfo>() - 1) / PAGE_SIZE`

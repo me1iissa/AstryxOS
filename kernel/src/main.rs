@@ -96,6 +96,10 @@ extern "C" {
     static __bss_end: u8;
 }
 
+/// The bootloader's hand-over data, copied by `_start`.  The original lies in
+/// the range the kernel heap takes, so it must not be read after `mm::init`.
+pub static BOOT_INFO: spin::Once<BootInfo> = spin::Once::new();
+
 /// Kernel entry point — called by AstryxBoot after setting up page tables.
 ///
 /// # Arguments
@@ -132,8 +136,10 @@ pub unsafe extern "C" fn _start(boot_info: *const BootInfo) -> ! {
 
     // Validate boot info
     serial_println!("[Aether] Validating BootInfo at {:p}", boot_info);
-    let info = &*boot_info;
-    assert_eq!(info.magic, BOOT_INFO_MAGIC, "Invalid BootInfo magic");
+    assert_eq!((*boot_info).magic, BOOT_INFO_MAGIC, "Invalid BootInfo magic");
+    // Everything below reads the kernel's own copy: the heap, which comes up in
+    // phase 3, covers the address where the bootloader left the original.
+    let info = BOOT_INFO.call_once(|| *boot_info);
     serial_println!("[Aether] BootInfo magic validated OK");
 
     // Phase 1: Hardware Abstraction Layer
@@ -266,24 +272,9 @@ pub unsafe extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     let svga_ok = drivers::vmware_svga::init();
     serial_println!("[Aether] Phase 10a: VMware SVGA II {}", if svga_ok { "OK" } else { "not available (using fallback FB)" });
 
-    // Determine actual framebuffer parameters.
-    //
-    // The BootInfo struct lives at `BOOT_INFO_PHYS_BASE` (16 MiB) but its
-    // memory_map array spans more than one 4 KiB page and the PMM only
-    // reserves the first page (see `mm/pmm.rs::init` BootInfo reservation
-    // block).  Under heavy-diagnostic feature combinations (`firefox-test`
-    // plus `w215-diag` plus any of `d7-bss-watch`, `f3-watch`, etc.) the
-    // BSS extent pushes the dynamically-computed heap base above the
-    // historical 8 MiB lower bound, and the heap range can include the
-    // BootInfo location.  The kernel allocator's linked-list metadata
-    // can then overwrite later BootInfo fields, leaving
-    // `info.framebuffer.{width,height,stride}` reading as freelist
-    // pointer fragments (a sequential u32 counter pattern).  We sanity-
-    // clamp here so a garbage read does not cascade into a multi-GiB
-    // Box::new in `gui::init`.  Maximum supported single-dimension is
-    // 8192 pixels — well past 4K UHD (3840×2160).  When values are
-    // unreasonable we fall back to zero, which matches the headless
-    // firefox-test path that has been validated since PR #156.
+    // Determine actual framebuffer parameters.  Dimensions no display has (the
+    // limit is well past 4K UHD) are dropped, so that they do not turn into a
+    // multi-GiB allocation in `gui::init`; 0x0 means running without a screen.
     const FB_MAX_DIM: u32 = 8192;
     let (mut fb_base, mut fb_width, mut fb_height, mut fb_stride) = if svga_ok {
         if let Some(params) = drivers::vmware_svga::get_framebuffer() {
