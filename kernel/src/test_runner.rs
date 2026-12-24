@@ -3469,6 +3469,8 @@ pub fn run() -> ! {
     total += 1;
     if test_overlapping_map_fixed_calls_take_turns() { passed += 1; }
     total += 1;
+    if test_map_fixed_second_wait_has_its_own_budget() { passed += 1; }
+    total += 1;
     if test_map_fixed_threads_program() { passed += 1; }
 
     // ── Test 747: vfork range teardown removes records before clearing PTEs ──
@@ -81156,6 +81158,67 @@ fn test_overlapping_map_fixed_calls_take_turns() -> bool {
         test_fail!(NAME, "see the line above; want {:#x}, {:#x}, a wait, a third mapping elsewhere, \
             {:?}, one reservation during the wait and none left; refused {}",
             area, middle, want, denied() - refused);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// The tick at which the replacement had its range cleared.
+static MF_CLEARED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The munmap() that the first wait is for ends only when that wait's time is up.
+fn mf_spend_budget(_base: u64, _len: u64) {
+    let until = crate::sched::total_ticks() + crate::syscall::teardown_wait_budget(None) + 5;
+    while crate::sched::total_ticks() < until { core::hint::spin_loop(); }
+    crate::mm::vma::teardown_retire(MF_FOREIGN.load(core::sync::atomic::Ordering::SeqCst));
+}
+
+/// A second munmap() of the range starts, and does not end while the call waits.
+fn mf_unmap_without_end(base: u64, len: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    MF_FOREIGN.store(crate::mm::vma::teardown_publish(mf_look(base).0, base, base + len), SeqCst);
+    MF_CLEARED_AT.store(crate::sched::total_ticks(), SeqCst);
+}
+
+/// A replacement that has used up its first wait still gets a whole one once the
+/// old mapping is gone, where giving up costs the caller that mapping.  When it
+/// does give up, it leaves no reservation and the call can be repeated.
+fn test_map_fixed_second_wait_has_its_own_budget() -> bool {
+    use crate::mm::vma::{teardown_in_flight_count, teardown_publish, teardown_retire};
+    use crate::syscall::{map_fixed_test_hook as hook, teardown_wait_budget as budget};
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "MAP_FIXED waits its full time after the old mapping is gone";
+    test_header!(NAME);
+    // Two bounds from different reservations can be the wrong way round.
+    let floor = budget(None);
+    let sizes = [budget(Some((0x80_0000, 0x40_0000))), budget(Some((0x40_0000, 0x80_0000)))];
+
+    let live = teardown_in_flight_count();
+    let base = mf_mmap(0, MF_LEN, MF_RW, false);
+    if base <= 0 { test_fail!(NAME, "no memory to replace: {}", base); return false; }
+    let b = base as u64;
+    MF_FOREIGN.store(teardown_publish(mf_look(b).0, b, b + MF_LEN), SeqCst);
+    MF_CLEARED_AT.store(0, SeqCst);
+    hook::arm(&hook::IN_WAIT, mf_spend_budget);
+    hook::arm(&hook::IN_GAP, mf_unmap_without_end);
+    let refused = mf_mmap(b, MF_LEN, MF_RO, true);
+    let cleared_at = MF_CLEARED_AT.load(SeqCst);
+    let waited = crate::sched::total_ticks() - cleared_at;
+    let during = teardown_in_flight_count();
+    hook::IN_WAIT.store(0, SeqCst);
+    hook::IN_GAP.store(0, SeqCst);
+    if cleared_at != 0 { teardown_retire(MF_FOREIGN.load(SeqCst)); }
+    let again = mf_mmap(b, MF_LEN, MF_RO, true);
+    let left = teardown_in_flight_count();
+    mf_munmap(base, MF_LEN);
+    test_println!("  refused with {} after {} ticks (budget {}, sizes {:?}); repeated: {:#x} (want {:#x}); \
+        reservations {} -> {} -> {}", refused, waited, floor, sizes, again, base, live, during, left);
+    if cleared_at == 0 || refused != -12 || waited < floor || sizes != [floor, floor + 2]
+        || again != base || during != live + 1 || left != live
+    {
+        test_fail!(NAME, "see the line above; want -12 after {} ticks or more, sizes {:?}, the other \
+            call's reservation only, then none", floor, [floor, floor + 2]);
         return false;
     }
     test_pass!(NAME);
