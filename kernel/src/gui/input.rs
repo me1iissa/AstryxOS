@@ -165,8 +165,8 @@ pub fn init() {
 /// 1. Reads mouse hardware state and posts mouse / non-client messages.
 /// 2. Drains the keyboard scancode ring-buffer and posts key messages.
 ///
-/// Returns true if a mouse button changed in a way that can move the focus or act
-/// on the start menu without a window message or damage to show for it.
+/// Returns true if a mouse button changed in a way that can change what a native
+/// window shows without a window message or damage to show for it.
 pub fn pump_input() -> bool {
     // Drain any pending virtio-input (tablet/mouse) events first so the mouse
     // state read below reflects the latest absolute pointer position.  No-op
