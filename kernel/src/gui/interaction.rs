@@ -49,7 +49,18 @@ enum DragOperation {
     },
 }
 
-/// Global drag/resize operation state.
+impl DragOperation {
+    /// The window that is moved or resized.
+    fn window(&self) -> Option<WindowHandle> {
+        match *self {
+            DragOperation::None => None,
+            DragOperation::Moving { handle, .. } | DragOperation::Resizing { handle, .. } => Some(handle),
+        }
+    }
+}
+
+/// Global drag/resize operation state.  Locked before the locks of the window
+/// manager, and never around a call into X.
 static DRAG_STATE: Mutex<DragOperation> = Mutex::new(DragOperation::None);
 
 /// Saved rectangles for maximize-then-restore.  Maps window handle →
@@ -74,38 +85,43 @@ pub fn is_dragging() -> bool {
 ///
 /// Called when `WM_NCLBUTTONDOWN` fires on `HitTestResult::TitleBar`.
 pub fn begin_drag(handle: WindowHandle, mouse_x: i32, mouse_y: i32) {
-    if let Some((wx, wy, _, _)) = window::with_window(handle, |w| (w.x, w.y, w.width, w.height)) {
-        let offset_x = mouse_x - wx;
-        let offset_y = mouse_y - wy;
-
-        *DRAG_STATE.lock() = DragOperation::Moving {
-            handle,
-            offset_x,
-            offset_y,
-        };
-
-        desktop::set_capture(Some(handle));
-    }
+    begin(handle, |(x, y, _, _)| DragOperation::Moving {
+        handle,
+        offset_x: mouse_x - x,
+        offset_y: mouse_y - y,
+    });
 }
 
 /// Begin a border-resize operation.
 ///
 /// Called when `WM_NCLBUTTONDOWN` fires on one of the border hit-test regions.
 pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mouse_y: i32) {
-    if let Some((x, y, w, h)) = window::with_window(handle, |w| (w.x, w.y, w.width, w.height)) {
-        *DRAG_STATE.lock() = DragOperation::Resizing {
-            handle,
-            edge,
-            start_x: mouse_x,
-            start_y: mouse_y,
-            orig_x: x,
-            orig_y: y,
-            orig_w: w,
-            orig_h: h,
-        };
+    begin(handle, |(x, y, w, h)| DragOperation::Resizing {
+        handle,
+        edge,
+        start_x: mouse_x,
+        start_y: mouse_y,
+        orig_x: x,
+        orig_y: y,
+        orig_w: w,
+        orig_h: h,
+    });
+}
 
-        desktop::set_capture(Some(handle));
-    }
+/// Start an operation on a window that has this rectangle, and capture the mouse
+/// for it.
+///
+/// The frame of an X window can be destroyed by any CPU.  So the drag state stays
+/// locked from looking the window up until all is set: a destruction either came
+/// first, and there is nothing to start, or its last step, [`window_destroyed`],
+/// comes afterwards and finds both the operation and the capture.
+fn begin(handle: WindowHandle, operation: impl FnOnce((i32, i32, u32, u32)) -> DragOperation) {
+    let mut state = DRAG_STATE.lock();
+    let Some(rect) = window::get_window_rect(handle) else { return };
+    #[cfg(feature = "test-mode")]
+    test_meanwhile(handle);
+    *state = operation(rect);
+    desktop::set_capture(Some(handle));
 }
 
 /// Carry on the operation in progress, if there is one, with the pointer where it
@@ -120,11 +136,13 @@ pub fn drive_drag(mouse_x: i32, mouse_y: i32, button_down: bool) -> bool {
     true
 }
 
-/// Forget an operation on a window that has gone.
+/// Forget an operation on a window that has gone, and its capture of the mouse.
+/// Called once the window can no longer be looked up (see [`begin`]).
 pub fn window_destroyed(handle: WindowHandle) {
     let mut state = DRAG_STATE.lock();
-    if matches!(*state, DragOperation::Moving { handle: h, .. } | DragOperation::Resizing { handle: h, .. } if h == handle) {
+    if state.window() == Some(handle) {
         *state = DragOperation::None;
+        desktop::set_capture(None);
     }
 }
 
@@ -232,7 +250,8 @@ fn update_drag(mouse_x: i32, mouse_y: i32, last: bool) {
 
 /// End any in-progress drag/resize operation and release the mouse capture.
 pub fn end_drag() {
-    *DRAG_STATE.lock() = DragOperation::None;
+    let mut state = DRAG_STATE.lock();
+    *state = DragOperation::None;
     desktop::set_capture(None);
 }
 
@@ -295,8 +314,7 @@ pub fn close_window(handle: WindowHandle) {
     if crate::x11::frame::contents(handle).is_some() {
         crate::x11::frame::request_close(handle);
     } else {
-        window::destroy_window(handle);
-        crate::x11::frame::native_closed();
+        crate::x11::frame::close_native(handle);
     }
 }
 
@@ -365,4 +383,35 @@ fn clamp_u32(value: i32, min: u32) -> u32 {
     } else {
         value as u32
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test support
+// ---------------------------------------------------------------------------
+
+/// What another CPU does to a window while this one is about to act on it: run
+/// once, at the next place that calls [`test_meanwhile`].
+#[cfg(feature = "test-mode")]
+pub static TEST_MEANWHILE: Mutex<Option<fn(WindowHandle)>> = Mutex::new(None);
+
+#[cfg(feature = "test-mode")]
+pub fn test_meanwhile(handle: WindowHandle) {
+    let act = TEST_MEANWHILE.lock().take();
+    if let Some(act) = act { act(handle); }
+}
+
+/// Whether [`window_destroyed`] would have to wait.
+#[cfg(feature = "test-mode")]
+pub fn test_destruction_waits() -> bool { DRAG_STATE.is_locked() }
+
+/// The mouse is captured for the window in the operation in progress, if any,
+/// and that window exists.
+#[cfg(feature = "test-mode")]
+pub fn test_check() -> Result<(), alloc::string::String> {
+    let state = DRAG_STATE.lock();
+    let captured = desktop::with_desktop(|desk| desk.capture_window);
+    if captured != state.window() || captured.map_or(false, |h| window::get_window_rect(h).is_none()) {
+        return Err(alloc::format!("the mouse is captured for {:?}, the operation is {:?}", captured, *state));
+    }
+    Ok(())
 }

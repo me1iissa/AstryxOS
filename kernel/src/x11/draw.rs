@@ -1279,9 +1279,10 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
     let mut v = [w.x as u32, w.y as u32, w.width as u32, w.height as u32, w.border_width as u32, 0, 0];
     let (old, mask) = (v, r16(data, 8));
     for (n, i) in (0..7).filter(|i| mask >> i & 1 != 0).enumerate() { v[i] = r32(data, 12 + n * 4); }
-    // The client of a framed window gives the position of its reference point.
+    // The client of a framed window gives the position of its reference point,
+    // and the title bar has to stay within reach.
     let axis = |i: usize| (mask >> i & 1 != 0).then_some(v[i] as i16);
-    let framed = frame::requested(srv, id, axis(0), axis(1));
+    let framed = frame::requested(srv, id, axis(0), axis(1), v[2] as u16);
     if let Some((x, y)) = framed { (v[0], v[1]) = (x as u32, y as u32); }
     let size = (v[2] as u16, v[3] as u16);
     if size.0 == 0 || size.1 == 0 || v[6] > 4 { return error(srv, fd, op, ERR_VALUE, if v[6] > 4 { v[6] } else { 0 }); }

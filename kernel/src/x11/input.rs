@@ -850,8 +850,8 @@ impl Server {
     pub(super) fn focus_top(&self) -> Option<u32> { self.focus_path().get(1).copied() }
 }
 
-/// The desktop's active window is now the framed window `top`, or a native one.
-/// The focus stays where it is if it is inside.
+/// The user, or the desktop, has made the framed window `top` the active one, or a
+/// native window.  The focus stays where it is if it is inside.
 pub(super) fn follow_active(srv: &mut Server, top: Option<u32>) {
     let t = Tree::build(srv);
     let there = if top.is_some() { srv.focus_top() == top } else { srv.focus_window == 0 };
@@ -859,6 +859,10 @@ pub(super) fn follow_active(srv: &mut Server, top: Option<u32>) {
         let (steps, mode) = srv.move_focus(top.map_or(Vec::new(), |id| vec![ROOT, id]), REVERT_POINTER_ROOT);
         srv.send_focus(&t, steps, mode);
     }
+    // A client may still answer an earlier click: its SetInputFocus with the time
+    // of that must not take the focus from the native window.  For an X window the
+    // time stays, as in `focus_top_level`.
+    if top.is_none() { srv.seat.last_focus = server_time(); }
     srv.settle(&t);
     srv.drain();
 }

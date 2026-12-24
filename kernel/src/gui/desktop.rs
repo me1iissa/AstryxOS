@@ -157,16 +157,10 @@ pub fn launch_desktop() {
 
     // (h) Set focus order (last = frontmost and active).
     // Terminal is last so it has keyboard focus by default.
-    crate::wm::set_active_window(file_explorer);
-    crate::wm::zorder::bring_to_front(file_explorer);
-    crate::wm::set_active_window(editor);
-    crate::wm::zorder::bring_to_front(editor);
-    crate::wm::set_active_window(calculator);
-    crate::wm::zorder::bring_to_front(calculator);
-    crate::wm::set_active_window(settings);
-    crate::wm::zorder::bring_to_front(settings);
-    crate::wm::set_active_window(terminal);
-    crate::wm::zorder::bring_to_front(terminal);
+    // X windows may be there already, so their focus has to follow.
+    for h in [file_explorer, editor, calculator, settings, terminal] {
+        crate::x11::frame::activate(h);
+    }
 
     // Place the mouse cursor inside the terminal window so the first click lands.
     // Terminal is at (300, 200) size 500×350; centre = (550, 375).
