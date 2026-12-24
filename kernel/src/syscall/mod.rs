@@ -1234,39 +1234,19 @@ pub fn scm_drain_receiver(receiver_id: u64) -> Vec<crate::vfs::FileDescriptor> {
 ///     (`vfs::pin_inode`); when that was the last reference to a deferred-
 ///     deleted (unlinked) memfd, the inode is freed by `unpin_inode`.  Without
 ///     this the pin (and thus the inode) would leak forever.
-///   * eventfd, inotify → drop one open-file-description reference
-///     (`ipc::eventfd::close`, `ipc::inotify::close`); the slot is freed on the
-///     last drop.
-///   * AF_INET socket, timerfd, signalfd → the same (`proc::release_detached_fd`).
+///   * eventfd → drop one open-file-description reference
+///     (`ipc::eventfd::close`); the counter slot is freed on the last drop.
+///   * every type → the open file description, if this was its last descriptor.
 ///
 /// MUST be called with no unix `TABLE` / `PENDING_SCM` lock held — it re-enters
 /// `net::unix::close`, which takes the unix TABLE lock.
 pub fn scm_drop_fds(fds: Vec<crate::vfs::FileDescriptor>) {
     for fd in fds {
-        if fd.file_type == crate::vfs::FileType::Socket
-            && fd.flags & UNIX_SOCKET_FLAG != 0
-        {
-            crate::net::unix::close(fd.inode);
-        } else if fd.file_type == crate::vfs::FileType::Pipe
-            && fd.mount_idx == usize::MAX
-            && fd.flags & 0x8000_0000 != 0
-        {
-            if fd.flags & 1 == 1 {
-                crate::ipc::pipe::pipe_close_writer(fd.inode);
-            } else {
-                crate::ipc::pipe::pipe_close_reader(fd.inode);
-            }
-        } else if fd.file_type == crate::vfs::FileType::RegularFile
-            && fd.mount_idx != usize::MAX
-        {
-            crate::vfs::unpin_inode(fd.mount_idx, fd.inode);
-        } else if fd.file_type == crate::vfs::FileType::EventFd {
-            // Balance the inc_ref taken at SCM enqueue time.
-            crate::ipc::eventfd::close(fd.inode);
-        } else if fd.file_type == crate::vfs::FileType::InotifyFd {
-            crate::ipc::inotify::close(fd.inode); // as for an eventfd
-        } else {
-            crate::proc::release_detached_fd(&fd); // AF_INET socket, timerfd, signalfd, pty end
+        let pinned = (fd.file_type == crate::vfs::FileType::RegularFile
+            && fd.mount_idx != usize::MAX).then_some((fd.mount_idx, fd.inode));
+        crate::proc::release_detached_fd(fd);
+        if let Some((mount_idx, inode)) = pinned {
+            crate::vfs::unpin_inode(mount_idx, inode);
         }
     }
 }
@@ -2521,7 +2501,7 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
     //     the vfork parent is woken (step 5b), so the parent finds the
     //     descriptors already closed.
     for fd in cloexec_fds {
-        crate::proc::release_detached_fd(&fd);
+        crate::vfs::close_detached(pid, fd);
     }
 
     // The thread is named after the program: the one asked for, also if it is a
@@ -3933,8 +3913,8 @@ fn descriptor_flag_ioctl(pid: u64, fd_num: usize, request: u64, arg: u64) -> Opt
         .and_then(|p| p.file_descriptors.get_mut(fd_num)?.as_mut()) else { return Some(-9) }; // EBADF
     const O_NONBLOCK: u32 = 0x0800;
     match (request, on) {
-        (FIONBIO, true) => f.flags |= O_NONBLOCK,
-        (FIONBIO, false) => f.flags &= !O_NONBLOCK,
+        // A status flag: every descriptor of the description has it.
+        (FIONBIO, _) => f.set_flags(O_NONBLOCK, if on { O_NONBLOCK } else { 0 }),
         _ => f.cloexec = on,
     }
     Some(0)
@@ -3944,25 +3924,28 @@ fn descriptor_flag_ioctl(pid: u64, fd_num: usize, request: u64, arg: u64) -> Opt
 /// read, or a negated errno.  Pipes (pipe(7)), sockets (tcp(7), udp(7),
 /// unix(7)), inotify(7) and regular files know it; anything else is ENOTTY.
 /// Call with no lock held: the size of a file may have to come from the disk.
-fn unread_bytes(f: &crate::vfs::FileDescriptor) -> Result<i64, i64> {
+fn unread_bytes(
+    file_type: crate::vfs::FileType, mount_idx: usize, inode: u64, flags: u32, offset: u64,
+    open_path: &str,
+) -> Result<i64, i64> {
     use crate::vfs::FileType;
     const ENOTTY: i64 = -25;
-    let anonymous = f.mount_idx == usize::MAX;
+    let anonymous = mount_idx == usize::MAX;
     // Device nodes are files of the root file system.
-    let device = f.open_path.starts_with("/dev/") && !f.open_path.starts_with("/dev/shm/");
-    match f.file_type {
-        FileType::Pipe if anonymous => Ok(crate::ipc::pipe::pipe_unread(f.inode) as i64),
-        FileType::InotifyFd => Ok(crate::ipc::inotify::unread_bytes(f.inode) as i64),
+    let device = open_path.starts_with("/dev/") && !open_path.starts_with("/dev/shm/");
+    match file_type {
+        FileType::Pipe if anonymous => Ok(crate::ipc::pipe::pipe_unread(inode) as i64),
+        FileType::InotifyFd => Ok(crate::ipc::inotify::unread_bytes(inode) as i64),
         // The flag tells a socket: those of the Internet family have the type
         // of a character device.
-        _ if anonymous && f.flags & 0x4000_0000 != 0 => {
-            if f.flags & UNIX_SOCKET_FLAG != 0 { crate::net::unix::unread_bytes(f.inode) }
-            else { crate::net::socket::socket_unread_bytes(f.inode) }
+        _ if anonymous && flags & 0x4000_0000 != 0 => {
+            if flags & UNIX_SOCKET_FLAG != 0 { crate::net::unix::unread_bytes(inode) }
+            else { crate::net::socket::socket_unread_bytes(inode) }
         }
         FileType::RegularFile if !anonymous && !device => {
-            let (fs, _) = crate::vfs::fs_at(f.mount_idx).ok_or(ENOTTY)?;
-            let st = fs.stat(f.inode).map_err(crate::subsys::linux::errno::vfs_err)?;
-            Ok(st.size.wrapping_sub(f.offset) as i64)
+            let (fs, _) = crate::vfs::fs_at(mount_idx).ok_or(ENOTTY)?;
+            let st = fs.stat(inode).map_err(crate::subsys::linux::errno::vfs_err)?;
+            Ok(st.size.wrapping_sub(offset) as i64)
         }
         _ => Err(ENOTTY),
     }
@@ -3986,10 +3969,14 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     // file_type instead of by fd number keeps the per-pair termios
     // contract intact for those callers.
     let pid = crate::proc::current_pid_lockless();
+    // Not a clone of the descriptor: if a close(2) by another thread came while
+    // that existed, it would not be the last one, and the object would stay.
     let fd = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid)
-        .and_then(|p| p.file_descriptors.get(fd_num)?.clone());
-    let Some(fd) = fd else {
+        .and_then(|p| p.file_descriptors.get(fd_num)?.as_ref())
+        .map(|f| (f.file_type, f.mount_idx, f.inode, f.flags(), f.offset(),
+                  f.is_console, f.open_path.clone()));
+    let Some((file_type, mount_idx, inode, flags, offset, is_console, open_path)) = fd else {
         // Tests in the kernel ask for the console by number, without a
         // descriptor.  A program that has closed descriptor 0 gets EBADF.
         if fd_num <= 2 && user_ptr_check_bypassed() {
@@ -4002,8 +3989,8 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     // Console fds (is_console=true) → TTY0.  This is set by the kernel
     // init path on the initial stdio fds for processes inheriting the
     // physical console, and stays distinct from /dev/ptmx PTY masters.
-    if fd.is_console {
-        let may_read = fd.flags & 3 != crate::vfs::flags::O_WRONLY;
+    if is_console {
+        let may_read = flags & 3 != crate::vfs::flags::O_WRONLY;
         return crate::drivers::tty::TTY0.ioctl(request, arg_ptr as u64, may_read);
     }
 
@@ -4011,14 +3998,14 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     if let Some(r) = crate::drivers::pty::ioctl(pid, fd_num, request, arg_ptr as u64) { return r; }
 
     const FIONREAD: u64 = 0x541B;
-    if fd.open_path == "/dev/fb0" {
+    if open_path == "/dev/fb0" {
         sys_fbdev_ioctl(request, arg_ptr)
-    } else if fd.open_path.starts_with("/dev/input/") {
+    } else if open_path.starts_with("/dev/input/") {
         sys_input_ioctl(request, arg_ptr)
-    } else if fd.open_path == "/dev/dsp" {
+    } else if open_path == "/dev/dsp" {
         sys_dsp_ioctl(request, arg_ptr)
     } else if request == FIONREAD {
-        match unread_bytes(&fd) {
+        match unread_bytes(file_type, mount_idx, inode, flags, offset, &open_path) {
             Ok(n) => crate::mm::uaccess::put_user_u32(arg_ptr as u64, n as u32)
                 .map_or_else(|e| e.errno(), |()| 0),
             Err(e) => e,
@@ -5438,118 +5425,37 @@ pub(crate) fn sys_fstat(fd_num: usize, stat_buf: *mut u8) -> i64 {
     }
 }
 
+/// lseek(fd, offset, whence).  ESPIPE for a pipe, a socket, the console and a
+/// pseudo-terminal, which have no offset (POSIX lseek()).
 pub(crate) fn sys_lseek(fd_num: usize, offset: i64, whence: u32) -> i64 {
     const SEEK_SET: u32 = 0;
     const SEEK_CUR: u32 = 1;
     const SEEK_END: u32 = 2;
 
     let pid = crate::proc::current_pid_lockless();
-
-    // ── SEEK_SET / SEEK_CUR: no FS I/O needed ─────────────────────────────
-    // Handle these entirely under PROCESS_TABLE and return early.  All
-    // borrows from `procs` end when the enclosing block closes, which lets us
-    // take the lock again below for SEEK_END without confusing the borrow
-    // checker.
-    if whence == SEEK_SET || whence == SEEK_CUR {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return -3,
-        };
-        let fd = match proc.file_descriptors.get_mut(fd_num).and_then(|f| f.as_mut()) {
-            Some(fd) => fd,
-            None => return -9,
-        };
-        if fd.is_console || crate::drivers::pty::is_end(fd) {
-            return -29; // ESPIPE
-        }
-        if whence == SEEK_SET {
-            if offset < 0 {
-                return -22; // EINVAL
-            }
-            fd.offset = offset as u64;
-            return offset;
-        } else {
-            // SEEK_CUR
-            let new_off = fd.offset as i64 + offset;
-            if new_off < 0 {
-                return -22;
-            }
-            fd.offset = new_off as u64;
-            return new_off;
-        }
-    }
-
-    if whence != SEEK_END {
-        return -22; // EINVAL — unknown whence
-    }
-
-    // ── SEEK_END: must query file size via FS stat() ──────────────────────
-    // Block-backed filesystems (ext2, fat32, ntfs) reach virtio block I/O
-    // which calls schedule(); holding the non-yielding PROCESS_TABLE or
-    // MOUNTS spinlock across that yields a cross-thread SMP deadlock
-    // (GDB-confirmed: PR #476).
-    //
-    // Per POSIX lseek(2) §DESCRIPTION: the new offset for SEEK_END is
-    // the file size plus the signed adjustment `offset`.
-    //
-    // Protocol:
-    //   Step A — acquire PROCESS_TABLE; validate fd; snapshot mount_idx +
-    //             inode (Copy types — no borrows escape the block); drop.
-    //   Step B — call fs_at() + stat() with NO spinlocks held.
-    //   Step C — reacquire PROCESS_TABLE; re-validate fd identity (the fd
-    //             may have been closed or recycled while we were in stat());
-    //             store the new offset.
-
-    // Step A: snapshot under PROCESS_TABLE (all borrows end at block close).
-    let (mount_idx, inode) = {
+    let (mount_idx, inode, position) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return -9,
-        };
-        let fd = match proc.file_descriptors.get(fd_num).and_then(|f| f.as_ref()) {
-            Some(fd) => fd,
-            None => return -9, // EBADF
-        };
-        if fd.is_console || crate::drivers::pty::is_end(fd) {
-            return -29; // ESPIPE
-        }
-        (fd.mount_idx, fd.inode)
-    }; // PROCESS_TABLE released here
-
-    // Step B: stat() with no kernel spinlocks held.
-    // fs_at() acquires MOUNTS, clones the Arc<FS>, drops MOUNTS, returns.
-    let file_size = match crate::vfs::fs_at(mount_idx) {
-        Some((fs, _)) => match fs.stat(inode) {
-            Ok(st) => st.size,
-            Err(_) => return -9, // EIO / stat failed
+        let Some(fd) = procs.iter().find(|p| p.pid == pid)
+            .and_then(|p| p.file_descriptors.get(fd_num)?.as_ref())
+        else { return -9 }; // EBADF
+        if !fd.is_seekable() { return -29; } // ESPIPE
+        (fd.mount_idx, fd.inode, fd.position())
+    };
+    // A device such as /dev/null accepts any position and has none.
+    let _turn = position.as_ref().map(|p| p.take_turn());
+    let start = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => position.as_ref().map_or(0, |p| p.get()),
+        // stat() can block on the disk, so no spin lock is held here.
+        SEEK_END => match crate::vfs::fs_at(mount_idx).map(|(fs, _)| fs.stat(inode)) {
+            Some(Ok(st)) => st.size,
+            _ => return -9,
         },
-        None => return -9, // mount entry disappeared
+        _ => return -22, // EINVAL
     };
-
-    let new_off = file_size as i64 + offset;
-    if new_off < 0 {
-        return -22; // EINVAL — per POSIX lseek(2)
-    }
-
-    // Step C: reacquire and re-validate.  close(2) on another thread while
-    // lseek(2) is in-flight is valid per POSIX; return EBADF for stale fds.
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return -9, // process exited between steps A and C
-    };
-    let fd = match proc.file_descriptors.get_mut(fd_num).and_then(|f| f.as_mut()) {
-        Some(f) => f,
-        None => return -9, // fd closed while stat was in-flight (EBADF)
-    };
-    // Identity guard: if the slot was recycled to a different file the
-    // computed offset is stale — treat as EBADF.
-    if fd.mount_idx != mount_idx || fd.inode != inode {
-        return -9;
-    }
-    fd.offset = new_off as u64;
+    let Some(new_off) = (start as i64).checked_add(offset) else { return -75 }; // EOVERFLOW
+    if new_off < 0 { return -22; } // EINVAL
+    if let Some(p) = &position { p.set(new_off as u64); }
     new_off
 }
 
@@ -5597,44 +5503,9 @@ pub(crate) fn dup_from(old_fd: usize, min: usize, cloexec: bool) -> i64 {
         proc.file_descriptors.push(None);
     }
 
-    // Bump the underlying resource's open-file-description refcount so
-    // that a close(2) on either the old or new fd does not prematurely
-    // destroy the shared object.  Per POSIX.1-2017 §2.14 and dup(2):
-    // "the duplicate and original file descriptors refer to the same open
-    // file description".  Gate on UNIX_SOCKET_FLAG rather than mount_idx
-    // alone: AF_INET sockets also use mount_idx==usize::MAX but have a
-    // distinct refcount path.
-    if fd_clone.file_type == crate::vfs::FileType::Socket
-        && fd_clone.flags & UNIX_SOCKET_FLAG != 0
-    {
-        crate::net::unix::inc_ref(fd_clone.inode);
-    }
-    // Same for anonymous pipe ends — the duplicate must count as an
-    // independent reader/writer reference.  Without this, `close(2)` on
-    // either fd drops the pipe's count to zero and the still-open end
-    // observes a phantom EOF / EPIPE.
-    if fd_clone.file_type == crate::vfs::FileType::Pipe
-        && fd_clone.mount_idx == usize::MAX
-        && fd_clone.flags & 0x8000_0000 != 0
-    {
-        if fd_clone.flags & 1 == 1 {
-            crate::ipc::pipe::pipe_add_writer(fd_clone.inode);
-        } else {
-            crate::ipc::pipe::pipe_add_reader(fd_clone.inode);
-        }
-    }
-    // And eventfd slots — the duplicate is one more reference to the same
-    // open file description (POSIX.1-2017 §2.14 / dup(2)); close(2) frees
-    // the counter slot only when the last reference drops.
-    if fd_clone.file_type == crate::vfs::FileType::EventFd {
-        crate::ipc::eventfd::inc_ref(fd_clone.inode);
-    }
-    // And inotify instances, for the same reason.
-    if fd_clone.file_type == crate::vfs::FileType::InotifyFd {
-        crate::ipc::inotify::inc_ref(fd_clone.inode);
-    }
-    crate::proc::add_shared_ref(&fd_clone);
-    crate::drivers::pty::duplicated(&fd_clone);
+    // "The duplicate and original file descriptors refer to the same open file
+    // description" (POSIX.1-2017 dup()): one more descriptor for its object.
+    crate::proc::count_descriptor(&fd_clone);
 
     proc.file_descriptors[slot] = Some(fd_clone);
     slot as i64
@@ -5673,35 +5544,7 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
     // Per POSIX dup2(2): the duplicate's close-on-exec flag is cleared.
     fd_clone.cloexec = false;
 
-    // Bump the underlying resource's open-file-description refcount.
-    // Same rationale as sys_dup above (POSIX.1-2017 §2.14 / dup2(2)).
-    // Use UNIX_SOCKET_FLAG to exclude AF_INET sockets (W216 review).
-    if fd_clone.file_type == crate::vfs::FileType::Socket
-        && fd_clone.flags & UNIX_SOCKET_FLAG != 0
-    {
-        crate::net::unix::inc_ref(fd_clone.inode);
-    }
-    // Same for anonymous pipe ends.
-    if fd_clone.file_type == crate::vfs::FileType::Pipe
-        && fd_clone.mount_idx == usize::MAX
-        && fd_clone.flags & 0x8000_0000 != 0
-    {
-        if fd_clone.flags & 1 == 1 {
-            crate::ipc::pipe::pipe_add_writer(fd_clone.inode);
-        } else {
-            crate::ipc::pipe::pipe_add_reader(fd_clone.inode);
-        }
-    }
-    // And eventfd slots (same open-file-description rule as sys_dup).
-    if fd_clone.file_type == crate::vfs::FileType::EventFd {
-        crate::ipc::eventfd::inc_ref(fd_clone.inode);
-    }
-    // And inotify instances, for the same reason.
-    if fd_clone.file_type == crate::vfs::FileType::InotifyFd {
-        crate::ipc::inotify::inc_ref(fd_clone.inode);
-    }
-    crate::proc::add_shared_ref(&fd_clone);
-    crate::drivers::pty::duplicated(&fd_clone);
+    crate::proc::count_descriptor(&fd_clone); // as in `dup_from`
 
     // Grow the table if needed
     while proc.file_descriptors.len() <= new_fd {
@@ -5717,7 +5560,7 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
     let displaced = proc.file_descriptors[new_fd].replace(fd_clone);
     drop(procs);
     if let Some(prev) = displaced {
-        crate::proc::release_detached_fd(&prev);
+        crate::vfs::close_detached(pid, prev);
     }
     new_fd as i64
 }
@@ -5768,8 +5611,7 @@ fn install_pipe(pipe_id: u64, fds_out: u64, extra_flags: u32) -> Result<(usize, 
     let end = |which: u32| crate::vfs::FileDescriptor {
         mount_idx: usize::MAX,
         inode: pipe_id,
-        offset: 0,
-        flags: 0x8000_0000 | which | extra_flags, // which: 0 read end, 1 write end
+        file: crate::vfs::open_file::OpenFile::new(0x8000_0000 | which | extra_flags), // which: 0 read end, 1 write end
         is_console: false,
         cloexec: extra_flags & 0x0008_0000 != 0,
         file_type: crate::vfs::FileType::Pipe,
@@ -5814,7 +5656,7 @@ pub(crate) fn is_pipe_fd(pid: u64, fd_num: usize) -> bool {
     procs.iter().find(|p| p.pid == pid)
         .and_then(|p| p.file_descriptors.get(fd_num))
         .and_then(|f| f.as_ref())
-        .map(|f| f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0)
+        .map(|f| f.mount_idx == usize::MAX && f.flags() & 0x8000_0000 != 0)
         .unwrap_or(false)
 }
 
@@ -5824,7 +5666,7 @@ pub(crate) fn is_socket_fd(pid: u64, fd_num: usize) -> bool {
     procs.iter().find(|p| p.pid == pid)
         .and_then(|p| p.file_descriptors.get(fd_num))
         .and_then(|f| f.as_ref())
-        .map(|f| f.mount_idx == usize::MAX && f.flags & 0x4000_0000 != 0)
+        .map(|f| f.mount_idx == usize::MAX && f.flags() & 0x4000_0000 != 0)
         .unwrap_or(false)
 }
 
@@ -5849,8 +5691,7 @@ pub(crate) fn alloc_socket_fd(
     let fd = crate::vfs::FileDescriptor {
         mount_idx: usize::MAX,
         inode: socket_id,
-        offset: 0,
-        flags: flag_bits,
+        file: crate::vfs::open_file::OpenFile::new(flag_bits),
         is_console: false,
         cloexec,
         file_type: crate::vfs::FileType::CharDevice,
@@ -6091,7 +5932,7 @@ pub(crate) fn poll_revents(pid: u64, fd: usize, events: u16) -> u16 {
             procs.iter().find(|p| p.pid == pid)
                 .and_then(|p| p.file_descriptors.get(fd))
                 .and_then(|f| f.as_ref())
-                .map(|f| f.flags & 0x1 == 0)
+                .map(|f| f.flags() & 0x1 == 0)
                 .unwrap_or(false)
         };
         if is_read_end {
@@ -6157,7 +5998,7 @@ pub(crate) fn console_fd_flags(pid: u64, fd: usize) -> Option<u32> {
     procs.iter().find(|p| p.pid == pid)
         .and_then(|p| p.file_descriptors.get(fd)?.as_ref())
         .filter(|f| f.is_console)
-        .map(|f| f.flags)
+        .map(|f| f.flags())
 }
 
 /// read(2) (`write` false) or write(2) on a descriptor of the console or a
@@ -6167,7 +6008,7 @@ pub(crate) fn terminal_rw(pid: u64, fd: usize, buf: u64, count: usize, write: bo
     let (pair, flags) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
         let f = procs.iter().find(|p| p.pid == pid)?.file_descriptors.get(fd)?.as_ref()?;
-        (if f.is_console { None } else { Some(crate::drivers::pty::behind(f)?) }, f.flags)
+        (if f.is_console { None } else { Some(crate::drivers::pty::behind(f)?) }, f.flags())
     };
     let refused = if write { crate::vfs::flags::O_RDONLY } else { crate::vfs::flags::O_WRONLY };
     let nonblock = flags & 0x0800 != 0;
@@ -6193,8 +6034,8 @@ pub(crate) fn is_unix_socket_fd(pid: u64, fd_num: usize) -> bool {
         .and_then(|p| p.file_descriptors.get(fd_num))
         .and_then(|f| f.as_ref())
         .map(|f| f.mount_idx == usize::MAX
-              && f.flags & 0x4000_0000 != 0
-              && f.flags & UNIX_SOCKET_FLAG != 0)
+              && f.flags() & 0x4000_0000 != 0
+              && f.flags() & UNIX_SOCKET_FLAG != 0)
         .unwrap_or(false)
 }
 
@@ -6228,8 +6069,7 @@ pub(crate) fn unix_socket_fd(unix_id: u64, cloexec: bool, nonblock: bool) -> cra
     crate::vfs::FileDescriptor {
         mount_idx: usize::MAX,
         inode: unix_id,
-        offset: 0,
-        flags: flag_bits,
+        file: crate::vfs::open_file::OpenFile::new(flag_bits),
         is_console: false,
         cloexec,
         file_type: crate::vfs::FileType::Socket,

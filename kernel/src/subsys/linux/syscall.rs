@@ -1358,15 +1358,15 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         3 => {
             let fd = arg1 as usize;
             let pid = crate::proc::current_pid_lockless();
-            // A pipe end, socket, eventfd, timerfd, signalfd or inotify fd is one
-            // reference on an object that fork(2), dup(2) or SCM_RIGHTS may have
-            // shared.  Empty the slot first: only the thread that did drops the reference, so
-            // an exit of the process at this point does not drop it again.  The
-            // object goes away with its last reference (POSIX close()).
+            // The descriptor is one reference on an object that fork(2), dup(2)
+            // or SCM_RIGHTS may have shared.  Empty the slot first: only the
+            // thread that did drops the reference, so an exit of the process at
+            // this point does not drop it again.  The object goes away with its
+            // last reference (POSIX close()).
             if let Some(f) = crate::proc::detach_counted_fd(pid, fd) {
                 #[cfg(feature = "test-mode")]
                 crate::proc::exit_test_hook::group_exit_at(crate::proc::exit_test_hook::AT_CLOSE);
-                crate::proc::release_detached_fd(&f);
+                crate::vfs::close_detached(pid, f);
                 return 0;
             }
             // If it's an epoll fd, remove the EpollInstance — but ONLY
@@ -1623,13 +1623,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let offset = arg4 as i64;
             if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
-            // Save, seek, read, restore
-            let saved = crate::syscall::sys_lseek(fd, 0, 1 /*SEEK_CUR*/);
-            let sk = crate::syscall::sys_lseek(fd, offset, 0 /*SEEK_SET*/);
-            if sk < 0 { return sk; }
-            let n = crate::vfs::fd_read(pid, fd, buf, count);
-            if saved >= 0 { let _ = crate::syscall::sys_lseek(fd, saved, 0); }
-            match n {
+            if let Err(e) = check_file_offset(pid, fd, offset) { return e; }
+            match crate::vfs::fd_read_at(pid, fd, buf, count, offset as u64) {
                 Ok(n) => n as i64,
                 Err(e) => crate::subsys::linux::errno::vfs_err(e),
             }
@@ -1642,12 +1637,8 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             let offset = arg4 as i64;
             if let Err(e) = check_rw_buffer(arg1, NO_TTY_FDS, arg2, count) { return e; }
             let pid = crate::proc::current_pid_lockless();
-            let saved = crate::syscall::sys_lseek(fd, 0, 1);
-            let sk = crate::syscall::sys_lseek(fd, offset, 0);
-            if sk < 0 { return sk; }
-            let n = crate::vfs::fd_write(pid, fd, buf, count);
-            if saved >= 0 { let _ = crate::syscall::sys_lseek(fd, saved, 0); }
-            match n {
+            if let Err(e) = check_file_offset(pid, fd, offset) { return e; }
+            match crate::vfs::fd_write_at(pid, fd, buf, count, offset as u64) {
                 Ok(n) => n as i64,
                 Err(e) => crate::subsys::linux::errno::vfs_err(e),
             }
@@ -2004,7 +1995,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     let procs = crate::proc::PROCESS_TABLE.lock();
                     procs.iter().find(|p| p.pid == pid)
                         .and_then(|p| p.file_descriptors.get(fd).and_then(|f| f.as_ref()))
-                        .map(|f| (f.flags & 0x0800) != 0)
+                        .map(|f| (f.flags() & 0x0800) != 0)
                         .unwrap_or(false)
                 };
                 (sock.local_port, fd_nb)
@@ -2244,7 +2235,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     let procs = crate::proc::PROCESS_TABLE.lock();
                     procs.iter().find(|p| p.pid == pid)
                         .and_then(|p| p.file_descriptors.get(fd).and_then(|f| f.as_ref()))
-                        .map(|f| (f.flags & 0x0800) != 0)
+                        .map(|f| (f.flags() & 0x0800) != 0)
                         .unwrap_or(false)
                 };
                 let blocking = !(msg_dontwait || fd_nonblock);
@@ -2515,39 +2506,14 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                     } as usize;
                                     if fd_n < p.file_descriptors.len() {
                                         let cloned = p.file_descriptors[fd_n].clone();
-                                        // SCM_RIGHTS duplicates the open file
-                                        // description into the receiver — the
-                                        // passed fd "refers to the same open
-                                        // file description as the corresponding
-                                        // descriptor in the sending process"
-                                        // (unix(7) SCM_RIGHTS, POSIX.1-2017
-                                        // §2.14).  Bump the underlying object's
-                                        // refcount so that when the sender later
-                                        // close(2)s its copy, the shared socket
-                                        // /pipe is NOT torn down and the peer is
-                                        // not spuriously hung up (CWE-416 — the
-                                        // close-resets-slot/shuts-peer path).
-                                        // Mirrors the dup(2)/fork(2) inc_ref.
+                                        // The passed descriptor "refers to the
+                                        // same open file description as the
+                                        // corresponding descriptor in the
+                                        // sending process" (unix(7)): one more
+                                        // for its object, as after dup(2).
                                         if let Some(ref fdesc) = cloned {
+                                            crate::proc::count_descriptor(fdesc);
                                             if fdesc.file_type
-                                                == crate::vfs::FileType::Socket
-                                                && fdesc.flags
-                                                    & crate::syscall::UNIX_SOCKET_FLAG != 0
-                                            {
-                                                crate::net::unix::inc_ref(fdesc.inode);
-                                            } else if fdesc.file_type
-                                                == crate::vfs::FileType::Pipe
-                                                && fdesc.mount_idx == usize::MAX
-                                                && fdesc.flags & 0x8000_0000 != 0
-                                            {
-                                                if fdesc.flags & 1 == 1 {
-                                                    crate::ipc::pipe::pipe_add_writer(
-                                                        fdesc.inode);
-                                                } else {
-                                                    crate::ipc::pipe::pipe_add_reader(
-                                                        fdesc.inode);
-                                                }
-                                            } else if fdesc.file_type
                                                 == crate::vfs::FileType::RegularFile
                                                 && fdesc.mount_idx != usize::MAX
                                             {
@@ -2568,27 +2534,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                                                 // on drain (scm_drop_fds path).
                                                 crate::vfs::pin_inode(
                                                     fdesc.mount_idx, fdesc.inode);
-                                            } else if fdesc.file_type
-                                                == crate::vfs::FileType::EventFd
-                                            {
-                                                // The in-flight copy is one more
-                                                // reference to the same open file
-                                                // description (unix(7) SCM_RIGHTS);
-                                                // balanced by the receiver's later
-                                                // close(2), or by scm_drop_fds if
-                                                // the batch is never received.
-                                                crate::ipc::eventfd::inc_ref(
-                                                    fdesc.inode);
-                                            } else if fdesc.file_type
-                                                == crate::vfs::FileType::InotifyFd
-                                            {
-                                                // As for an eventfd.
-                                                crate::ipc::inotify::inc_ref(
-                                                    fdesc.inode);
-                                            } else {
-                                                crate::proc::add_shared_ref(fdesc);
                                             }
-                                            crate::drivers::pty::duplicated(fdesc);
                                         }
                                         cloned
                                     } else { None }
@@ -2810,7 +2756,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     let procs = crate::proc::PROCESS_TABLE.lock();
                     procs.iter().find(|p| p.pid == pid)
                         .and_then(|p| p.file_descriptors.get(fd).and_then(|f| f.as_ref()))
-                        .map(|f| (f.flags & 0x0800) != 0)
+                        .map(|f| (f.flags() & 0x0800) != 0)
                         .unwrap_or(false)
                 };
                 if !(msg_dontwait || fd_nonblock) {
@@ -3002,9 +2948,14 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             let pinned = !remainder.is_empty()
                                 && p.file_descriptors.get(fd).and_then(|f| f.as_ref())
                                     .map_or(false, |f| f.inode == unix_id
-                                        && f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0)
+                                        && f.flags() & crate::syscall::UNIX_SOCKET_FLAG != 0)
                                 && crate::net::unix::try_pin(unix_id);
-                            let nums = scm_fds.into_iter().map(|fdesc| {
+                            // Close-on-exec belongs to the descriptor, not to
+                            // what was sent: MSG_CMSG_CLOEXEC sets it (recvmsg(2)).
+                            const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+                            let cloexec = arg3 & MSG_CMSG_CLOEXEC != 0;
+                            let nums = scm_fds.into_iter().map(|mut fdesc| {
+                                fdesc.cloexec = cloexec;
                                 // Find free slot.
                                 let slot = p.file_descriptors.iter()
                                     .position(|e| e.is_none())
@@ -4721,70 +4672,29 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
 
         // 28: madvise(addr, len, advice)
         28 => sys_madvise(arg1, arg2, arg3),
-        // 73: flock(fd, operation) — BSD-style whole-file advisory locking.
-        // LOCK_SH=1 LOCK_EX=2 LOCK_UN=8 LOCK_NB=4 (Linux UAPI values).
-        // Reuses the per-inode FILE_LOCKS table (F_RDLCK=0, F_WRLCK=1).
+        // 73: flock(fd, operation) — whole-file advisory locks that belong to
+        // the open file description (flock(2)).  A call never waits: where the
+        // lock is held, it fails with EWOULDBLOCK with and without LOCK_NB.
         73 => {
-            const LOCK_SH: u64 = 1;
-            const LOCK_EX: u64 = 2;
             const LOCK_NB: u64 = 4;
-            const LOCK_UN: u64 = 8;
-            let fd = arg1 as usize;
-            let op = arg2;
-            let nonblock = (op & LOCK_NB) != 0;
-            let op_base = op & !LOCK_NB;
-            let pid = crate::proc::current_pid_lockless();
-
-            // Resolve (mount_idx, inode) from the fd.
-            let (mount_idx, inode) = {
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                match procs.iter().find(|p| p.pid == pid)
-                    .and_then(|p| p.file_descriptors.get(fd)?.as_ref())
-                {
-                    Some(f) if !f.is_console && f.mount_idx != usize::MAX => {
-                        (f.mount_idx, f.inode)
-                    }
-                    Some(_) => return 0, // special fd — no lock needed, succeed
-                    None => return -9,   // EBADF
+            let how = match arg2 & !LOCK_NB {
+                1 /* LOCK_SH */ => Some(false),
+                2 /* LOCK_EX */ => Some(true),
+                8 /* LOCK_UN */ => None,
+                _ => {
+                    crate::serial_println!("[flock] invalid op {}", arg2);
+                    return -22; // EINVAL
                 }
             };
-
-            if op_base == LOCK_UN {
-                // Release any whole-file flock held by this pid on this inode.
-                crate::vfs::FILE_LOCKS.lock().retain(|l| {
-                    !(l.mount_idx == mount_idx && l.inode == inode && l.pid == pid)
-                });
-                return 0;
+            let pid = crate::proc::current_pid_lockless();
+            let procs = crate::proc::PROCESS_TABLE.lock();
+            match procs.iter().find(|p| p.pid == pid)
+                .and_then(|p| p.file_descriptors.get(arg1 as usize)?.as_ref())
+            {
+                None => -9, // EBADF
+                Some(f) if f.is_console || f.mount_idx == usize::MAX => 0, // no lock needed
+                Some(f) => if crate::vfs::open_file::flock(f, how) { 0 } else { -11 }, // EWOULDBLOCK
             }
-
-            let lock_type: i16 = if op_base == LOCK_SH { 0 } else if op_base == LOCK_EX { 1 } else {
-                crate::serial_println!("[flock] invalid op {}", op);
-                return -22; // EINVAL
-            };
-
-            // Check for conflicting lock held by another pid.
-            let conflict = {
-                let locks = crate::vfs::FILE_LOCKS.lock();
-                locks.iter().any(|l| {
-                    l.mount_idx == mount_idx && l.inode == inode && l.pid != pid
-                        && (lock_type == 1 /* EX */ || l.lock_type == 1 /* other holds EX */)
-                })
-            };
-            if conflict {
-                // flock() always non-blocking if LOCK_NB; otherwise would block.
-                // We never sleep in kernel for F_SETLKW either — return EWOULDBLOCK.
-                return -11; // EWOULDBLOCK / EAGAIN
-            }
-
-            // Acquire: replace any existing flock by this pid on this inode.
-            let mut locks = crate::vfs::FILE_LOCKS.lock();
-            locks.retain(|l| !(l.mount_idx == mount_idx && l.inode == inode && l.pid == pid));
-            locks.push(crate::vfs::FileLockEntry {
-                mount_idx, inode, pid,
-                start: 0, end: 0, // whole-file: start=0, end=0 sentinel
-                lock_type,
-            });
-            0
         }
         // 98: getrusage(who, usage)
         //
@@ -5346,7 +5256,7 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
             for fd in first..=last {
                 // As close(2): a counted object is released by its last holder.
                 match crate::proc::detach_counted_fd(pid, fd) {
-                    Some(f) => crate::proc::release_detached_fd(&f),
+                    Some(f) => crate::vfs::close_detached(pid, f),
                     None => { let _ = crate::vfs::close(pid, fd); }
                 }
             }
@@ -6250,7 +6160,7 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
             let procs = crate::proc::PROCESS_TABLE.lock();
             procs.iter().find(|p| p.pid == pid)
                 .and_then(|p| p.file_descriptors.get(fd as usize).and_then(|f| f.as_ref()))
-                .map(|f| (f.flags & 0x0800) != 0)
+                .map(|f| (f.flags() & 0x0800) != 0)
                 .unwrap_or(false)
         };
         loop {
@@ -6335,7 +6245,7 @@ pub(crate) fn read_trusted(fd: u64, buf: u64, count: u64) -> i64 {
             let procs = crate::proc::PROCESS_TABLE.lock();
             procs.iter().find(|p| p.pid == pid)
                 .and_then(|p| p.file_descriptors.get(fd as usize).and_then(|f| f.as_ref()))
-                .map(|f| (f.flags & 0x0800) != 0)
+                .map(|f| (f.flags() & 0x0800) != 0)
                 .unwrap_or(false)
         } || crate::ipc::eventfd::is_efd_nonblock(efd_id);
         loop {
@@ -6599,13 +6509,9 @@ pub fn sys_write_linux(fd: u64, buf: u64, count: u64) -> i64 {
     }
 }
 
-/// write(2) from a buffer the caller vouches for; see [`read_trusted`].
-pub(crate) fn write_trusted(fd: u64, buf: u64, count: u64) -> i64 {
-    let buf_ptr = buf as *const u8;
-    let count = count as usize;
-
-    if count == 0 { return 0; }
-
+/// What the Firefox and trace features report about the data of a write.
+fn note_write(fd: u64, buf_ptr: *const u8, count: usize) {
+    let _ = (fd, buf_ptr, count); // unused without them
     // Render-lifecycle MILESTONE markers (low-frequency, DEFAULT-ON on the
     // Firefox bring-up profile). Scans the write payload for a curated set of
     // render-stage substrings and emits ONE `[GATE] <label>` line the first
@@ -6701,6 +6607,15 @@ pub(crate) fn write_trusted(fd: u64, buf: u64, count: u64) -> i64 {
             }
         }
     }
+}
+
+/// write(2) from a buffer the caller vouches for; see [`read_trusted`].
+pub(crate) fn write_trusted(fd: u64, buf: u64, count: u64) -> i64 {
+    let buf_ptr = buf as *const u8;
+    let count = count as usize;
+
+    if count == 0 { return 0; }
+    note_write(fd, buf_ptr, count);
 
     // ── Special fd types take priority over the fd-number shortcuts ─────────
     // Must check these BEFORE the `fd == 1/2` stdout/stderr branch because
@@ -6804,7 +6719,7 @@ fn fd_is_nonblocking(pid: u64, fd: usize) -> bool {
         .find(|p| p.pid == pid)
         .and_then(|p| p.file_descriptors.get(fd))
         .and_then(|slot| slot.as_ref())
-        .map(|f| (f.flags & 0x0800) != 0)
+        .map(|f| (f.flags() & 0x0800) != 0)
         .unwrap_or(true)
 }
 
@@ -7111,7 +7026,7 @@ fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, mode: u64) -> 
                 let mut procs = crate::proc::PROCESS_TABLE.lock();
                 if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                     if let Some(Some(f)) = p.file_descriptors.get_mut(fd_num) {
-                        f.flags |= 0x0080_0000;
+                        f.set_flags(0x0080_0000, 0x0080_0000);
                     }
                 }
                 return fd_num as i64;
@@ -7135,7 +7050,7 @@ fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, mode: u64) -> 
                     let mut procs = crate::proc::PROCESS_TABLE.lock();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                         if let Some(Some(f)) = p.file_descriptors.get_mut(fd_num) {
-                            f.flags |= 0x0040_0000;
+                            f.set_flags(0x0040_0000, 0x0040_0000);
                         }
                     }
                     return fd_num as i64;
@@ -7165,7 +7080,7 @@ fn sys_open_path_inner(dirfd: u64, path_bytes: &[u8], flags: u64, mode: u64) -> 
                 let mut procs = crate::proc::PROCESS_TABLE.lock();
                 if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                     if let Some(Some(f)) = p.file_descriptors.get_mut(fd_num) {
-                        f.flags |= dev_flag;
+                        f.set_flags(dev_flag, dev_flag);
                     }
                 }
             }
@@ -7998,8 +7913,16 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
+    // A file: one step, as a single write(2) is.
+    let pid = crate::proc::current_pid_lockless();
+    if let Some(r) = crate::vfs::fd_transfer_vector(pid, fd as usize, &iovecs_owned, true) {
+        for iov in iovecs_owned.iter().filter(|iov| iov[1] != 0) {
+            note_write(fd, iov[0] as *const u8, iov[1] as usize);
+        }
+        return r.map_or_else(crate::subsys::linux::errno::vfs_err, |n| n as i64);
+    }
     // On a pseudo-terminal no other write comes between the segments.
-    let pair = crate::drivers::pty::lookup(crate::proc::current_pid_lockless(), fd as usize)
+    let pair = crate::drivers::pty::lookup(pid, fd as usize)
         .filter(|(_, _, flags)| flags & 3 != crate::vfs::flags::O_RDONLY);
     let _turn = match &pair {
         Some((pty, end, flags)) => match pty.write_turn(*end, flags & 0x0800 != 0) {
@@ -8068,6 +7991,10 @@ fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         || crate::drivers::pty::lookup(pid, fd as usize).is_some()
     {
         return readv_console(fd, &iovecs_owned);
+    }
+    // A file: one step, as a single read(2) is.
+    if let Some(r) = crate::vfs::fd_transfer_vector(pid, fd as usize, &iovecs_owned, false) {
+        return r.map_or_else(crate::subsys::linux::errno::vfs_err, |n| n as i64);
     }
     let mut total = 0i64;
     for iov in &iovecs_owned {
@@ -8193,14 +8120,14 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
                 if let Some(Some(f)) = proc.file_descriptors.get(fd as usize) {
                     // The access mode, the status flags and O_PATH.
-                    return (f.flags & (0x0FFF | crate::vfs::flags::O_PATH)) as i64;
+                    return (f.flags() & (0x0FFF | crate::vfs::flags::O_PATH)) as i64;
                 }
             }
             -9 // EBADF
         }
         F_SETFL => {
             // Per `man 2 fcntl`: F_SETFL sets the file status flags portion
-            // of `f.flags` (O_APPEND, O_NONBLOCK, O_ASYNC, O_DIRECT,
+            // of the open file description (O_APPEND, O_NONBLOCK, O_ASYNC, O_DIRECT,
             // O_NOATIME).  The access mode (O_RDONLY/O_WRONLY/O_RDWR) and
             // file-creation flags (O_CREAT etc.) are not affected.
             //
@@ -8211,8 +8138,7 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             let mut procs = crate::proc::PROCESS_TABLE.lock();
             if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
                 if let Some(Some(f)) = proc.file_descriptors.get_mut(fd as usize) {
-                    f.flags = (f.flags & !(SETTABLE as u32))
-                        | ((arg as u32) & (SETTABLE as u32));
+                    f.set_flags(SETTABLE as u32, arg as u32);
                     return 0;
                 }
             }
@@ -8301,130 +8227,75 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 /// If offset_ptr is non-NULL, reads from *offset_ptr rather than in_fd's current
 /// position, and updates *offset_ptr to reflect bytes read (in_fd's offset unchanged).
 /// If offset_ptr is NULL, uses and advances in_fd's current file offset.
+/// EINVAL if out_fd has O_APPEND set (sendfile(2)).
 fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: u64, count: usize) -> i64 {
     if count == 0 { return 0; }
     let max_chunk: usize = 65536; // send at most 64 KiB at a time
     let len = count.min(max_chunk);
     let pid = crate::proc::current_pid_lockless();
 
-    // Snapshot in_fd info and the read offset.
-    let (in_mount, in_inode, in_offset_cur) = {
+    let (in_mount, in_inode, description, position, to_console, _hold) = {
         let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p, None => return -3,
-        };
-        match proc.file_descriptors.get(in_fd).and_then(|f| f.as_ref()) {
-            Some(f) => (f.mount_idx, f.inode, f.offset),
-            None => return -9,
-        }
+        let Some(proc) = procs.iter().find(|p| p.pid == pid) else { return -3 };
+        let open = |fd: usize| proc.file_descriptors.get(fd).and_then(|f| f.as_ref());
+        let (Some(from), Some(to)) = (open(in_fd), open(out_fd)) else { return -9 }; // EBADF
+        let to_flags = to.flags();
+        if to.file_type == crate::vfs::FileType::Pipe && to_flags & 1 == 0 { return -9; }
+        if to_flags & crate::vfs::flags::O_APPEND != 0 { return -22; }
+        let Some(position) = from.position() else { return -22 }; // EINVAL: not a file
+        (from.mount_idx, from.inode, from.description(), position, to.is_console, from.hold())
     };
-    // Per sendfile(2): if `offset` is non-NULL, kernel reads the starting
-    // offset from `*offset` and writes the post-read offset back on success.
-    // Validate the 8-byte range and bracket the read with STAC/CLAC so the
-    // supervisor access to a user page does not raise #PF when SMAP is
-    // active (Intel SDM Vol. 3A §4.6).  An invalid pointer must surface as
-    // EFAULT (errno 14), per the man page.
-    let read_offset: u64 = if offset_ptr != 0 {
-        if !crate::syscall::validate_user_ptr(offset_ptr, 8) {
-            return -14; // EFAULT
-        }
-        unsafe {
-            let _g = crate::arch::x86_64::smap::UserGuard::new();
-            core::ptr::read_unaligned(offset_ptr as *const u64)
-        }
-    } else {
-        in_offset_cur
-    };
+    // Per sendfile(2): if `offset` is non-NULL, the starting offset is read from
+    // `*offset` and the offset after the last byte copied is written back.
+    let mut given = [0u8; 8];
+    if offset_ptr != 0 {
+        if let Err(e) = copy_in_user(&mut given, offset_ptr) { return e.errno(); }
+    }
 
-    // Read data from in_fd into a heap buffer.
-    // Snapshot the Arc<FS> under MOUNTS and drop the lock before dispatching
-    // read() — the block I/O path may call schedule() (virtio wait_completion),
-    // and holding the non-yielding MOUNTS spinlock across that yields an SMP
-    // deadlock.  Per sendfile(2) / POSIX read(2): no kernel-internal lock may
-    // be held across blocking I/O.
+    // Read into a heap buffer, as one step with moving the offset.  The turn
+    // ends before the output, which may be the same file or may block.
     let mut buf: alloc::vec::Vec<u8> = alloc::vec![0u8; len];
-    let mut n = match crate::vfs::fs_at(in_mount) {
-        Some((fs, _)) => match fs.read_through((pid, in_fd), in_inode, read_offset, &mut buf) {
-            Ok(n) => n,
-            Err(_) => return -5,
-        },
-        None => return -9,
+    let (start, n) = {
+        let _turn = (offset_ptr == 0).then(|| position.take_turn());
+        let start = if offset_ptr != 0 { u64::from_ne_bytes(given) } else { position.get() };
+        // The Arc<FS> is a snapshot: MOUNTS is not held across the block I/O.
+        let n = match crate::vfs::fs_at(in_mount) {
+            Some((fs, _)) => match fs.read_through(description, in_inode, start, &mut buf) {
+                Ok(n) => n,
+                Err(_) => return -5,
+            },
+            None => return -9,
+        };
+        if offset_ptr == 0 { position.set(start + n as u64); }
+        (start, n)
     };
     if n == 0 { return 0; }
-    buf.truncate(n);
 
-    // Snapshot out_fd info.
-    let out_info = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p, None => return -3,
-        };
-        proc.file_descriptors.get(out_fd).and_then(|f| f.as_ref()).map(|f| {
-            (f.is_console, f.file_type, f.mount_idx, f.inode, f.offset,
-             f.flags & 0x8000_0001)
-        })
-    };
-    let (is_console, file_type, out_mount, out_inode, out_offset, pipe_flags) = match out_info {
-        Some(x) => x, None => return -9,
-    };
-    if is_console {
-        // `buf` holds kernel memory already.
-        crate::drivers::tty::TTY0.write_bytes(&buf);
+    // The two kinds of terminal are written to here: `buf` is kernel memory.
+    let written = if to_console {
+        crate::drivers::tty::TTY0.write_bytes(&buf[..n]);
+        n as i64
     } else if let Some((pty, end, flags)) = crate::drivers::pty::lookup(pid, out_fd) {
-        if flags & 3 == crate::vfs::flags::O_RDONLY { return -9; } // EBADF
-        let (taken, e) = pty.write_end(end, &buf, flags & 0x0800 != 0);
-        if taken == 0 { return e; }
-        n = taken;
-    } else if file_type == crate::vfs::FileType::Pipe {
-        if pipe_flags & 1 != 0 {
-            crate::ipc::pipe::pipe_write(out_inode, &buf);
+        if flags & 3 == crate::vfs::flags::O_RDONLY {
+            -9 // EBADF
         } else {
-            return -9;
-        }
-    } else {
-        // Same snapshot-Arc-then-drop convention as the read path above:
-        // drop MOUNTS before dispatching write() which may block on I/O.
-        match crate::vfs::fs_at(out_mount) {
-            Some((fs, _)) => {
-                let n_w = fs.write(out_inode, out_offset, &buf).unwrap_or(0);
-                // Page-cache coherency: same contract as `vfs::fd_write`
-                // (POSIX mmap(2) MAP_SHARED + write(2) visibility).
-                if n_w > 0 {
-                    crate::mm::cache::update_range(
-                        out_mount, out_inode, out_offset, &buf[..n_w],
-                    );
-                }
-                let mut procs = crate::proc::PROCESS_TABLE.lock();
-                if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-                    if let Some(Some(fd)) = proc.file_descriptors.get_mut(out_fd) {
-                        fd.offset += n as u64;
-                    }
-                }
-            }
-            None => return -9,
-        }
-    }
-
-    // Update the read offset.  Per sendfile(2): on a non-NULL offset
-    // pointer the kernel writes back the post-read offset.  validate_user_ptr
-    // already passed at the top of the function (we never NULL it between
-    // there and here), but we re-bracket with STAC/CLAC because the write
-    // touches a user page (Intel SDM Vol. 3A §4.6).
-    if offset_ptr != 0 {
-        unsafe {
-            let _g = crate::arch::x86_64::smap::UserGuard::new();
-            core::ptr::write_unaligned(offset_ptr as *mut u64, read_offset + n as u64);
-        }
-    } else {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(Some(fd)) = proc.file_descriptors.get_mut(in_fd) {
-                fd.offset += n as u64;
+            match pty.write_end(end, &buf[..n], flags & 0x0800 != 0) {
+                (0, e) => e,
+                (taken, _) => taken as i64,
             }
         }
-    }
+    } else {
+        write_trusted(out_fd as u64, buf.as_ptr() as u64, n as u64)
+    };
 
-    n as i64
+    // Only what the output accepted counts as read.
+    let end = start + written.max(0) as u64;
+    if offset_ptr == 0 {
+        position.move_back(start + n as u64, end);
+    } else if written > 0 {
+        if let Err(e) = copy_out_user(offset_ptr, &end.to_ne_bytes()) { return e.errno(); }
+    }
+    written
 }
 
 /// access(pathname, mode) — Check user's permissions for a file.
@@ -8645,14 +8516,19 @@ fn dirent_type(ft: crate::vfs::FileType) -> u8 {
     }
 }
 
-/// Set the position of directory `fd` (see `FileSystemOps::readdir_keyed`).
-fn set_dir_position(pid: u64, fd: usize, pos: u64) {
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    if let Some(Some(f)) = procs.iter_mut().find(|p| p.pid == pid)
-        .and_then(|p| p.file_descriptors.get_mut(fd))
-    {
-        f.offset = pos;
-    }
+/// What a directory listing needs to know about descriptor `fd`: mount, inode,
+/// name, the offset (see `FileSystemOps::readdir_keyed`), and a hold on it.
+fn directory_fd(pid: u64, fd: u64) -> Result<(
+    usize, u64, alloc::string::String, alloc::sync::Arc<crate::vfs::open_file::Position>,
+    Option<crate::vfs::InodeHold>,
+), i64> {
+    let procs = crate::proc::PROCESS_TABLE.lock();
+    let p = procs.iter().find(|p| p.pid == pid).ok_or(-3i64)?;
+    let f = p.file_descriptors.get(fd as usize).and_then(|f| f.as_ref()).ok_or(-9i64)?;
+    if f.flags() & crate::vfs::flags::O_PATH != 0 { return Err(-9); } // EBADF: open(2)
+    let position = f.position().filter(|_| f.file_type == crate::vfs::FileType::Directory)
+        .ok_or(-20i64)?; // ENOTDIR
+    Ok((f.mount_idx, f.inode, f.open_path.clone(), position, f.hold()))
 }
 
 /// getdents64(fd, dirp, count) — Read directory entries.
@@ -8666,24 +8542,12 @@ fn sys_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
 /// the key k (`FileSystemOps::readdir_keyed`) is at position k + 2.
 fn list_directory(fd: u64, buf: u64, count: u64, push: PushDirent) -> i64 {
     let pid = crate::proc::current_pid_lockless();
-    let (mount_idx, inode, offset, open_path, file_type) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc_entry = match procs.iter().find(|p| p.pid == pid) {
-            Some(p) => p,
-            None => return -3,
-        };
-        let fd_entry = match proc_entry.file_descriptors.get(fd as usize).and_then(|f| f.as_ref()) {
-            Some(f) => f,
-            None => return -9,
-        };
-        if fd_entry.flags & crate::vfs::flags::O_PATH != 0 {
-            return -9; // EBADF: open(2)
-        }
-        (fd_entry.mount_idx, fd_entry.inode, fd_entry.offset, fd_entry.open_path.clone(), fd_entry.file_type)
+    let (mount_idx, inode, open_path, position, _hold) = match directory_fd(pid, fd) {
+        Ok(d) => d,
+        Err(e) => return e,
     };
-    if file_type != crate::vfs::FileType::Directory {
-        return -20; // ENOTDIR
-    }
+    let _turn = position.take_turn();
+    let offset = position.get();
 
     // Snapshot Arc<FS> under MOUNTS, drop the lock, then dispatch readdir().
     // ext2::readdir issues block I/O (read_block → virtio wait_completion →
@@ -8714,7 +8578,7 @@ fn list_directory(fd: u64, buf: u64, count: u64, push: PushDirent) -> i64 {
         if !push(&mut out, ino, at + 1, dirent_type(ft), name.as_bytes()) { break; }
         pos = at + 1;
     }
-    set_dir_position(pid, fd as usize, pos);
+    position.set(pos);
     out.result()
 }
 
@@ -10173,9 +10037,8 @@ fn sys_eventfd_linux(initval: u64, flags: u32) -> i64 {
     let fd = crate::vfs::FileDescriptor {
         mount_idx: usize::MAX,
         inode:     efd_id,
-        offset:    0,
         // Store nonblock flag in lower bits so poll/read can check it.
-        flags:     0x0001_0000 | if efd_nonblock { 0x0800 } else { 0 },
+        file:       crate::vfs::open_file::OpenFile::new(0x0001_0000 | if efd_nonblock { 0x0800 } else { 0 }),
         is_console: false,
         cloexec:   efd_cloexec,
         file_type: crate::vfs::FileType::EventFd,
@@ -10397,7 +10260,7 @@ pub(crate) fn epoll_poll_events(pid: u64, fd: usize) -> u32 {
         procs.iter().find(|p| p.pid == pid).and_then(|proc| {
             proc.file_descriptors.get(fd)?.as_ref().map(|f| {
                 let is_epoll = f.open_path.as_str() == "[epoll]";
-                (f.inode, f.flags, f.is_console, is_epoll, f.file_type, f.mount_idx)
+                (f.inode, f.flags(), f.is_console, is_epoll, f.file_type, f.mount_idx)
             })
         })
     };
@@ -10586,8 +10449,7 @@ fn sys_epoll_create1(_flags: u32) -> i64 {
     proc.file_descriptors[slot] = Some(crate::vfs::FileDescriptor {
         inode:     epoll_id,
         mount_idx: 0,
-        offset:    0,
-        flags:     0,
+        file:       crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::CharDevice,
         is_console: false,
         cloexec:   false,
@@ -11104,7 +10966,7 @@ fn sys_inotify_init1(flags: u32) -> i64 {
     let pid = crate::proc::current_pid_lockless();
     let mut fd = crate::vfs::FileDescriptor::inotify_fd(slot_id);
     fd.cloexec = flags & IN_CLOEXEC != 0;
-    fd.flags |= flags & IN_NONBLOCK;
+    fd.set_flags(IN_NONBLOCK, flags);
     let n = crate::proc::install_fd(pid, fd);
     if n < 0 { crate::ipc::inotify::close(slot_id); }
     n
@@ -11651,39 +11513,47 @@ fn sys_readlinkat(dirfd: u64, pathname: u64, buf: u64, bufsiz: u64) -> i64 {
         Err(e) => crate::subsys::linux::errno::vfs_err(e),
     }
 }
+
+/// May a positioned transfer use `offset` in `fd`?  EBADF, ESPIPE if the file has
+/// no offsets, EINVAL if it is negative (POSIX pread()).
+fn check_file_offset(pid: u64, fd: usize, offset: i64) -> Result<(), i64> {
+    let procs = crate::proc::PROCESS_TABLE.lock();
+    let f = procs.iter().find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get(fd)?.as_ref()).ok_or(-9i64)?;
+    if !f.is_seekable() { return Err(-29); }
+    if offset < 0 { return Err(-22); }
+    Ok(())
+}
+
 /// preadv(fd, iov, iovcnt, offset) — scatter-gather positioned read.
 ///
 /// Reads from position `offset` (does not advance the fd offset) into the
 /// iovec array.  Per POSIX, the file offset is preserved after the call.
 fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
-    // Before the seek, so a refused call leaves the file offset alone.
     let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let pid = crate::proc::current_pid_lockless();
-    // Save, seek to offset, transfer, restore.
-    let saved = crate::syscall::sys_lseek(fd as usize, 0, 1 /*SEEK_CUR*/);
-    let sk = crate::syscall::sys_lseek(fd as usize, offset, 0 /*SEEK_SET*/);
-    if sk < 0 { return sk; }
+    if let Err(e) = check_file_offset(pid, fd as usize, offset) { return e; }
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
         let len  = iov[1] as usize;
         if len == 0 { continue; }
-        let result = match crate::vfs::fd_read(pid, fd as usize, base as *mut u8, len) {
+        let result = match crate::vfs::fd_read_at(
+            pid, fd as usize, base as *mut u8, len, (offset + total) as u64,
+        ) {
             Ok(n) => n as i64,
             Err(e) => {
                 if total > 0 { break; }
-                if saved >= 0 { let _ = crate::syscall::sys_lseek(fd as usize, saved, 0); }
                 return crate::subsys::linux::errno::vfs_err(e);
             }
         };
         total += result;
         if (result as usize) < len { break; } // short read — stop
     }
-    if saved >= 0 { let _ = crate::syscall::sys_lseek(fd as usize, saved, 0); }
     total
 }
 
@@ -11693,32 +11563,29 @@ fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
 /// preserved after the call (same contract as pread64).
 fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, offset: i64) -> i64 {
     if iovcnt == 0 { return 0; }
-    // Before the seek, so a refused call leaves the file offset alone.
     let iovecs_owned = match import_iovec(fd, NO_TTY_FDS, iov_ptr, iovcnt) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let pid = crate::proc::current_pid_lockless();
-    // Save, seek to offset, transfer, restore.
-    let saved = crate::syscall::sys_lseek(fd as usize, 0, 1 /*SEEK_CUR*/);
-    let sk = crate::syscall::sys_lseek(fd as usize, offset, 0 /*SEEK_SET*/);
-    if sk < 0 { return sk; }
+    if let Err(e) = check_file_offset(pid, fd as usize, offset) { return e; }
     let mut total = 0i64;
     for iov in &iovecs_owned {
         let base = iov[0];
         let len  = iov[1] as usize;
         if len == 0 { continue; }
-        let result = match crate::vfs::fd_write(pid, fd as usize, base as *const u8, len) {
+        let result = match crate::vfs::fd_write_at(
+            pid, fd as usize, base as *const u8, len, (offset + total) as u64,
+        ) {
             Ok(n) => n as i64,
             Err(e) => {
                 if total > 0 { break; }
-                if saved >= 0 { let _ = crate::syscall::sys_lseek(fd as usize, saved, 0); }
                 return crate::subsys::linux::errno::vfs_err(e);
             }
         };
         total += result;
+        if (result as usize) < len { break; } // short write — stop
     }
-    if saved >= 0 { let _ = crate::syscall::sys_lseek(fd as usize, saved, 0); }
     total
 }
 

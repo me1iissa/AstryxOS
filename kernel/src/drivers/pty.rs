@@ -24,7 +24,7 @@ use spin::Mutex;
 
 use super::tty::{Caller, End, Terminal};
 use crate::proc::{Pid, PROCESS_TABLE};
-use crate::vfs::{flags, FileDescriptor, FileType, VfsError, VfsResult};
+use crate::vfs::{flags, open_file::OpenFile, FileDescriptor, FileType, VfsError, VfsResult};
 
 struct Pair {
     terminal: Arc<Terminal>,
@@ -68,13 +68,9 @@ fn with_pair<R>(n: u64, f: impl FnOnce(&mut Pair) -> R) -> Option<R> {
 
 /// Which end of which pair a descriptor is for.
 fn end_of(fd: &FileDescriptor) -> Option<(u64, End)> {
-    end_type(fd.file_type).map(|end| (fd.inode, end))
-}
-
-fn end_type(file_type: FileType) -> Option<End> {
-    match file_type {
-        FileType::PtyMaster => Some(End::Master),
-        FileType::PtySlave => Some(End::Slave),
+    match fd.file_type {
+        FileType::PtyMaster => Some((fd.inode, End::Master)),
+        FileType::PtySlave => Some((fd.inode, End::Slave)),
         _ => None,
     }
 }
@@ -88,8 +84,8 @@ fn descriptor(n: u64, end: End, open_flags: u32) -> FileDescriptor {
     const O_CLOEXEC: u32 = 0x0008_0000;
     let new = if end == End::Master { FileDescriptor::pty_master } else { FileDescriptor::pty_slave };
     FileDescriptor {
-        // High bits of `flags` mark other kinds of descriptors.
-        flags: open_flags & (3 | flags::O_APPEND | O_NONBLOCK),
+        // High bits of the flags mark other kinds of descriptors.
+        file: OpenFile::new(open_flags & (3 | flags::O_APPEND | O_NONBLOCK)),
         cloexec: open_flags & O_CLOEXEC != 0,
         ..new(n as u8)
     }
@@ -148,11 +144,8 @@ pub fn duplicated(fd: &FileDescriptor) {
 }
 
 /// A descriptor is gone.  Call with no lock held.
-pub fn closed(fd: &FileDescriptor) { closed_end(fd.file_type, fd.inode) }
-
-/// [`closed`] for a descriptor of type `file_type` for pair `n`.
-pub fn closed_end(file_type: FileType, n: u64) {
-    let Some(end) = end_type(file_type) else { return };
+pub fn closed(fd: &FileDescriptor) {
+    let Some((n, end)) = end_of(fd) else { return };
     let last = {
         let mut pairs = PAIRS.lock();
         let Some(slot) = pairs.get_mut(n as usize) else { return };
@@ -185,7 +178,7 @@ pub fn behind(fd: &FileDescriptor) -> Option<(Arc<Terminal>, End)> {
 pub fn lookup(pid: Pid, fd: usize) -> Option<(Arc<Terminal>, End, u32)> {
     let procs = PROCESS_TABLE.lock();
     let f = procs.iter().find(|p| p.pid == pid)?.file_descriptors.get(fd)?.as_ref()?;
-    behind(f).map(|(terminal, end)| (terminal, end, f.flags))
+    behind(f).map(|(terminal, end)| (terminal, end, f.flags()))
 }
 
 /// What poll(2) reports for descriptor `fd` of `pid`, whatever it asked for;
