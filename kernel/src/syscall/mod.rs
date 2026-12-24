@@ -145,9 +145,8 @@ const MMAP_FIXED_TEARDOWN_WAIT_TICKS: u64 = 200;
 /// sweep rate and set this constant from the measurement rather than raising it.
 const MMAP_FIXED_TEARDOWN_TICKS_PER_2MIB: u64 = 1;
 
-/// Rounds spent waiting for a teardown, summed over all `MAP_FIXED` placements.
-/// Incremented once per re-check, so one placement that waits out its whole
-/// budget contributes many.
+/// Waits for a teardown to end, summed over all `MAP_FIXED` placements.  One
+/// placement contributes one per wait, however long the wait takes.
 static MMAP_FIXED_TEARDOWN_WAITS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 /// `MAP_FIXED` placements refused with ENOMEM because the wait budget was spent.
@@ -156,7 +155,7 @@ static MMAP_FIXED_TEARDOWN_WAITS: core::sync::atomic::AtomicU64 =
 static MMAP_FIXED_TEARDOWN_DENIED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Rounds spent waiting for a teardown across all `MAP_FIXED` placements.
+/// Waits for a teardown to end across all `MAP_FIXED` placements.
 pub fn mmap_fixed_teardown_wait_count() -> u64 {
     MMAP_FIXED_TEARDOWN_WAITS.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -164,6 +163,70 @@ pub fn mmap_fixed_teardown_wait_count() -> u64 {
 /// `MAP_FIXED` placements refused because a teardown outlived the wait bound.
 pub fn mmap_fixed_teardown_denied_count() -> u64 {
     MMAP_FIXED_TEARDOWN_DENIED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Wait, with no lock held, until no reservation but `own` overlaps `[lo, hi)`.
+/// `false` once the budget is spent; `deadline` is set by a placement's first
+/// wait, so that the budget covers all of them.
+///
+/// The caller must look again under `PROCESS_TABLE`: only there is the answer
+/// exact.  The table itself is read without a lock, so waiting does not slow
+/// down page faults, which take `PROCESS_TABLE`.
+///
+/// A caller that holds a reservation (`own`) must not give up the CPU here: a
+/// thread whose process is ended while it is switched out never runs again, and
+/// its reservation would withhold the range for ever.  It need not either, as
+/// for the same reason the owner of the other one is running on another CPU.
+fn await_teardown(cr3: u64, lo: u64, hi: u64, own: usize, deadline: &mut Option<u64>) -> bool {
+    use crate::mm::vma::{teardown_conflict_except, teardown_conflict_extent, TEARDOWN_NO_SLOT};
+    use core::sync::atomic::Ordering::Relaxed;
+    MMAP_FIXED_TEARDOWN_WAITS.fetch_add(1, Relaxed);
+    #[cfg(feature = "test-mode")]
+    map_fixed_test_hook::run(&map_fixed_test_hook::IN_WAIT, lo, hi - lo);
+    // Size the budget to the work being waited on, not to a constant: the sweep
+    // is O(pages), so a fixed budget expires on a large enough range.
+    let deadline = *deadline.get_or_insert_with(|| {
+        let extent = teardown_conflict_extent(cr3, lo, hi, own).map_or(0, |(l, h)| h - l);
+        crate::sched::total_ticks()
+            + MMAP_FIXED_TEARDOWN_WAIT_TICKS
+            + (extent >> 21) * MMAP_FIXED_TEARDOWN_TICKS_PER_2MIB
+    });
+    while teardown_conflict_except(cr3, lo, hi, own).is_some() {
+        if crate::sched::total_ticks() >= deadline {
+            MMAP_FIXED_TEARDOWN_DENIED.fetch_add(1, Relaxed);
+            return false;
+        }
+        if own == TEARDOWN_NO_SLOT {
+            crate::sched::yield_cpu();
+        } else {
+            crate::mm::tlb::drain_incoming_shootdown_if_smp();
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Lets a test act at the two moments of a `MAP_FIXED` replacement that another
+/// thread can otherwise reach only on a second CPU.  No lock is held at either.
+#[cfg(feature = "test-mode")]
+pub mod map_fixed_test_hook {
+    use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    /// The old mapping is gone and the new one is not recorded yet.
+    pub static IN_GAP: AtomicUsize = AtomicUsize::new(0);
+    /// A placement is about to wait for a reservation.
+    pub static IN_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Call `f(base, length)` the next time `point` is reached, once.
+    pub fn arm(point: &AtomicUsize, f: fn(u64, u64)) {
+        point.store(f as usize, SeqCst);
+    }
+    pub(super) fn run(point: &AtomicUsize, base: u64, length: u64) {
+        let f = point.swap(0, SeqCst);
+        if f != 0 {
+            // SAFETY: only `arm` stores a non-zero value, and it is this type.
+            unsafe { core::mem::transmute::<usize, fn(u64, u64)>(f)(base, length) }
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -4422,10 +4485,12 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     // blocks faults on a heavy bulk page-table edit (libxul's execve
     // teardown unmaps hundreds of MiB):
     //
-    //   Phase 2a (lock):       remove the overlapping VMA records.
+    //   Phase 2a (lock):       remove the overlapping VMA records and
+    //                          reserve the range.
     //   Phase 2b (lock-free):  unmap_and_free_range_in clears the PTEs
     //                          and decrements/frees the backing frames.
-    //   Phase 3  (lock):       insert the new VMA record.
+    //   Phase 3  (lock):       insert the new VMA record and retire the
+    //                          reservation, in one hold of the lock.
     //
     // The race window admitted by an earlier ordering (Phase 2b first,
     // Phase 2a second — i.e. PT cleared while a stale VMA still describes
@@ -4468,6 +4533,10 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     //
     // Non-MAP_FIXED skips Phases 2a/2b entirely — there is nothing to
     // clear.
+    let end = base.saturating_add(length);
+    // This call's reservation of [base, end), from Phase 2a to Phase 3.
+    let mut held_slot = TEARDOWN_NO_SLOT;
+    let mut teardown_deadline: Option<u64> = None;
     if is_fixed && !is_noreplace {
         // Phase 2a — remove the overlapping VMA records under PROCESS_TABLE,
         // and reserve the range before the lock is released.
@@ -4481,8 +4550,9 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
         // served with a fresh zero-filled frame, as mmap(2) specifies for
         // MAP_ANONYMOUS — so userspace reads back zeroes where it wrote data.
         //
-        // The reservation keeps the range continuously accounted for: first by
-        // its records, then by its reservation.  See `vma::teardown_publish`.
+        // The reservation keeps the range continuously accounted for: by the old
+        // records, then by the reservation, then by the new record.  See
+        // `vma::teardown_publish`.
         //
         // The publish is UNCONDITIONAL, and that is deliberate — do not "save" a
         // slot by gating it on whether a record actually overlapped.  It looks
@@ -4501,40 +4571,54 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
         // rescue it: a kernel-chosen placement must never be HANDED a range an
         // in-flight teardown is claiming.
         //
-        // Slot pressure is not a reason to gate it either.  A slot is held only
-        // across a sweep and never across a block or a yield, so live
+        // Slot pressure is not a reason to gate it either.  A slot is held from
+        // here to Phase 3 and never across a block or a yield, so live
         // reservations are bounded by the number of threads simultaneously
-        // INSIDE a sweep — concurrency, not call frequency.  If occupancy is
-        // ever in question, read `teardown_in_flight_count` through the
-        // `mm-teardown` kdb op rather than trading the window away for it.
+        // replacing or removing a range — concurrency, not call frequency.  If
+        // occupancy is ever in question, read `teardown_in_flight_count` through
+        // the `mm-teardown` kdb op rather than trading the window away for it.
         //
-        // Publish and sweep are bound to ONE cr3, carried out of the lock
-        // together, so the range reserved is provably the range cleared even if
-        // a VmSpace were swapped between the phases.
-        let (teardown_slot, teardown_cr3) = {
-            let mut procs = crate::proc::PROCESS_TABLE.lock();
-            let mut slot = crate::mm::vma::TEARDOWN_NO_SLOT;
-            let mut sweep_cr3 = cr3;
-            if let Some(space) = crate::proc::address_space_mut(&mut procs, pid) {
-                sweep_cr3 = space.cr3;
-                let _ = space.remove_range(base, length);
-                slot = crate::mm::vma::teardown_publish(
-                    sweep_cr3, base, base.saturating_add(length),
+        // One reservation at a time: if another call is tearing this range down
+        // or replacing it, wait for that one to finish BEFORE taking anything
+        // away.  Two overlapping replacements therefore run one after the other
+        // and the later one wins, each frame is released by one sweep only, and
+        // neither can wait for the other while holding a reservation.  A wait
+        // that runs out of time fails with the old mapping still in place.
+        held_slot = loop {
+            {
+                let mut procs = crate::proc::PROCESS_TABLE.lock();
+                let space = match crate::proc::address_space_mut(&mut procs, pid) {
+                    Some(s) if s.cr3 == cr3 => s,
+                    // The process ended, or runs another program by now.
+                    _ => return -3, // ESRCH
+                };
+                if teardown_conflict(cr3, base, end).is_none() {
+                    let _ = space.remove_range(base, length);
+                    break teardown_publish(cr3, base, end);
+                }
+            } // PROCESS_TABLE released here
+            if !await_teardown(cr3, base, end, TEARDOWN_NO_SLOT, &mut teardown_deadline) {
+                crate::serial_println!(
+                    "[MMAP] pid={} MAP_FIXED at base={:#x} len={:#x} denied: the range was still \
+                     being torn down at the deadline; nothing was changed",
+                    pid, base, length,
                 );
+                return -12; // ENOMEM
             }
-            (slot, sweep_cr3)
-        }; // PROCESS_TABLE released here
+        };
 
         // Phase 2b — clear the PTEs and release the backing frames without
         // holding PROCESS_TABLE.  unmap_and_free_range_in serialises on
         // VMM_LOCK + PMM_LOCK internally; concurrent kdb proc-list /
         // proc <pid> queries can still progress (they use try_lock_brief
         // — see kdb.rs).
-        crate::mm::vmm::unmap_and_free_range_in(teardown_cr3, base, length);
-        // The entries are clear: the range is genuinely free and may be placed.
-        // This retires before Phase 3 runs, so this call's own reservation can
-        // never be the conflict Phase 3 observes.
-        crate::mm::vma::teardown_retire(teardown_slot);
+        crate::mm::vmm::unmap_and_free_range_in(cr3, base, length);
+        // The entries are clear, but the range is not free: it belongs to this
+        // call.  The reservation stays until Phase 3 has recorded the mapping,
+        // or another thread's mmap could be placed here and Phase 3 would then
+        // evict a mapping whose owner is already using it.
+        #[cfg(feature = "test-mode")]
+        map_fixed_test_hook::run(&map_fixed_test_hook::IN_GAP, base, length);
     }
 
     // The VMA record is constructed inside Phase 3 (below) rather than here:
@@ -4581,8 +4665,9 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     //     overlapping part of the existing mapping(s) will be discarded."  So
     //     MAP_FIXED must EVICT any overlap and place at the caller's exact
     //     base — it must not fail on overlap.  Phase 2a/2b already cleared the
-    //     range, but a sibling can race a mapping back into it in the
-    //     lock-dropped window; the insert then hits Overlap.  Evict that raced
+    //     range and the reservation keeps every other mmap out, but brk and
+    //     shmat at a named address do not consult it, and the table can be
+    //     full; the insert then hits Overlap.  Evict that
     //     mapping and retry (bounded, ≤2×, then ENOMEM — a wrong success is
     //     worse than ENOMEM, and the bound is livelock-safe against a sibling
     //     that keeps re-racing).  The eviction MIRRORS the Phase 2a/2b split:
@@ -4593,13 +4678,10 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     //     deadlock class closed on the #PF path.  MAP_FIXED_NOREPLACE is
     //     excluded: its overlap is a genuine caller error, not a race to evict.
     let result = 'phase3: {
-        enum Step { Done(Option<u64>), Evict(usize, u64), AwaitTeardown }
+        enum Step { Done(Option<u64>), Evict, AwaitTeardown }
 
         let mut cur_base = base;
         let mut fixed_evict_attempts = 0u32;
-        // Set on the first wait, so the budget covers the whole placement rather
-        // than restarting on every round.
-        let mut fixed_teardown_deadline: Option<u64> = None;
 
         let installed: Option<u64> = 'evict: loop {
             // Re-acquire PROCESS_TABLE each `'evict` iteration so a MAP_FIXED
@@ -4607,16 +4689,20 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
             let step = {
                 let mut procs = crate::proc::PROCESS_TABLE.lock();
                 let space = match crate::proc::address_space_mut(&mut procs, pid) {
-                    Some(s) => s,
+                    // The base and the reservation belong to this `cr3` only.
+                    Some(s) if s.cr3 == cr3 => s,
                     // ESRCH (process exited between phases) — insert_vma never
                     // ran, so bypass the `[MMAP-ERR]` insert-failure arm below.
-                    None => break 'phase3 -3,
+                    _ => {
+                        teardown_retire(held_slot);
+                        break 'phase3 -3;
+                    }
                 };
 
                 // The non-FIXED re-pick loop runs entirely under this held lock
                 // so find→insert stays atomic.
                 let mut attempts = 0u32;
-                loop {
+                let step = loop {
                     // A range whose teardown is in flight is not free, and a
                     // reservation is not a VMA — so `insert_vma` will happily
                     // accept it.  The Phase-1 placement check cannot settle
@@ -4637,8 +4723,12 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
                     // resolutions are to WAIT for the teardown or to FAIL; it
                     // waits, off the lock, and fails closed if the wait is
                     // spent.  See the `AwaitTeardown` arm below.
-                    let under_teardown = crate::mm::vma::teardown_conflict(
-                        space.cr3, cur_base, cur_base.saturating_add(length),
+                    //
+                    // This call's own reservation is no conflict.  Any other
+                    // one over the range was published after it, by a munmap or
+                    // a vfork cleanup, which wait for nobody.
+                    let under_teardown = teardown_conflict_except(
+                        cr3, cur_base, cur_base.saturating_add(length), held_slot,
                     ).is_some();
                     // MAP_FIXED_NOREPLACE is neither of those.  `is_fixed` is
                     // true for it, so it must be split out ahead of the wait:
@@ -4736,24 +4826,26 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
                             // MAP_FIXED must evict the raced overlap.  Remove the
                             // VMA record now (under the lock); the PTE clear +
                             // cross-CPU shootdown runs lock-free after we drop it.
-                            // Reserve the range across that gap for the same
-                            // reason Phase 2a does — this eviction has the same
-                            // shape and admits the same loss without it.
-                            // This arm is reached only on Overlap, so a record
-                            // definitely covered the range — the publish is
-                            // never speculative here.  The cr3 is carried out
-                            // with the slot so the range reserved is provably
-                            // the range swept.
-                            let evict_cr3 = space.cr3;
+                            // The reservation still covers the range across
+                            // that gap; without one (the table was full, or no
+                            // Phase 2a published) ask for one now.
                             let _ = space.remove_range(cur_base, length);
-                            let slot = crate::mm::vma::teardown_publish(
-                                evict_cr3, cur_base, cur_base.saturating_add(length),
-                            );
-                            break Step::Evict(slot, evict_cr3);
+                            if held_slot == TEARDOWN_NO_SLOT {
+                                held_slot = teardown_publish(cr3, cur_base, end);
+                            }
+                            break Step::Evict;
                         }
                         Err(_) => break Step::Done(None),
                     }
+                };
+                // Recorded, or given up: retire the reservation in the hold of
+                // PROCESS_TABLE that decided it, so that no other placement sees
+                // the range described by neither.  Otherwise keep it: the wait
+                // and the eviction below run without the lock.
+                if matches!(step, Step::Done(_)) {
+                    teardown_retire(held_slot);
                 }
+                step
             }; // PROCESS_TABLE released here
 
             match step {
@@ -4781,75 +4873,32 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
                     // NOT left where it started.  (The class is pre-existing —
                     // the Overlap arm reaches the same ENOMEM after the same
                     // destruction — but this path can be reached by a race, so
-                    // the budget below is sized to make it unreachable in
+                    // the budget of `await_teardown` is sized to make it unreachable in
                     // practice rather than merely rare.)
-                    MMAP_FIXED_TEARDOWN_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    let now = crate::sched::total_ticks();
-                    // Size the budget to the work being waited on, not to a
-                    // constant: the sweep is O(pages), so a fixed budget expires
-                    // on a large enough range however large it is.  Computed
-                    // once, on the first wait, from the widest conflicting
-                    // reservation.
-                    let deadline = *fixed_teardown_deadline.get_or_insert_with(|| {
-                        let extent = crate::mm::vma::teardown_conflict_extent(
-                            cr3, cur_base, cur_base.saturating_add(length),
-                        )
-                        .map_or(0, |(lo, hi)| hi.saturating_sub(lo));
-                        let scaled = (extent >> 21)
-                            .saturating_mul(MMAP_FIXED_TEARDOWN_TICKS_PER_2MIB);
-                        now.saturating_add(
-                            MMAP_FIXED_TEARDOWN_WAIT_TICKS.saturating_add(scaled),
-                        )
-                    });
-                    if now >= deadline {
-                        MMAP_FIXED_TEARDOWN_DENIED
-                            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    //
+                    // This call's own reservation is kept meanwhile, so the
+                    // range is not handed out while it waits.
+                    if !await_teardown(cr3, cur_base, end, held_slot, &mut teardown_deadline) {
+                        teardown_retire(held_slot);
                         crate::serial_println!(
                             "[MMAP] pid={} MAP_FIXED at base={:#x} len={:#x} denied: a teardown of \
-                             this range was still in flight at its deadline (tick {}) — returning \
-                             ENOMEM rather than placing inside it.  The range was already cleared \
-                             by phase 2, so the caller's previous mapping is gone.",
-                            pid, cur_base, length, deadline,
+                             this range was still in flight at the deadline — returning ENOMEM \
+                             rather than placing inside it.  The range was already cleared by \
+                             phase 2, so the caller's previous mapping is gone.",
+                            pid, cur_base, length,
                         );
                         break 'evict None;
                     }
-                    // Re-check at most once per tick.  The obvious form of this
-                    // wait — yield, spin, retry — re-takes PROCESS_TABLE at full
-                    // CPU rate, and PROCESS_TABLE is the lock the page-fault
-                    // handler acquires on EVERY user fault, from interrupt
-                    // context with interrupts disabled.  One waiting placement
-                    // would then convoy every demand fault on every CPU for the
-                    // whole budget, including faults belonging to the very
-                    // teardown being waited for.  Throttling to one re-check per
-                    // tick costs at most a few hundred acquisitions instead of
-                    // however many fit in the budget, and loses nothing: what is
-                    // being waited on is a page-table sweep, not a sub-tick
-                    // event, which is the same reasoning that makes the budget a
-                    // tick budget.
-                    //
-                    // The tick spin uses `yield_cpu` + `spin_loop` rather than
-                    // `hlt`: this wait is deadline-bounded and must keep
-                    // re-checking, and a bare `hlt` would park the thread on a
-                    // wake that never comes — a reservation retires without
-                    // signalling anyone.
-                    let tick_in = crate::sched::total_ticks();
-                    while crate::sched::total_ticks() == tick_in
-                        && crate::sched::total_ticks() < deadline
-                    {
-                        crate::sched::yield_cpu();
-                        core::hint::spin_loop();
-                    }
                     continue 'evict; // re-acquire the lock, re-check at the same base
                 }
-                Step::Evict(teardown_slot, evict_cr3) => {
+                Step::Evict => {
                     // Lock-free, mirroring Phase 2b: `unmap_and_free_range_in`
                     // performs its own cross-CPU shootdown + mm_sem — no lock is
                     // held across it.
-                    crate::mm::vmm::unmap_and_free_range_in(evict_cr3, cur_base, length);
-                    crate::mm::vma::teardown_retire(teardown_slot);
+                    crate::mm::vmm::unmap_and_free_range_in(cr3, cur_base, length);
                     fixed_evict_attempts += 1;
                     // Rare event (a MAP_FIXED that lost the Phase-2a→Phase-3 race
-                    // to a sibling and had to re-evict): log unconditionally, same
+                    // to a caller that ignores reservations): log unconditionally, same
                     // as the `[MMAP-ERR]` error line, so a race caught-and-fixed is
                     // observable without a debug feature flag.
                     crate::serial_println!(
@@ -4977,13 +5026,6 @@ pub(crate) fn sys_munmap(addr: u64, length: u64) -> i64 {
         (cr3, owned_lo, owned_hi, slot)
     }; // PROCESS_TABLE released here
 
-    // remove_range above (run under PROCESS_TABLE) may have dropped the last pin
-    // of an unlinked shm inode; free it now that the lock is released.  No-op
-    // when nothing was unpinned.  See vfs::reap_pending_inodes.  This is the
-    // POSIX shm teardown moment: munmap of the final mapping of an already
-    // shm_unlink'd region frees the inode here.
-    crate::vfs::reap_pending_inodes();
-
     // ── Phase 2 (lock-free) — clear PTEs and release backing frames. ──────
     // Publish the range while it is being cleared so the placement path can
     // observe an address being handed out inside it.
@@ -5007,6 +5049,14 @@ pub(crate) fn sys_munmap(addr: u64, length: u64) -> i64 {
     crate::mm::w215_diag::inflight_unmap_end(inflight_slot);
     // The entries are clear: the range is now genuinely free and may be placed.
     crate::mm::vma::teardown_retire(teardown_slot);
+
+    // remove_range above (run under PROCESS_TABLE) may have dropped the last pin
+    // of an unlinked shm inode; free it now that the lock is released.  No-op
+    // when nothing was unpinned.  See vfs::reap_pending_inodes.  This is the
+    // POSIX shm teardown moment: munmap of the final mapping of an already
+    // shm_unlink'd region frees the inode here.  After the retire, because it may
+    // wait for the disk and a reservation is never held across that.
+    crate::vfs::reap_pending_inodes();
 
     0
 }

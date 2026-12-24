@@ -474,7 +474,11 @@ pub const TEARDOWN_NO_SLOT: usize = usize::MAX;
 ///
 /// Call with the record lock still held, after the records for the range have
 /// been removed, so the range is never unaccounted for.  Retire with
-/// [`teardown_retire`] once the page-table entries are clear.
+/// [`teardown_retire`] once the page-table entries are clear; an mmap(MAP_FIXED)
+/// replacement, once its new record is in, under the same hold of the lock.
+///
+/// Do not block or yield before retiring.  A thread whose process is ended while
+/// it is switched out never runs again, so its reservation would never retire.
 ///
 /// Returns [`TEARDOWN_NO_SLOT`] when every slot is in use; the caller then
 /// proceeds unreserved — the pre-existing behaviour — rather than stalling a
@@ -528,6 +532,11 @@ pub fn teardown_retire(slot: usize) {
 ///
 /// `None` means the range is clear of any teardown and may be handed out.
 pub fn teardown_conflict(cr3: u64, lo: u64, hi: u64) -> Option<u64> {
+    teardown_conflict_except(cr3, lo, hi, TEARDOWN_NO_SLOT)
+}
+
+/// [`teardown_conflict`], leaving out the caller's own reservation `own`.
+pub fn teardown_conflict_except(cr3: u64, lo: u64, hi: u64, own: usize) -> Option<u64> {
     // Neither sentinel can identify an address space: `0` marks a free slot
     // (`teardown_publish` refuses it for the same reason) and `u64::MAX` marks
     // a slot claimed by the CAS but not yet published.  Matching on either
@@ -544,7 +553,7 @@ pub fn teardown_conflict(cr3: u64, lo: u64, hi: u64) -> Option<u64> {
     }
     let mut lowest: Option<u64> = None;
     for i in 0..TEARDOWN_SLOTS {
-        if TEARDOWN_CR3[i].load(Ordering::Acquire) != cr3 {
+        if i == own || TEARDOWN_CR3[i].load(Ordering::Acquire) != cr3 {
             continue;
         }
         let t_lo = TEARDOWN_LO[i].load(Ordering::Relaxed);
@@ -562,14 +571,14 @@ pub fn teardown_conflict(cr3: u64, lo: u64, hi: u64) -> Option<u64> {
 /// work is the teardown holding it up?".  A caller that must WAIT for a teardown
 /// needs the second question answered: a page-table sweep costs O(pages), so a
 /// wait budget that does not scale with the range will always expire on a large
-/// enough one, whatever constant it is given.
-pub fn teardown_conflict_extent(cr3: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+/// enough one, whatever constant it is given.  `own` is left out, as above.
+pub fn teardown_conflict_extent(cr3: u64, lo: u64, hi: u64, own: usize) -> Option<(u64, u64)> {
     if cr3 == 0 || cr3 == u64::MAX || TEARDOWN_LIVE.load(Ordering::Acquire) == 0 {
         return None;
     }
     let mut widest: Option<(u64, u64)> = None;
     for i in 0..TEARDOWN_SLOTS {
-        if TEARDOWN_CR3[i].load(Ordering::Acquire) != cr3 {
+        if i == own || TEARDOWN_CR3[i].load(Ordering::Acquire) != cr3 {
             continue;
         }
         let t_lo = TEARDOWN_LO[i].load(Ordering::Relaxed);
