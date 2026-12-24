@@ -3912,7 +3912,67 @@ pub(crate) fn sys_waitpid(pid: i64, options: u32) -> i64 {
 
 // ===== ioctl dispatcher =====================================================
 
+/// FIONBIO, FIOCLEX and FIONCLEX: requests about the descriptor itself, which
+/// every kind of file knows; the same as fcntl(2) F_SETFL and F_SETFD.  `None`
+/// for any other request.
+fn descriptor_flag_ioctl(pid: u64, fd_num: usize, request: u64, arg: u64) -> Option<i64> {
+    const FIONBIO: u64 = 0x5421;
+    const FIONCLEX: u64 = 0x5450;
+    const FIOCLEX: u64 = 0x5451;
+    let on = match request {
+        // Read before the process table is locked: the access may fault.
+        FIONBIO => match crate::mm::uaccess::get_user_u32(arg) {
+            Ok(v) => v != 0,
+            Err(e) => return Some(e.errno()),
+        },
+        FIOCLEX | FIONCLEX => request == FIOCLEX,
+        _ => return None,
+    };
+    let mut procs = crate::proc::PROCESS_TABLE.lock();
+    let Some(f) = procs.iter_mut().find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get_mut(fd_num)?.as_mut()) else { return Some(-9) }; // EBADF
+    const O_NONBLOCK: u32 = 0x0800;
+    match (request, on) {
+        (FIONBIO, true) => f.flags |= O_NONBLOCK,
+        (FIONBIO, false) => f.flags &= !O_NONBLOCK,
+        _ => f.cloexec = on,
+    }
+    Some(0)
+}
+
+/// FIONREAD on a descriptor that is not a terminal: the bytes that wait to be
+/// read, or a negated errno.  Pipes (pipe(7)), sockets (tcp(7), udp(7),
+/// unix(7)), inotify(7) and regular files know it; anything else is ENOTTY.
+/// Call with no lock held: the size of a file may have to come from the disk.
+fn unread_bytes(f: &crate::vfs::FileDescriptor) -> Result<i64, i64> {
+    use crate::vfs::FileType;
+    const ENOTTY: i64 = -25;
+    let anonymous = f.mount_idx == usize::MAX;
+    // Device nodes are files of the root file system.
+    let device = f.open_path.starts_with("/dev/") && !f.open_path.starts_with("/dev/shm/");
+    match f.file_type {
+        FileType::Pipe if anonymous => Ok(crate::ipc::pipe::pipe_unread(f.inode) as i64),
+        FileType::InotifyFd => Ok(crate::ipc::inotify::unread_bytes(f.inode) as i64),
+        // The flag tells a socket: those of the Internet family have the type
+        // of a character device.
+        _ if anonymous && f.flags & 0x4000_0000 != 0 => {
+            if f.flags & UNIX_SOCKET_FLAG != 0 { crate::net::unix::unread_bytes(f.inode) }
+            else { crate::net::socket::socket_unread_bytes(f.inode) }
+        }
+        FileType::RegularFile if !anonymous && !device => {
+            let (fs, _) = crate::vfs::fs_at(f.mount_idx).ok_or(ENOTTY)?;
+            let st = fs.stat(f.inode).map_err(crate::subsys::linux::errno::vfs_err)?;
+            Ok(st.size.wrapping_sub(f.offset) as i64)
+        }
+        _ => Err(ENOTTY),
+    }
+}
+
 /// ioctl — dispatch based on which device the fd refers to.
+///
+/// A request that the object does not know is ENOTTY (ioctl(2)).  C libraries
+/// implement isatty() as a terminal request that succeeds, so a request that is
+/// accepted by mistake makes a program take a file or a pipe for a terminal.
 pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     // A request is 32 bits wide.  A C library that passes it as an `int` extends
     // the sign of those with the top bit set, such as TIOCGPTN.
@@ -3925,48 +3985,46 @@ pub(crate) fn sys_ioctl(fd_num: usize, request: u64, arg_ptr: *mut u8) -> i64 {
     // `open(2)` guarantees the lowest free descriptor.  Routing by
     // file_type instead of by fd number keeps the per-pair termios
     // contract intact for those callers.
-    let (open_path, is_console, fd_present, flags) = {
-        let pid = crate::proc::current_pid_lockless();
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let fd_opt = procs.iter()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.file_descriptors.get(fd_num))
-            .and_then(|f| f.as_ref());
-        match fd_opt {
-            Some(f) => (f.open_path.clone(), f.is_console, true, f.flags),
-            None    => (alloc::string::String::new(), false, false, crate::vfs::flags::O_RDWR),
+    let pid = crate::proc::current_pid_lockless();
+    let fd = crate::proc::PROCESS_TABLE.lock().iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.file_descriptors.get(fd_num)?.clone());
+    let Some(fd) = fd else {
+        // Tests in the kernel ask for the console by number, without a
+        // descriptor.  A program that has closed descriptor 0 gets EBADF.
+        if fd_num <= 2 && user_ptr_check_bypassed() {
+            return crate::drivers::tty::TTY0.ioctl(request, arg_ptr as u64, true);
         }
+        return -9; // EBADF
     };
+    if let Some(r) = descriptor_flag_ioctl(pid, fd_num, request, arg_ptr as u64) { return r; }
 
     // Console fds (is_console=true) → TTY0.  This is set by the kernel
     // init path on the initial stdio fds for processes inheriting the
     // physical console, and stays distinct from /dev/ptmx PTY masters.
-    //
-    // Legacy stdio fall-back: if the caller targets fd 0/1/2 but the
-    // process has no fd table populated (kernel test threads, very early
-    // boot, or callers that never inherited stdio), route to `TTY0`
-    // anyway.  This preserves POSIX `tty(4)` semantics for TIOCGPGRP /
-    // TIOCGETSID / TIOCGWINSZ on stdio in environments where the kernel
-    // is the sole driver of the physical console.  A real fd with
-    // `is_console=false` (e.g. an `open("/dev/ptmx")` that happens to
-    // land on fd 0 after `close(0)`) still routes by file_type below.
-    if is_console || (!fd_present && fd_num <= 2) {
-        let may_read = flags & 3 != crate::vfs::flags::O_WRONLY;
+    if fd.is_console {
+        let may_read = fd.flags & 3 != crate::vfs::flags::O_WRONLY;
         return crate::drivers::tty::TTY0.ioctl(request, arg_ptr as u64, may_read);
     }
 
     // Each pseudo-terminal pair is a terminal of its own (pty(7)).
-    let pid = crate::proc::current_pid_lockless();
     if let Some(r) = crate::drivers::pty::ioctl(pid, fd_num, request, arg_ptr as u64) { return r; }
 
-    if open_path == "/dev/fb0" {
+    const FIONREAD: u64 = 0x541B;
+    if fd.open_path == "/dev/fb0" {
         sys_fbdev_ioctl(request, arg_ptr)
-    } else if open_path.starts_with("/dev/input/") {
+    } else if fd.open_path.starts_with("/dev/input/") {
         sys_input_ioctl(request, arg_ptr)
-    } else if open_path == "/dev/dsp" {
+    } else if fd.open_path == "/dev/dsp" {
         sys_dsp_ioctl(request, arg_ptr)
+    } else if request == FIONREAD {
+        match unread_bytes(&fd) {
+            Ok(n) => crate::mm::uaccess::put_user_u32(arg_ptr as u64, n as u32)
+                .map_or_else(|e| e.errno(), |()| 0),
+            Err(e) => e,
+        }
     } else {
-        0 // silently accept unknown ioctls
+        -25 // ENOTTY
     }
 }
 
@@ -4120,7 +4178,7 @@ pub(crate) fn sys_input_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
             }
             1 // number of bytes written
         }
-        _ => 0, // silently accept all other evdev ioctls
+        _ => -25, // ENOTTY
     }
 }
 
@@ -4133,8 +4191,8 @@ pub(crate) fn sys_input_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
 ///   SNDCTL_DSP_SETFMT  (0xC0045005) — set sample format (AFMT_S16_LE only)
 ///   SNDCTL_DSP_CHANNELS(0xC0045006) — set channel count (stereo = 2 only)
 ///
-/// Any other ioctl is accepted silently (returns 0) so programs that probe
-/// optional capabilities don't abort.
+/// Requests that only steer buffering are accepted without effect; any other
+/// is ENOTTY.
 pub(crate) fn sys_dsp_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
     // OSS ioctl numbers — _IOWR('P', N, int)
     // SNDCTL_DSP_SPEED    = 0xC004_5002
@@ -4196,7 +4254,10 @@ pub(crate) fn sys_dsp_ioctl(request: u64, arg_ptr: *mut u8) -> i64 {
                 -22 // EINVAL — only stereo supported
             }
         }
-        _ => 0, // Accept unknown DSP ioctls silently (e.g. capability probes)
+        // SNDCTL_DSP_RESET, _SYNC, _POST and _SETFRAGMENT control buffering that
+        // the driver does by itself; players send them and expect no answer.
+        0x5000 | 0x5001 | 0x5008 | 0xC004_500A => 0,
+        _ => -25, // ENOTTY
     }
 }
 
@@ -5916,8 +5977,7 @@ pub(crate) fn poll_revents(pid: u64, fd: usize, events: u16) -> u16 {
     // descriptor is reused — IEEE 1003.1-2017 §2.14).  Special-casing by fd
     // *number* alone would shadow that real fd and report it as a plain
     // console stream, dropping POLLHUP/POLLIN/POLLRDHUP — the very edge
-    // `poll(2)` must surface.  This mirrors the `is_console || (!fd_present
-    // && fd_num <= 2)` test used by the TTY/ioctl path, and the `is_console`
+    // `poll(2)` must surface.  This mirrors the `is_console`
     // dispatch in `epoll_poll_events`.
     // A console descriptor of any number is ready when a read of the terminal
     // would return; output never blocks.
@@ -6072,9 +6132,8 @@ pub(crate) fn poll_revents(pid: u64, fd: usize, events: u16) -> u16 {
 /// the default console stdin/stdout/stderr.  A descriptor that has been
 /// re-bound to a socket/pipe/eventfd (after `close()` + reuse of the low
 /// slot) is `is_console == false` *and* present, so this returns false and
-/// the typed-fd readiness logic runs instead.  Mirrors the
-/// `is_console || (!fd_present && fd_num <= 2)` predicate in the TTY/ioctl
-/// path (IEEE 1003.1-2017 §2.14, lowest-free-descriptor reuse).
+/// the typed-fd readiness logic runs instead (IEEE 1003.1-2017 §2.14,
+/// lowest-free-descriptor reuse).
 fn fd_is_console_or_absent(pid: u64, fd: usize) -> bool {
     let procs = crate::proc::PROCESS_TABLE.lock();
     match procs.iter().find(|p| p.pid == pid)
