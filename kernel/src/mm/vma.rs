@@ -664,7 +664,7 @@ pub fn mm_sem_for_cr3(cr3: u64) -> Option<Arc<RwLock<()>>> {
 /// A `#PF` is delivered on an interrupt gate (IF=0 for the duration of the
 /// handler; Intel SDM Vol. 3A §6.8.1/§6.12.1), so a peer CPU concurrently
 /// installing a PTE via `map_page_in_if_absent`, `map_page_in_cow_if_unchanged`,
-/// or the fault-path callers of `map_page_in` / `write_pte` takes `mm_sem`
+/// `upgrade_leaf_if_unchanged` or `map_page_in_fault_path` takes `mm_sem`
 /// in read mode with interrupts disabled.  If that reader spins on a plain
 /// `RwLock::read()` because a writer already holds `mm_sem.write()`, and the
 /// writer's own `shootdown_full_user` / `shootdown_range` call is
@@ -708,8 +708,8 @@ pub fn mm_sem_for_cr3(cr3: u64) -> Option<Arc<RwLock<()>>> {
 /// # Scope — why this is not just `RwLock::read()` everywhere
 ///
 /// This wrapper is used ONLY by the acquisitions that can run with IF=0:
-/// `map_page_in_if_absent`, `map_page_in_cow_if_unchanged`, and the
-/// `_fault_path` wrappers of `map_page_in` / `write_pte` (see
+/// `map_page_in_if_absent`, `map_page_in_cow_if_unchanged`,
+/// `upgrade_leaf_if_unchanged` and `map_page_in_fault_path` (see
 /// `kernel/src/mm/vmm.rs`).  Every other `mm_sem_for_cr3(...).read()` site —
 /// ELF/PE loading, the non-fault-path `map_page_in` / `write_pte` callers
 /// (`sysv_shm`, `signal.rs`'s trampoline setup, `ptrace` POKETEXT/POKEDATA,
@@ -2081,7 +2081,13 @@ pub enum PresentWrite {
 /// `vma_less` is true when no VMA covers the address (a fork orphan): the
 /// mapping then defaults to copy-on-write and only a count of exactly 1 may be
 /// written in place.
+///
+/// Physical frame 0 is never a user page (it is in the reserved low memory):
+/// an entry that seems to map it is refused.
 pub fn resolve_present_write(action: WriteFaultAction, phys: u64, vma_less: bool) -> PresentWrite {
+    if phys == 0 {
+        return PresentWrite::Refuse;
+    }
     if action == WriteFaultAction::WriteThrough && !vma_less {
         return PresentWrite::WriteThrough;
     }

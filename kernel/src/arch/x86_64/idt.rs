@@ -1718,16 +1718,15 @@ fn install_anon_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> b
     true
 }
 
-/// True when the present entry mapping `page_addr` in `cr3` may be treated as
-/// a VMA-less copy-on-write orphan by the write-fault arm of
-/// [`handle_page_fault`].
+/// True when the present 4 KiB entry `pte`, read for `page_addr`, may be treated
+/// as a VMA-less copy-on-write orphan by the write-fault arm of
+/// [`handle_page_fault`].  The caller has ruled out a large page.
 ///
 /// The only such page fork creates is an ordinary 4 KiB user leaf that
-/// `VmSpace::clone_for_fork` write-protected, so require exactly that: a
-/// present 4 KiB entry (not a PS=1 large-page entry, which the in-place
-/// rewrite path cannot address — Intel SDM Vol. 3A §4.5) with U/S = 1 (§4.6),
-/// that is not a leaf of the kernel's low 1:1 identity map.  Anything else has
-/// no claim to become user-writable on a write fault.
+/// `VmSpace::clone_for_fork` write-protected, so require exactly that: an
+/// entry with U/S = 1 (Intel SDM Vol. 3A §4.6) that is not a leaf of the
+/// kernel's low 1:1 identity map.  Anything else has no claim to become
+/// user-writable on a write fault.
 ///
 /// The entry must also not map one of the kernel's system-wide read-only user
 /// frames (see [`crate::mm::vma::is_global_shared_user_frame`]).  Those are installed without
@@ -1736,17 +1735,11 @@ fn install_anon_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> b
 /// count of 1 on one of them is not sole ownership, and copying one away
 /// would drop a reference this address space never took.  A store to one is
 /// a store to a read-only special mapping and gets SIGSEGV.
-fn orphan_leaf_ok(cr3: u64, page_addr: u64) -> bool {
-    use crate::mm::vmm::{read_leaf, LeafSize, PAGE_USER, ADDR_MASK};
-    match read_leaf(cr3, page_addr) {
-        Some((pte, LeafSize::Page4K)) => {
-            let phys = pte & ADDR_MASK;
-            pte & PAGE_USER != 0
-                && !crate::mm::vmm::is_identity_map_phys(page_addr, phys)
-                && !crate::mm::vma::is_global_shared_user_frame(phys)
-        }
-        _ => false,
-    }
+fn orphan_leaf_ok(pte: u64, page_addr: u64) -> bool {
+    let phys = pte & crate::mm::vmm::ADDR_MASK;
+    pte & crate::mm::vmm::PAGE_USER != 0
+        && !crate::mm::vmm::is_identity_map_phys(page_addr, phys)
+        && !crate::mm::vma::is_global_shared_user_frame(phys)
 }
 
 fn revalidate_anon_vma_generation(
@@ -1771,6 +1764,34 @@ fn revalidate_anon_vma_generation(
         .map(|v| anon_vma_identity_matches(v, vma_prot, vma_base, vma_end))
         .unwrap_or(false);
     if still_ours { Some(gen) } else { None }
+}
+
+/// Test-only seam around the page-fault handler's read of the entry it decides
+/// on.  A test installs a callback that changes the entry at `page_addr` just
+/// before the read (`after_read` false) or between the read and the store that
+/// follows from it (`after_read` true), as another CPU can.  It is called for
+/// every present-page fault that gets that far, with interrupts disabled and
+/// `PROCESS_TABLE` held, so it must filter by address space and take no lock
+/// but those of the entry writers in `mm::vmm`.
+#[cfg(feature = "test-mode")]
+pub(crate) mod fault_entry_test_hook {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    /// Install `f(after_read, cr3, page_addr)`.
+    pub fn set(f: fn(bool, u64, u64)) {
+        HOOK.store(f as usize, Ordering::SeqCst);
+    }
+    pub fn clear() {
+        HOOK.store(0, Ordering::SeqCst);
+    }
+    pub(super) fn fire(after_read: bool, cr3: u64, page_addr: u64) {
+        let f = HOOK.load(Ordering::SeqCst);
+        if f != 0 {
+            let f: fn(bool, u64, u64) = unsafe { core::mem::transmute(f) };
+            f(after_read, cr3, page_addr);
+        }
+    }
 }
 
 /// Attempt to handle a page fault.
@@ -1894,8 +1915,28 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
     // vm_space.areas was stale). Check this before the VMA lookup so that
     // pages CoW'd via clone_for_fork are always writable by their sole owner.
     if is_present && is_write {
-        use crate::mm::vmm::{PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER};
+        use crate::mm::vmm::{LeafSize, LeafUpgrade, PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER};
         const PHYS_OFF_COW: u64 = 0xFFFF_8000_0000_0000;
+
+        // W216 H_5j-B (unified concurrency): sample VmSpace generation before
+        // the CoW copy + install sequence.  A sibling CPU running
+        // `sys_munmap` / `MAP_FIXED` Phase 2b / `MADV_DONTNEED` /
+        // `clone_for_fork` can mutate the address space — and free `old_phys`
+        // — while we are mid-copy.  Re-checking the generation immediately
+        // before the install ensures we abort instead of installing a PTE
+        // pointing at a frame the sibling has just queued for free.  See
+        // `VmSpace::generation` doc-comment.
+        let gen_at_start = vm_space.generation.load(core::sync::atomic::Ordering::Acquire);
+
+        // Read the entry once, and decide everything below on this one value.
+        // No lock that its writers use is held, so it may be out of date
+        // already: each store below is made only if the entry is still the one
+        // read here, and otherwise the access is retried.
+        #[cfg(feature = "test-mode")]
+        fault_entry_test_hook::fire(false, cr3, page_addr);
+        let leaf = crate::mm::vmm::read_leaf(cr3, page_addr);
+        #[cfg(feature = "test-mode")]
+        fault_entry_test_hook::fire(true, cr3, page_addr);
 
         // Determine page flags from the VMA if available; fall back to RW|User
         // for pages with no registered VMA (orphaned CoW pages after fork).
@@ -1927,29 +1968,29 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 // No VMA but page is present (CoW orphan after fork).  With no
                 // VMA there is no declared protection to consult, so the only
                 // evidence that this is a user page at all is the entry
-                // itself: it must be a 4 KiB leaf that is already
-                // user-accessible (U/S = 1; Intel SDM Vol. 3A §4.6).  A
-                // supervisor entry or a large-page entry is not something
+                // itself: it must be already user-accessible (U/S = 1; Intel
+                // SDM Vol. 3A §4.6).  A supervisor entry is not something
                 // fork ever write-protected, and rewriting it as RW|User would
                 // hand ring 3 a mapping it never had.
-                if !orphan_leaf_ok(cr3, page_addr) {
+                if leaf.is_some_and(|(pte, _)| !orphan_leaf_ok(pte, page_addr)) {
                     return false;
                 }
                 vma_less = true;
                 PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER
             }
         };
-        // W216 H_5j-B (unified concurrency): sample VmSpace generation before
-        // the CoW copy + install sequence.  A sibling CPU running
-        // `sys_munmap` / `MAP_FIXED` Phase 2b / `MADV_DONTNEED` /
-        // `clone_for_fork` can mutate the address space — and free `old_phys`
-        // — while we are mid-copy.  Re-checking the generation immediately
-        // before the install ensures we abort instead of installing a PTE
-        // pointing at a frame the sibling has just queued for free.  See
-        // `VmSpace::generation` doc-comment.
-        let gen_at_start = vm_space.generation.load(core::sync::atomic::Ordering::Acquire);
-
-        let pte = crate::mm::vmm::read_pte(cr3, page_addr);
+        let pte = match leaf {
+            Some((pte, LeafSize::Page4K)) => pte,
+            // The entry has gone since the CPU found it present: another CPU
+            // is replacing the page (`vmm::cow_break_if_unchanged` keeps the
+            // entry at zero while it flushes) or has unmapped it.  Retry the
+            // access.  It succeeds on the new page, or faults as not present
+            // and is resolved, or refused, by the arms for that below.
+            None => return true,
+            // User mappings are made of 4 KiB pages only, and nothing below
+            // can change a large one (Intel SDM Vol. 3A §4.5: PS = 1).
+            Some(_) => return false,
+        };
         let old_phys = pte & 0x000F_FFFF_FFFF_F000;
         // One decision, shared with mprotect(2): write through, write in place,
         // copy, or refuse.  See `mm::vma::resolve_present_write`.
@@ -1965,9 +2006,9 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
         // shootdown drops any sibling's stale read-only translation so its
         // next write also write-throughs instead of faulting forever.
         if is_shared_writable {
-            let new_pte = old_phys | page_flags | PAGE_PRESENT;
-            if !crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte) {
-                return false;
+            if !crate::mm::vmm::upgrade_leaf_if_unchanged(
+                cr3, page_addr, old_phys, LeafUpgrade::WriteShared(page_flags)) {
+                return true; // the entry changed: retry the access
             }
             // Release PROCESS_TABLE before the cross-CPU shootdown.  The
             // shootdown IPI needs every target CPU to run its handler to ACK,
@@ -2165,15 +2206,13 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             if resolution == crate::mm::vma::PresentWrite::Refuse {
                 return false;
             }
-            // Single owner — just make it writable.  The in-place PTE bit
-            // flip does NOT install a new physical frame, so no aliasing
-            // race is possible here; the gen-check above is overkill for
-            // this sub-arm and the result is unused — but the cheap sample
-            // pays for itself by keeping the source readable as a single
-            // entry-point for the whole CoW arm.
-            let new_pte = old_phys | page_flags | PAGE_PRESENT;
-            if !crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte) {
-                return false;
+            // Single owner: make the entry writable, if it still maps this
+            // frame and the frame is still ours alone.  Storing the entry as
+            // read above, without that check, would undo a copy another CPU has
+            // published meanwhile, and the program would lose its data.
+            if !crate::mm::vmm::upgrade_leaf_if_unchanged(
+                cr3, page_addr, old_phys, LeafUpgrade::WriteExclusive(page_flags)) {
+                return true; // the entry changed: retry the access
             }
             // Release PROCESS_TABLE before the shootdown (lock-vs-IPI deadlock;
             // see the MAP_SHARED arm above).
@@ -2216,22 +2255,38 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
     // This happens when a page was demand-faulted for read/write before the
     // execute permission was needed, or after mprotect changed permissions.
     if is_present && is_ifetch && (vma.prot & crate::mm::vma::PROT_EXEC != 0) {
-        let pte = crate::mm::vmm::read_pte(cr3, page_addr);
-        if pte & crate::mm::vmm::PAGE_NO_EXECUTE != 0 {
-            // Clear NX bit to allow execution.  Cross-CPU shootdown
-            // because another thread on another CPU might be holding
-            // an NX-marked TLB entry for the same page and #PF on the
-            // first ifetch.
-            let new_pte = pte & !crate::mm::vmm::PAGE_NO_EXECUTE;
-            if !crate::mm::vmm::write_pte_fault_path(cr3, page_addr, new_pte) {
-                return false;
+        use crate::mm::vmm::{LeafSize, LeafUpgrade, ADDR_MASK, PAGE_NO_EXECUTE, PAGE_USER};
+        #[cfg(feature = "test-mode")]
+        fault_entry_test_hook::fire(false, cr3, page_addr);
+        let leaf = crate::mm::vmm::read_leaf(cr3, page_addr);
+        #[cfg(feature = "test-mode")]
+        fault_entry_test_hook::fire(true, cr3, page_addr);
+        match leaf {
+            // Gone since the CPU found it present: retry, as for a write.
+            None => return true,
+            Some((pte, LeafSize::Page4K)) if pte & PAGE_NO_EXECUTE != 0 => {
+                // Clear NX bit to allow execution, unless the entry changed
+                // meanwhile; then retry the fetch.  Cross-CPU shootdown
+                // because another thread on another CPU might be holding
+                // an NX-marked TLB entry for the same page and #PF on the
+                // first ifetch.
+                if crate::mm::vmm::upgrade_leaf_if_unchanged(
+                    cr3, page_addr, pte & ADDR_MASK, LeafUpgrade::Execute)
+                {
+                    // Release PROCESS_TABLE before the shootdown (lock-vs-IPI
+                    // deadlock; see the MAP_SHARED arm above).  `vma` is not
+                    // read past its PROT_EXEC test in the guard, so the borrow
+                    // is already released.
+                    drop(procs);
+                    crate::mm::tlb::shootdown_page(cr3, page_addr);
+                }
+                return true;
             }
-            // Release PROCESS_TABLE before the shootdown (lock-vs-IPI deadlock;
-            // see the MAP_SHARED arm above).  `vma` is not read past its
-            // PROT_EXEC test in the guard, so the borrow is already released.
-            drop(procs);
-            crate::mm::tlb::shootdown_page(cr3, page_addr);
-            return true;
+            // Another CPU has just cleared NX: the entry allows the fetch, so
+            // the retry succeeds.  Ring 3 only, since a kernel fetch from a
+            // user page faults whatever NX says (SMEP; §4.6).
+            Some((pte, LeafSize::Page4K)) if is_user && pte & PAGE_USER != 0 => return true,
+            Some(_) => {}
         }
     }
 

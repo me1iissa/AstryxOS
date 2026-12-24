@@ -3486,15 +3486,15 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
             // share-count 1→2 and mirror a read-only child PTE — WITHOUT moving
             // the frame — between that sample and this install.  A phys-only CAS
             // is blind to it and would flip a now-fork-shared frame writable (a
-            // silent CoW violation).  `flip_writable_if_sole_owner` therefore
+            // silent CoW violation).  `upgrade_leaf_if_unchanged` therefore
             // re-validates `pte_share_count <= 1` atomically under `VMM_LOCK`,
             // where the held `mm_sem` read lock excludes the fork's `mm_sem`
             // write walk (the W216 invariant).  On refusal — the frame is now
             // fork-shared, or the PTE was remapped — retry: the top-of-loop
             // re-samples the refcount and takes the shared-copy arm (correct for
             // any refcount).  Same phys ⇒ no refcount change on success.
-            if crate::mm::vmm::flip_writable_if_sole_owner(
-                cr3, page_addr, old_phys, flags,
+            if crate::mm::vmm::upgrade_leaf_if_unchanged(
+                cr3, page_addr, old_phys, crate::mm::vmm::LeafUpgrade::WriteExclusive(flags),
             ) {
                 crate::mm::tlb::shootdown_page(cr3, page_addr);
                 return true;

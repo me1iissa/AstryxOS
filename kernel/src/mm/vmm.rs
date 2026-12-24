@@ -1197,83 +1197,116 @@ pub fn cow_break_if_unchanged(
     CowBreak::Installed { flush_acked }
 }
 
-/// Sole-owner CoW-break: flip the leaf PTE at `virt_addr` writable
-/// (`expected_phys | flags | PAGE_PRESENT`) **only if**, atomically under
-/// `VMM_LOCK`, it is still present, still maps `expected_phys`, AND
-/// `expected_phys` is still sole-owner (`pte_share_count(expected_phys) <= 1`).
-/// Returns `false` (writing nothing) on any mismatch.
+/// The access right [`upgrade_leaf_if_unchanged`] adds to an entry.  The writing
+/// forms carry the page flags of the mapping, which must include
+/// [`PAGE_WRITABLE`] and [`PAGE_USER`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafUpgrade {
+    /// Write to a private page: only while no one else has the frame.
+    WriteExclusive(u64),
+    /// Write through a MAP_SHARED mapping, whoever else has the frame.
+    WriteShared(u64),
+    /// Instruction fetch: clear NX.
+    Execute,
+}
+
+/// Add an access right to the 4 KiB user entry for `virt_addr`, **only if** the
+/// entry is still the one the caller's decision was made for: present, mapping
+/// `expected_phys`, not yet allowing the access and, for
+/// [`LeafUpgrade::WriteExclusive`], on a frame with a share count of at most 1.
+/// Only the R/W, U/S and NX bits change.
 ///
-/// # Why the refcount re-check (not just phys-unchanged)
+/// `true`: the entry was changed, and the caller must shoot the old translation
+/// down.  `false`: nothing was written; the caller must let the access retry,
+/// or read the entry again.
 ///
-/// The in-place writable flip is only correct while the frame is private to
-/// this address space.  A caller that sampled `page_ref_count == 1` **without a
-/// lock** can be overtaken by a concurrent `fork()`: `VmSpace::clone_for_fork`
-/// (kernel/src/mm/vma.rs) runs under `mm_sem.write()`, walks the parent page
-/// table, `page_ref_inc`s every present PTE and mirrors a read-only copy into
-/// the child — **without moving the frame**.  A phys-only CAS
-/// (`map_page_in_cow_if_unchanged`) is blind to that 1→2 transition (the PTE
-/// still maps `expected_phys`), so it would flip a now-fork-shared frame
-/// writable — a silent copy-on-write violation (the parent then writes through
-/// a frame the child still reads as private memory).
+/// # The rule
 ///
-/// This guard closes the window because the re-check runs under
-/// `mm_sem_read_draining`, which is mutually exclusive with `clone_for_fork`'s
-/// `mm_sem.write()`: while this call holds the read lock the fork walk cannot be
-/// in progress, so a fork that raced our (lock-free) sample is now *visible* as
-/// `pte_share_count > 1` and we refuse.  The caller then retries and its
-/// re-sampled refcount takes the shared-copy arm instead (correct for any
-/// refcount).  No `PROCESS_TABLE` is held across the install, so this stays
-/// clear of the lock-vs-shootdown-IPI deadlock class (cf. PR #703); the mm_sem
-/// exclusion is the actual W216 fork-vs-faulter invariant.  Per Intel SDM
-/// Vol. 3A §4.10.4.3 the read-only → writable change needs a caller-side
-/// shootdown of sibling CPUs, which the caller performs on `true`.
-pub fn flip_writable_if_sole_owner(
+/// An entry read without a lock may be out of date by the time of the store: a
+/// copy-on-write break on another CPU ([`cow_break_if_unchanged`]) replaces the
+/// frame, and holds the entry at zero while it flushes.  Storing "the entry I
+/// read, plus a right" would then replace the copy with a value that no longer
+/// describes the page, and lose what the program wrote.  So the check and the
+/// store are one locked compare-and-exchange (Intel SDM Vol. 3A §8.1.2) on the
+/// entry.  The locks alone are not enough: not every writer takes `VMM_LOCK`
+/// ([`write_pte`]), and the processor itself sets the accessed flag (§4.8).
+///
+/// The count is checked in the same critical section because fork(2) shares a
+/// frame without moving it.  `VmSpace::clone_for_fork` holds `mm_sem` for
+/// writing, so no fork can be under way here: the count cannot rise from 1
+/// between the check and the store.
+///
+/// # A refusal is followed by progress
+///
+/// #PF removes the faulting address from the TLB of the CPU that takes it
+/// (§4.10.4.1), so the retried access uses the entry as it is now:
+///
+/// * absent: the access faults as not present, and is resolved as such;
+/// * another frame: the access succeeds or is decided anew for that frame;
+/// * the right is already there: the access succeeds.  For a write that means
+///   R/W **and** U/S; an entry that lacks either is upgraded, not refused;
+/// * count above 1: the next decision is to copy.  A count of 0 (device memory,
+///   a shared-memory segment) is not a reason to refuse;
+/// * a large page (none exists in a user address space): the fault handler
+///   ends such a fault itself.
+///
+/// Locks: `mm_sem` (read, draining: the callers can run with IF = 0), then
+/// `VMM_LOCK`, as every page-table writer; the caller may hold `PROCESS_TABLE`.
+/// No memory is allocated and no interrupt is sent under them.  `virt_addr` must
+/// be a user address (the callers have looked it up, or refused the kernel half).
+#[must_use = "false means the entry was NOT changed: retry the access"]
+pub fn upgrade_leaf_if_unchanged(
     pml4_phys: u64,
     virt_addr: u64,
     expected_phys: u64,
-    flags: u64,
+    upgrade: LeafUpgrade,
 ) -> bool {
-    // Same shootdown-draining acquire as the sibling CAS primitives; superset-
-    // safe from the IF=1 CLEARTID caller.  See `mm_sem_read_draining`.
+    use core::sync::atomic::{AtomicU64, Ordering};
+    const RIGHTS: u64 = PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE;
+    const WRITE: u64 = PAGE_WRITABLE | PAGE_USER;
+
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
     let _mm_read = _mm_guard
         .as_ref()
         .map(|s| crate::mm::vma::mm_sem_read_draining(s));
     let _lock = VMM_LOCK.lock();
 
-    let pml4_idx = ((virt_addr >> 39) & 0x1FF) as usize;
-    let pdpt_idx = ((virt_addr >> 30) & 0x1FF) as usize;
-    let pd_idx = ((virt_addr >> 21) & 0x1FF) as usize;
-    let pt_idx = ((virt_addr >> 12) & 0x1FF) as usize;
-
-    unsafe {
-        let pdpt_phys = match get_or_create_entry(pml4_phys, pml4_idx, flags) {
-            Some(addr) => addr,
-            None => return false,
-        };
-        let pd_phys = match get_or_create_entry(pdpt_phys, pdpt_idx, flags) {
-            Some(addr) => addr,
-            None => return false,
-        };
-        let pt_phys = match get_or_create_entry(pd_phys, pd_idx, flags) {
-            Some(addr) => addr,
-            None => return false,
-        };
-
-        let pt_ptr = p2v(pt_phys);
-        let existing = *pt_ptr.add(pt_idx);
-        // Re-validate present + still-maps-expected under the lock…
-        if existing & PAGE_PRESENT == 0 || (existing & ADDR_MASK) != (expected_phys & ADDR_MASK) {
+    let mut table = pml4_phys;
+    for shift in [39, 30, 21] {
+        let entry = unsafe { *p2v(table).add(((virt_addr >> shift) & 0x1FF) as usize) };
+        // PS is reserved, and so 0, in a PML4 entry.
+        if entry & PAGE_PRESENT == 0 || entry & PAGE_HUGE != 0 {
             return false;
         }
-        // …and still sole-owner.  Refuse if a concurrent fork raised the
-        // share-count without moving the frame (see doc comment above).
-        if crate::mm::refcount::pte_share_count(expected_phys) > 1 {
+        table = entry & ADDR_MASK;
+    }
+    // SAFETY: `table` is a live page table: page-table pages are freed only
+    // with `mm_sem` held for writing or after the last thread has gone.
+    let leaf = unsafe { AtomicU64::from_ptr(p2v(table).add(((virt_addr >> 12) & 0x1FF) as usize)) };
+
+    let mut cur = leaf.load(Ordering::Acquire);
+    loop {
+        if cur & PAGE_PRESENT == 0 || cur & ADDR_MASK != expected_phys & ADDR_MASK {
             return false;
         }
-        // No `account_leaf_pte`: present → present, same frame, writable bit
-        // only.  Nothing enters or leaves the resident set.
-        *pt_ptr.add(pt_idx) = (expected_phys & ADDR_MASK) | flags | PAGE_PRESENT;
+        let new = match upgrade {
+            LeafUpgrade::Execute => cur & !PAGE_NO_EXECUTE,
+            LeafUpgrade::WriteExclusive(_)
+                if crate::mm::refcount::pte_share_count(expected_phys) > 1 => return false,
+            LeafUpgrade::WriteExclusive(_) | LeafUpgrade::WriteShared(_)
+                if cur & WRITE == WRITE => return false,
+            LeafUpgrade::WriteExclusive(flags) | LeafUpgrade::WriteShared(flags) =>
+                (cur & !RIGHTS) | (flags & RIGHTS),
+        };
+        if new == cur {
+            return false;
+        }
+        // Present before and after, on the same frame: the resident set does
+        // not change, so no `account_leaf_pte`.
+        match leaf.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(now) => cur = now, // changed this instant: check it again
+        }
     }
 
     #[cfg(feature = "firefox-test-core")]
@@ -1281,7 +1314,7 @@ pub fn flip_writable_if_sole_owner(
         virt_addr,
         expected_phys & ADDR_MASK,
         expected_phys & ADDR_MASK,
-        crate::mm::w215_diag::PTE_KIND_MAP,
+        crate::mm::w215_diag::PTE_KIND_WRITE,
         ring_caller_rip(),
         pml4_phys,
     );
@@ -1775,27 +1808,8 @@ pub fn write_pte(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
     write_pte_impl(pml4_phys, virt_addr, pte, site)
 }
 
-/// `#PF`-fast-path variant of [`write_pte`] — identical semantics, used by the
-/// flag-rewrite call sites inside `handle_page_fault` (IF=0).  Acquires
-/// `mm_sem` via [`crate::mm::vma::mm_sem_read_draining`] instead of a plain
-/// blocking `RwLock::read()` — see that function's docs for the mm_sem/
-/// shootdown reentrancy deadlock this avoids.  The `ptrace` POKETEXT/POKEDATA
-/// path and the other IF=1 `write_pte` callers run with interrupts enabled and
-/// stay on the plain `write_pte` above.
-#[track_caller]
-#[must_use = "false means the entry was NOT written; skip any refcount or TLB work for it"]
-pub fn write_pte_fault_path(pml4_phys: u64, virt_addr: u64, pte: u64) -> bool {
-    let site = core::panic::Location::caller();
-    if !write_pte_va_allowed(virt_addr, site) { return false; }
-    let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
-    let _mm_read = _mm_guard
-        .as_ref()
-        .map(|s| crate::mm::vma::mm_sem_read_draining(s));
-    write_pte_impl(pml4_phys, virt_addr, pte, site)
-}
-
-/// Address gate shared by [`write_pte`] / [`write_pte_fault_path`], run before
-/// either takes `mm_sem`: a refused address touches no lock and no table.
+/// Address gate of [`write_pte`], run before it takes `mm_sem`: a refused
+/// address touches no lock and no table.
 fn write_pte_va_allowed(
     virt_addr: u64,
     site: &'static core::panic::Location<'static>,
@@ -1810,9 +1824,8 @@ fn write_pte_va_allowed(
     true
 }
 
-/// Shared body of [`write_pte`] / [`write_pte_fault_path`] — everything after
-/// the address gate and the `mm_sem` acquisition, which the two wrappers
-/// perform differently.
+/// Body of [`write_pte`]: everything after the address gate and the `mm_sem`
+/// acquisition.
 fn write_pte_impl(
     pml4_phys: u64,
     virt_addr: u64,

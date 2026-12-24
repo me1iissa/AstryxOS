@@ -1192,6 +1192,7 @@ build_test_prog musl path_test
 build_test_prog musl proc_test -pthread
 build_test_prog musl create_test
 build_test_prog musl mprotect_test
+build_test_prog musl cow_race_test -pthread
 build_test_prog musl exec_cloexec_test
 build_test_prog musl signal_inherit_test
 build_test_prog musl exit_release_test -pthread
