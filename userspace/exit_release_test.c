@@ -18,7 +18,7 @@
  * `arg` the way a sibling thread's exit_group(2) on another CPU does, while the
  * caller is still inside its system call.  OP_GROUP_EXIT_AT does so at a point
  * inside the caller's next execve(2), clone(2) or close(2).  OP_WAIT_ASLEEP
- * returns when every thread of process `arg` is asleep.
+ * returns when every other thread of process `arg` is asleep.
  *
  * One "[EXIT_RELEASE] PASS|FAIL <case>" line per case; the exit status is the
  * number of failed cases.

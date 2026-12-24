@@ -1312,10 +1312,8 @@ pub(crate) fn dispatch_body_addr() -> *const u8 {
 /// loaded into IA32_FS_BASE and must be a canonical user address (Intel SDM
 /// Vol. 3A §3.4.4.1).  Done before the child exists.
 fn clone_user_ptrs_ok(flags: u64, parent_tid: u64, child_tid: u64, tls: u64) -> bool {
-    const CLONE_SETTLS:         u64 = 0x0008_0000;
-    const CLONE_PARENT_SETTID:  u64 = 0x0010_0000;
-    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
-    const CLONE_CHILD_SETTID:   u64 = 0x0100_0000;
+    use crate::proc::usermode::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID};
+    const CLONE_SETTLS: u64 = 0x0008_0000;
     let ok = |used: u64, ptr: u64, len: usize|
         flags & used == 0 || ptr == 0 || crate::syscall::user_buf_ok(ptr, len);
     ok(CLONE_PARENT_SETTID, parent_tid, 4)
@@ -3600,9 +3598,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                 let user_rip = unsafe { crate::syscall::get_user_rip() };
                 let tls_val = if flags & CLONE_SETTLS != 0 { tls } else { 0 };
                 let pid = crate::proc::current_pid_lockless();
-                let parent_tidptr = arg3; // rdx = parent_tid
-                let child_tidptr  = arg4; // r10 = child_tid
-                match crate::proc::usermode::create_user_thread(pid, user_rip, new_stack, tls_val) {
+                // rdx = parent_tid, r10 = child_tid
+                let id_words = crate::proc::usermode::ThreadIdWords::from_clone(flags, arg3, arg4);
+                match crate::proc::usermode::create_user_thread(pid, user_rip, new_stack, tls_val, id_words) {
                     Some(tid) => {
                         // Per-thread clone trace (fires once per pthread_create);
                         // gate behind the full-trace profile so the lean
@@ -3632,23 +3630,6 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                             crate::subsys::linux::clone_args_diag::record_clone_args(
                                 pid as u32, tid as u32, flags, args_va, 0, 0,
                             );
-                        }
-
-                        // CLONE_CHILD_SETTID: write TID into child's TCB tid field.
-                        const CLONE_CHILD_SETTID: u64 = 0x01000000;
-                        if flags & CLONE_CHILD_SETTID != 0 && child_tidptr != 0 {
-                            unsafe { crate::syscall::write_u32_to_user_current(child_tidptr, tid as u32); }
-                        }
-                        const CLONE_PARENT_SETTID: u64 = 0x00100000;
-                        if flags & CLONE_PARENT_SETTID != 0 && parent_tidptr != 0 {
-                            unsafe { crate::syscall::write_u32_to_user_current(parent_tidptr, tid as u32); }
-                        }
-                        const CLONE_CHILD_CLEARTID: u64 = 0x00200000;
-                        if flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
-                            let mut threads = crate::proc::THREAD_TABLE.lock();
-                            if let Some(t) = threads.iter_mut().find(|t| t.tid == tid as u64) {
-                                t.clear_child_tid = child_tidptr;
-                            }
                         }
 
                         tid as i64
@@ -4530,7 +4511,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                     "[CLONE3] CLONE_THREAD pid={} rip={:#x} sp={:#x} tls={:#x} func={:#x} arg={:#x}",
                     pid, user_rip, sp, tls_val, func, thread_arg
                 );
-                match crate::proc::usermode::create_user_thread(pid, user_rip, sp, tls_val) {
+                let id_words = crate::proc::usermode::ThreadIdWords::from_clone(
+                    clone_flags, parent_tidptr, child_tidptr);
+                match crate::proc::usermode::create_user_thread(pid, user_rip, sp, tls_val, id_words) {
                     Some(tid) => {
                         crate::serial_println!("[CLONE3] Thread TID {} spawned in PID {}", tid, pid);
                         // CLONE-ARGS-DIAG: clone3 passes func/arg in registers
@@ -4544,31 +4527,6 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
                         crate::subsys::linux::clone_args_diag::record_clone_args(
                             pid as u32, tid as u32, clone_flags, 0, func, thread_arg,
                         );
-
-                        // CLONE_CHILD_SETTID: write the child TID into the child's TLS/TCB.
-                        // glibc's pthread_create sets this so that the TCB's `tid` field is
-                        // populated — required for pthread_rwlock, pthread_mutex, etc. which
-                        // read THREAD_GETMEM(THREAD_SELF, tid).  Without this, the tid field
-                        // is 0 and glibc's rwlock returns EDEADLK (0 == __cur_writer's 0).
-                        const CLONE_CHILD_SETTID: u64 = 0x01000000;
-                        if clone_flags & CLONE_CHILD_SETTID != 0 && child_tidptr != 0 {
-                            unsafe { crate::syscall::write_u32_to_user_current(child_tidptr, tid as u32); }
-                        }
-
-                        // CLONE_PARENT_SETTID: write child TID into parent's address space.
-                        const CLONE_PARENT_SETTID: u64 = 0x00100000;
-                        if clone_flags & CLONE_PARENT_SETTID != 0 && parent_tidptr != 0 {
-                            unsafe { crate::syscall::write_u32_to_user_current(parent_tidptr, tid as u32); }
-                        }
-
-                        // CLONE_CHILD_CLEARTID: store address for futex wake on thread exit.
-                        const CLONE_CHILD_CLEARTID: u64 = 0x00200000;
-                        if clone_flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
-                            let mut threads = crate::proc::THREAD_TABLE.lock();
-                            if let Some(t) = threads.iter_mut().find(|t| t.tid == tid as u64) {
-                                t.clear_child_tid = child_tidptr;
-                            }
-                        }
 
                         tid as i64
                     }

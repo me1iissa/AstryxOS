@@ -19,7 +19,7 @@
  *
  * The events come from the test kernel's side channel, getpid(CTL_MAGIC, op,
  * arg): OP_CHILD_EVENT records one for a process without stopping it, and
- * OP_WAIT_ASLEEP returns when every thread of process `arg` is asleep.  With
+ * OP_WAIT_ASLEEP returns when every other thread of process `arg` is asleep.  With
  * the argument "host" real signals are used instead, to check the expectations
  * on a kernel with job control.
  *
