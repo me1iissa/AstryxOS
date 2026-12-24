@@ -30624,6 +30624,7 @@ fn test_x11_text_items() -> bool {
         const LENGTH: u8 = 16;
         let mut c = x11_open()?;
         let (win, gc, thin, bold, none) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 9);
+        let copy = c.base + 5;
         x11_window(&mut c, win, 1, [0, 0, 64, 40], 1, 2, &[PAPER]);
         c.req32(8, 0, &[win]);
         c.req_name(45, &[thin], b"fixed");
@@ -30653,6 +30654,13 @@ fn test_x11_text_items() -> bool {
         for (what, op, items, parts) in cases {
             x11_text(&mut c, op, 0, win, gc, at, &items);
             x11_picture(&mut c, what, win, |x, y| drawn(parts, x, y))?;
+        }
+        // CopyGC takes the font along only if the mask names it.
+        c.req32(55, 0, &[copy, win, 0x400C, FG, BG, thin]);
+        for (what, mask, weight) in [("CopyGC without the font", 1 << 2, false), ("CopyGC with the font", 1 << 14, true)] {
+            c.req32(57, 0, &[gc, copy, mask]);
+            x11_text(&mut c, 74, 0, win, copy, at, b"\x01\x00M");
+            x11_picture(&mut c, what, win, |x, y| drawn(&[(b"M", weight, 4)], x, y))?;
         }
         // A context keeps its font when the font is closed.
         c.req32(46, 0, &[bold]);
@@ -30767,6 +30775,10 @@ fn test_x11_font_queries() -> bool {
             let full = core::str::from_utf8(&atom[32..]).unwrap_or("");
             let weight = if bold { "-misc-fixed-bold-r-normal--16-" } else { "-misc-fixed-medium-r-normal--16-" };
             x11_want!(full.starts_with(weight), "{} is {}, want {}", name, full, weight);
+            // A context answers for the font that was put into it.
+            c.req32(56, 0, &[gc, 1 << 14, id]);
+            let of_gc = query(&mut c, gc)?;
+            x11_want!(of_gc[4..] == m[4..], "{}: the context says {:x?}, the font {:x?}", name, of_gc, m);
             c.req32(46, 0, &[id]);
         }
         for name in ["nosuchfont", "", "fixe", "fixedd", "?ixe", "-*-*-*-o-*-*-*-*-*-*-*-*-*-*"] {
