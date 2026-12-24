@@ -4141,6 +4141,9 @@ pub fn run() -> ! {
     total += 1;
     if test_267_pmm_reserves_full_bootinfo_span() { passed += 1; }
 
+    total += 1;
+    if test_boot_info_survives_heap() { passed += 1; }
+
     // ── Test 268: exit_group(2) fires CLEARTID + FUTEX_WAKE for siblings ─
     // Verifies the `fire_cleartid_for_group(pid)` helper that
     // `exit_group_inner` calls at the top of the teardown path.  Per
@@ -75451,6 +75454,37 @@ fn test_267_pmm_reserves_full_bootinfo_span() -> bool {
         test_pass!("PMM reserves every page that backs BootInfo (CWE-787)");
     }
     ok
+}
+
+/// The heap covers the address where the bootloader leaves its BootInfo, so what
+/// the kernel reads after start-up must be its own copy, and still whole.
+fn test_boot_info_survives_heap() -> bool {
+    const NAME: &str = "BootInfo is kept outside the heap";
+    test_header!(NAME);
+    let Some(info) = crate::BOOT_INFO.get() else {
+        test_fail!(NAME, "the kernel has no copy");
+        return false;
+    };
+    // Physical addresses: the original is reached through the identity map.
+    let (_, heap, heap_end) = crate::mm::heap::compute_heap_layout();
+    let at = info as *const _ as u64 & !astryx_shared::KERNEL_VIRT_BASE;
+    let fb = info.framebuffer;
+    let regions = info.memory_map.entry_count;
+    test_println!("  copy at {:#x}, heap from {:#x}: {}x{} stride {}, {} regions",
+        at, heap, fb.width, fb.height, fb.stride, regions);
+    // The suite always runs with a display.
+    let whole = info.magic == astryx_shared::BOOT_INFO_MAGIC
+        && fb.base_address != 0 && fb.width > 0 && fb.height > 0 && fb.stride >= fb.width
+        && (1..=astryx_shared::MAX_MEMORY_MAP_ENTRIES as u64).contains(&regions);
+    if !whole {
+        test_fail!(NAME, "the contents were overwritten");
+    } else if (heap..heap_end).contains(&at) {
+        test_fail!(NAME, "the copy lies in the heap");
+    } else {
+        test_pass!(NAME);
+        return true;
+    }
+    false
 }
 
 // ── Test 268: exit_group(2) fires CLEARTID + FUTEX_WAKE for siblings ────────

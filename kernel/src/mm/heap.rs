@@ -70,8 +70,8 @@ use spin::Mutex;
 /// ## Why the physical layout is safe at this size
 ///
 /// Default builds place `phys_start` just past `__kernel_end` rounded to the
-/// next 2 MiB boundary (12 MiB with the current image), so the heap occupies
-/// physical `0xC0_0000 .. 0x1_0C0_0000` (12 .. 268 MiB).  Shrinking moves only
+/// next 2 MiB boundary, and never below 8 MiB, so with an image that ends below
+/// that the heap occupies physical 8 .. 264 MiB.  Shrinking moves only
 /// `phys_end`, never `phys_start`, so no address inside the retained span
 /// changes and the freed tail returns to the frame allocator.  The span stays
 /// bounded on three sides:

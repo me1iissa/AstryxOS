@@ -18,6 +18,9 @@ pub const KERNEL_PHYS_BASE: u64 = 0x10_0000; // 1 MiB
 
 /// Fixed physical address for BootInfo handoff.
 ///
+/// Valid only until the kernel heap is up, which covers this address; the kernel
+/// copies BootInfo before that.
+///
 /// Must be placed past the end of the kernel's static sections (.text, .rodata,
 /// .data, .bss).  As the kernel grows the BSS end advances; we deliberately
 /// leave several MiB of headroom so adding a per-CPU arena or diagnostic table
