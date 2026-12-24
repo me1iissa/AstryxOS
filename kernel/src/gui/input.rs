@@ -22,6 +22,7 @@ use crate::wm::desktop;
 use crate::wm::hittest::{self, HitTestResult};
 use crate::wm::window::{self, WindowHandle};
 use crate::wm::zorder;
+use crate::x11::frame;
 
 // ── Scan-code set 1 decoding ───────────────────────────────────────────────
 
@@ -164,8 +165,8 @@ pub fn init() {
 /// 1. Reads mouse hardware state and posts mouse / non-client messages.
 /// 2. Drains the keyboard scancode ring-buffer and posts key messages.
 ///
-/// Returns true if a mouse button changed: that can move the focus or act on
-/// the start menu without a window message to show for it.
+/// Returns true if a mouse button changed in a way that can move the focus or act
+/// on the start menu without a window message or damage to show for it.
 pub fn pump_input() -> bool {
     // Drain any pending virtio-input (tablet/mouse) events first so the mouse
     // state read below reflects the latest absolute pointer position.  No-op
@@ -182,7 +183,9 @@ pub fn pump_input() -> bool {
     let mouse_moved = mx != state.prev_mouse_x || my != state.prev_mouse_y;
     let buttons_changed = buttons != state.prev_buttons;
 
-    if mouse_moved || buttons_changed {
+    let mut repaint = false;
+
+    if mouse_moved {
         // On-screen cursor position changed → owe a recomposite so the
         // damage-driven compositor repaints the cursor.  Report *fine* damage
         // for just the cursor's old and new 12×12 cells (the PR #666 per-cell
@@ -190,16 +193,19 @@ pub fn pump_input() -> bool {
         // forced an ~8 MB full-frame recomposite on every pointer move.
         // Recording fine rects makes the next `compose()` a partial frame; on a
         // partial frame compose() itself erases the previously-painted cursor
-        // cell and paints the new one within these regions (no trail).  Cursor
-        // damage is owed only on an actual move — a pure button change does not
-        // alter on-screen pixels, and any resulting redraw reports its own
-        // damage.  `damage_rect` takes only the lock-free DAMAGE accumulator
+        // cell and paints the new one within these regions (no trail).
+        // `damage_rect` takes only the lock-free DAMAGE accumulator
         // (never COMPOSITOR), so calling it while INPUT_STATE is held is sound.
-        if mouse_moved {
-            crate::gui::compositor::damage_rect(
-                state.prev_mouse_x, state.prev_mouse_y, CURSOR_CELL, CURSOR_CELL);
-            crate::gui::compositor::damage_rect(mx, my, CURSOR_CELL, CURSOR_CELL);
-        }
+        crate::gui::compositor::damage_rect(
+            state.prev_mouse_x, state.prev_mouse_y, CURSOR_CELL, CURSOR_CELL);
+        crate::gui::compositor::damage_rect(mx, my, CURSOR_CELL, CURSOR_CELL);
+    }
+
+    // While a window is dragged or resized the mouse does nothing else.
+    let left_down = buttons & 0x01 != 0;
+    if crate::gui::interaction::drive_drag(mx, my, left_down) {
+        if !left_down { tell_x11(mx, my, state.x11_buttons, state.x11_buttons); }
+    } else if mouse_moved || buttons_changed {
         let native_held = state.prev_buttons & !state.x11_buttons != 0
             || desktop::with_desktop(|desk| desk.capture_window).is_some();
         let to_x11 = !native_held && x11_owns_point(&state, mx, my);
@@ -208,17 +214,14 @@ pub fn pump_input() -> bool {
         let x11_now = (x11_prev | if to_x11 { pressed } else { 0 }) & buttons;
 
         if !to_x11 {
-            process_mouse(&state, mx, my, buttons & !x11_now, state.prev_buttons & !x11_prev);
-            if pressed != 0 { crate::x11::release_focus(); }
+            repaint = process_mouse(&state, mx, my, buttons & !x11_now, state.prev_buttons & !x11_prev);
+            // With frames the X focus follows the active window by itself.
+            if pressed != 0 && !frame::enabled() { crate::x11::release_focus(); }
         }
+        repaint = buttons_changed && (repaint || !frame::enabled());
         // Clients follow the pointer wherever it goes (an X window need not be
         // under it), except while it drags something of the desktop's own.
-        if !native_held {
-            let x11_x = mx.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
-            let x11_y = my.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
-            crate::x11::inject_mouse_event(
-                x11_x, x11_y, x11_buttons(x11_now), x11_buttons(x11_prev));
-        }
+        if !native_held { tell_x11(mx, my, x11_now, x11_prev); }
         state.x11_buttons = x11_now;
     }
 
@@ -229,7 +232,7 @@ pub fn pump_input() -> bool {
 
     // ── Keyboard ───────────────────────────────────────────────────────
     process_keyboard(&mut state);
-    buttons_changed
+    repaint
 }
 
 // ── Mouse processing (internal) ────────────────────────────────────────────
@@ -240,9 +243,16 @@ const fn x11_buttons(buttons: u8) -> u8 {
     (buttons & 0x01) | (buttons & 0x02) << 1 | (buttons & 0x04) >> 1
 }
 
+/// Report the pointer and the buttons that belong to X to the X server.
+fn tell_x11(mx: i32, my: i32, now: u8, prev: u8) {
+    let clamp = |v: i32| v.min(i16::MAX as i32).max(i16::MIN as i32) as i16;
+    crate::x11::inject_mouse_event(clamp(mx), clamp(my), x11_buttons(now), x11_buttons(prev));
+}
+
 /// Whether the pointer at this position is the X server's rather than that of a
-/// native window.  X windows are painted above native ones, and the start menu
-/// above both; what no window covers is the X root.
+/// native window or of the frame of an X window.  Without frames, X windows are
+/// painted above native ones.  The start menu is above both; what no window
+/// covers is the X root.
 fn x11_owns_point(state: &InputState, mx: i32, my: i32) -> bool {
     if state.x11_buttons != 0 { return true; } // the drag began there
     !crate::gui::content::is_start_menu_open()
@@ -260,25 +270,27 @@ fn mouse_wparam(buttons: u8, state: &InputState) -> u64 {
     wp
 }
 
-/// Determine the target window and post the correct mouse messages.
-fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8, prev_buttons: u8) {
+/// Determine the target window and post the correct mouse messages.  Returns
+/// false if this was for the frame of an X window or for no window, and so
+/// changes nothing a native window shows.
+fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8, prev_buttons: u8) -> bool {
     let left_down_early = buttons & 0x01 != 0 && prev_buttons & 0x01 == 0;
 
     // Intercept clicks on the start menu overlay (drawn on top of windows).
     if left_down_early && crate::gui::content::handle_start_menu_click(mx, my) {
-        return; // Click consumed by start menu.
+        return true; // Click consumed by start menu.
     }
 
     // Determine target window: capture overrides hit-test.
     let capture = desktop::with_desktop(|desk| desk.capture_window);
     // A click that closed the menu does not act on what an X window hides.
-    if prev_buttons == 0 && capture.is_none() && crate::x11::claims_pointer(mx, my) { return; }
+    if prev_buttons == 0 && capture.is_none() && crate::x11::claims_pointer(mx, my) { return true; }
     let target: Option<WindowHandle> = capture
         .or_else(|| zorder::window_from_point(mx, my));
 
     let handle = match target {
         Some(h) => h,
-        None => return, // click on desktop background, no window
+        None => return false, // click on desktop background, no window
     };
 
     // Hit-test against the target window.
@@ -330,6 +342,7 @@ fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8, prev_buttons
             // Right/middle non-client messages could be added here if needed.
         }
     }
+    frame::contents(handle).is_none()
 }
 
 /// Handle focus / z-order changes when the user clicks a window.
@@ -342,6 +355,9 @@ fn handle_focus_change(new_handle: WindowHandle) {
     };
 
     if already_active {
+        // Its place in the stacking order is another matter: a client can take
+        // the focus without raising its window.
+        if frame::enabled() { frame::activate(new_handle); }
         return;
     }
 
@@ -352,8 +368,7 @@ fn handle_focus_change(new_handle: WindowHandle) {
 
     // Set focus on new window.
     queue::post_message(new_handle, WM_SETFOCUS, current_active.unwrap_or(0), 0);
-    window::set_active_window(new_handle);
-    zorder::bring_to_front(new_handle);
+    frame::activate(new_handle);
 }
 
 // ── Keyboard processing (internal) ─────────────────────────────────────────

@@ -582,10 +582,10 @@ pub(super) fn body_mut(srv: &mut Server, id: u32) -> Option<&mut ResourceBody> {
     srv.clients.get_mut(slot)?.as_mut()?.resources.entries.iter_mut()
         .filter_map(|s| s.as_mut()).find(|r| r.id == id).map(|r| &mut r.body)
 }
-fn window(srv: &Server, id: u32) -> Option<&WindowData> {
+pub(super) fn window(srv: &Server, id: u32) -> Option<&WindowData> {
     match body(srv, id) { Some(ResourceBody::Window(w)) => Some(w), _ => None }
 }
-fn window_mut(srv: &mut Server, id: u32) -> Option<&mut WindowData> {
+pub(super) fn window_mut(srv: &mut Server, id: u32) -> Option<&mut WindowData> {
     match body_mut(srv, id) { Some(ResourceBody::Window(w)) => Some(w), _ => None }
 }
 
@@ -617,7 +617,7 @@ pub(super) fn drawable(srv: &Server, id: u32) -> Result<Drawable, u8> {
 pub struct Shown {
     pub id:   u32,
     /// Nesting depth, 0 for a child of the root.
-    level:    usize,
+    pub(super) level: usize,
     /// The whole window, and the part its ancestors let through, on the screen.
     pub rect: Rect,
     pub clip: Rect,
@@ -688,6 +688,9 @@ impl Tree {
         out
     }
 }
+
+/// The top-level windows, bottom to top.
+pub(super) fn root_children(srv: &Server) -> Vec<u32> { Tree::new(srv).children(ROOT_WINDOW_ID).collect() }
 
 // ── Requests to pixels ───────────────────────────────────────────────────────
 
@@ -1023,6 +1026,16 @@ fn fit(srv: &mut Server, s: &Shown, work: &mut i64) -> Vec<Rect> {
     lost
 }
 
+/// A top-level has been moved by the user.  Every window keeps its pixels, so only
+/// what a window too large for that newly shows has to be drawn again.
+pub(super) fn moved(srv: &mut Server) {
+    let mut work = REQUEST_WORK;
+    for s in shown(srv) {
+        let fresh = fit(srv, &s, &mut work);
+        if !fresh.is_empty() { damage(s.clip); expose(srv, s.id, &fresh); }
+    }
+}
+
 // ── Exposure ─────────────────────────────────────────────────────────────────
 
 /// Send Expose for `rects`, in window coordinates, if the client asked for it.
@@ -1124,6 +1137,7 @@ fn add_piece(list: &mut Vec<(usize, Rect)>, place: usize, r: Rect) {
 
 /// Unmap a window.  Its contents and those of its inferiors are lost.
 fn unmap(srv: &mut Server, tree: &Tree, id: u32) {
+    frame::unmanage(srv, id);
     let Some(w) = window_mut(srv, id) else { return };
     if !core::mem::replace(&mut w.mapped, false) { return; }
     let notify = w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0;
@@ -1136,7 +1150,7 @@ fn unmap(srv: &mut Server, tree: &Tree, id: u32) {
     if notify { notify_owner(srv, id, event::encode_unmap_notify(0, id)); }
 }
 
-fn notify_owner(srv: &Server, id: u32, ev: [u8; 32]) {
+pub(super) fn notify_owner(srv: &Server, id: u32, ev: [u8; 32]) {
     if let Some(c) = srv.clients.iter().flatten().find(|c| c.owns_id(id)) { c.send_event(ev); }
 }
 
@@ -1265,6 +1279,10 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
     let mut v = [w.x as u32, w.y as u32, w.width as u32, w.height as u32, w.border_width as u32, 0, 0];
     let (old, mask) = (v, r16(data, 8));
     for (n, i) in (0..7).filter(|i| mask >> i & 1 != 0).enumerate() { v[i] = r32(data, 12 + n * 4); }
+    // The client of a framed window gives the position of its reference point.
+    let axis = |i: usize| (mask >> i & 1 != 0).then_some(v[i] as i16);
+    let framed = frame::requested(srv, id, axis(0), axis(1));
+    if let Some((x, y)) = framed { (v[0], v[1]) = (x as u32, y as u32); }
     let size = (v[2] as u16, v[3] as u16);
     if size.0 == 0 || size.1 == 0 || v[6] > 4 { return error(srv, fd, op, ERR_VALUE, if v[6] > 4 { v[6] } else { 0 }); }
     if mask & 0x60 == 0x20 { return error(srv, fd, op, ERR_MATCH, id); } // sibling without stack-mode
@@ -1276,7 +1294,11 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
         let border = 2 * v[4] as u16 as i32;
         let area = Rect::new(v[0] as i16 as i32, v[1] as i16 as i32, size.0 as i32 + border, size.1 as i32 + border);
         match restack(srv, id, (mask & 0x20 != 0).then_some(v[5]), v[6], area) {
-            Ok(changed) => restacked = changed.then_some(id),
+            Ok(changed) => {
+                restacked = changed.then_some(id);
+                let top = v[6] == 0 && mask & 0x20 == 0;
+                if (changed || top) && frame::restacked(srv, id, top) { restacked = Some(id); }
+            }
             Err(code) => return error(srv, fd, op, code, v[5]),
         }
     }
@@ -1296,11 +1318,16 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
         (w.x, w.y, w.border_width) = (v[0] as i16, v[1] as i16, v[4] as u16);
     }
     let same = |i: usize| v[i] as u16 == old[i] as u16;
-    if restacked.is_none() && (0..5).all(same) { return; } // nothing changed: no event
+    if restacked.is_none() && (0..5).all(same) {
+        // Nothing changed: no event, but the ICCCM (4.1.5) promises a synthetic
+        // one to a client whose window is managed.
+        return frame::configured(srv, id, false, false);
+    }
     if window(srv, id).map_or(false, |w| w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0) {
         notify_owner(srv, id, event::encode_configure_notify(0, id, v[0] as i16, v[1] as i16,
             size.0, size.1, v[4] as u16));
     }
+    frame::configured(srv, id, true, !(same(2) && same(3)));
     uncover(srv, &before, restacked, &mut work);
     if let Some(s) = shown(srv).iter().find(|s| s.id == id) {
         damage(s.clip);

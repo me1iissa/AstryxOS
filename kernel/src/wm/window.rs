@@ -140,6 +140,15 @@ pub enum WindowState {
 // Window struct
 // ---------------------------------------------------------------------------
 
+/// What a window shows inside its decorations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Content {
+    /// Its own `surface`.
+    Surface,
+    /// The X window with this id, whose pixels the X server keeps.
+    X11(u32),
+}
+
 /// A window managed by the window manager.
 pub struct Window {
     pub handle: WindowHandle,
@@ -165,7 +174,9 @@ pub struct Window {
     pub needs_repaint: bool,
     /// Background colour in ARGB format.
     pub bg_color: u32,
+    pub content: Content,
     /// Per-window pixel surface (client area): `client_width × client_height` ARGB pixels.
+    /// Empty unless `content` is `Surface`.
     pub surface: Vec<u32>,
     /// Application-defined data.
     pub user_data: u64,
@@ -192,8 +203,6 @@ impl Window {
         let client_width = width.saturating_sub(2 * border);
         let client_height = height.saturating_sub(title_h + 2 * border);
 
-        let surface_size = (client_width as usize) * (client_height as usize);
-
         Self {
             handle,
             class_name: String::from(class_name),
@@ -213,7 +222,8 @@ impl Window {
             focused: false,
             needs_repaint: true,
             bg_color: 0xFF1E1E1E, // dark background default
-            surface: vec![0xFF1E1E1E; surface_size],
+            content: Content::Surface,
+            surface: Vec::new(), // see `init_surface`
             user_data: 0,
         }
     }
@@ -266,6 +276,7 @@ impl Window {
 
     /// Re-initialise the surface buffer, filling with `bg_color`.
     pub fn init_surface(&mut self) {
+        if self.content != Content::Surface { return; }
         let size = (self.client_width as usize) * (self.client_height as usize);
         self.surface = vec![self.bg_color; size];
     }
@@ -310,6 +321,29 @@ pub fn create_window(
     style: WindowStyle,
     parent: Option<WindowHandle>,
 ) -> WindowHandle {
+    register(class_name, title, (x, y, width, height), style, parent, Content::Surface)
+}
+
+/// Create the frame of an X window: a window that can be moved and closed, and
+/// whose contents belong to the X server.
+pub fn create_frame(title: &str, x: i32, y: i32, width: u32, height: u32, xid: u32) -> WindowHandle {
+    let style = WindowStyle {
+        has_minimize_button: false,
+        has_maximize_button: false,
+        resizable: false,
+        ..WindowStyle::overlapped()
+    };
+    register("XFrame", title, (x, y, width, height), style, None, Content::X11(xid))
+}
+
+fn register(
+    class_name: &str,
+    title: &str,
+    (x, y, width, height): (i32, i32, u32, u32),
+    style: WindowStyle,
+    parent: Option<WindowHandle>,
+    content: Content,
+) -> WindowHandle {
     let handle = alloc_handle();
 
     // Look up class background colour (if registered)
@@ -317,6 +351,7 @@ pub fn create_window(
 
     let mut win = Window::new(handle, class_name, title, x, y, width, height, style, parent);
     win.bg_color = bg;
+    win.content = content;
     win.init_surface();
 
     // If this is a child, register with the parent.
@@ -377,6 +412,7 @@ pub fn destroy_window(handle: WindowHandle) {
         let mut registry = WINDOW_REGISTRY.lock();
         registry.remove(&handle);
     }
+    crate::gui::interaction::window_destroyed(handle);
 
     crate::serial_println!("[WM] Destroyed window #{}", handle);
 }

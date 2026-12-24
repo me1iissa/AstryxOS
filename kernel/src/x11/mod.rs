@@ -33,6 +33,7 @@ pub mod atoms;
 mod colors;
 mod extreq;
 mod font;
+pub mod frame;
 mod input;
 mod interclient;
 pub mod draw;
@@ -113,6 +114,9 @@ struct Client {
     /// Guards against two concurrent `service_fd` calls (poll() can run on more
     /// than one CPU) draining the same client's `recv` buffer simultaneously.
     servicing:       bool,
+    /// The user closed one of its windows and it cannot be asked to do that
+    /// itself: `poll` disconnects it.
+    closing:         bool,
     resources:       Box<ResourceTable>,
 }
 
@@ -124,7 +128,7 @@ impl Client {
                  root_event_mask: 0,
                  foreign_masks: Vec::new(), out: transport::Output::new(), more: false,
                  recv: alloc::vec::Vec::new(),
-                 servicing: false,
+                 servicing: false, closing: false,
                  resources: Box::new(ResourceTable::new()) }
     }
     /// Whether `id` lies in the range assigned to this client.
@@ -466,7 +470,21 @@ pub fn blit_windows_to_backbuffer(
 ) {
     if !X11_INITIALIZED.load(Ordering::Acquire) || regions.is_empty() { return; }
     let srv = SERVER.lock();
-    for s in draw::shown(&srv) {
+    blit(&srv, &draw::shown(&srv), backbuffer, stride, screen_w, screen_h, regions);
+}
+
+/// Copy the parts of `windows`, bottom to top, that lie in `regions` to the
+/// backbuffer.
+fn blit(
+    srv: &Server,
+    windows: &[draw::Shown],
+    backbuffer: &mut [u32],
+    stride: u32,
+    screen_w: u32,
+    screen_h: u32,
+    regions: &[(u32, u32, u32, u32)],
+) {
+    for s in windows {
         let (ax, ay, seen) = (s.rect.x0, s.rect.y0, s.clip);
         for w in srv.clients.iter().flatten().filter(|c| c.owns_id(s.id)).flat_map(|c| c.resources.iter_all())
             .filter_map(|(id, b)| match b { ResourceBody::Window(w) if id == s.id => Some(w), _ => None }) {
@@ -640,14 +658,16 @@ pub fn poll() {
     let lfd = { SERVER.lock().listen_fd };
 
     // Reap dead clients: if the peer (client) socket is Free, the client
-    // disconnected.  Done before accepting, so that a new connection can use
-    // the slot (and id range) of one that has just gone.
+    // disconnected.  A client to be disconnected waits until no other CPU is
+    // between two of its requests.  Done before accepting, so that a new
+    // connection can use the slot (and id range) of one that has just gone.
     {
         let mut srv = SERVER.lock();
         for i in 0..MAX_CLIENTS {
             let dead = srv.clients[i].as_ref().map_or(false, |c| {
                 let peer = unix::get_peer(c.fd);
-                peer == u64::MAX || unix::state(peer) == crate::net::unix::UnixState::Free
+                (c.closing && !c.servicing) || peer == u64::MAX
+                    || unix::state(peer) == crate::net::unix::UnixState::Free
             });
             if dead { srv.remove_client(i); }
         }
@@ -1170,6 +1190,12 @@ fn x11_op_changes_screen(opcode: u8) -> bool {
     )
 }
 
+/// Run `f` with the server and the slot of the client with this `fd`.
+fn with_server<F: FnOnce(&mut Server, usize)>(fd: u64, f: F) {
+    let mut srv = SERVER.lock();
+    if let Some(slot) = srv.slot_of(fd) { f(&mut srv, slot); }
+}
+
 fn with_client<F: FnOnce(&mut Client)>(fd: u64, f: F) {
     let mut srv = SERVER.lock();
     if let Some(c) = srv.clients.iter_mut().filter_map(|s| s.as_mut()).find(|c| c.fd == fd) { f(c); }
@@ -1413,22 +1439,24 @@ fn op_map_window(fd: u64, data: &[u8], seq: u16) {
     let wid = r32(data, 4);
     let mut to_paint: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     let mut newly_mapped = false;
-    with_client(fd, |c| {
-        let (width, height, evmask) = match c.resources.get_window_mut(wid) {
+    with_server(fd, |srv, slot| {
+        let Some(c) = srv.clients[slot].as_mut() else { return };
+        match c.resources.get_window_mut(wid) {
             Some(w) if w.mapped => return, // no effect
-            Some(w) => {
-                let dims = (w.width, w.height, w.event_mask);
-                // Allocate pixel buffer for compositor
-                if w.class != INPUT_ONLY && !w.ensure_pixels() {
-                    c.send_error(proto::ERR_ALLOC, wid, proto::OP_MAP_WINDOW);
-                    return;
-                }
-                newly_mapped = true;
-                w.mapped = true;
-                dims
-            }
+            // Allocate pixel buffer for compositor
+            Some(w) => if w.class != INPUT_ONLY && !w.ensure_pixels() {
+                c.send_error(proto::ERR_ALLOC, wid, proto::OP_MAP_WINDOW);
+                return;
+            },
             None => { c.send_error(proto::ERR_WINDOW, wid, proto::OP_MAP_WINDOW); return; }
-        };
+        }
+        // This can move the window, which its client hears before MapNotify.
+        frame::manage(srv, wid);
+        let Some(c) = srv.clients[slot].as_mut() else { return };
+        let Some(w) = c.resources.get_window_mut(wid) else { return };
+        let (width, height, evmask) = (w.width, w.height, w.event_mask);
+        newly_mapped = true;
+        w.mapped = true;
         // StructureNotify: MapNotify fires on the window's own map.  Per the
         // X11 core protocol §MapWindow, a ConfigureNotify is NOT generated by a
         // plain MapWindow — it is sent only when mapping actually changes the
@@ -1491,7 +1519,9 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
     if data.len() < 8 { return; }
     let parent = r32(data, 4);
     let mut to_paint: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-    with_client(fd, |c| {
+    let mut framed: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    with_server(fd, |srv, slot| {
+        let Some(c) = srv.clients[slot].as_mut() else { return };
         // Collect child ids first (avoid borrowing the resource table mutably
         // while iterating it).  Children are windows whose `parent` field
         // matches; the protocol maps them bottom-to-top, i.e. in stacking order
@@ -1505,25 +1535,29 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
             }
         }
         for &cid in &children {
-            let (width, height, evmask) = match c.resources.get_window_mut(cid) {
-                Some(w) => {
-                    let dims = (w.width, w.height, w.event_mask);
-                    if w.class != INPUT_ONLY && !w.ensure_pixels() {
-                        c.send_error(proto::ERR_ALLOC, cid, proto::OP_MAP_SUBWINDOWS);
-                        continue;
-                    }
-                    w.mapped = true;
-                    dims
-                }
+            let Some(c) = srv.clients[slot].as_mut() else { return };
+            match c.resources.get_window_mut(cid) {
+                Some(w) => if w.class != INPUT_ONLY && !w.ensure_pixels() {
+                    c.send_error(proto::ERR_ALLOC, cid, proto::OP_MAP_SUBWINDOWS);
+                    continue;
+                },
                 None => continue,
-            };
+            }
+            frame::manage(srv, cid);
+            let Some(c) = srv.clients[slot].as_mut() else { return };
+            let Some(w) = c.resources.get_window_mut(cid) else { continue };
+            let (width, height, evmask) = (w.width, w.height, w.event_mask);
+            w.mapped = true;
+            let has_frame = w.frame.is_some();
+            if has_frame { framed.push(cid); }
             // StructureNotify: MapNotify (then ConfigureNotify) fires on the
             // child's own map regardless of viewability (it is genuinely now
             // mapped) — the X11 core-protocol map sequence.
             if evmask & proto::EVENT_MASK_STRUCTURE_NOTIFY != 0 {
                 c.send(&event::encode_map_notify(seq, cid));
             }
-            configure_notify_if_selected(c, cid, seq);
+            // A framed window has been told its position before.
+            if !has_frame { configure_notify_if_selected(c, cid, seq); }
             crate::serial_println!("[X11] MapSubwindow {:#x} (parent {:#x}) {}x{} evmask={:#x}",
                 cid, parent, width, height, evmask);
         }
@@ -1532,6 +1566,7 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
         // the parent's MapWindow.  Run the subtree pass per mapped child so
         // grandchildren are covered too.  Accumulate the viewable windows whose
         // backgrounds must be painted after the lock is released.
+        let Some(c) = srv.clients[slot].as_ref() else { return };
         for &cid in &children {
             let mut sub = expose_viewable_subtree(c, cid, seq);
             to_paint.append(&mut sub);
@@ -1543,6 +1578,7 @@ fn op_map_subwindows(fd: u64, data: &[u8], seq: u16) {
     // background initialised, so its Expose-driven redraw drew onto a black
     // surface.
     draw::first_paint(&to_paint);
+    for id in framed { input::window_mapped(id); }
     input::windows_changed();
 }
 

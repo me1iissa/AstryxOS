@@ -45,6 +45,8 @@ pub struct WindowData {
     /// Place among the siblings: a window covers those with a lower number.
     pub stack:           i64,
     pub properties:      PropertyList,
+    /// The frame the desktop's window manager has put around it.
+    pub frame:           Option<super::frame::Link>,
     /// Pixel buffer (BGRA, 4 bytes for each pixel of `area`) for compositor
     /// blitting.  Allocated on MapWindow with background_pixel fill.
     pub pixels:          PixelBuf,
@@ -80,6 +82,7 @@ impl WindowData {
             bit_gravity: 0,
             stack: super::draw::next_stack(),
             properties: PropertyList::new(),
+            frame: None,
             pixels: PixelBuf::empty(),
             area: Rect::EMPTY,
             holes: false,

@@ -98,6 +98,8 @@ struct Node {
     managed:  bool,
     /// Override-redirect.
     popup:    bool,
+    /// Has a frame of the desktop's window manager.
+    framed:   bool,
 }
 
 /// All windows, ordered by id; the root comes first.
@@ -112,7 +114,7 @@ impl Tree {
             id: ROOT, parent: 0, slot: usize::MAX, stack: 0, rel: (0, 0), abs: (0, 0),
             size: (proto::SCREEN_WIDTH as i32, proto::SCREEN_HEIGHT as i32),
             mask: 0, no_propagate: 0, mapped: true, viewable: true, doomed: false, managed: false,
-            popup: false,
+            popup: false, framed: false,
         }]);
         for (slot, c) in srv.clients.iter().enumerate() {
             let Some(c) = c else { continue };
@@ -126,6 +128,7 @@ impl Tree {
                     mask: w.event_mask, no_propagate: w.do_not_propagate,
                     mapped: w.mapped && !going, viewable: false, doomed: going,
                     managed: !w.override_redirect && w.class != 2, popup: w.override_redirect,
+                    framed: w.frame.is_some(),
                 });
             }
         }
@@ -163,13 +166,17 @@ impl Tree {
         path
     }
 
-    /// The path to the deepest viewable window that contains a screen point.
+    /// The path to the deepest viewable window that contains a screen point.  With
+    /// frames, the root has the point if a frame's decorations or a native window
+    /// are on top there.
     fn hit(&self, x: i32, y: i32) -> Vec<u32> {
         let mut path = vec![ROOT];
+        let framed = if frame::enabled() { frame::at(x, y) } else { None };
         while let Some(n) = self.0.iter()
             .filter(|n| n.parent == path[path.len() - 1] && n.viewable
                 && x >= n.abs.0 && y >= n.abs.1
-                && x < n.abs.0 + n.size.0 && y < n.abs.1 + n.size.1)
+                && x < n.abs.0 + n.size.0 && y < n.abs.1 + n.size.1
+                && (!n.framed || framed == Some(n.id)))
             .max_by_key(|n| n.stack)
         {
             path.push(n.id);
@@ -367,7 +374,7 @@ impl Seat {
 }
 
 impl Server {
-    fn slot_of(&self, fd: u64) -> Option<usize> {
+    pub(super) fn slot_of(&self, fd: u64) -> Option<usize> {
         self.clients.iter().position(|c| c.as_ref().map_or(false, |c| c.fd == fd))
     }
 
@@ -534,6 +541,12 @@ impl Server {
             if ends { self.release(t, d); }
         }
         self.track_pointer(t);
+        // With frames, the next window takes over from the active one.
+        if let Some(next) = frame::successor(|id| t.viewable(id)) {
+            let (steps, mode) = self.move_focus(next.map_or(Vec::new(), |id| vec![ROOT, id]),
+                REVERT_POINTER_ROOT);
+            self.send_focus(t, steps, mode);
+        }
         if self.focus_window > ROOT && !t.viewable(self.focus_window) {
             let (path, revert) = match self.seat.revert_to {
                 REVERT_PARENT => {
@@ -560,7 +573,7 @@ impl Server {
         true
     }
 
-    // ── Focus policy without a window manager ────────────────────────────────
+    // ── Focus policy without a client that manages windows ───────────────────
 
     /// Whether a client manages the top-level windows (ICCCM, section 4): it has
     /// selected SubstructureRedirect on the root.
@@ -570,13 +583,15 @@ impl Server {
     }
 
     /// Give the focus to a top-level window and raise it, unless a window
-    /// manager decides about that or the focus is in the window already.
+    /// manager decides about that or the focus is in the window already.  A framed
+    /// window also becomes the desktop's active one, and is raised in any case.
     /// Whether the window selected FocusChange plays no part.  `new` says that it
     /// has just been mapped.
     fn focus_top_level(&mut self, t: &Tree, top: u32, new: bool) -> Option<(Vec<Step>, u8)> {
         let n = t.get(top).filter(|n| n.managed && n.viewable && n.parent == ROOT)?;
-        if self.has_window_manager() || self.focus_path().get(1) == Some(&top) { return None; }
-        if new { self.put_on_top(n); } else { draw::raise(self, top); }
+        let framed = frame::bring_forward(self, top);
+        if (self.has_window_manager() && !framed) || self.focus_path().get(1) == Some(&top) { return None; }
+        if framed {} else if new { self.put_on_top(n); } else { draw::raise(self, top); }
         // The time of the last focus change stays: a client's own SetInputFocus
         // with the time of the event that caused this must still count.
         Some(self.move_focus(vec![ROOT, top], REVERT_POINTER_ROOT))
@@ -780,7 +795,7 @@ impl Server {
     /// Whether key events go to X clients at the moment.
     fn takes_keys(&self) -> bool {
         self.seat.dev[KBD].grab.is_some() || self.focus_window > ROOT
-            || (self.focus_window == ROOT && self.seat.path.len() > 1)
+            || (self.focus_window == ROOT && self.seat.path.len() > 1 && !frame::native_active())
     }
 }
 
@@ -811,8 +826,7 @@ pub fn inject_mouse_event(rx: i16, ry: i16, buttons: u8, prev_buttons: u8) {
 }
 
 /// Whether a click at this screen position is for an X client: the point is in
-/// an X window (they are painted above the desktop's own), or a client has
-/// grabbed the pointer.
+/// an X window that is on top there, or a client has grabbed the pointer.
 pub fn claims_pointer(x: i32, y: i32) -> bool {
     let srv = SERVER.lock();
     srv.initialized
@@ -830,6 +844,31 @@ pub fn release_focus() {
 }
 
 // ── Entry points for the rest of the server ──────────────────────────────────
+
+impl Server {
+    /// The top-level window the focus is in.
+    pub(super) fn focus_top(&self) -> Option<u32> { self.focus_path().get(1).copied() }
+}
+
+/// The desktop's active window is now the framed window `top`, or a native one.
+/// The focus stays where it is if it is inside.
+pub(super) fn follow_active(srv: &mut Server, top: Option<u32>) {
+    let t = Tree::build(srv);
+    let there = if top.is_some() { srv.focus_top() == top } else { srv.focus_window == 0 };
+    if !there {
+        let (steps, mode) = srv.move_focus(top.map_or(Vec::new(), |id| vec![ROOT, id]), REVERT_POINTER_ROOT);
+        srv.send_focus(&t, steps, mode);
+    }
+    srv.settle(&t);
+    srv.drain();
+}
+
+/// The pointer is at `x`, `y` after a step of a drag that windows took part in and
+/// no client.
+pub(super) fn pointer_at(srv: &mut Server, (x, y): (i32, i32)) {
+    srv.seat.pointer = (x as i16, y as i16);
+    windows_changed_locked(srv);
+}
 
 /// Windows were mapped, unmapped, moved or resized.
 pub(super) fn windows_changed() { windows_changed_locked(&mut SERVER.lock()); }
@@ -861,6 +900,7 @@ pub(super) fn window_mapped(window: u32) {
 /// [`windows_changed_locked`], all under one lock: input that is processed in
 /// between, held or new, would find the windows still there.
 pub(super) fn windows_going(srv: &mut Server, windows: &[u32]) {
+    for &w in windows { frame::unmanage(srv, w); }
     let t = Tree::without(srv, windows);
     srv.settle(&t);
 }
@@ -1096,6 +1136,7 @@ pub(super) fn op_set_input_focus(fd: u64, data: &[u8]) {
             srv.seat.last_focus = time;
             let (steps, mode) = srv.move_focus(t.path(focus), revert_to);
             srv.send_focus(&t, steps, mode);
+            if let Some(top) = srv.focus_top() { frame::focus_moved(srv, top); }
         }
         Ok(())
     });

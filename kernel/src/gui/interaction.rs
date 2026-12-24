@@ -11,8 +11,6 @@ use spin::Mutex;
 use crate::wm::desktop;
 use crate::wm::hittest::HitTestResult;
 use crate::wm::window::{self, WindowHandle, WindowState};
-use crate::msg::message::WM_CLOSE;
-use crate::msg::queue::post_message;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -110,10 +108,40 @@ pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mou
     }
 }
 
-/// Update the current drag/resize operation based on new mouse position.
+/// Carry on the operation in progress, if there is one, with the pointer where it
+/// is now; it ends once the left button is up.  Returns whether there was one.
 ///
-/// Called on every `WM_MOUSEMOVE` while a capture is active.
-pub fn update_drag(mouse_x: i32, mouse_y: i32) {
+/// Called by the input pump on every pass rather than for messages: those go to
+/// the window under the pointer, which a fast drag leaves behind.
+pub fn drive_drag(mouse_x: i32, mouse_y: i32, button_down: bool) -> bool {
+    if !is_dragging() { return false; }
+    update_drag(mouse_x, mouse_y, !button_down);
+    if !button_down { end_drag(); }
+    true
+}
+
+/// Forget an operation on a window that has gone.
+pub fn window_destroyed(handle: WindowHandle) {
+    let mut state = DRAG_STATE.lock();
+    if matches!(*state, DragOperation::Moving { handle: h, .. } | DragOperation::Resizing { handle: h, .. } if h == handle) {
+        *state = DragOperation::None;
+    }
+}
+
+/// Place a native window, and owe the repaint of where it was and is.
+fn place(handle: WindowHandle, x: i32, y: i32, size: Option<(u32, u32)>) {
+    let Some((ox, oy, ow, oh)) = window::get_window_rect(handle) else { return };
+    let (w, h) = size.unwrap_or((ow, oh));
+    if (x, y, w, h) == (ox, oy, ow, oh) { return; }
+    window::move_window(handle, x, y);
+    if (w, h) != (ow, oh) { window::resize_window(handle, w, h); }
+    crate::gui::compositor::damage_rect(ox, oy, ow as i32, oh as i32);
+    crate::gui::compositor::damage_rect(x, y, w as i32, h as i32);
+}
+
+/// Update the current drag/resize operation based on new mouse position; `last`
+/// when it is about to end.
+fn update_drag(mouse_x: i32, mouse_y: i32, last: bool) {
     let state = DRAG_STATE.lock();
 
     match *state {
@@ -128,7 +156,11 @@ pub fn update_drag(mouse_x: i32, mouse_y: i32) {
             let new_y = mouse_y - offset_y;
             // Drop lock before calling into WM to avoid potential deadlocks.
             drop(state);
-            window::move_window(handle, new_x, new_y);
+            if crate::x11::frame::contents(handle).is_some() {
+                crate::x11::frame::move_frame(handle, new_x, new_y, (mouse_x, mouse_y), last);
+            } else {
+                place(handle, new_x, new_y, None);
+            }
         }
 
         DragOperation::Resizing {
@@ -193,8 +225,7 @@ pub fn update_drag(mouse_x: i32, mouse_y: i32) {
                 _ => {}
             }
 
-            window::move_window(handle, new_x, new_y);
-            window::resize_window(handle, new_w, new_h);
+            place(handle, new_x, new_y, Some((new_w, new_h)));
         }
     }
 }
@@ -226,8 +257,7 @@ pub fn handle_nonclient_click(
 
         // --- Close button ---
         HitTestResult::CloseButton => {
-            post_message(handle, WM_CLOSE, 0, 0);
-            window::destroy_window(handle);
+            close_window(handle);
         }
 
         // --- Minimize button ---
@@ -257,6 +287,16 @@ pub fn handle_nonclient_click(
 
         // Client / Nowhere — nothing to do here.
         _ => {}
+    }
+}
+
+/// Close a window: destroy it, or leave that to the program if it is a frame.
+pub fn close_window(handle: WindowHandle) {
+    if crate::x11::frame::contents(handle).is_some() {
+        crate::x11::frame::request_close(handle);
+    } else {
+        window::destroy_window(handle);
+        crate::x11::frame::native_closed();
     }
 }
 

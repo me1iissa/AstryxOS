@@ -731,13 +731,7 @@ pub fn render_taskbar(handle: WindowHandle) {
 
         // Title text (clamp to button width)
         let max_chars = ((btn_w - 10) / FONT_W) as usize;
-        let display: &str = if title.len() <= max_chars {
-            &title
-        } else if max_chars > 3 {
-            &title[..max_chars]
-        } else {
-            ""
-        };
+        let display = crate::gui::compositor::fit_title(&title, max_chars);
         let ty = (ch as i32 - FONT_H as i32) / 2;
         draw_text(&mut surface, stride, btn_x + 6, ty, display, COLOR_TASKBAR_TEXT, max_chars + 1);
 

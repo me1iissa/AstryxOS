@@ -1707,6 +1707,21 @@ pub fn run() -> ! {
     if test_x11_input_single_consumer() { passed += 1; }
 
     total += 1;
+    if test_xwm_frame_geometry() { passed += 1; }
+
+    total += 1;
+    if test_xwm_move() { passed += 1; }
+
+    total += 1;
+    if test_xwm_stacking_focus() { passed += 1; }
+
+    total += 1;
+    if test_xwm_close() { passed += 1; }
+
+    total += 1;
+    if test_xwm_title() { passed += 1; }
+
+    total += 1;
     if test_x11_resource_ids() { passed += 1; }
 
     total += 1;
@@ -30226,6 +30241,503 @@ fn test_x11_input_single_consumer() -> bool {
     crate::msg::queue::destroy_queue(native);
     crate::wm::window::destroy_window(native);
     x11_report(NAME, result)
+}
+
+// ── X11 — windows framed by the desktop's window manager ────────────────────
+
+/// Frame extents: left, top, and what is added to the width and height.
+const XWM_LEFT: i32 = 1;
+const XWM_TOP: i32 = 33;
+const X11_STRUCTURE: u32 = 0x2_0000;
+const X11_EXPOSURE: u32 = 0x8000;
+
+/// Framing switched on for one test, which starts and ends without a button, a
+/// drag or a frame.  Clients made after it are gone when it is dropped.
+struct XwmTest { windows: usize, queues: usize }
+
+impl XwmTest {
+    fn start() -> Self {
+        xwm_pointer(1900, 5, 0);
+        crate::x11::poll();
+        crate::x11::frame::set_enabled(true);
+        XwmTest { windows: crate::wm::get_window_count(), queues: crate::msg::queue::all_handles().len() }
+    }
+
+    /// Nothing is left of the frames there were.
+    fn clean(&self) -> X11Check {
+        crate::x11::poll();
+        crate::x11::frame::test_check()?;
+        let now = (crate::wm::get_window_count(), crate::msg::queue::all_handles().len());
+        x11_want!(now == (self.windows, self.queues), "windows and queues: {:?}, before {:?}",
+            now, (self.windows, self.queues));
+        x11_want!(!crate::gui::interaction::is_dragging(), "a drag goes on");
+        Ok(())
+    }
+}
+
+impl Drop for XwmTest {
+    fn drop(&mut self) {
+        xwm_pointer(1900, 5, 0);
+        crate::x11::poll();
+        crate::x11::frame::set_enabled(false);
+        crate::x11::release_focus();
+        crate::x11::inject_mouse_event(700, 700, 0, 0);
+    }
+}
+
+/// A native window for one test.
+struct NativeWindow(u64);
+
+impl NativeWindow {
+    fn new(title: &str, at: (i32, i32), size: (u32, u32), colour: u32) -> Self {
+        let h = crate::wm::create_window("Default", title, at.0, at.1, size.0, size.1,
+            crate::wm::WindowStyle::overlapped(), None);
+        crate::msg::queue::create_queue(h);
+        crate::wm::window::with_window_mut(h, |w| { w.bg_color = colour; w.init_surface(); });
+        NativeWindow(h)
+    }
+    fn posted(&self, msg: u32) -> usize {
+        core::iter::from_fn(|| crate::msg::queue::get_message(self.0)).filter(|m| m.msg == msg).count()
+    }
+}
+
+impl Drop for NativeWindow {
+    fn drop(&mut self) {
+        crate::msg::queue::destroy_queue(self.0);
+        crate::wm::destroy_window(self.0);
+        crate::x11::frame::native_closed();
+    }
+}
+
+/// One pass of a desktop loop with the mouse in this state.
+fn xwm_pointer(x: i32, y: i32, buttons: u8) {
+    crate::drivers::mouse::set_state(x, y, buttons);
+    crate::gui::desktop::serve_input();
+}
+
+fn xwm_click(x: i32, y: i32) {
+    for buttons in [0, 1, 0] { xwm_pointer(x, y, buttons); }
+}
+
+/// Outer rectangle of the frame of an X window.
+fn xwm_frame(id: u32) -> Option<(i32, i32, u32, u32)> {
+    crate::x11::frame::test_frame(id).and_then(crate::wm::get_window_rect)
+}
+
+/// Compose the screen and read pixels of it.
+fn xwm_screen(points: &[(i32, i32)]) -> alloc::vec::Vec<u32> {
+    crate::gui::compositor::compose();
+    crate::gui::compositor::with_compositor(|c| points.iter()
+        .map(|&(x, y)| c.backbuffer[y as usize * c.screen_width as usize + x as usize] & 0xFF_FFFF)
+        .collect()).unwrap_or_default()
+}
+
+/// ConfigureNotify (with 128 added if synthetic), MapNotify and Expose since the
+/// last call, with the position in the first.
+fn xwm_events(c: &mut X11TestClient, id: u32)
+    -> Result<alloc::vec::Vec<(u8, i16, i16)>, alloc::string::String> {
+    c.sync_clean()?;
+    Ok(c.events.drain(..).filter(|e| X11TestClient::u32_at(e, 4) == id && matches!(e[0] & 0x7F, 12 | 19 | 22))
+        .map(|e| if e[0] & 0x7F != 22 { (e[0], 0, 0) }
+            else { (e[0], X11TestClient::u16_at(&e, 16) as i16, X11TestClient::u16_at(&e, 18) as i16) })
+        .collect())
+}
+
+/// Position and size of a window as GetGeometry reports them.
+fn xwm_geometry(c: &mut X11TestClient, id: u32) -> Result<[i16; 4], alloc::string::String> {
+    c.req32(14, 0, &[id]);
+    let r = c.answer().filter(|r| r[0] == 1).ok_or("no GetGeometry reply")?;
+    Ok([12, 14, 16, 18].map(|o| X11TestClient::u16_at(&r, o) as i16))
+}
+
+/// The frame goes around a top-level before it is mapped, and around no other
+/// window.
+fn test_xwm_frame_geometry() -> bool {
+    const NAME: &str = "X11 frames: geometry, order of events, remapping, windows without a frame";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const REAL: u8 = 22;
+        const SYNTHETIC: u8 = 22 | 0x80;
+        let desk = XwmTest::start();
+        {
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (200, 150), (120, 80), X11_STRUCTURE | X11_EXPOSURE);
+            for round in 0..3 {
+                c.req32(8, 0, &[win]);
+                x11_want!(xwm_frame(win) == Some((200, 150, 122, 114)), "round {}: frame {:?}", round, xwm_frame(win));
+                x11_want!(xwm_geometry(&mut c, win)? == [201, 183, 120, 80], "round {}: contents {:?}", round, xwm_geometry(&mut c, win)?);
+                let got = xwm_events(&mut c, win)?;
+                let want = [(REAL, 201, 183), (SYNTHETIC, 201, 183), (19, 0, 0), (12, 0, 0)];
+                x11_want!(got == want, "round {}: events {:?}, want {:?}", round, got, want);
+                crate::x11::frame::test_check()?;
+                c.req32(10, 0, &[win]);
+                x11_want!(xwm_frame(win).is_none(), "an unmapped window has a frame");
+                x11_want!(xwm_geometry(&mut c, win)? == [200, 150, 120, 80], "the window crept to {:?}", xwm_geometry(&mut c, win)?);
+            }
+            c.req32(8, 0, &[win]);
+            xwm_events(&mut c, win)?;
+            // A position in ConfigureWindow is that of the frame, too.
+            c.req32(12, 0, &[win, 3, 300, 250]);
+            x11_want!(xwm_frame(win) == Some((300, 250, 122, 114)), "moved by its client: {:?}", xwm_frame(win));
+            let got = xwm_events(&mut c, win)?;
+            x11_want!(got == [(REAL, 301, 283), (SYNTHETIC, 301, 283)], "events of that move: {:?}", got);
+            c.req32(12, 0, &[win, 3, 300, 250]);
+            let got = xwm_events(&mut c, win)?;
+            x11_want!(got == [(SYNTHETIC, 301, 283)], "events when nothing changes: {:?}", got);
+            c.req32(12, 0, &[win, 0xC, 200, 100]);
+            x11_want!(xwm_frame(win) == Some((300, 250, 202, 134)), "resized by its client: {:?}", xwm_frame(win));
+            let got = xwm_events(&mut c, win)?;
+            x11_want!(got.iter().filter(|e| e.0 != 12).eq([(REAL, 301, 283)].iter()), "events of a resize: {:?}", got);
+            // The title bar cannot be out of reach.
+            c.req32(12, 0, &[win, 3, -500i32 as u32, -90i32 as u32]);
+            x11_want!(xwm_frame(win) == Some((60 - 202, 0, 202, 134)), "moved off the screen: {:?}", xwm_frame(win));
+            crate::x11::frame::test_check()?;
+
+            // StaticGravity: the contents stay.  SouthEast: the frame's corner does.
+            for (n, gravity, at) in [(2, 10, (400, 300)), (3, 9, (398, 266))] {
+                let w = c.create(n, 1, (400, 300), (50, 40), 0);
+                let mut hints = [0u32; 18];
+                (hints[0], hints[17]) = (1 << 9, gravity);
+                let mut body = alloc::vec![w, 40, 41, 32, 18];
+                body.extend_from_slice(&hints);
+                c.req32(18, 0, &body);
+                c.req32(8, 0, &[w]);
+                let want = [at.0 + if gravity == 10 { 0 } else { XWM_LEFT as i16 },
+                    at.1 + if gravity == 10 { 0 } else { XWM_TOP as i16 }, 50, 40];
+                x11_want!(xwm_geometry(&mut c, w)? == want, "gravity {}: contents {:?}, want {:?}", gravity, xwm_geometry(&mut c, w)?, want);
+                c.req32(10, 0, &[w]);
+                x11_want!(xwm_geometry(&mut c, w)? == [400, 300, 50, 40], "gravity {}: crept to {:?}", gravity, xwm_geometry(&mut c, w)?);
+            }
+
+            // A child, a menu (override-redirect) and an InputOnly window.
+            let child = c.show(4, win, (10, 10), (20, 20), 0);
+            let (menu, only) = (c.base + 5, c.base + 6);
+            x11_window(&mut c, menu, 1, [500, 400, 60, 60], 1, 0x200, &[1]);
+            x11_window(&mut c, only, 1, [600, 400, 60, 60], 2, 0, &[]);
+            for (w, want) in [(child, [10, 10, 20, 20]), (menu, [500, 400, 60, 60]), (only, [600, 400, 60, 60])] {
+                c.req32(8, 0, &[w]);
+                x11_want!(xwm_frame(w).is_none(), "window {:#x} got a frame", w);
+                x11_want!(xwm_geometry(&mut c, w)? == want, "window {:#x} moved to {:?}", w, xwm_geometry(&mut c, w)?);
+            }
+            crate::x11::frame::test_check()?;
+
+            // MapSubwindows on the root maps top-levels as well.
+            let mut d = x11_open()?;
+            let sub = d.create(1, 1, (700, 300), (50, 40), X11_STRUCTURE);
+            d.req32(9, 0, &[1]);
+            x11_want!(xwm_frame(sub) == Some((700, 300, 52, 74)), "mapped by MapSubwindows: {:?}", xwm_frame(sub));
+            let got = xwm_events(&mut d, sub)?;
+            x11_want!(got == [(REAL, 701, 333), (SYNTHETIC, 701, 333), (19, 0, 0)], "its events: {:?}", got);
+            x11_want!(d.focus()?.1 == sub, "it did not get the focus");
+            crate::x11::frame::test_check()?;
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// A frame follows the pointer that holds its title bar.
+fn test_xwm_move() -> bool {
+    const NAME: &str = "X11 frames: a drag by the title bar follows any jump and ends with the button";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const RED: u32 = 0xCC2211;
+        const GREEN: u32 = 0x22AA33;
+        let desk = XwmTest::start();
+        {
+            // A native window, which is left behind by the pointer in one jump.
+            let native = NativeWindow::new("Dragged", (600, 300), (300, 200), 0x3344AA);
+            xwm_pointer(650, 310, 0);
+            xwm_pointer(650, 310, 1);
+            xwm_pointer(1000, 610, 1);
+            xwm_pointer(930, 650, 0);
+            let rect = crate::wm::get_window_rect(native.0);
+            drop(native);
+            x11_want!(rect == Some((880, 640, 300, 200)), "native window after a jump: {:?}", rect);
+
+            let mut below = x11_open()?;
+            let low = below.create(1, 1, (100, 100), (300, 200), X11_EXPOSURE);
+            below.req32(2, 0, &[low, 2, RED]);
+            below.req32(8, 0, &[low]);
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (150, 150), (200, 100), X11_STRUCTURE | X11_EXPOSURE | X11_BUTTONS);
+            c.req32(2, 0, &[win, 2, GREEN]);
+            c.req32(8, 0, &[win]);
+            xwm_screen(&[]);
+            xwm_events(&mut below, low)?;
+            c.log()?; c.events.clear();
+            let screen = crate::gui::compositor::with_compositor(|s|
+                s.screen_width as u64 * s.screen_height as u64).ok_or("no compositor")?;
+            let painted = || { crate::gui::compositor::compose(); crate::gui::compositor::compose_timing_stats().6 };
+
+            xwm_pointer(170, 160, 0);
+            xwm_pointer(170, 160, 1);
+            x11_want!(crate::gui::interaction::is_dragging(), "a press on the title bar starts no drag");
+            painted();
+            // Out of the window in one jump, then on, one pass at a time.
+            for (x, y) in [(900, 650), (400, 500), (405, 503)] {
+                xwm_pointer(x, y, 1);
+                x11_want!(xwm_frame(win) == Some((x - 20, y - 10, 202, 134)), "pointer at {},{}: frame {:?}", x, y, xwm_frame(win));
+                let px = painted();
+                x11_want!(px < screen / 4, "a step painted {} of {} pixels", px, screen);
+                crate::x11::frame::test_check()?;
+            }
+            // The last jump arrives together with the release.
+            xwm_pointer(820, 410, 0);
+            x11_want!(xwm_frame(win) == Some((800, 400, 202, 134)), "after the release: {:?}", xwm_frame(win));
+            x11_want!(!crate::gui::interaction::is_dragging(), "the release did not end the drag");
+            let px = painted();
+            x11_want!(px < screen / 4, "the end painted {} of {} pixels", px, screen);
+            xwm_pointer(300, 600, 0);
+            x11_want!(xwm_frame(win) == Some((800, 400, 202, 134)), "it moves without a button: {:?}", xwm_frame(win));
+
+            let got = xwm_events(&mut c, win)?;
+            x11_want!(got.ends_with(&[(22, 801, 433), (22 | 0x80, 801, 433)]), "events of the moved window: {:?}", got);
+            x11_want!(got.iter().all(|e| e.0 & 0x7F == 22), "the moved window was exposed: {:?}", got);
+            let got = xwm_events(&mut below, low)?;
+            x11_want!(got.is_empty(), "the window beneath was told: {:?}", got);
+            let got = xwm_screen(&[(250, 250), (900, 480), (150, 160)]);
+            x11_want!(got == [RED, GREEN, RED], "on the screen: {:x?}", got);
+
+            // A click without a move says nothing.
+            xwm_click(820, 410);
+            let got = xwm_events(&mut c, win)?;
+            x11_want!(got.is_empty(), "a click on the title bar sent {:?}", got);
+
+            // The title bar stays within reach.
+            xwm_pointer(820, 410, 1);
+            xwm_pointer(820, 0, 1);
+            x11_want!(xwm_frame(win).map(|f| f.1) == Some(0), "dragged above the screen: {:?}", xwm_frame(win));
+            // The window goes away while it is dragged.
+            c.req32(4, 0, &[win]);
+            x11_want!(!crate::gui::interaction::is_dragging(), "a drag of a window that is gone");
+            xwm_pointer(500, 500, 1);
+            xwm_pointer(500, 500, 0);
+            crate::x11::frame::test_check()?;
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// X and native windows have one stacking order and one active window.
+fn test_xwm_stacking_focus() -> bool {
+    const NAME: &str = "X11 frames: one stacking order and one active window with native windows";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::msg::message::WM_KEYDOWN;
+        const LOW: u32 = 0x112288;
+        const MID: u32 = 0x22AA33;
+        const HIGH: u32 = 0x882211;
+        const MENU: u32 = 0xDDCC11;
+        let desk = XwmTest::start();
+        {
+            // Each covers a part of the one before; all three meet at (400, 300).
+            let a = NativeWindow::new("Native A", (100, 100), (320, 300), LOW);
+            let mut c = x11_open()?;
+            let mask = X11_BUTTONS | X11_KEYS | X11_FOCUS | 0x10; // and EnterWindow
+            let win = c.create(1, 1, (299, 167), (320, 300), mask); // contents 300,200 to 620,500
+            c.req32(2, 0, &[win, 2, MID]);
+            c.req32(8, 0, &[win]);
+            let b = NativeWindow::new("Native B", (380, 280), (320, 300), HIGH);
+            crate::x11::frame::activate(b.0);
+            let active = || crate::wm::get_active_window();
+            let frame = crate::x11::frame::test_frame(win).ok_or("no frame")?;
+            let key = || crate::gui::input::test_feed_scancodes(&[0x1E, 0x9E]);
+            // A only, A and X, X only, all three, X and B, B only.  The pointer is
+            // kept off them: its picture would be read.
+            let points = [(150, 250), (350, 250), (500, 250), (400, 340), (600, 450), (680, 550)];
+
+            let got = xwm_screen(&points);
+            x11_want!(got == [LOW, MID, MID, HIGH, HIGH, HIGH], "X between the two: {:x?}", got);
+            x11_want!(c.focus()?.1 == 0, "a native window is active and X has the focus {:#x}", c.focus()?.1);
+            c.log()?;
+            // Where B covers it the X window gets neither pointer nor clicks.
+            xwm_pointer(580, 470, 0);
+            c.expect("pointer over the covered part", "")?;
+            // A key goes to the active window alone, also with the pointer in X.
+            xwm_pointer(540, 230, 0);
+            c.log()?;
+            (a.posted(0), b.posted(0));
+            key();
+            x11_want!((a.posted(WM_KEYDOWN), b.posted(WM_KEYDOWN)) == (0, 1), "a key for B went elsewhere");
+            c.expect("key for B", "")?;
+
+            xwm_click(540, 230);
+            x11_want!(active() == Some(frame), "a click in the X window: active is {:?}", active());
+            let log = c.log()?;
+            x11_want!(log == "focusin w1 nonlinear; press 1 w1>- 240,30; release 1 w1>- 240,30", "events of that click: [{}]", log);
+            let got = xwm_screen(&points);
+            x11_want!(got == [LOW, MID, MID, MID, MID, HIGH], "X on top: {:x?}", got);
+            crate::x11::frame::test_check()?;
+            key();
+            x11_want!((a.posted(WM_KEYDOWN), b.posted(WM_KEYDOWN)) == (0, 0), "a key for X reached a native window");
+            c.expect("key for X", "key 38 w1>- 240,30; keyup 38 w1>- 240,30")?;
+
+            // Its own title bar takes nothing from it, and no button reaches it.
+            xwm_click(450, 180);
+            x11_want!(c.focus()?.1 == win && active() == Some(frame), "the title bar took the focus away");
+            let log = c.log()?;
+            x11_want!(!log.contains("press") && !log.contains("focus"), "events of a press on the title bar: [{}]", log);
+
+            xwm_click(120, 350);
+            x11_want!(active() == Some(a.0) && c.focus()?.1 == 0, "a click on A: active {:?}", active());
+            let log = c.log()?;
+            x11_want!(log.contains("focusout w1 nonlinear") && !log.contains("press"), "X, when A is clicked: [{}]", log);
+            let got = xwm_screen(&points);
+            x11_want!(got == [LOW, LOW, MID, LOW, MID, HIGH], "A on top: {:x?}", got);
+            crate::x11::frame::test_check()?;
+
+            // The title bar of an inactive X window activates and raises it.
+            xwm_click(550, 180);
+            x11_want!(c.focus()?.1 == win && active() == Some(frame), "the title bar did not activate X");
+            x11_want!(xwm_screen(&points)[1] == MID, "the title bar did not raise X");
+
+            // SetInputFocus moves the active window along, without raising it.
+            let mut d = x11_open()?;
+            let other = d.create(1, 1, (299, 367), (50, 60), 0); // on A and on X
+            d.req32(2, 0, &[other, 2, HIGH]);
+            d.req32(8, 0, &[other]);
+            c.req32(42, 1, &[win, 0]);
+            x11_want!(active() == Some(frame), "SetInputFocus: active is {:?}", active());
+            x11_want!(xwm_screen(&[(320, 420)]) == [HIGH], "SetInputFocus raised the window");
+            crate::x11::frame::test_check()?;
+            // Raising by the client: above the native windows too.
+            c.req32(12, 0, &[win, 0x40, 0]);
+            x11_want!(xwm_screen(&[(320, 420)]) == [MID], "ConfigureWindow did not raise the window");
+            crate::x11::frame::test_check()?;
+
+            // A menu is above every frame, also after a native window is raised.
+            let menu = c.base + 2;
+            x11_window(&mut c, menu, 1, [380, 320, 60, 60], 1, 0x202, &[MENU, 1]);
+            c.req32(8, 0, &[menu]);
+            crate::x11::frame::activate(b.0);
+            x11_want!(xwm_screen(&[(400, 340)]) == [MENU], "a native window covers a menu");
+            c.req32(10, 0, &[menu]);
+            crate::x11::frame::test_check()?;
+
+            // The next window takes over from an active one that goes away.
+            crate::x11::frame::activate(frame);
+            drop(b);
+            x11_want!(active() == Some(frame), "closing an inactive window changed the active one");
+            c.req32(10, 0, &[win]);
+            let next = crate::x11::frame::test_frame(other);
+            x11_want!(active() == next && d.focus()?.1 == other, "next active: {:?}, want {:?}", active(), next);
+            d.req32(10, 0, &[other]);
+            x11_want!(active() == Some(a.0) && d.focus()?.1 == 0, "next active: {:?}, want the native window", active());
+            crate::x11::frame::test_check()?;
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// The close button asks a client that can be asked and disconnects another.
+fn test_xwm_close() -> bool {
+    const NAME: &str = "X11 frames: the close button asks the client or disconnects it, and no frame is left";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const PROTOCOLS: u32 = 69;
+        const DELETE: u32 = 70;
+        let desk = XwmTest::start();
+        {
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (200, 200), (200, 100), 0);
+            c.req32(18, 0, &[win, PROTOCOLS, 4, 32, 2, 71, DELETE]);
+            c.req32(8, 0, &[win]);
+            c.sync_clean()?; c.events.clear();
+            xwm_click(380, 215);
+            c.sync_clean()?;
+            let asked: alloc::vec::Vec<_> = c.events.drain(..).filter(|e| e[0] & 0x7F == 33)
+                .map(|e| (e[0], e[1], X11TestClient::u32_at(&e, 4), X11TestClient::u32_at(&e, 8), X11TestClient::u32_at(&e, 12)))
+                .collect();
+            x11_want!(asked == [(33 | 0x80, 32, win, PROTOCOLS, DELETE)], "messages to the client: {:x?}", asked);
+            x11_want!(xwm_frame(win).is_some(), "the window did not wait for its client");
+            c.req32(4, 0, &[win]);
+            c.sync_clean()?;
+            desk.clean()?;
+
+            // No WM_DELETE_WINDOW: the connection ends, but not while another CPU
+            // serves the client.
+            let win = c.show(2, 1, (200, 200), (200, 100), 0);
+            c.show(3, 1, (500, 200), (200, 100), 0);
+            c.sync_clean()?;
+            crate::x11::frame::test_serving(win, true);
+            xwm_click(380, 215);
+            crate::x11::poll();
+            x11_want!(xwm_frame(win).is_some(), "a client was disconnected while it was served");
+            crate::x11::frame::test_serving(win, false);
+            crate::x11::poll();
+            x11_want!(c.sync().is_err(), "the client is still connected");
+            desk.clean()?;
+
+            // A client that dies, also in the middle of a drag.
+            let mut d = x11_open()?;
+            d.show(1, 1, (200, 200), (200, 100), 0);
+            d.show(2, 1, (500, 200), (200, 100), 0);
+            xwm_pointer(510, 215, 0);
+            xwm_pointer(510, 215, 1);
+            x11_want!(crate::gui::interaction::is_dragging(), "no drag began");
+            drop(d);
+            desk.clean()?;
+            xwm_pointer(510, 215, 0);
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Frames show the title the client gives its window, and a title may be cut at
+/// any character.
+fn test_xwm_title() -> bool {
+    const NAME: &str = "X11 frames: titles in UTF-8 and Latin-1, and cutting long ones";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        fn set(c: &mut X11TestClient, win: u32, name: u32, type_: u32, text: &[u8]) {
+            let mut body: alloc::vec::Vec<u8> = [win, name, type_, 8, text.len() as u32].iter()
+                .flat_map(|w| w.to_le_bytes()).collect();
+            body.extend_from_slice(text);
+            c.req(18, 0, &body);
+        }
+        fn title(win: u32) -> Option<alloc::string::String> {
+            crate::x11::frame::test_frame(win).and_then(|h| crate::wm::window::with_window(h, |w| w.title.clone()))
+        }
+        let desk = XwmTest::start();
+        {
+            // Every position of the cut within the characters of a title.
+            let native = NativeWindow::new("t", (500, 200), (300, 100), 0);
+            let bar = NativeWindow::new("bar", (0, 900), (1900, 73), 0);
+            crate::wm::window::with_window_mut(bar.0, |w| w.style.has_title_bar = false);
+            for shift in 0..3 {
+                let text: alloc::string::String = core::iter::repeat('a').take(shift)
+                    .chain(core::iter::repeat('\u{20ac}').take(60)).collect();
+                crate::wm::set_window_title(native.0, &text);
+                crate::gui::compositor::damage();
+                xwm_screen(&[]);
+                crate::gui::content::render_taskbar(bar.0);
+            }
+            let cut = crate::gui::compositor::fit_title("a\u{20ac}\u{20ac}bcd", 4);
+            x11_want!(cut == "a\u{20ac}\u{20ac}b", "a title cut to four characters: {:?}", cut);
+
+            let (net, utf8) = (x11_atom("_NET_WM_NAME"), x11_atom("UTF8_STRING"));
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (200, 200), (200, 100), 0);
+            set(&mut c, win, 39, 31, b"plain");
+            c.req32(8, 0, &[win]);
+            x11_want!(title(win).as_deref() == Some("plain"), "WM_NAME: {:?}", title(win));
+            set(&mut c, win, net, utf8, "Wiki \u{2014} \u{201c}caf\u{e9}\u{201d}".as_bytes());
+            x11_want!(title(win).as_deref() == Some("Wiki - \"caf?\""), "_NET_WM_NAME: {:?}", title(win));
+            set(&mut c, win, 39, 31, b"caf\xe9\xa0x");
+            x11_want!(title(win).as_deref() == Some("Wiki - \"caf?\""), "WM_NAME beside the other: {:?}", title(win));
+            c.req32(19, 0, &[win, net]);
+            x11_want!(title(win).as_deref() == Some("caf? x"), "after DeleteProperty: {:?}", title(win));
+            set(&mut c, win, net, utf8, &[0xFF; 5000]);
+            x11_want!(title(win).map(|t| t.len()) == Some(128), "a long title: {:?}", title(win));
+            c.sync_clean()?;
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
 }
 
 /// Each connection has a range of resource ids to itself, and what a client

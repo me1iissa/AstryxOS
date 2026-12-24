@@ -551,7 +551,7 @@ pub fn compose_due_decision(
 }
 
 use crate::wm::decorator;
-use crate::wm::window::{WindowHandle, WindowState, WindowStyle};
+use crate::wm::window::{Content, WindowHandle, WindowState, WindowStyle};
 
 // ---------------------------------------------------------------------------
 // Geometry / colour constants
@@ -984,6 +984,7 @@ struct WindowSnapshot {
     bg_color: u32,
     style: WindowStyle,
     state: WindowState,
+    content: Content,
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,6 +1223,15 @@ fn draw_maximize_button(
     }
 }
 
+/// The part of a title that fits in `max_chars` characters.
+pub fn fit_title(title: &str, max_chars: usize) -> &str {
+    match title.char_indices().nth(max_chars) {
+        None => title,
+        Some((end, _)) if max_chars > 3 => &title[..end],
+        Some(_) => "",
+    }
+}
+
 /// Draw the title bar (background + caption buttons + title text).
 fn draw_title_bar(buf: &mut Canvas, stride: u32, snap: &WindowSnapshot) {
     if !snap.style.has_title_bar {
@@ -1245,21 +1255,15 @@ fn draw_title_bar(buf: &mut Canvas, stride: u32, snap: &WindowSnapshot) {
         let text_x = bar_x + 10;
         let text_y = bar_y + (TITLE_BAR_HEIGHT as i32 - FONT_HEIGHT as i32) / 2;
         // Clamp text to avoid overwriting caption buttons.
-        let max_text_pixels = bar_w as i32 - 10 - (BUTTON_WIDTH as i32 * 3) - 4;
+        let buttons = snap.style.has_close_button as i32 + snap.style.has_maximize_button as i32
+            + snap.style.has_minimize_button as i32;
+        let max_text_pixels = bar_w as i32 - 10 - BUTTON_WIDTH as i32 * buttons - 4;
         let max_chars = if max_text_pixels > 0 {
             (max_text_pixels / FONT_WIDTH as i32) as usize
         } else {
             0
         };
-        let display: &str = if snap.title.len() <= max_chars {
-            &snap.title
-        } else if max_chars > 3 {
-            // Truncation happens at byte level; safe for ASCII titles.
-            // For non-ASCII we just draw whatever fits.
-            &snap.title[..max_chars]
-        } else {
-            ""
-        };
+        let display = fit_title(&snap.title, max_chars);
         draw_text_on_backbuffer(buf, stride, text_x, text_y, display, text_color);
     }
 
@@ -1400,10 +1404,11 @@ pub fn init(fb_base: u64, width: u32, height: u32, stride: u32) {
 ///
 /// 1. Latch the pending damage region(s) (or full-surface) under the damage
 ///    lock, re-arming for the next frame.
-/// 2. For each damaged region: repaint the desktop background, then the Win32
-///    windows whose bounds intersect it.
-/// 3. Composite the X11 client windows on top, copying only the damaged
-///    sub-rectangles (memcpy per row; no full-window clone).
+/// 2. Repaint the desktop background in every damaged region.
+/// 3. For each region: the windows whose bounds intersect it, native ones and
+///    framed X11 ones in one stacking order, then the X11 windows without
+///    frames, copying only the damaged sub-rectangles (memcpy per row; no
+///    full-window clone).
 /// 4. Start-menu overlay + mouse cursor.
 /// 5. Blit each region to the hardware framebuffer (non-blocking
 ///    `SVGA_CMD_UPDATE` per region + one trailing present kick).
@@ -1473,7 +1478,15 @@ pub fn compose() {
         }
     }
 
-    // --- 2. Gather Win32 window snapshots once (locks released before paint) ---
+    // --- 2. Desktop background ---
+    for &region in &regions {
+        paint_background_region(comp, region);
+    }
+
+    // --- 3. Gather window snapshots once ---
+    // With X windows in frames, the X server is locked from here until the
+    // windows are painted, so that frames and contents belong together.
+    let scene = crate::x11::frame::scene();
     let z_order: Vec<WindowHandle> = crate::wm::zorder::get_z_order();
     let mut win32: Vec<WindowSnapshot> = Vec::new();
     for &handle in z_order.iter() {
@@ -1492,6 +1505,7 @@ pub fn compose() {
             bg_color: w.bg_color,
             style: w.style,
             state: w.state,
+            content: w.content,
         });
         let snap = match snap {
             Some(s) => s,
@@ -1510,9 +1524,8 @@ pub fn compose() {
         win32.push(snap);
     }
 
-    // --- 3. Per-region repaint: background + intersecting Win32 windows ---
+    // --- 4. Per-region repaint of the intersecting windows, bottom to top ---
     for &region in &regions {
-        paint_background_region(comp, region);
         for snap in &win32 {
             let wx = snap.x.max(0) as u32;
             let wy = snap.y.max(0) as u32;
@@ -1522,17 +1535,30 @@ pub fn compose() {
                 continue;
             }
             if let Some(part) = rect_intersect(region, (wx, wy, wx2 - wx, wy2 - wy)) {
-                draw_window(&mut Canvas::new(&mut comp.backbuffer, part), stride, snap);
+                let canvas = &mut Canvas::new(&mut comp.backbuffer, part);
+                match (snap.content, &scene) {
+                    (Content::X11(id), Some(scene)) => {
+                        draw_border(canvas, stride, snap);
+                        draw_title_bar(canvas, stride, snap);
+                        scene.paint(Some(id), &mut comp.backbuffer, (sw, sh), part);
+                    }
+                    (Content::X11(_), None) => {}
+                    (Content::Surface, _) => draw_window(canvas, stride, snap),
+                }
             }
         }
+        if let Some(scene) = &scene { scene.paint(None, &mut comp.backbuffer, (sw, sh), region); }
     }
 
-    // --- 4. X11 client windows (on top of Win32), damage-bounded memcpy ---
+    // --- 4a. X11 client windows without frames (on top of Win32), damage-bounded memcpy ---
     // The X11 server owns the window pixel buffers; have it composite only the
     // damaged sub-rectangles of its mapped windows directly into the backbuffer
     // (memcpy per row under its own lock — no per-frame full-window clone, no
     // per-pixel shuffle).  Lock order is COMPOSITOR → SERVER, as before.
-    crate::x11::blit_windows_to_backbuffer(&mut comp.backbuffer, stride, sw, sh, &regions);
+    if scene.is_none() {
+        crate::x11::blit_windows_to_backbuffer(&mut comp.backbuffer, stride, sw, sh, &regions);
+    }
+    drop(scene);
 
     // --- 5. Start-menu overlay (on top of all windows) ---
     if crate::gui::content::is_start_menu_open() {

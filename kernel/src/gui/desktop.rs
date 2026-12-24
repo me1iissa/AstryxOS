@@ -52,8 +52,7 @@ pub fn focus_app(name: &str) {
                 w.state = crate::wm::window::WindowState::Normal;
             }
         });
-        crate::wm::set_active_window(h);
-        crate::wm::zorder::bring_to_front(h);
+        crate::x11::frame::activate(h);
     }
 }
 
@@ -202,12 +201,13 @@ pub fn launch_desktop() {
 /// Process all pending window messages, routing them to the appropriate
 /// handlers (interaction module for NC messages, terminal for keyboard, etc.).
 /// Returns true if one of them may have changed what a window shows, which a
-/// key release and a pointer move outside a drag do not.
+/// key release, a pointer move and messages for the frame of an X window do not.
 fn process_desktop_messages() -> bool {
     let mut changed = false;
     let handles = crate::msg::queue::all_handles();
 
     for hwnd in handles {
+        let frame = crate::x11::frame::contents(hwnd).is_some();
         // Process up to N messages per window per tick to avoid starvation.
         for _ in 0..32 {
             let msg = match crate::msg::queue::get_message(hwnd) {
@@ -216,9 +216,8 @@ fn process_desktop_messages() -> bool {
             };
 
             changed |= match msg.msg {
-                WM_KEYUP => false,
-                WM_MOUSEMOVE | WM_NCMOUSEMOVE => crate::gui::interaction::is_dragging(),
-                _ => true,
+                WM_KEYUP | WM_MOUSEMOVE | WM_NCMOUSEMOVE => false,
+                _ => !frame,
             };
             dispatch_desktop_message(hwnd, &msg);
         }
@@ -237,6 +236,17 @@ fn process_desktop_messages() -> bool {
     changed
 }
 
+/// Process mouse and keyboard events, which posts window messages, then drain and
+/// dispatch those (drag, resize, keys, etc.).
+pub fn serve_input() {
+    let clicked = crate::gui::input::pump_input();
+    // Native windows do not report what they redraw, so an event that may have
+    // changed one repaints the screen.
+    if process_desktop_messages() || clicked {
+        crate::gui::compositor::damage();
+    }
+}
+
 /// Route a single message to the appropriate handler.
 fn dispatch_desktop_message(hwnd: WindowHandle, msg: &Message) {
     match msg.msg {
@@ -248,35 +258,8 @@ fn dispatch_desktop_message(hwnd: WindowHandle, msg: &Message) {
             crate::gui::interaction::handle_nonclient_click(hwnd, ht, mx, my);
         }
 
-        // ── Non-client left button up: end drag / resize ──
-        WM_NCLBUTTONUP => {
-            if crate::gui::interaction::is_dragging() {
-                crate::gui::interaction::end_drag();
-            }
-        }
-
-        // ── Mouse move (client): update drag if in progress ──
-        WM_MOUSEMOVE => {
-            if crate::gui::interaction::is_dragging() {
-                // Convert client coords back to screen coords for drag.
-                let (sx, sy) = crate::wm::window::with_window(hwnd, |w| {
-                    w.client_to_screen(
-                        get_x_lparam(msg.lparam),
-                        get_y_lparam(msg.lparam),
-                    )
-                }).unwrap_or((get_x_lparam(msg.lparam), get_y_lparam(msg.lparam)));
-                crate::gui::interaction::update_drag(sx, sy);
-            }
-        }
-
-        // ── Non-client mouse move: update drag if in progress ──
-        WM_NCMOUSEMOVE => {
-            if crate::gui::interaction::is_dragging() {
-                let mx = get_x_lparam(msg.lparam);
-                let my = get_y_lparam(msg.lparam);
-                crate::gui::interaction::update_drag(mx, my);
-            }
-        }
+        // A drag is driven by the input pump (see `interaction::drive_drag`).
+        WM_NCLBUTTONUP | WM_LBUTTONUP | WM_MOUSEMOVE | WM_NCMOUSEMOVE => {}
 
         // ── Client left button down: route to explorer / taskbar ──
         WM_LBUTTONDOWN => {
@@ -296,13 +279,6 @@ fn dispatch_desktop_message(hwnd: WindowHandle, msg: &Message) {
             } else {
                 // Click on other windows → close start menu if open
                 crate::gui::content::close_start_menu();
-            }
-        }
-
-        // ── Client left button up: end drag if in progress ──
-        WM_LBUTTONUP => {
-            if crate::gui::interaction::is_dragging() {
-                crate::gui::interaction::end_drag();
             }
         }
 
@@ -341,9 +317,9 @@ fn dispatch_desktop_message(hwnd: WindowHandle, msg: &Message) {
             }
         }
 
-        // ── WM_CLOSE: destroy the window ──
+        // ── WM_CLOSE: destroy the window, or ask its program ──
         WM_CLOSE => {
-            crate::wm::destroy_window(hwnd);
+            crate::gui::interaction::close_window(hwnd);
         }
 
         // ── WM_DESTROY: clean up queue ──
@@ -482,15 +458,9 @@ impl DesktopLoop {
 
     /// Serve everything that is pending and draw a frame if one is owed.
     fn pass(&mut self) {
-        // 1. Process mouse / keyboard events → post to window queues.
-        // 2. Drain and dispatch window messages (drag, resize, keys, etc.)
-        // Native windows do not report what they redraw, so an event that may
-        // have changed one repaints the screen.
+        // 1.-2. Process mouse and keyboard events and the window messages.
         INPUT_PENDING.store(false, Ordering::Relaxed);
-        let clicked = crate::gui::input::pump_input();
-        if process_desktop_messages() || clicked {
-            crate::gui::compositor::damage();
-        }
+        serve_input();
 
         // 3. Poll the network stack and X11 server.
         crate::net::poll();
