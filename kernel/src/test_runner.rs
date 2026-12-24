@@ -2223,6 +2223,19 @@ pub fn run() -> ! {
         if test_cow_break_refuses_stale_decision() { passed += 1; }
     }
 
+    // A fault on a present page stores only into the entry it decided on.
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_present_fault_keeps_changed_entry() { passed += 1; }
+        total += 1;
+        if test_upgrade_leaf_if_unchanged_cases() { passed += 1; }
+        total += 1;
+        if test_present_fault_on_large_page_ends() { passed += 1; }
+        total += 1;
+        if test_cow_race_userspace() { passed += 1; }
+    }
+
     // Test 98g3: demand-paging gen-revalidate file-VMA identity predicate
     // (SMP gen-abort false-abort fix).
     total += 1;
@@ -6655,7 +6668,7 @@ fn test_exec_fork() -> bool {
 //       unzeroed), new frame rc == 1.
 //   (c) Arm A sole-owner (rc == 1)    → in-place writable flip, SAME frame (no
 //       copy), refcount unchanged, content preserved; and the fork-race guard
-//       `flip_writable_if_sole_owner` REFUSES once the share-count is > 1.
+//       `upgrade_leaf_if_unchanged` REFUSES once the share-count is > 1.
 //   (d) Production CAS-loss back-out  → a test-mode seam flips the PTE out from
 //       under a live `resolve_user_write_page` call (simulating a sibling `#PF`
 //       CoW-break winning), and we assert the PRODUCTION loss branch dec+frees
@@ -6937,8 +6950,10 @@ fn test_cleartid_cow_refcount_balance() -> bool {
             // (c2) fork-race guard: with the share-count raised (as a concurrent
             // fork would), the sole-owner flip primitive must REFUSE.
             crate::mm::refcount::page_ref_set(so_phys, 2);
-            let refused = !crate::mm::vmm::flip_writable_if_sole_owner(
-                cr3, va_so, so_phys, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+            let refused = crate::mm::vmm::write_pte(cr3, va_so, so_phys | ro)
+                && !crate::mm::vmm::upgrade_leaf_if_unchanged(cr3, va_so, so_phys,
+                    crate::mm::vmm::LeafUpgrade::WriteExclusive(PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER))
+                && read_pte(cr3, va_so) == so_phys | ro;
             crate::mm::refcount::page_ref_set(so_phys, 1); // restore live-PTE count
             if !(same && pw && rc == 1 && content && refused) {
                 test_fail!("cleartid_cow",
@@ -47137,6 +47152,284 @@ fn test_cow_break_refuses_stale_decision() -> bool {
         test_pass!(NAME);
     }
     ok
+}
+
+// What `present_fault_hook` does to the entry at PF_ENTRY_VA in the address
+// space PF_ENTRY_CR3: the value to store before and after the handler reads it.
+// Each is stored once; PF_ENTRY_KEEP stores nothing.
+#[cfg(feature = "test-mode")]
+static PF_ENTRY_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "test-mode")]
+static PF_ENTRY_STORES: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(PF_ENTRY_KEEP) }; 2];
+#[cfg(feature = "test-mode")]
+const PF_ENTRY_KEEP: u64 = u64::MAX;
+#[cfg(feature = "test-mode")]
+const PF_ENTRY_VA: u64 = 0x6000_0000;
+
+#[cfg(feature = "test-mode")]
+fn present_fault_hook(after_read: bool, cr3: u64, page_addr: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    if page_addr == PF_ENTRY_VA && cr3 == PF_ENTRY_CR3.load(SeqCst) {
+        let entry = PF_ENTRY_STORES[after_read as usize].swap(PF_ENTRY_KEEP, SeqCst);
+        if entry != PF_ENTRY_KEEP {
+            let _ = crate::mm::vmm::write_pte(cr3, page_addr, entry);
+        }
+    }
+}
+
+/// Give `pid` a one-page (or longer) mapping at PF_ENTRY_VA.  Its backing is
+/// `Device`, so that the frames stay the test's when the process ends; the
+/// present-page arms of the fault handler do not look at the backing.
+#[cfg(feature = "test-mode")]
+fn insert_pf_entry_vma(pid: u64, prot: u32, flags: u32, phys_base: u64, length: u64) -> bool {
+    crate::proc::PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)
+        .and_then(|p| p.vm_space.as_mut())
+        .map_or(false, |vs| vs.insert_vma(crate::mm::vma::VmArea {
+            base: PF_ENTRY_VA, length, prot, flags,
+            backing: crate::mm::vma::VmBacking::Device { phys_base },
+            name: "[pf-entry-test]",
+        }).is_ok())
+}
+
+/// A fault on a present page is resolved by changing the page-table entry the
+/// handler read, and only that one.  If another CPU changed the entry since,
+/// the access is retried against what is there now: the frame another CPU
+/// installed must stay, and the access must succeed on it.
+///
+/// Ring-3 probes on the real fault path: a store to a private page and to a
+/// shared one, and a jump to a page whose entry still has NX set.  For each, a
+/// hook changes the entry around the handler's read:
+///   (a) another CPU's copy-on-write break is under way: the entry reads as
+///       zero and then maps another frame;
+///   (b) the entry maps another frame after the read;
+///   (c), (d) the entry already allows the access, after or at the read.
+/// Two controls run without a change, one on a frame with a count of 0 (device
+/// memory, a shared-memory segment), which must be upgraded and not retried for
+/// ever.
+#[cfg(feature = "test-mode")]
+fn test_present_fault_keeps_changed_entry() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::arch::x86_64::idt::fault_entry_test_hook as hook;
+    use crate::mm::{pmm, refcount, vma, vmm};
+    use crate::mm::vmm::{PAGE_NO_EXECUTE, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
+    const NAME: &str = "a fault on a present page keeps an entry changed meanwhile";
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    const STORED: u64 = 0xA5A5_A5A5_A5A5_A5A5; // what the probe stores
+    const PATTERN: u64 = 0x5EED_0000_0000_0000;
+    const RX: u64 = PAGE_PRESENT | PAGE_USER;
+    const RO: u64 = RX | PAGE_NO_EXECUTE;
+    const RW: u64 = RO | PAGE_WRITABLE;
+    test_header!(NAME);
+
+    let (old, new) = match (pmm::alloc_page(), pmm::alloc_page()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => { test_fail!(NAME, "out of memory"); return false; }
+    };
+    let word = |frame: u64, i: usize| (PHYS_OFF + frame + 8 * i as u64) as *mut u64;
+    // `mov edi, N; mov eax, 60; syscall; hlt`: exit(1) on `new`, exit(2) on `old`.
+    let code = |n: u8| [u64::from_le_bytes([0xBF, n, 0, 0, 0, 0xB8, 60, 0]),
+                        u64::from_le_bytes([0, 0, 0x0F, 0x05, 0xF4, 0, 0, 0])];
+    let content = |frame: u64, i: usize| match i {
+        0 | 1 => code(if frame == new { 1 } else { 2 })[i],
+        _ => PATTERN | frame | i as u64,
+    };
+    let zero_word = unsafe { core::ptr::read_volatile(word(0, 0)) };
+
+    let mut ok = true;
+    let store = crate::proc::pf_probe_elf::kernel_va_probe(PF_ENTRY_VA, true);
+    let jump = crate::proc::pf_probe_elf::jump_probe(PF_ENTRY_VA);
+    hook::set(present_fault_hook);
+    // (arm, probe, protection, sharing, rights that allow the access)
+    for (arm, probe, prot, flags, good) in [
+        ("private store", &store, vma::PROT_READ | vma::PROT_WRITE, vma::MAP_PRIVATE, RW),
+        ("shared store", &store, vma::PROT_READ | vma::PROT_WRITE, vma::MAP_SHARED, RW),
+        ("jump", &jump, vma::PROT_READ | vma::PROT_EXEC, vma::MAP_PRIVATE, RX),
+    ] {
+        // (case, old frame's count, entry before the read, after it, final frame)
+        for (case, count, before, after, last) in [
+            ("control", 1, PF_ENTRY_KEEP, PF_ENTRY_KEEP, old),
+            ("control, frame not counted", 0, PF_ENTRY_KEEP, PF_ENTRY_KEEP, old),
+            ("(a) cleared, then another frame", 1, 0, new | good, new),
+            ("(b) another frame", 1, PF_ENTRY_KEEP, new | good, new),
+            ("(c) already allowed after the read", 1, PF_ENTRY_KEEP, old | good, old),
+            ("(d) already allowed at the read", 1, old | good, PF_ENTRY_KEEP, old),
+        ] {
+            // Something else in the kernel can take or give back a frame during
+            // a run (deferred frees); what a case itself does repeats.
+            let mut good_run = false;
+            for _ in 0..4 {
+                for i in 0..512 {
+                    unsafe {
+                        core::ptr::write_volatile(word(old, i), content(old, i));
+                        core::ptr::write_volatile(word(new, i), content(new, i));
+                    }
+                }
+                refcount::page_ref_set(old, count);
+                refcount::page_ref_set(new, 1);
+                let free_before = pmm::free_page_count();
+                let exit = run_pf_probe_with(NAME, "pf_entry", probe, &mut |pid, cr3| {
+                    PF_ENTRY_CR3.store(cr3, SeqCst);
+                    PF_ENTRY_STORES[0].store(before, SeqCst);
+                    PF_ENTRY_STORES[1].store(after, SeqCst);
+                    insert_pf_entry_vma(pid, prot, flags, old, 0x1000)
+                        && vmm::map_page_in(cr3, PF_ENTRY_VA, old, RO)
+                });
+                PF_ENTRY_CR3.store(0, SeqCst);
+                let used = free_before as i64 - pmm::free_page_count() as i64;
+                let left = PF_ENTRY_STORES.iter().any(|s| s.swap(PF_ENTRY_KEEP, SeqCst) != PF_ENTRY_KEEP);
+                let counts = (refcount::page_ref_count(old), refcount::page_ref_count(new));
+                let stored = good == RW;
+                let wrong = [old, new].iter().flat_map(|&f| (0..512).map(move |i| (f, i)))
+                    .filter(|&(f, i)| {
+                        let want = if stored && f == last && i == 0 { STORED } else { content(f, i) };
+                        unsafe { core::ptr::read_volatile(word(f, i)) != want }
+                    }).count();
+                let zero_hit = unsafe { core::ptr::read_volatile(word(0, 0)) } != zero_word;
+                unsafe { core::ptr::write_volatile(word(0, 0), zero_word); }
+                let want_exit = if stored || last == new { 1 } else { 2 };
+                good_run = exit == Some(want_exit) && wrong == 0 && counts == (count, 1)
+                    && !zero_hit && !left && used == 0;
+                test_println!("  {} {}: {}: exit={:?} (want {}) wrong words={} counts={:?} frame 0 {} \
+                    frames used={}", if good_run { "ok " } else if used != 0 { "redo" } else { "BAD" }, arm, case, exit, want_exit,
+                    wrong, counts, if zero_hit { "WRITTEN" } else { "untouched" }, used);
+                if good_run || used == 0 { break; }
+            }
+            ok &= good_run;
+        }
+    }
+    hook::clear();
+    for f in [old, new] {
+        refcount::page_ref_set(f, 0);
+        pmm::free_page(f);
+    }
+    if ok { test_pass!(NAME); } else { test_fail!(NAME, "see the BAD and redo lines"); }
+    ok
+}
+
+/// `vmm::upgrade_leaf_if_unchanged`, entry by entry: what it changes, what it
+/// refuses, and that a refusal writes nothing.
+#[cfg(feature = "test-mode")]
+fn test_upgrade_leaf_if_unchanged_cases() -> bool {
+    use crate::mm::vmm::{self, LeafUpgrade::{Execute, WriteExclusive, WriteShared}};
+    use crate::mm::vmm::{PAGE_NO_CACHE, PAGE_NO_EXECUTE, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
+    const NAME: &str = "upgrade_leaf_if_unchanged changes only the entry it was asked for";
+    const RX: u64 = PAGE_PRESENT | PAGE_USER;
+    const RO: u64 = RX | PAGE_NO_EXECUTE;
+    const RW: u64 = RO | PAGE_WRITABLE;
+    const ACCESSED: u64 = 1 << 5;
+    test_header!(NAME);
+    let Some(vm) = crate::mm::vma::VmSpace::new_user() else {
+        test_fail!(NAME, "out of memory");
+        return false;
+    };
+    let Some(frame) = crate::mm::pmm::alloc_page() else {
+        crate::proc::free_vm_space(vm);
+        test_fail!(NAME, "out of memory");
+        return false;
+    };
+    let other = frame ^ 0x1000; // named in an entry, never accessed
+    let mut ok = vmm::map_page_in(vm.cr3, PF_ENTRY_VA, frame, RO);
+    // (case, entry, count, upgrade, entry afterwards)
+    for (case, entry, count, upgrade, want) in [
+        ("private, one owner", frame | RO, 1, WriteExclusive(RW), frame | RW),
+        ("private, not counted", frame | RO, 0, WriteExclusive(RW), frame | RW),
+        ("private, two owners", frame | RO, 2, WriteExclusive(RW), frame | RO),
+        ("private, writable already", frame | RW, 1, WriteExclusive(RW), frame | RW),
+        ("private, not for ring 3", frame | PAGE_PRESENT, 1, WriteExclusive(RW), frame | RW),
+        ("private, absent", 0, 1, WriteExclusive(RW), 0),
+        ("private, other frame", other | RO, 1, WriteExclusive(RW), other | RO),
+        ("shared, two owners", frame | RO, 2, WriteShared(RW), frame | RW),
+        ("shared, other frame", other | RO, 1, WriteShared(RW), other | RO),
+        ("shared, uncached", frame | RO | PAGE_NO_CACHE | ACCESSED, 0, WriteShared(RW),
+            frame | RW | PAGE_NO_CACHE | ACCESSED),
+        ("execute", frame | RW, 2, Execute, frame | RX | PAGE_WRITABLE),
+        ("execute, allowed already", frame | RX, 1, Execute, frame | RX),
+        ("execute, other frame", other | RO, 1, Execute, other | RO),
+        ("execute, absent", 0, 1, Execute, 0),
+    ] {
+        let written = vmm::write_pte(vm.cr3, PF_ENTRY_VA, entry);
+        crate::mm::refcount::page_ref_set(frame, count);
+        let changed = vmm::upgrade_leaf_if_unchanged(vm.cr3, PF_ENTRY_VA, frame, upgrade);
+        let after = vmm::read_pte(vm.cr3, PF_ENTRY_VA);
+        let rc = crate::mm::refcount::page_ref_count(frame);
+        if !written || changed != (want != entry) || after != want || rc != count {
+            test_println!("  BAD {}: {:#x} -> {:#x} (want {:#x}), returned {}, count {} -> {}",
+                case, entry, after, want, changed, count, rc);
+            ok = false;
+        }
+    }
+    // The kernel's direct map uses 2 MiB pages.
+    let (kcr3, phys) = (vmm::get_kernel_cr3(), 0x8000_0000u64);
+    let kva = 0xFFFF_8000_0000_0000 + phys;
+    let large = vmm::read_leaf(kcr3, kva);
+    ok &= matches!(large, Some((_, vmm::LeafSize::Page2M)))
+        && !vmm::upgrade_leaf_if_unchanged(kcr3, kva, phys, Execute)
+        && vmm::read_leaf(kcr3, kva) == large;
+    // Physical frame 0 is nobody's page.
+    ok &= [crate::mm::vma::MAP_PRIVATE, crate::mm::vma::MAP_SHARED].iter().all(|&flags|
+        crate::mm::vma::resolve_present_write(crate::mm::vma::write_fault_action(flags), 0, false)
+            == crate::mm::vma::PresentWrite::Refuse);
+
+    crate::mm::refcount::page_ref_set(frame, 0);
+    let _ = vmm::write_pte(vm.cr3, PF_ENTRY_VA, 0);
+    crate::proc::free_vm_space(vm);
+    crate::mm::pmm::free_page(frame);
+    if ok { test_pass!(NAME); } else { test_fail!(NAME, "large page {:?}; see the BAD lines", large); }
+    ok
+}
+
+/// A write fault on a read-only 2 MiB page under a writable mapping.  The
+/// handler changes 4 KiB entries only, so it must end the fault (SIGSEGV) and
+/// neither retry it for ever nor take the page's first bytes for a page table.
+#[cfg(feature = "test-mode")]
+fn test_present_fault_on_large_page_ends() -> bool {
+    use crate::mm::{pmm, vma, vmm};
+    use crate::mm::vmm::{ADDR_MASK, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_PRESENT, PAGE_USER};
+    const NAME: &str = "a write fault on a read-only 2 MiB page ends";
+    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
+    test_header!(NAME);
+    let Some(block) = pmm::alloc_pages(1023) else {
+        test_fail!(NAME, "no 4 MiB block free");
+        return false;
+    };
+    let large = (block + 0x1F_FFFF) & !0x1F_FFFF;
+    let words = (PHYS_OFF + large) as *mut u64;
+    for i in 0..512 { unsafe { core::ptr::write_volatile(words.add(i), !(i as u64)); } }
+
+    let ro = PAGE_PRESENT | PAGE_USER | PAGE_NO_EXECUTE;
+    let probe = crate::proc::pf_probe_elf::kernel_va_probe(PF_ENTRY_VA, true);
+    let exit = run_pf_probe_with(NAME, "pf_large", &probe, &mut |pid, cr3| {
+        // A 4 KiB mapping first, for the upper levels; then the large page in
+        // place of its (now unused) page table.
+        if !insert_pf_entry_vma(pid, vma::PROT_READ | vma::PROT_WRITE, vma::MAP_PRIVATE, large, 0x20_0000)
+            || !vmm::map_page_in(cr3, PF_ENTRY_VA, large, ro) { return false; }
+        let table = |phys: u64, shift: u32| unsafe {
+            ((PHYS_OFF + (phys & ADDR_MASK)) as *mut u64).add((PF_ENTRY_VA >> shift) as usize & 0x1FF)
+        };
+        unsafe {
+            let pde = table(*table(*table(cr3, 39), 30), 21);
+            pmm::free_page(*pde & ADDR_MASK);
+            *pde = large | ro | PAGE_HUGE;
+        }
+        true
+    });
+    let wrong = (0..512).filter(|&i| unsafe { core::ptr::read_volatile(words.add(i)) } != !(i as u64)).count();
+    for i in 0..1023 { pmm::free_page(block + i * 0x1000); }
+    if exit != Some(-11) || wrong != 0 {
+        test_fail!(NAME, "exit {:?} (want -11, None: still running), {} words of the page changed", exit, wrong);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Runs /disk/bin/cow_race_test (userspace/cow_race_test.c): two threads store
+/// to the same pages right after a fork, and no store may be lost.
+#[cfg(feature = "test-mode")]
+fn test_cow_race_userspace() -> bool {
+    run_case_program("threads that write the same pages right after fork (userspace)",
+        &["cow_race_test"], "COW_RACE")
 }
 
 /// Regression test for the demand-paging generation-revalidation predicate

@@ -140,6 +140,14 @@ pub fn kernel_va_probe(target: u64, store: bool) -> [u8; 156] {
     image
 }
 
+/// A [`KERNEL_VA_PROBE`] image that jumps to `target` (`jmp rbx; nop` in place
+/// of the `MOV`) instead of accessing it.
+pub fn jump_probe(target: u64) -> [u8; 156] {
+    let mut image = kernel_va_probe(target, true);
+    image[PROBE_OP_OFF - 1..PROBE_OP_OFF + 2].copy_from_slice(&[0xFF, 0xE3, 0x90]);
+    image
+}
+
 /// The fork copy-on-write control program (376 bytes).  Exits 0 when both the
 /// child's and the parent's post-fork stores land privately.
 pub static FORK_COW_PROBE: [u8; 376] = [
