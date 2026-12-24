@@ -5163,6 +5163,29 @@ pub fn sleep_until(deadline: u64) -> bool {
     true
 }
 
+/// Has thread `tid` been killed, and left the CPU for the last time?  Then it
+/// never releases what it holds, and touches nothing any more.
+pub fn never_runs_again(tid: Tid) -> bool {
+    let threads = THREAD_TABLE.lock();
+    threads.iter().find(|t| t.tid == tid).map_or(true, |t| {
+        t.state == ThreadState::Dead && t.ctx_rsp_valid.load(Ordering::Acquire)
+            && other_cpu_liveness(tid, cpu_index()) == OtherCpuLiveness::None
+    })
+}
+
+/// Make the current thread wait until another one wakes it (`waitlist::wake_tids`)
+/// or tick `wake_tick` comes.  Call it with the lock that the waker takes too,
+/// release that, then call [`schedule_parked`], and look again when it returns.
+/// A signal does not end the wait.
+pub fn prepare_wait(wake_tick: u64) {
+    let tid = current_tid();
+    if let Some(t) = THREAD_TABLE.lock().iter_mut().find(|t| t.tid == tid) {
+        // Cleared before the state changes, as in `sleep_ticks`.
+        t.ctx_rsp_valid.store(false, Ordering::Release);
+        enter_wait_unless_dead(t, ThreadState::Blocked, wake_tick, WaitClass::Uninterruptible);
+    }
+}
+
 /// Put the current thread to sleep for `ticks` timer ticks: one park, for
 /// kernel loops that look at their condition again anyway.  A sleep whose
 /// length matters uses [`sleep_until`].
@@ -5429,135 +5452,41 @@ pub fn set_fork_user_regs(pid: Pid, tid: Tid, regs: ForkUserRegs) {
     }
 }
 
-/// Increment the open-file-description reference count for every socket fd
-/// in `fds`.
-///
-/// Called immediately after the fd table is duplicated during `fork(2)` /
-/// `clone(2)` (without `CLONE_FILES`).  Without this bump, a `close(2)` in
-/// the child or parent would decrement the count to zero and destroy the
-/// shared socket object, leaving the other process with a dangling reference.
-///
-/// Per POSIX.1-2017 §2.14 and `man 2 fork`: "open file descriptors shall
-/// be duplicated in the child process; the duplicate descriptors in the
-/// child refer to the same open file descriptions as the corresponding
-/// descriptors in the parent."
-fn inc_socket_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
-    for fd in fds.iter().filter_map(|f| f.as_ref()) {
-        // Gate on UNIX_SOCKET_FLAG (bit 23) rather than mount_idx alone:
-        // AF_INET sockets also use mount_idx==usize::MAX but are tracked
-        // separately and must not be passed to net::unix::inc_ref.
-        if fd.file_type == crate::vfs::FileType::Socket
-            && fd.flags & crate::syscall::UNIX_SOCKET_FLAG != 0
-        {
-            crate::net::unix::inc_ref(fd.inode);
-        }
-    }
+/// Keep the files behind `fds`, a table that fork(2) copies in this hold of
+/// `PROCESS_TABLE`, until the copy is in it too: another thread of the parent may
+/// close them, and unlink(2) looks only at tables.
+fn hold_files(fds: &[Option<crate::vfs::FileDescriptor>]) -> Vec<crate::vfs::InodeHold> {
+    fds.iter().flatten().filter_map(|fd| fd.hold()).collect()
 }
 
-/// Bump pipe reader/writer refcounts for every pipe fd that the child
-/// inherits via fork/vfork/clone-without-`CLONE_FILES`.  Each pipe end fd
-/// references the same in-kernel `Pipe` object, so a duplicate fd table
-/// must add one reader (or one writer) per copied pipe end.  Without this
-/// bump, the FIRST `close(2)` in either process would drop the counter to
-/// zero — making the surviving end either see a premature EOF (read side)
-/// or premature `EPIPE` (write side).
-///
-/// Per POSIX.1-2017 §2.14 and `man 2 fork`: "open file descriptors shall
-/// be duplicated in the child process; the duplicate descriptors in the
-/// child refer to the same open file descriptions as the corresponding
-/// descriptors in the parent."  The open file description (struct file in
-/// Linux terms) is the refcount-bearing entity, NOT the fd number itself.
-///
-/// Identifies pipe fds by the same shape used elsewhere
-/// (see `proc::handle_exit_or_kill_thread` and
-/// `vfs::FileDescriptor::pipe_{read,write}_end`):
-/// `file_type == Pipe`, `mount_idx == usize::MAX`, `flags & 0x8000_0000 != 0`.
-/// Bit 0 of `flags` distinguishes the write end (1) from the read end (0).
-fn inc_pipe_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
-    for fd in fds.iter().filter_map(|f| f.as_ref()) {
-        if fd.file_type == crate::vfs::FileType::Pipe
-            && fd.mount_idx == usize::MAX
-            && fd.flags & 0x8000_0000 != 0
-        {
-            if fd.flags & 1 == 1 {
+/// `fd`, which is open in the `PROCESS_TABLE` that the caller holds, gets one
+/// more descriptor: by fork(2), dup(2) or as a copy in a message (SCM_RIGHTS).
+/// Count it if its object counts descriptors itself.  The reverse is
+/// [`release_detached_fd`].  In the same hold as the look at the table, so that a
+/// close(2) by another thread comes before the copy or after the count.
+pub fn count_descriptor(fd: &crate::vfs::FileDescriptor) {
+    use crate::vfs::FileType;
+    match fd.file_type {
+        FileType::Pipe if fd.mount_idx == usize::MAX && fd.flags() & 0x8000_0000 != 0 => {
+            // Bit 0 tells the write end from the read end.
+            if fd.flags() & 1 == 1 {
                 crate::ipc::pipe::pipe_add_writer(fd.inode);
             } else {
                 crate::ipc::pipe::pipe_add_reader(fd.inode);
             }
         }
+        FileType::Socket if fd.flags() & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
+            crate::net::unix::inc_ref(fd.inode),
+        FileType::EventFd => crate::ipc::eventfd::inc_ref(fd.inode),
+        FileType::PtyMaster | FileType::PtySlave => crate::drivers::pty::duplicated(fd),
+        _ => {}
     }
 }
 
-/// Bump the open-file-description refcount for every eventfd and inotify fd
-/// the child inherits via fork/vfork/clone-without-`CLONE_FILES`.  Same
-/// rationale as `inc_socket_refs_for_fork` / `inc_pipe_refs_for_fork`:
-/// per POSIX.1-2017 §2.14 and `fork(2)`, the duplicated descriptors refer
-/// to the same open file description, so each inherited eventfd fd must
-/// count as one more reference.  Without this bump, the child's
-/// close-on-exec scrub (a plain `close(2)` loop before `execve(2)`) frees
-/// the parent's live counter slot — the parent's next `write(2)` to its
-/// own fd then fails EBADF, and a later `eventfd2(2)` recycles the slot
-/// out from under the stale id (CWE-416 class via slot reuse).
-fn inc_slot_refs_for_fork(fds: &[Option<crate::vfs::FileDescriptor>]) {
-    for fd in fds.iter().filter_map(|f| f.as_ref()) {
-        match fd.file_type {
-            crate::vfs::FileType::EventFd => crate::ipc::eventfd::inc_ref(fd.inode),
-            crate::vfs::FileType::InotifyFd => crate::ipc::inotify::inc_ref(fd.inode),
-            _ => add_shared_ref(fd),
-        }
-    }
-}
-
-/// Descriptors beyond the first that refer to one AF_INET socket, timerfd or
-/// signalfd, by object.  Their tables keep no count of their own.  May be taken
-/// with `PROCESS_TABLE` held; nothing is taken while this is held.  As for an
-/// eventfd, fork(2) counts just after it has copied the table: a close(2) by
-/// another thread in between can still end the object.
-static EXTRA_REFS: Mutex<alloc::collections::BTreeMap<(u8, u64), u32>> =
-    Mutex::new(alloc::collections::BTreeMap::new());
-
-/// For a descriptor counted in `EXTRA_REFS`: its key there, and what frees the
-/// object.
-fn shared_object(fd: &crate::vfs::FileDescriptor) -> Option<((u8, u64), fn(u64))> {
-    use crate::syscall::{SOCKET_FLAG, UNIX_SOCKET_FLAG};
-    use crate::vfs::FileType;
-    match fd.file_type {
-        FileType::TimerFd => Some(((1, fd.inode), crate::ipc::timerfd::close)),
-        FileType::SignalFd => Some(((2, fd.inode), crate::ipc::signalfd::close)),
-        _ if fd.mount_idx == usize::MAX
-            && fd.flags & (SOCKET_FLAG | UNIX_SOCKET_FLAG) == SOCKET_FLAG =>
-            Some(((0, fd.inode), crate::net::socket::socket_close)),
-        _ => None,
-    }
-}
-
-/// `fd` was duplicated, by dup(2), fork(2) or SCM_RIGHTS: count the new
-/// descriptor if `shared_object` knows its type.
-pub fn add_shared_ref(fd: &crate::vfs::FileDescriptor) {
-    if let Some((key, _)) = shared_object(fd) {
-        *EXTRA_REFS.lock().entry(key).or_insert(0) += 1;
-    }
-}
-
-/// The reverse, for a descriptor that is gone: the last one frees the object.
-fn drop_shared_ref(fd: &crate::vfs::FileDescriptor) {
-    let Some((key, free)) = shared_object(fd) else { return };
-    {
-        let mut extra = EXTRA_REFS.lock();
-        if let Some(n) = extra.get_mut(&key) {
-            *n -= 1;
-            if *n == 0 { extra.remove(&key); }
-            return;
-        }
-    }
-    free(fd.inode);
-}
-
-/// The descriptor table a child gets from `parent`.  The ends of
-/// pseudo-terminals in it are counted in the same `PROCESS_TABLE` hold, so that
-/// no close(2) in the parent can come first.
+/// The descriptor table a child gets from `parent` (POSIX.1-2017 fork()), copied
+/// and counted in one `PROCESS_TABLE` hold.
 fn copy_descriptors(parent: &Process) -> Vec<Option<crate::vfs::FileDescriptor>> {
-    parent.file_descriptors.iter().flatten().for_each(crate::drivers::pty::duplicated);
+    parent.file_descriptors.iter().flatten().for_each(count_descriptor);
     parent.file_descriptors.clone()
 }
 
@@ -5577,48 +5506,49 @@ fn copy_descriptors(parent: &Process) -> Vec<Option<crate::vfs::FileDescriptor>>
 pub fn close_pipe_fd(fd: &crate::vfs::FileDescriptor) {
     if fd.file_type != crate::vfs::FileType::Pipe { return; }
     if fd.mount_idx != usize::MAX { return; }
-    if fd.flags & 0x8000_0000 == 0 { return; }
-    if fd.flags & 1 == 1 {
+    if fd.flags() & 0x8000_0000 == 0 { return; }
+    if fd.flags() & 1 == 1 {
         crate::ipc::pipe::pipe_close_writer(fd.inode);
     } else {
         crate::ipc::pipe::pipe_close_reader(fd.inode);
     }
 }
 
-/// Drop the open-file-description reference of a descriptor that execve(2)
-/// (close-on-exec), dup2(2) (replaced slot) or a process exit has taken out of
-/// a descriptor table: an anonymous pipe end, a socket, an eventfd, a timerfd, a
-/// signalfd, an inotify instance or an end of a pseudo-terminal.
+/// Drop the open-file-description reference of a descriptor that close(2),
+/// execve(2) (close-on-exec), dup2(2) (replaced slot), a process exit or a
+/// failed fork(2) has taken out of a descriptor table.
 /// The object goes away only with its last reference (POSIX `close()`), so one
-/// still open in another process is unaffected.  Other types carry no count
-/// here.
+/// still open in another process is unaffected.  An anonymous pipe end, an
+/// AF_UNIX socket, an eventfd and an end of a pseudo-terminal count their
+/// descriptors ([`count_descriptor`]); every other type is released with the
+/// last descriptor of its description (`vfs::open_file::last_close`).
 ///
 /// The caller must not hold `PROCESS_TABLE`: dropping a last reference wakes
 /// waiters and rings the poll bell, and the lock order is poll bell first,
 /// `PROCESS_TABLE` second (`ipc::waitlist::wait_poll_event`).
-pub fn release_detached_fd(fd: &crate::vfs::FileDescriptor) {
+pub fn release_detached_fd(fd: crate::vfs::FileDescriptor) {
     match fd.file_type {
-        crate::vfs::FileType::Pipe => close_pipe_fd(fd),
-        crate::vfs::FileType::Socket if fd.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
+        crate::vfs::FileType::Pipe => close_pipe_fd(&fd),
+        crate::vfs::FileType::Socket if fd.flags() & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
             crate::net::unix::close(fd.inode),
         crate::vfs::FileType::EventFd => crate::ipc::eventfd::close(fd.inode),
-        crate::vfs::FileType::InotifyFd => crate::ipc::inotify::close(fd.inode),
         crate::vfs::FileType::PtyMaster | crate::vfs::FileType::PtySlave =>
-            crate::drivers::pty::closed(fd),
-        _ => drop_shared_ref(fd),
+            crate::drivers::pty::closed(&fd),
+        _ => {}
     }
+    crate::vfs::open_file::last_close(fd);
 }
 
-/// Empty `slot` if it holds a descriptor that `release_detached_fd` counts.
+/// Empty `slot` if `release_detached_fd` has something to do for its descriptor.
 fn take_if_counted(slot: &mut Option<crate::vfs::FileDescriptor>) -> Option<crate::vfs::FileDescriptor> {
     use crate::vfs::FileType;
     let f = slot.as_ref()?;
     let counted = match f.file_type {
         // Anonymous pipe ends only, as in `close_pipe_fd`.
-        FileType::Pipe => f.mount_idx == usize::MAX && f.flags & 0x8000_0000 != 0,
-        FileType::EventFd | FileType::InotifyFd | FileType::PtyMaster | FileType::PtySlave => true,
-        FileType::Socket if f.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 => true,
-        _ => shared_object(f).is_some(),
+        FileType::Pipe => f.mount_idx == usize::MAX && f.flags() & 0x8000_0000 != 0,
+        FileType::EventFd | FileType::PtyMaster | FileType::PtySlave => true,
+        FileType::Socket if f.flags() & crate::syscall::UNIX_SOCKET_FLAG != 0 => true,
+        _ => f.owns_something(),
     };
     if counted { slot.take() } else { None }
 }
@@ -5654,9 +5584,10 @@ fn release_descriptors(pid: Pid) {
     // pseudo-terminal still has the terminal.
     crate::drivers::pty::process_exited(pid);
     for fd in detach_counted_fds(pid) {
-        release_detached_fd(&fd);
+        crate::vfs::close_detached(pid, fd);
     }
     crate::drivers::tty::TTY0.process_exited(pid);
+    crate::vfs::forget_killed_holders();
     #[cfg(feature = "test-mode")]
     exit_test_hook::after_release(pid);
 }
@@ -5672,9 +5603,10 @@ pub fn process_for_open(procs: &mut [Process], pid: Pid) -> Option<&mut Process>
 
 /// Open `fds` in `pid` at the lowest free descriptor numbers, which are
 /// returned in order: all of them, or none.  On an error the caller still owns
-/// the objects behind them and releases them: EMFILE if there is no number below
-/// the RLIMIT_NOFILE soft limit (getrlimit(2)), ESRCH if the process is gone or ending (`process_for_open`).  A thread that gets
-/// ESRCH may still run in user mode for a moment, until the exit marks it Dead.
+/// the objects behind them and releases them: EMFILE if there is no number
+/// below the RLIMIT_NOFILE soft limit (getrlimit(2)), ESRCH if the process is
+/// gone or ending (`process_for_open`).  A thread that gets ESRCH may still run
+/// in user mode for a moment, until the exit marks it Dead.
 pub fn install_fds<const N: usize>(
     pid: Pid, fds: [crate::vfs::FileDescriptor; N],
 ) -> Result<[usize; N], i64> {
@@ -5776,7 +5708,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
     let (fds, cwd, parent_name, parent_uid, parent_gid, parent_euid, parent_egid,
          parent_groups, parent_umask, parent_linux_abi, parent_subsystem, parent_token_id,
          parent_pgid, parent_sid, parent_no_new_privs, parent_cap_permitted,
-         parent_cap_effective, parent_rlimits_soft, parent_exe_path) = {
+         parent_cap_effective, parent_rlimits_soft, parent_exe_path, _files) = {
         let procs = PROCESS_TABLE.lock();
         let Some(parent) = procs.iter().find(|p| p.pid == parent_pid) else {
             // Ended and reaped meanwhile (its caller was killed by a sibling).
@@ -5806,21 +5738,9 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
             parent.cap_effective,
             parent.rlimits_soft,
             parent.exe_path.clone(),
+            hold_files(&parent.file_descriptors),
         )
     };
-
-    // Bump the refcount on every socket fd now held by both parent and child.
-    // Without this, the first close(2) from either process would drop the
-    // count to zero and destroy the shared socket object, breaking the peer.
-    inc_socket_refs_for_fork(&fds);
-    // Same rationale for anonymous pipes — without this bump, parent's
-    // posix_spawn cancel-pipe loses one writer the moment the child's exec
-    // purges its CLOEXEC fd, so parent's `read` would see premature EOF
-    // (or worse, refcount underflow on the second close).
-    inc_pipe_refs_for_fork(&fds);
-    // And eventfd and inotify slots — the child's pre-exec close-on-exec scrub must
-    // not free a counter the parent still posts to (AudioIPC waker case).
-    inc_slot_refs_for_fork(&fds);
 
     // Read the parent's user-mode return address, stack pointer, and TLS base
     // from the parent's thread struct / kernel stack.
@@ -6009,7 +5929,7 @@ fn publish_borrower(mut child: Process, mut thread: Thread) -> bool {
         }
     };
     if let Some(child) = refused {
-        for fd in child.file_descriptors.iter().flatten() {
+        for fd in child.file_descriptors.into_iter().flatten() {
             release_detached_fd(fd);
         }
         // Never ran: the reaper frees its kernel stack.
@@ -6064,7 +5984,7 @@ pub fn fork_process_share_vm(
     let (fds, cwd, parent_name, parent_uid, parent_gid, parent_euid, parent_egid,
          parent_groups, parent_umask, parent_linux_abi, parent_subsystem, parent_token_id,
          parent_pgid, parent_sid, parent_no_new_privs, parent_cap_permitted,
-         parent_cap_effective, parent_rlimits_soft, parent_cr3, parent_exe_path) = {
+         parent_cap_effective, parent_rlimits_soft, parent_cr3, parent_exe_path, _files) = {
         let procs = PROCESS_TABLE.lock();
         // RLIMIT_NPROC.
         let count = procs.iter().filter(|p| p.state != ProcessState::Zombie).count();
@@ -6083,25 +6003,14 @@ pub fn fork_process_share_vm(
             parent.cap_permitted, parent.cap_effective, parent.rlimits_soft,
             parent.cr3,
             parent.exe_path.clone(),
+            hold_files(&parent.file_descriptors),
         )
     };
-
-    // Bump socket fd refcounts for the duplicated table (same rationale as
-    // fork_process — POSIX.1-2017 §2.14 / man 2 fork).  Directly after the
-    // copy: until it is counted, a close(2) by another thread of the parent can
-    // free the object and its number can be given to somebody else's.
-    inc_socket_refs_for_fork(&fds);
-    // And bump pipe fd refcounts so the parent's posix_spawn cancel-pipe
-    // (and any other inherited pipe end) survives until BOTH the parent's
-    // copy AND the child's copy are closed.  See `inc_pipe_refs_for_fork`.
-    inc_pipe_refs_for_fork(&fds);
-    // And eventfd and inotify references (see `inc_slot_refs_for_fork`).
-    inc_slot_refs_for_fork(&fds);
 
     // Allocate a fresh kernel stack for the child.  Kernel stacks are never
     // shared — only user-mode memory follows `CLONE_VM`.
     let Some((stack_base, stack_top)) = alloc_kernel_stack() else {
-        for fd in fds.iter().flatten() {
+        for fd in fds.into_iter().flatten() {
             release_detached_fd(fd);
         }
         return None;
@@ -6859,23 +6768,15 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
 
     // Copy parent's file descriptors and credentials.
     let (fds, cwd, parent_name, parent_cr3, parent_tls_base,
-         parent_linux_abi, parent_pgid, parent_sid, parent_exe_path) = {
+         parent_linux_abi, parent_pgid, parent_sid, parent_exe_path, _files) = {
         let procs = PROCESS_TABLE.lock();
         let parent = procs.iter().find(|p| p.pid == parent_pid)?;
         let fds = copy_descriptors(parent);
         let cwd = parent.cwd.clone();
         let name = parent.name;
         (fds, cwd, name, parent.cr3, 0u64, parent.linux_abi, parent.pgid, parent.sid,
-         parent.exe_path.clone())
+         parent.exe_path.clone(), hold_files(&parent.file_descriptors))
     };
-
-    // Bump socket fd refcounts for the duplicated table (same rationale as
-    // fork_process — POSIX.1-2017 §2.14 / man 2 fork).
-    inc_socket_refs_for_fork(&fds);
-    // And pipe fd refcounts.
-    inc_pipe_refs_for_fork(&fds);
-    // And eventfd and inotify references (see `inc_slot_refs_for_fork`).
-    inc_slot_refs_for_fork(&fds);
 
     // Get parent's TLS base from thread struct.
     let parent_tls = {

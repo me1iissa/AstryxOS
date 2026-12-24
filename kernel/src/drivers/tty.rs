@@ -1214,8 +1214,9 @@ impl Terminal {
             let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else { return };
             // One read-write open, as a login gives a session: programs read
             // answers from standard error and write prompts to it.
+            let open = crate::vfs::open_file::OpenFile::new(crate::vfs::flags::O_RDWR);
             for fd in p.file_descriptors.iter_mut().take(3).flatten().filter(|fd| fd.is_console) {
-                fd.flags = (fd.flags & !3) | crate::vfs::flags::O_RDWR;
+                fd.file = open.clone();
             }
         }
         let Some(c) = Caller::of(pid) else { return };

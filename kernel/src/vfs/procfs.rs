@@ -87,10 +87,10 @@ const INO_DISABLE_IPV6_DEF:  u64 = 2076; // sys/net/ipv6/conf/default/disable_ip
 /// Its inode numbers mean the same in every mount of it.
 pub struct ProcFs;
 
-/// Who reads: an open descriptor, or a thread of the kernel that reads a file by
-/// name.
+/// Who reads: an open file description, whichever of its descriptors is used, or a
+/// thread of the kernel that reads a file by name.
 #[derive(Clone, Copy, PartialEq)]
-enum Reader { Descriptor(Pid, usize), Thread(Tid) }
+enum Reader { Description(u64), Thread(Tid) }
 
 /// The text each reader was last given, with its inode, the least recently used
 /// first.
@@ -103,10 +103,10 @@ enum Reader { Descriptor(Pid, usize), Thread(Tid) }
 static CONTINUED: spin::Mutex<Vec<(Reader, u64, Vec<u8>)>> = spin::Mutex::new(Vec::new());
 const CONTINUED_MAX: usize = 32;
 
-/// Descriptor `fd` of `pid` has been opened or closed: what was read through an
-/// earlier one of that number is not the text of the next.
-pub fn forget_reader(pid: Pid, fd: usize) {
-    CONTINUED.lock().retain(|k| k.0 != Reader::Descriptor(pid, fd));
+/// The last descriptor of an open file description is closed: its text is not
+/// needed any more.
+pub fn forget_reader(description: u64) {
+    CONTINUED.lock().retain(|k| k.0 != Reader::Description(description));
 }
 
 /// A process or thread ID as a name in /proc: decimal, without leading zeros.
@@ -367,8 +367,8 @@ impl FileSystemOps for ProcFs {
         Self::read_as(Reader::Thread(caller().1), inode, offset, buf)
     }
 
-    fn read_through(&self, fd: (Pid, usize), inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        Self::read_as(Reader::Descriptor(fd.0, fd.1), inode, offset, buf)
+    fn read_through(&self, description: u64, inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        Self::read_as(Reader::Description(description), inode, offset, buf)
     }
 
     fn readdir(&self, inode: u64) -> VfsResult<Vec<(String, u64, FileType)>> {

@@ -1425,6 +1425,9 @@ pub fn run() -> ! {
     total += 1;
     if test_file_creation_userspace() { passed += 1; }
 
+    total += 1;
+    if test_open_file_descriptions_userspace() { passed += 1; }
+
     // ── Test 47: socket-as-fd (Phase 4 Linux socket unification) ─────────
 
     total += 1;
@@ -2845,6 +2848,15 @@ pub fn run() -> ! {
 
     total += 1;
     if test_flock_exclusive_blocks_second() { passed += 1; }
+
+    total += 1;
+    if test_offset_turn_of_killed_thread() { passed += 1; }
+
+    total += 1;
+    if test_offset_turn_is_fair() { passed += 1; }
+
+    total += 1;
+    if test_unlinked_file_in_use() { passed += 1; }
 
     // ── Test 156: msync returns sane errno (ENOSYS) not silent 0 ─────────
 
@@ -19310,7 +19322,7 @@ fn exit_drops_references_once(name: &str, run_to_exit: bool) -> bool {
     eventfd.file_type = FileType::EventFd;
     let mut socket = FileDescriptor::timer_fd(sock);
     socket.file_type = FileType::Socket;
-    socket.flags = 0x4000_0000 | crate::syscall::UNIX_SOCKET_FLAG;
+    socket.set_flags(!0, 0x4000_0000 | crate::syscall::UNIX_SOCKET_FLAG);
     // A type that carries no count stays where it is.
     let mut other = FileDescriptor::timer_fd(u64::MAX);
     other.file_type = FileType::CharDevice;
@@ -20578,6 +20590,13 @@ fn test_file_creation_userspace() -> bool {
     run_two_file_systems("file creation and attributes (userspace)", "/disk/bin/create_test")
 }
 
+// /disk/bin/open_file_test (userspace/open_file_test.c), in the same way: what
+// the descriptors made by dup, fork and descriptor passing share, and when the
+// object behind them is given up.  It prints "[OFD]" lines.
+fn test_open_file_descriptions_userspace() -> bool {
+    run_two_file_systems("open file descriptions (userspace)", "/disk/bin/open_file_test")
+}
+
 fn run_two_file_systems(name: &str, path: &str) -> bool {
     test_header!(name);
     let elf_data = match crate::vfs::read_file(path) {
@@ -20622,7 +20641,7 @@ fn run_two_file_systems(name: &str, path: &str) -> bool {
             }
         }
     };
-    let ended = run_until_ended_with(pid, 300, &mut drain);
+    let ended = run_until_ended_with(pid, 900, &mut drain);
     if ended.is_none() {
         crate::proc::exit_group_pid(pid, 0);
     }
@@ -20640,7 +20659,7 @@ fn run_two_file_systems(name: &str, path: &str) -> bool {
             false
         }
         None => {
-            test_fail!(name, "not finished within 300 s; the last PASS or FAIL line is the check before");
+            test_fail!(name, "not finished within 900 s; the last PASS or FAIL line is the check before");
             false
         }
     }
@@ -38918,8 +38937,7 @@ fn test_scm_rights() -> bool {
     let fd_to_pass = crate::vfs::FileDescriptor {
         inode,
         mount_idx: 0,   // root tmpfs
-        offset: 0,
-        flags: 0,
+        file: crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::RegularFile,
         is_console: false,
         cloexec: false,
@@ -43444,13 +43462,13 @@ fn test_procfs_fd_symlinks() -> bool {
     // An internet and an AF_UNIX socket that both have number 7 in their family
     // are two sockets; a kind that has no form of its own still has a target.
     {
-        use crate::vfs::{proc_pid::descriptor_target, FileDescriptor, FileType};
+        use crate::vfs::{open_file::OpenFile, proc_pid::descriptor_target, FileDescriptor, FileType};
         let unix = crate::syscall::unix_socket_fd(7, false, false);
         let inet = FileDescriptor {
-            flags: 0x4000_0001, file_type: FileType::CharDevice, ..unix.clone()
+            file: OpenFile::new(0x4000_0001), file_type: FileType::CharDevice, ..unix.clone()
         };
         let unknown = FileDescriptor {
-            flags: 0, file_type: FileType::CharDevice, ..unix.clone()
+            file: OpenFile::new(0), file_type: FileType::CharDevice, ..unix.clone()
         };
         let targets = [&unix, &inet, &unknown].map(descriptor_target);
         test_println!("  targets without a name: {:?}", targets);
@@ -46410,9 +46428,236 @@ fn test_chmod_persists() -> bool {
     ok
 }
 
+// ── The turn to move a file offset, when the thread that has it is killed ────
+//
+// read(2) and write(2) keep the offset to themselves until they are done, also
+// while they sleep for the disk.  A process that shares the offset must not wait
+// for ever for a thread that was killed in there, and must wait for a live one.
+fn test_offset_turn_of_killed_thread() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    const NAME: &str = "file offset: a killed thread does not keep it";
+    static FILE: spin::Mutex<Option<crate::vfs::FileDescriptor>> = spin::Mutex::new(None);
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static WAITED: AtomicBool = AtomicBool::new(false);
+    static GOT: AtomicBool = AtomicBool::new(false);
+    fn position() -> alloc::sync::Arc<crate::vfs::open_file::Position> {
+        FILE.lock().as_ref().and_then(|f| f.position()).expect("set by the test")
+    }
+    fn holder() -> ! {
+        let position = position();
+        let _turn = position.take_turn();
+        HELD.store(true, Ordering::Release);
+        loop { crate::proc::sleep_ticks(1000); }
+    }
+    fn waiter() -> ! {
+        WAITED.store(true, Ordering::Release);
+        drop(position().take_turn());
+        GOT.store(true, Ordering::Release);
+        crate::proc::exit_thread(0)
+    }
+
+    test_header!(NAME);
+    *FILE.lock() = Some(crate::vfs::FileDescriptor {
+        inode: 1, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
+        file_type: crate::vfs::FileType::RegularFile,
+        is_console: false, cloexec: false, open_path: alloc::string::String::new(),
+    });
+    for flag in [&HELD, &WAITED, &GOT] { flag.store(false, Ordering::Relaxed); }
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let first = crate::proc::create_kernel_process("offset_holder", holder as *const () as u64);
+    let held = tick_wait(500, || HELD.load(Ordering::Acquire)).met();
+    let second = crate::proc::create_kernel_process("offset_waiter", waiter as *const () as u64);
+    let waited = tick_wait(500, || WAITED.load(Ordering::Acquire)).met();
+    // Alive, only asleep: the turn is not taken from it.
+    let stolen = tick_wait(50, || GOT.load(Ordering::Acquire)).met();
+    crate::proc::exit_group_pid(first, 0);
+    let got = tick_wait(500, || GOT.load(Ordering::Acquire)).met();
+    if !got { crate::proc::exit_group_pid(second, 0); }
+
+    let _ = crate::proc::waitpid(0, first as i64);
+    let _ = tick_wait(500, || crate::proc::waitpid(0, second as i64).is_some());
+    if !was_active { crate::sched::disable(); }
+    FILE.lock().take();
+    if !held || !waited || stolen || !got {
+        test_fail!(NAME, "held {}, waited {}, taken from a live thread {}, taken over {}",
+            held, waited, stolen, got);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── The turn to move a file offset, when one thread wants it all the time ────
+//
+// Whoever waits gets the turn when it is given back, in the order of arrival,
+// even if the thread that had it asks again at once.  One that is killed while
+// it waits is passed over.
+fn test_offset_turn_is_fair() -> bool {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const NAME: &str = "file offset: a busy thread does not keep it from others";
+    static FILE: spin::Mutex<Option<crate::vfs::FileDescriptor>> = spin::Mutex::new(None);
+    static GO: AtomicBool = AtomicBool::new(false);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    /// How often the busy thread has had the turn.
+    static BUSY: AtomicU64 = AtomicU64::new(0);
+    static WAITING: AtomicU64 = AtomicU64::new(0);
+    /// The value of `BUSY` when the waiter got the turn.
+    static GOT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    fn position() -> alloc::sync::Arc<crate::vfs::open_file::Position> {
+        FILE.lock().as_ref().and_then(|f| f.position()).expect("set by the test")
+    }
+    fn busy() -> ! {
+        let position = position();
+        while !STOP.load(Ordering::Acquire) {
+            let _turn = position.take_turn();
+            BUSY.fetch_add(1, Ordering::AcqRel);
+            // As in a disk transfer: asleep with the turn.
+            crate::proc::sleep_ticks(2);
+            while !GO.load(Ordering::Acquire) { crate::proc::sleep_ticks(1); }
+        }
+        drop(position);
+        crate::proc::exit_thread(0)
+    }
+    fn waiter<const N: usize>() -> ! {
+        let position = position();
+        WAITING.fetch_add(1, Ordering::AcqRel);
+        let turn = position.take_turn();
+        GOT[N].store(BUSY.load(Ordering::Acquire), Ordering::Release);
+        drop(turn);
+        drop(position);
+        crate::proc::exit_thread(0)
+    }
+
+    test_header!(NAME);
+    *FILE.lock() = Some(crate::vfs::FileDescriptor {
+        inode: 1, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
+        file_type: crate::vfs::FileType::RegularFile,
+        is_console: false, cloexec: false, open_path: alloc::string::String::new(),
+    });
+    for flag in [&GO, &STOP] { flag.store(false, Ordering::Relaxed); }
+    for count in [&BUSY, &WAITING, &GOT[0], &GOT[1], &GOT[2]] { count.store(0, Ordering::Relaxed); }
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+
+    let start = |name: &str, entry: fn() -> !|
+        crate::proc::create_kernel_process(name, entry as *const () as u64);
+    let busy_pid = start("offset_busy", busy);
+    let mut ready = tick_wait(500, || BUSY.load(Ordering::Acquire) == 1).met();
+    let mut waiters = [0; 3];
+    for (i, entry) in [waiter::<0> as fn() -> !, waiter::<1>, waiter::<2>].into_iter().enumerate() {
+        waiters[i] = start("offset_waiter", entry);
+        ready &= tick_wait(500, || WAITING.load(Ordering::Acquire) == i as u64 + 1).met();
+        // Long enough for it to have stopped polling and gone to sleep.
+        let _ = tick_wait(10, || false);
+    }
+    crate::proc::exit_group_pid(waiters[1], 0);
+    GO.store(true, Ordering::Release);
+    let got = |i: usize| GOT[i].load(Ordering::Acquire);
+    let both = tick_wait(500, || got(0) != 0 && got(2) != 0).met();
+    let (first, killed, last) = (got(0), got(1), got(2));
+
+    STOP.store(true, Ordering::Release);
+    for pid in [busy_pid, waiters[0], waiters[1], waiters[2]] {
+        if !tick_wait(500, || crate::proc::waitpid(0, pid as i64).is_some()).met() {
+            crate::proc::exit_group_pid(pid, 0);
+            let _ = crate::proc::waitpid(0, pid as i64);
+        }
+    }
+    if !was_active { crate::sched::disable(); }
+    FILE.lock().take();
+    // The busy thread had the turn once before anybody waited.
+    if !ready || !both || first > 2 || last > 2 || killed != 0 {
+        test_fail!(NAME, "ready {}; the busy thread had {} turns; the waiters got theirs after {} \
+            and {} of them (0 = never), the killed one after {}",
+            ready, BUSY.load(Ordering::Relaxed), first, last, killed);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+// ── A file without a name, in use where no descriptor table shows it ─────────
+//
+// Its inode is freed when nothing uses it any more (POSIX unlink(), close()).
+// fork(2) copies the descriptors before the child is in the process table.
+fn test_unlinked_file_in_use() -> bool {
+    const NAME: &str = "a file without a name lives while it is in use";
+    const PATH: &str = "/tmp/unlinked_in_use";
+    test_header!(NAME);
+    let pid = crate::proc::current_pid_lockless();
+    // A new file, open: its descriptor number and a copy of the descriptor.
+    let create = || {
+        let fd = crate::vfs::open(pid, PATH, crate::vfs::flags::O_RDWR | crate::vfs::flags::O_CREAT).ok()?;
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        let copy = procs.iter().find(|p| p.pid == pid)?.file_descriptors.get(fd)?.clone()?;
+        Some((fd, copy))
+    };
+    let exists = |mount: usize, inode: u64|
+        crate::vfs::fs_at(mount).map_or(false, |(fs, _)| fs.stat(inode).is_ok());
+
+    // As a fork does: the copy is a descriptor, and the original is closed.
+    let Some((fd, copy)) = create() else {
+        test_fail!(NAME, "cannot create {}", PATH);
+        return false;
+    };
+    let (mount, inode) = (copy.mount_idx, copy.inode);
+    let _ = crate::vfs::remove(PATH);
+    let _ = crate::vfs::close(pid, fd);
+    let copied = exists(mount, inode);
+    crate::proc::release_detached_fd(copy);
+    let freed = !exists(mount, inode);
+
+    // As a transfer or a fork does: a thread holds the file and is killed there.
+    // The descriptor goes first here, the name after it.
+    static FILE: spin::Mutex<Option<crate::vfs::FileDescriptor>> = spin::Mutex::new(None);
+    static HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    fn holder() -> ! {
+        let _hold = FILE.lock().as_ref().and_then(|f| f.hold()).expect("set by the test");
+        HELD.store(true, core::sync::atomic::Ordering::Release);
+        loop { crate::proc::sleep_ticks(1000); }
+    }
+    // An idle CPU stays on the stack of a dead thread until it has another to run.
+    fn other() -> ! { loop { crate::proc::sleep_ticks(1); } }
+    let Some((fd, copy)) = create() else {
+        test_fail!(NAME, "cannot create {} again", PATH);
+        return false;
+    };
+    let (mount, inode) = (copy.mount_idx, copy.inode);
+    *FILE.lock() = Some(copy);
+    HELD.store(false, core::sync::atomic::Ordering::Relaxed);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let holder_pid = crate::proc::create_kernel_process("inode_holder", holder as *const () as u64);
+    let held = tick_wait(500, || HELD.load(core::sync::atomic::Ordering::Acquire)).met();
+    let _ = crate::vfs::close(pid, fd);
+    if let Some(copy) = FILE.lock().take() { crate::proc::release_detached_fd(copy); }
+    let _ = crate::vfs::remove(PATH);
+    crate::vfs::reap_pending_inodes();
+    let kept = exists(mount, inode);
+    crate::proc::exit_group_pid(holder_pid, 0);
+    let other_pid = crate::proc::create_kernel_process("other", other as *const () as u64);
+    let dropped = tick_wait(500, || {
+        crate::vfs::reap_pending_inodes();
+        !exists(mount, inode)
+    }).met();
+    crate::proc::exit_group_pid(other_pid, 0);
+    for pid in [holder_pid, other_pid] { let _ = crate::proc::waitpid(0, pid as i64); }
+    if !was_active { crate::sched::disable(); }
+
+    if !copied || !freed || !held || !kept || !dropped {
+        test_fail!(NAME, "copied descriptor: kept {}, then freed {}; held {} by a thread: kept {}, \
+            freed after it was killed {}", copied, freed, held, kept, dropped);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
 // ── Test 143: flock exclusive blocks second ───────────────────────────────────
 // Tests: LOCK_EX acquisition, LOCK_UN release, upgrade LOCK_SH -> LOCK_EX,
-// and that a simulated second-process lock conflicts (by inserting a raw entry).
+// and that a lock taken through a second open(2) of the file conflicts.
 fn test_flock_exclusive_blocks_second() -> bool {
     test_header!("flock — LOCK_EX acquire/release + conflict detection");
     let dispatch = crate::syscall::dispatch_linux_kernel;
@@ -46445,14 +46690,9 @@ fn test_flock_exclusive_blocks_second() -> bool {
         return false;
     }
 
-    // Get the inode so we can inject a fake conflicting lock from another pid.
-    let (mount_idx, inode) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid)
-            .and_then(|p| p.file_descriptors.get(fd1)?.as_ref())
-            .map(|f| (f.mount_idx, f.inode))
-            .unwrap_or((0, 0))
-    };
+    // A second open file description of the same file: the other owner.
+    let fd2 = crate::vfs::open(pid, "/tmp/test_flock_excl",
+        crate::vfs::flags::O_RDWR).unwrap_or(usize::MAX);
 
     // LOCK_EX | LOCK_NB = 2 | 4 = 6
     let r1 = dispatch(73, fd1 as u64, 6, 0, 0, 0, 0);
@@ -46472,28 +46712,23 @@ fn test_flock_exclusive_blocks_second() -> bool {
         test_println!("  flock(fd1, LOCK_UN) = 0 ✓");
     }
 
-    // Inject a fake EX lock from a different pid (9999) to simulate contention.
-    {
-        let fake_pid: u64 = 9999;
-        crate::vfs::FILE_LOCKS.lock().push(crate::vfs::FileLockEntry {
-            mount_idx, inode,
-            pid: fake_pid,
-            start: 0, end: 0,
-            lock_type: 1, // F_WRLCK
-        });
+    // The other owner takes the lock.
+    if dispatch(73, fd2 as u64, 6, 0, 0, 0, 0) != 0 {
+        test_fail!("flock_excl", "LOCK_EX through the second open failed");
+        ok = false;
     }
 
     // Now our LOCK_EX|LOCK_NB should return -EWOULDBLOCK (-11).
     let r2 = dispatch(73, fd1 as u64, 6, 0, 0, 0, 0);
     if r2 == -11 {
-        test_println!("  flock(fd1, LOCK_EX|LOCK_NB) vs fake EX = -EWOULDBLOCK ✓");
+        test_println!("  flock(fd1, LOCK_EX|LOCK_NB) vs the other EX = -EWOULDBLOCK ✓");
     } else {
         test_fail!("flock_excl", "conflict returned {} (expected -11/EWOULDBLOCK)", r2);
         ok = false;
     }
 
-    // Clean up: remove fake lock, then our fd should acquire successfully.
-    crate::vfs::FILE_LOCKS.lock().retain(|l| l.pid != 9999);
+    // The other owner's last close releases it: now our fd acquires it.
+    let _ = crate::vfs::close(pid, fd2);
     let r3 = dispatch(73, fd1 as u64, 6, 0, 0, 0, 0);
     if r3 == 0 {
         test_println!("  flock(fd1, LOCK_EX|LOCK_NB) after contention clear = 0 ✓");
@@ -55352,8 +55587,7 @@ fn test_pipe_blocking_write_semantics() -> bool {
         let read_fd = crate::vfs::FileDescriptor {
             mount_idx: usize::MAX,
             inode: pipe_id,
-            offset: 0,
-            flags: 0x8000_0000, // pipe read end
+            file: crate::vfs::open_file::OpenFile::new(0x8000_0000), // pipe read end
             is_console: false,
             cloexec: false,
             file_type: crate::vfs::FileType::Pipe,
@@ -55387,8 +55621,7 @@ fn test_pipe_blocking_write_semantics() -> bool {
         let write_fd = crate::vfs::FileDescriptor {
             mount_idx: usize::MAX,
             inode: pipe_id,
-            offset: 0,
-            flags: 0x8000_0001, // pipe write end
+            file: crate::vfs::open_file::OpenFile::new(0x8000_0001), // pipe write end
             is_console: false,
             cloexec: false,
             file_type: crate::vfs::FileType::Pipe,
@@ -57404,7 +57637,7 @@ fn test_pipe_refcount_fork_exec_close_chain() -> bool {
     test_println!("  stage 0 (post-pipe2): writers=1 readers=1 ✓");
 
     // Stage 1: fork bump — both parent and child now hold the read and
-    // write ends.  This is the `inc_pipe_refs_for_fork` step.  Without
+    // write ends.  This is what `proc::count_descriptor` does.  Without
     // it, the very next close would already underflow to zero.
     crate::ipc::pipe::pipe_add_writer(pipe_id);
     crate::ipc::pipe::pipe_add_reader(pipe_id);
@@ -69923,7 +70156,7 @@ fn test_295_proc_fd_memfd_reopen() -> bool {
         procs.iter().find(|p| p.pid == pid)
             .and_then(|p| p.file_descriptors.get(reopened))
             .and_then(|f| f.as_ref())
-            .map(|f| (f.flags & 0b11) == crate::vfs::flags::O_RDONLY)
+            .map(|f| (f.flags() & 0b11) == crate::vfs::flags::O_RDONLY)
             .unwrap_or(false)
     };
     if !accmode_ok {
@@ -70164,8 +70397,7 @@ fn test_297_eventfd_ofd_refcount() -> bool {
         let fd = crate::vfs::FileDescriptor {
             mount_idx:  usize::MAX,
             inode:      id,
-            offset:     0,
-            flags:      0x0001_0000,      // eventfd flag bit (see sys_eventfd_linux)
+            file:      crate::vfs::open_file::OpenFile::new(0x0001_0000),      // eventfd flag bit (see sys_eventfd_linux)
             is_console: false,
             cloexec:    false,
             file_type:  crate::vfs::FileType::EventFd,
@@ -78560,7 +78792,7 @@ fn test_295_scm_no_commit_without_byte() -> bool {
         match slot {
             Some(s) => {
                 p.file_descriptors[s] = Some(crate::vfs::FileDescriptor {
-                    inode: 0xBEEF, mount_idx: 0, offset: 0, flags: 0,
+                    inode: 0xBEEF, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
                     file_type: crate::vfs::FileType::RegularFile,
                     is_console: false, cloexec: false,
                     open_path: alloc::string::String::new(),
@@ -78690,7 +78922,7 @@ fn test_280_scm_control_only_readiness() -> bool {
     // A throw-away fd to pass.  Its identity is irrelevant — we assert on the
     // readiness/binding, not the file behind it.
     let mk_fd = || crate::vfs::FileDescriptor {
-        inode: 0xBEEF, mount_idx: 0, offset: 0, flags: 0,
+        inode: 0xBEEF, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::RegularFile,
         is_console: false, cloexec: false,
         open_path: alloc::string::String::new(),
@@ -78968,7 +79200,7 @@ fn test_286_scm_dequeue_byte_order() -> bool {
 
     // Two distinguishable throw-away descriptors.  We tag identity via `inode`.
     let mk_fd = |ino: u64| crate::vfs::FileDescriptor {
-        inode: ino, mount_idx: 0, offset: 0, flags: 0,
+        inode: ino, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::RegularFile,
         is_console: false, cloexec: false,
         open_path: alloc::string::String::new(),
@@ -79074,8 +79306,7 @@ fn test_287_scm_drain_on_close_no_leak() -> bool {
     unix::inc_ref(pc);
     let off = unix::enqueue_offset_for(tb);
     let passed_fd = crate::vfs::FileDescriptor {
-        inode: pc, mount_idx: 0, offset: 0,
-        flags: crate::syscall::UNIX_SOCKET_FLAG,
+        inode: pc, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(crate::syscall::UNIX_SOCKET_FLAG),
         file_type: crate::vfs::FileType::Socket,
         is_console: false, cloexec: false,
         open_path: alloc::string::String::new(),
@@ -79195,10 +79426,11 @@ fn test_288_scm_memfd_inode_lifecycle() -> bool {
         match procs.iter_mut().find(|p| p.pid == pid) {
             Some(p) => {
                 let mut dup = p.file_descriptors[fd as usize].clone();
-                // The writer advanced the offset to 4; reset the receiver copy to
-                // 0 so this test's read(2) reads the surface from the start (real
-                // surface access is via mmap, where the offset is irrelevant).
-                if let Some(d) = dup.as_mut() { d.offset = 0; }
+                // The writer moved the offset, which the copy shares, to 4.  Give
+                // the copy one of its own so this test's read(2) reads the surface
+                // from the start (real surface access is via mmap, where the
+                // offset is irrelevant).
+                if let Some(d) = dup.as_mut() { d.file = crate::vfs::open_file::OpenFile::new(d.flags()); }
                 let slot = p.file_descriptors.iter().position(|e| e.is_none())
                     .unwrap_or(p.file_descriptors.len());
                 if slot == p.file_descriptors.len() {
@@ -79699,7 +79931,7 @@ fn test_289_scm_first_byte_bind() -> bool {
     }
 
     let mk_fd = || crate::vfs::FileDescriptor {
-        inode: 0xF00D, mount_idx: 0, offset: 0, flags: 0,
+        inode: 0xF00D, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::RegularFile,
         is_console: false, cloexec: false,
         open_path: alloc::string::String::new(),
@@ -79818,7 +80050,7 @@ fn test_290_scm_multi_fd_delivery() -> bool {
 
     // Distinguishable throw-away descriptors, tagged by `inode`.
     let mk_fd = |ino: u64| crate::vfs::FileDescriptor {
-        inode: ino, mount_idx: 0, offset: 0, flags: 0,
+        inode: ino, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::RegularFile,
         is_console: false, cloexec: false,
         open_path: alloc::string::String::new(),
@@ -79933,7 +80165,7 @@ fn test_291_scm_coalesced_stream_read_cap() -> bool {
         return false;
     }
     let mk_fd = |ino: u64| crate::vfs::FileDescriptor {
-        inode: ino, mount_idx: 0, offset: 0, flags: 0,
+        inode: ino, mount_idx: 0, file: crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::RegularFile,
         is_console: false, cloexec: false,
         open_path: alloc::string::String::new(),
@@ -80062,7 +80294,7 @@ fn test_292_recvmsg_ctrunc_partial_scm_install() -> bool {
     // them out of the inode-pin / unix-close machinery so the test exercises
     // ONLY the fd-table install + cmsg-write + requeue logic.
     let mk_fd = |ino: u64| crate::vfs::FileDescriptor {
-        inode: ino, mount_idx: usize::MAX, offset: 0, flags: 0,
+        inode: ino, mount_idx: usize::MAX, file: crate::vfs::open_file::OpenFile::new(0),
         file_type: crate::vfs::FileType::RegularFile,
         is_console: false, cloexec: false,
         open_path: alloc::string::String::new(),

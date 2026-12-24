@@ -17,6 +17,7 @@
 pub mod ext2;
 pub mod fat32;
 pub mod ntfs;
+pub mod open_file;
 pub mod path_cache;
 pub mod ramfs;
 pub mod tmpfs;
@@ -33,6 +34,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
+
+use open_file::{write_turn, OpenFile, Position};
 
 /// Maximum open files per process.
 pub const MAX_FDS_PER_PROCESS: usize = 1024;
@@ -353,11 +356,69 @@ fn dec_pin(mount_idx: usize, inode: u64) -> bool {
     }
 }
 
-/// Does a descriptor of any process refer to this inode?  Takes `PROCESS_TABLE`.
-fn inode_is_open(mount_idx: usize, inode: u64) -> bool {
-    crate::proc::PROCESS_TABLE.lock().iter().any(|p| {
+/// Files that a thread uses though no descriptor table may show it, as `(thread,
+/// mount, inode)`; see [`InodeHold`].
+static HELD_INODES: Mutex<Vec<(crate::proc::Tid, usize, u64)>> = Mutex::new(Vec::new());
+
+/// Keeps a file without a name alive for the thread that made it, like an open
+/// descriptor: in a transfer, whose descriptor another thread may close, and in
+/// fork(2) until the child's descriptors are in the process table.
+///
+/// Unlike a pin it does not outlive its thread: one that is killed in the disk
+/// driver never drops it, and [`forget_killed_holders`] does.
+pub struct InodeHold {
+    tid: crate::proc::Tid,
+    mount_idx: usize,
+    inode: u64,
+}
+
+impl InodeHold {
+    /// Call in the `PROCESS_TABLE` hold that found a descriptor of the file, so
+    /// that there is no moment at which neither of the two is seen.
+    pub fn new(mount_idx: usize, inode: u64) -> Self {
+        let tid = crate::proc::current_tid();
+        HELD_INODES.lock().push((tid, mount_idx, inode));
+        Self { tid, mount_idx, inode }
+    }
+}
+
+/// Drop it with no lock held: this may free the file.
+impl Drop for InodeHold {
+    fn drop(&mut self) {
+        let this = (self.tid, self.mount_idx, self.inode);
+        {
+            let mut held = HELD_INODES.lock();
+            if let Some(i) = held.iter().rposition(|h| *h == this) { held.swap_remove(i); }
+        }
+        try_free_orphan_inode(self.mount_idx, self.inode);
+    }
+}
+
+/// Drop the holds of threads that were killed and have left the CPU.  Call with
+/// no lock held.
+pub fn forget_killed_holders() {
+    let holders: Vec<_> = HELD_INODES.lock().iter().map(|h| h.0).collect();
+    for tid in holders.into_iter().filter(|&tid| crate::proc::never_runs_again(tid)) {
+        HELD_INODES.lock().retain(|h| h.0 != tid);
+    }
+}
+
+fn inode_is_held(mount_idx: usize, inode: u64) -> bool {
+    HELD_INODES.lock().iter().any(|&(_, m, n)| m == mount_idx && n == inode)
+}
+
+/// Does a descriptor of any process refer to this inode, or a thread that has or
+/// had one (see [`InodeHold`])?
+fn is_open_in(procs: &[crate::proc::Process], mount_idx: usize, inode: u64) -> bool {
+    inode_is_held(mount_idx, inode) || procs.iter().any(|p| {
         p.file_descriptors.iter().flatten().any(|f| f.mount_idx == mount_idx && f.inode == inode)
     })
+}
+
+/// [`is_open_in`] for a caller that holds no lock.
+fn inode_is_open(mount_idx: usize, inode: u64) -> bool {
+    if inode_is_held(mount_idx, inode) { forget_killed_holders(); }
+    is_open_in(&crate::proc::PROCESS_TABLE.lock(), mount_idx, inode)
 }
 
 /// A name of `(mount_idx, inode)` was removed or given to another file: free the
@@ -375,10 +436,21 @@ fn release_unlinked(mount_idx: usize, inode: u64) {
 /// hold it (use [`unpin_inode_deferred`] + [`reap_pending_inodes`] instead).
 fn try_free_orphan_inode(mount_idx: usize, inode: u64) -> bool {
     if !DELETED_INODES.lock().contains(&(mount_idx, inode)) { return false; }
-    let still_open = inode_is_open(mount_idx, inode);
+    if inode_is_held(mount_idx, inode) { forget_killed_holders(); }
     // Another live kernel pin (e.g. an in-flight SCM_RIGHTS descriptor) keeps the
-    // inode alive even after this one was dropped.
-    if still_open || inode_is_pinned(mount_idx, inode) { return false; }
+    // inode alive even after this one was dropped.  All in one hold: a descriptor
+    // goes from a table to a message, or back, in one too.
+    let (in_use, held) = {
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        (is_open_in(&procs, mount_idx, inode) || inode_is_pinned(mount_idx, inode),
+         inode_is_held(mount_idx, inode))
+    };
+    if held {
+        // By a thread that may be killed before it lets go: look again later.
+        let mut pending = PENDING_INODE_REAP.lock();
+        if !pending.contains(&(mount_idx, inode)) { pending.push((mount_idx, inode)); }
+    }
+    if in_use { return false; }
     let was_deleted = {
         let mut dl = DELETED_INODES.lock();
         let before = dl.len();
@@ -637,10 +709,11 @@ pub trait FileSystemOps: Send + Sync {
     fn remove(&self, parent_inode: u64, name: &str) -> VfsResult<()>;
     fn lookup(&self, parent_inode: u64, name: &str) -> VfsResult<u64>;
     fn read(&self, inode: u64, offset: u64, buf: &mut [u8]) -> VfsResult<usize>;
-    /// [`read`](Self::read) through a descriptor, given as (process, number).  It
-    /// matters where the text is made by the read, and a reader that takes it in
-    /// pieces must go on in the same text.
-    fn read_through(&self, _fd: (crate::proc::Pid, usize), inode: u64, offset: u64, buf: &mut [u8])
+    /// [`read`](Self::read) through a descriptor of open file description
+    /// `_description` ([`FileDescriptor::description`]).  It matters where the text
+    /// is made by the read, and a reader that takes it in pieces must go on in the
+    /// same text.
+    fn read_through(&self, _description: u64, inode: u64, offset: u64, buf: &mut [u8])
         -> VfsResult<usize> { self.read(inode, offset, buf) }
     fn write(&self, inode: u64, offset: u64, data: &[u8]) -> VfsResult<usize>;
     fn stat(&self, inode: u64) -> VfsResult<FileStat>;
@@ -833,16 +906,19 @@ pub fn fs_at(idx: usize) -> Option<(Arc<dyn FileSystemOps>, u64)> {
 }
 
 /// File descriptor — an open file handle in a process.
+///
+/// A clone is another descriptor of the same open file description.  Whoever
+/// takes a descriptor out of a table gives it to `proc::release_detached_fd`;
+/// one that is only dropped releases nothing.  So make a clone only for a table or
+/// a message: a close(2) that comes while another one exists is not the last.
 #[derive(Clone)]
 pub struct FileDescriptor {
     /// Inode of the open file.
     pub inode: u64,
     /// Mount index in the MOUNTS table.
     pub mount_idx: usize,
-    /// Current read/write offset.
-    pub offset: u64,
-    /// Open flags.
-    pub flags: u32,
+    /// The open file description: offset and status flags.
+    pub file: Arc<OpenFile>,
     /// File type.
     pub file_type: FileType,
     /// Special: console stdin/stdout/stderr (not backed by VFS inode).
@@ -856,62 +932,62 @@ pub struct FileDescriptor {
 impl FileDescriptor {
     pub fn console_stdin() -> Self {
         Self {
-            inode: 0, mount_idx: 0, offset: 0,
-            flags: flags::O_RDONLY, file_type: FileType::CharDevice,
+            inode: 0, mount_idx: 0,
+            file: OpenFile::new(flags::O_RDONLY), file_type: FileType::CharDevice,
             is_console: true, cloexec: false, open_path: String::new(),
         }
     }
     pub fn console_stdout() -> Self {
         Self {
-            inode: 0, mount_idx: 0, offset: 0,
-            flags: flags::O_WRONLY, file_type: FileType::CharDevice,
+            inode: 0, mount_idx: 0,
+            file: OpenFile::new(flags::O_WRONLY), file_type: FileType::CharDevice,
             is_console: true, cloexec: false, open_path: String::new(),
         }
     }
     pub fn console_stderr() -> Self {
         Self {
-            inode: 0, mount_idx: 0, offset: 0,
-            flags: flags::O_WRONLY, file_type: FileType::CharDevice,
+            inode: 0, mount_idx: 0,
+            file: OpenFile::new(flags::O_WRONLY), file_type: FileType::CharDevice,
             is_console: true, cloexec: false, open_path: String::new(),
         }
     }
     /// Pipe write-end sentinel fd (not backed by VFS inode).
     pub fn pipe_write_end(pipe_id: u64) -> Self {
         Self {
-            inode: pipe_id, mount_idx: usize::MAX, offset: 0,
-            flags: 0x8000_0001, file_type: FileType::Pipe,
+            inode: pipe_id, mount_idx: usize::MAX,
+            file: OpenFile::new(0x8000_0001), file_type: FileType::Pipe,
             is_console: false, cloexec: false, open_path: String::new(),
         }
     }
     /// Pipe read-end sentinel fd (not backed by VFS inode).
     pub fn pipe_read_end(pipe_id: u64) -> Self {
         Self {
-            inode: pipe_id, mount_idx: usize::MAX, offset: 0,
-            flags: 0x8000_0000, file_type: FileType::Pipe,
+            inode: pipe_id, mount_idx: usize::MAX,
+            file: OpenFile::new(0x8000_0000), file_type: FileType::Pipe,
             is_console: false, cloexec: false, open_path: String::new(),
         }
     }
     /// timerfd sentinel fd.  `slot_id` is the index into the timerfd table.
     pub fn timer_fd(slot_id: u64) -> Self {
         Self {
-            inode: slot_id, mount_idx: usize::MAX, offset: 0,
-            flags: 0, file_type: FileType::TimerFd,
+            inode: slot_id, mount_idx: usize::MAX,
+            file: OpenFile::new(0), file_type: FileType::TimerFd,
             is_console: false, cloexec: false, open_path: String::new(),
         }
     }
     /// signalfd sentinel fd.  `slot_id` is the index into the signalfd table.
     pub fn signal_fd(slot_id: u64) -> Self {
         Self {
-            inode: slot_id, mount_idx: usize::MAX, offset: 0,
-            flags: 0, file_type: FileType::SignalFd,
+            inode: slot_id, mount_idx: usize::MAX,
+            file: OpenFile::new(0), file_type: FileType::SignalFd,
             is_console: false, cloexec: false, open_path: String::new(),
         }
     }
     /// inotifyfd sentinel fd.  `slot_id` is the index into the inotify table.
     pub fn inotify_fd(slot_id: u64) -> Self {
         Self {
-            inode: slot_id, mount_idx: usize::MAX, offset: 0,
-            flags: 0, file_type: FileType::InotifyFd,
+            inode: slot_id, mount_idx: usize::MAX,
+            file: OpenFile::new(0), file_type: FileType::InotifyFd,
             is_console: false, cloexec: false, open_path: String::new(),
         }
     }
@@ -919,8 +995,8 @@ impl FileDescriptor {
     pub fn pty_master(pty_n: u8) -> Self {
         use alloc::format;
         Self {
-            inode: pty_n as u64, mount_idx: usize::MAX, offset: 0,
-            flags: flags::O_RDWR, file_type: FileType::PtyMaster,
+            inode: pty_n as u64, mount_idx: usize::MAX,
+            file: OpenFile::new(flags::O_RDWR), file_type: FileType::PtyMaster,
             is_console: false, cloexec: false, open_path: format!("/dev/ptmx"),
         }
     }
@@ -928,8 +1004,8 @@ impl FileDescriptor {
     pub fn pty_slave(pty_n: u8) -> Self {
         use alloc::format;
         Self {
-            inode: pty_n as u64, mount_idx: usize::MAX, offset: 0,
-            flags: flags::O_RDWR, file_type: FileType::PtySlave,
+            inode: pty_n as u64, mount_idx: usize::MAX,
+            file: OpenFile::new(flags::O_RDWR), file_type: FileType::PtySlave,
             is_console: false, cloexec: false, open_path: format!("/dev/pts/{}", pty_n),
         }
     }
@@ -944,7 +1020,7 @@ impl FileDescriptor {
     /// number alone.
     pub fn object_stat(&self) -> Option<FileStat> {
         // An AF_INET descriptor has file type CharDevice; the flag tells.
-        let file_type = if self.mount_idx == usize::MAX && self.flags & crate::syscall::SOCKET_FLAG != 0 {
+        let file_type = if self.mount_idx == usize::MAX && self.flags() & crate::syscall::SOCKET_FLAG != 0 {
             FileType::Socket
         } else {
             self.file_type
@@ -953,7 +1029,7 @@ impl FileDescriptor {
             FileType::CharDevice if self.open_path == "[epoll]" => (8, self.inode + 1, 0, 0o600),
             _ if self.mount_idx != usize::MAX => return None,
             FileType::Pipe => (9, self.inode + 1, 0, 0o600),
-            FileType::Socket if self.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
+            FileType::Socket if self.flags() & crate::syscall::UNIX_SOCKET_FLAG != 0 =>
                 (10, self.inode + 1, 0, 0o777),
             FileType::Socket => (11, self.inode + 1, 0, 0o777),
             FileType::EventFd => (12, self.inode + 1, 0, 0o600),
@@ -2436,7 +2512,7 @@ impl FileRef {
         let procs = crate::proc::PROCESS_TABLE.lock();
         let proc = procs.iter().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
         let fd = proc.file_descriptors.get(fd_num).and_then(|f| f.as_ref()).ok_or(VfsError::BadFd)?;
-        if fd.flags & flags::O_PATH != 0 && !path_ok {
+        if fd.flags() & flags::O_PATH != 0 && !path_ok {
             return Err(VfsError::BadFd);
         }
         Ok(Self::of(fd))
@@ -2821,6 +2897,8 @@ pub fn truncate_path(path: &str, size: u64) -> VfsResult<()> {
     // became zero-filled (grow) or invalid (shrink).  A stat failure leaves
     // the cache as-is rather than aborting the truncate; we conservatively
     // pass old_size == size so only the new EOF boundary page is reconciled.
+    let _hold = InodeHold::new(mount_idx, inode);
+    let _write_turn = write_turn(mount_idx, inode);
     let old_size = fs.stat(inode).map(|s| s.size).unwrap_or(size);
     fs.truncate(inode, size)?;
     crate::mm::cache::truncate_range(mount_idx, inode, old_size, size);
@@ -2833,16 +2911,10 @@ pub fn truncate_path(path: &str, size: u64) -> VfsResult<()> {
 /// file length per POSIX ftruncate(2) so MAP_SHARED mappings and cached
 /// reads observe the zero-filled extension / discarded tail.
 pub fn fd_truncate(pid: crate::proc::Pid, fd_num: usize, size: u64) -> VfsResult<()> {
-    let (mount_idx, inode) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs.iter().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
-        let fd = proc.file_descriptors.get(fd_num)
-            .and_then(|f| f.as_ref())
-            .ok_or(VfsError::BadFd)?;
-        if fd.is_console { return Err(VfsError::Unsupported); }
-        (fd.mount_idx, fd.inode)
-    };
+    let t = transfer(pid, fd_num)?;
+    let (mount_idx, inode) = (t.mount_idx, t.inode);
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
+    let _write_turn = write_turn(mount_idx, inode);
     let old_size = fs.stat(inode).map(|s| s.size).unwrap_or(size);
     fs.truncate(inode, size)?;
     crate::mm::cache::truncate_range(mount_idx, inode, old_size, size);
@@ -2953,8 +3025,7 @@ fn reopen_proc_fd(
     let new_fd = FileDescriptor {
         inode,
         mount_idx,
-        offset: 0,
-        flags: new_flags,
+        file: OpenFile::new(new_flags),
         file_type,
         is_console,
         cloexec,
@@ -3026,7 +3097,7 @@ pub fn open_mode(pid: crate::proc::Pid, path: &str, open_flags: u32, mode: u32) 
             // nameless sentinel fd).  Any other result (success or a hard error)
             // is returned directly.
             Err(VfsError::NotFound) => {}
-            other => return other.inspect(|&fd| procfs::forget_reader(pid, fd)),
+            other => return other,
         }
     }
 
@@ -3072,6 +3143,7 @@ pub fn open_mode(pid: crate::proc::Pid, path: &str, open_flags: u32, mode: u32) 
         }
     };
 
+    let _hold = InodeHold::new(mount_idx, inode); // until the descriptor is in the table
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
     let file_stat = fs.stat(inode)?;
     let file_type = file_stat.file_type;
@@ -3093,6 +3165,7 @@ pub fn open_mode(pid: crate::proc::Pid, path: &str, open_flags: u32, mode: u32) 
         };
 
     if has(flags::O_TRUNC) && !newly_created && file_type == FileType::RegularFile {
+        let _write_turn = write_turn(mount_idx, inode);
         fs.truncate(inode, 0)?;
         // Page-cache coherence (POSIX open(2) O_TRUNC + ftruncate(2)):
         // discard every cached page of the now-empty file so a subsequent
@@ -3104,8 +3177,7 @@ pub fn open_mode(pid: crate::proc::Pid, path: &str, open_flags: u32, mode: u32) 
     let fd = FileDescriptor {
         inode,
         mount_idx,
-        offset: 0,
-        flags: open_flags | dev_flags,
+        file: OpenFile::new(open_flags | dev_flags),
         // PtySlave is a descriptor that counts as an end of the pair.  One made
         // with O_PATH only names the node.
         file_type: if file_type == FileType::PtySlave { FileType::CharDevice } else { file_type },
@@ -3141,8 +3213,6 @@ pub fn open_mode(pid: crate::proc::Pid, path: &str, open_flags: u32, mode: u32) 
         }
     };
 
-    procfs::forget_reader(pid, fd_idx);
-
     // Fire inotify events now that locks are released.
     // O_CREAT on a new file: fire IN_CREATE then IN_OPEN.
     // Existing file open: fire IN_OPEN only.
@@ -3160,78 +3230,108 @@ pub fn open_mode(pid: crate::proc::Pid, path: &str, open_flags: u32, mode: u32) 
 }
 
 /// Close a file descriptor.
-/// Implements C5 (unlink-on-last-close): if the file was unlinked while open,
-/// its inode is freed when the last fd pointing to it is closed.
 pub fn close(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<()> {
-    // Extract fd info and clear the slot atomically under PROCESS_TABLE.
-    let closed = {
+    let fd = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         let proc = procs.iter_mut().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
-        if fd_num >= proc.file_descriptors.len() { return Err(VfsError::BadFd); }
-        let fd_opt = &mut proc.file_descriptors[fd_num];
-        if fd_opt.is_none() { return Err(VfsError::BadFd); }
-        fd_opt.take().map(|fd| {
-            (fd.mount_idx, fd.inode, fd.is_console, fd.file_type, fd.flags, fd.open_path.clone(), fd.offset,
-             FileRef::of(&fd))
-        })
+        proc.file_descriptors.get_mut(fd_num).and_then(|slot| slot.take()).ok_or(VfsError::BadFd)?
     };
+    close_detached(pid, fd);
+    Ok(())
+}
 
-    if let Some((mount_idx, inode, is_console, file_type, open_flags, open_path, write_off, file)) = closed {
-        // Release POSIX locks held by this pid on the closed inode (C1).
-        if !is_console && mount_idx != usize::MAX {
-            FILE_LOCKS.lock().retain(|l| !(l.mount_idx == mount_idx && l.inode == inode && l.pid == pid));
-        }
+/// `fd` was taken out of `pid`'s table by close(2), dup2(2), execve(2) or the end
+/// of the process: release it.  Call with no lock held.
+pub fn close_detached(pid: crate::proc::Pid, fd: FileDescriptor) {
+    // "All locks associated with a file for a given process shall be removed when
+    // a file descriptor for that file is closed by that process" (POSIX fcntl()).
+    if !fd.is_console && fd.mount_idx != usize::MAX {
+        FILE_LOCKS.lock().retain(|l|
+            !(l.mount_idx == fd.mount_idx && l.inode == fd.inode && l.pid == pid));
+    }
+    crate::proc::release_detached_fd(fd);
+}
 
-        // Anonymous-pipe end: drop the appropriate reader/writer count
-        // on the underlying `Pipe` object.  When the count reaches zero,
-        // peers parked on the other end are woken so they observe EOF or
-        // `EPIPE` (per POSIX `read(2)` / `write(2)`).  Without this, a
-        // `close(2)` only clears the fd table slot — leaving the pipe's
-        // writer count above zero indefinitely and stranding a `read(2)`
-        // call that is waiting for the last writer to hang up.  This is
-        // the kernel-side gate for musl's posix_spawn(3) cancel-pipe
-        // pattern (W101 sc=1972 plateau).
-        if file_type == FileType::Pipe
-            && mount_idx == usize::MAX
-            && open_flags & 0x8000_0000 != 0
-        {
-            if open_flags & 1 == 1 {
-                crate::ipc::pipe::pipe_close_writer(inode);
-            } else {
-                crate::ipc::pipe::pipe_close_reader(inode);
+/// The last descriptor of an open regular file was closed at offset `offset`.
+fn note_file_closed(open_path: &str, writable: bool, offset: u64) {
+    let close_mask = if writable {
+        crate::ipc::inotify::IN_CLOSE_WRITE
+    } else {
+        crate::ipc::inotify::IN_CLOSE_NOWRITE
+    };
+    let (parent_dir, filename) = split_parent_name(open_path);
+    crate::ipc::inotify::notify_event(parent_dir, filename, close_mask, 0);
+
+    // firefox-test screenshot-write gate: the renderer just closed a file it
+    // wrote to.  If it is the registered `--screenshot` path and carries bytes,
+    // emit `[GATE] png-write` exactly once — the genuine "the PNG was written
+    // and closed" signal (vs the stat/resolve probes that previously stood in
+    // for it).  A non-zero offset means that content was written.
+    maybe_emit_png_write_gate(open_path, writable, offset);
+}
+
+/// What a transfer needs to know about a descriptor.  Taken in one look at the
+/// table: another thread may close it, and reuse its number, at any moment.
+struct Transfer {
+    mount_idx: usize,
+    inode: u64,
+    description: u64,
+    flags: u32,
+    file_type: FileType,
+    open_path: String,
+    /// `None` for what has no offset, such as a device.
+    position: Option<Arc<Position>>,
+    /// The descriptor may be the last one, and be closed before this is over.
+    _hold: Option<InodeHold>,
+}
+
+fn transfer(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<Transfer> {
+    let procs = crate::proc::PROCESS_TABLE.lock();
+    let proc = procs.iter().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
+    let fd = proc.file_descriptors.get(fd_num)
+        .and_then(|f| f.as_ref())
+        .ok_or(VfsError::BadFd)?;
+    if fd.is_console { return Err(VfsError::Unsupported); }
+    Ok(Transfer {
+        mount_idx: fd.mount_idx, inode: fd.inode, description: fd.description(), flags: fd.flags(),
+        file_type: fd.file_type, open_path: fd.open_path.clone(), position: fd.position(),
+        _hold: fd.hold(),
+    })
+}
+
+/// readv(2) or writev(2) of `segments`, `[address, length]` each, on something
+/// with an offset: one step, like a single read(2) or write(2).  The descriptor
+/// is looked up once, so all of it goes to one file, and no second turn is
+/// waited for, even if another thread puts another file at `fd_num` meanwhile.
+///
+/// `None` if `fd_num` is not open or has no offset: the caller then takes the
+/// segments one by one.
+pub fn fd_transfer_vector(
+    pid: crate::proc::Pid, fd_num: usize, segments: &[[u64; 2]], writing: bool,
+) -> Option<VfsResult<usize>> {
+    let t = transfer(pid, fd_num).ok()?;
+    let position = t.position.as_ref()?;
+    let _turn = position.take_turn();
+    let _write_turn = writing.then(|| write_turn(t.mount_idx, t.inode));
+    let mut total = 0;
+    for &[base, len] in segments.iter().filter(|s| s[1] != 0) {
+        let (offset, len) = (position.get(), len as usize);
+        let done = if writing {
+            write_at(&t, offset, base as *const u8, len)
+        } else {
+            read_at(pid, &t, offset, base as *mut u8, len).map(|n| (n, offset + n as u64))
+        };
+        match done {
+            Ok((n, end)) => {
+                position.set(end);
+                total += n;
+                if n < len { break; } // what was transferred is a prefix
             }
-        }
-
-        crate::drivers::pty::closed_end(file_type, inode);
-
-        // C5: unlink-on-last-close — check if this inode was deferred-deleted.
-        if let Some(file) = file {
-            try_free_orphan_inode(file.mount, file.inode);
-        }
-
-        // Fire inotify IN_CLOSE_WRITE or IN_CLOSE_NOWRITE for regular files.
-        if !is_console && file_type == FileType::RegularFile && mount_idx != usize::MAX {
-            procfs::forget_reader(pid, fd_num);
-            let writable = open_flags & (flags::O_WRONLY | flags::O_RDWR) != 0;
-            let close_mask = if writable {
-                crate::ipc::inotify::IN_CLOSE_WRITE
-            } else {
-                crate::ipc::inotify::IN_CLOSE_NOWRITE
-            };
-            let (parent_dir, filename) = split_parent_name(&open_path);
-            crate::ipc::inotify::notify_event(parent_dir, filename, close_mask, 0);
-
-            // firefox-test screenshot-write gate: the renderer just closed a
-            // file it wrote to.  If it is the registered `--screenshot` path
-            // and carries bytes, emit `[GATE] png-write` exactly once — the
-            // genuine "the PNG was written and closed" signal (vs the stat/
-            // resolve probes that previously stood in for it).  `write_off`
-            // is the fd's offset at close: non-zero ⇒ content was written.
-            maybe_emit_png_write_gate(&open_path, writable, write_off);
+            Err(e) if total == 0 => return Some(Err(e)),
+            Err(_) => break,
         }
     }
-
-    Ok(())
+    Some(Ok(total))
 }
 
 /// Read from a file descriptor.
@@ -3256,7 +3356,27 @@ pub fn close(pid: crate::proc::Pid, fd_num: usize) -> VfsResult<()> {
 /// Block-backed filesystems (ext2 / fat32) are not in-memory and re-read the
 /// on-disk image, so they are unaffected and skip the overlay.
 pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize) -> VfsResult<usize> {
-    // SMAP bracket — fd_read writes data into `buf` which is typically
+    let t = transfer(pid, fd_num)?;
+    let Some(position) = &t.position else { return read_at(pid, &t, 0, buf, count) };
+    let _turn = position.take_turn();
+    let offset = position.get();
+    let n = read_at(pid, &t, offset, buf, count)?;
+    position.set(offset + n as u64);
+    Ok(n)
+}
+
+/// pread(2): read at `offset`; the descriptor's own offset is neither used nor
+/// moved.
+pub fn fd_read_at(
+    pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize, offset: u64,
+) -> VfsResult<usize> {
+    read_at(pid, &transfer(pid, fd_num)?, offset, buf, count)
+}
+
+fn read_at(
+    pid: crate::proc::Pid, from: &Transfer, offset: u64, buf: *mut u8, count: usize,
+) -> VfsResult<usize> {
+    // SMAP bracket — this writes data into `buf` which is typically
     // a user-VA from the syscall path.  The function does not call
     // `schedule()` internally; it is a pure-kernel critical section
     // wrapping FS / device / IPC reads.  Holding the guard across the
@@ -3267,15 +3387,7 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
     // because SMAP only fires on PTE.U=1 pages.  See Intel SDM Vol. 3A
     // §4.6.1 (SMAP enforcement).
     let _smap_g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let (mount_idx, inode, offset, flags, file_type, open_path) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs.iter().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
-        let fd = proc.file_descriptors.get(fd_num)
-            .and_then(|f| f.as_ref())
-            .ok_or(VfsError::BadFd)?;
-        if fd.is_console { return Err(VfsError::Unsupported); }
-        (fd.mount_idx, fd.inode, fd.offset, fd.flags, fd.file_type, fd.open_path.clone())
-    };
+    let &Transfer { mount_idx, inode, flags, file_type, ref open_path, .. } = from;
 
     // ── Special fd types (timerfd / signalfd / inotifyfd) ──────────────────
     match file_type {
@@ -3446,7 +3558,7 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
                     }
                     let want = (count - done).min(chunk_cap);
                     let got = fs.read_through(
-                        (pid, fd_num),
+                        from.description,
                         inode,
                         offset + done as u64,
                         &mut bounce[..want],
@@ -3576,15 +3688,6 @@ pub fn fd_read(pid: crate::proc::Pid, fd_num: usize, buf: *mut u8, count: usize)
                 }
             }
 
-            // Update offset.
-            {
-                let mut procs = crate::proc::PROCESS_TABLE.lock();
-                let proc = procs.iter_mut().find(|p| p.pid == pid).unwrap();
-                if let Some(Some(fd)) = proc.file_descriptors.get_mut(fd_num) {
-                    fd.offset += n as u64;
-                }
-            }
-
             Ok(n)
         }
     }
@@ -3597,22 +3700,32 @@ pub fn generate_proc_status_for_test(pid: crate::proc::Pid) -> alloc::vec::Vec<u
 
 /// Write to a file descriptor.
 pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usize) -> VfsResult<usize> {
-    // SMAP bracket — fd_write reads from `buf` which is typically a
+    let t = transfer(pid, fd_num)?;
+    let Some(position) = &t.position else { return write_at(&t, 0, buf, count).map(|(n, _)| n) };
+    let _turn = position.take_turn();
+    let (n, end) = write_at(&t, position.get(), buf, count)?;
+    position.set(end);
+    Ok(n)
+}
+
+/// pwrite(2): write at `offset`; the descriptor's own offset is neither used nor
+/// moved.  With O_APPEND the data goes to the end of the file nevertheless.
+pub fn fd_write_at(
+    pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usize, offset: u64,
+) -> VfsResult<usize> {
+    write_at(&transfer(pid, fd_num)?, offset, buf, count).map(|(n, _)| n)
+}
+
+/// Returns the number of bytes written and the offset after the last of them.
+fn write_at(to: &Transfer, offset: u64, buf: *const u8, count: usize) -> VfsResult<(usize, u64)> {
+    let _write_turn = to.position.is_some().then(|| write_turn(to.mount_idx, to.inode));
+    // SMAP bracket — this reads from `buf` which is typically a
     // user-VA from the syscall path.  Same rationale as `fd_read`:
     // pure-kernel critical section, no schedule points, all leaf
     // reads against `buf` covered by a single guard.
     let _smap_g = unsafe { crate::arch::x86_64::smap::UserGuard::new() };
-    let (mount_idx, inode, offset, append, fd_flags, file_type, open_path) = {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs.iter().find(|p| p.pid == pid).ok_or(VfsError::InvalidArg)?;
-        let fd = proc.file_descriptors.get(fd_num)
-            .and_then(|f| f.as_ref())
-            .ok_or(VfsError::BadFd)?;
-        if fd.is_console { return Err(VfsError::Unsupported); }
-        (fd.mount_idx, fd.inode, fd.offset,
-         fd.flags & flags::O_APPEND != 0, fd.flags, fd.file_type,
-         fd.open_path.clone())
-    };
+    let &Transfer { mount_idx, inode, flags: fd_flags, file_type, ref open_path, .. } = to;
+    let append = fd_flags & flags::O_APPEND != 0;
 
     // Terminals can block and are written to through `syscall::terminal_rw`.
     if matches!(file_type, FileType::PtyMaster | FileType::PtySlave) { return Err(VfsError::Unsupported); }
@@ -3620,7 +3733,7 @@ pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usi
 
     // Special character devices: accept writes silently.
     if fd_flags & (0x0400_0000 | 0x0200_0000 | 0x0100_0000) != 0 {
-        return Ok(count); // /dev/null, /dev/zero, /dev/urandom — discard
+        return Ok((count, offset)); // /dev/null, /dev/zero, /dev/urandom — discard
     }
 
     // bit 23 (0x0080_0000) = /dev/dsp — forward PCM data to AC97 DMA ring.
@@ -3628,7 +3741,7 @@ pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usi
     // producing 16-bit little-endian stereo PCM at the configured rate).
     if fd_flags & 0x0080_0000 != 0 {
         let n = crate::drivers::ac97::play_buffer(data);
-        return Ok(n);
+        return Ok((n, offset));
     }
 
     // bit 22 (0x0040_0000) = /dev/vport0p0 — push bytes to virtio-serial tx.
@@ -3636,7 +3749,7 @@ pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usi
     #[cfg(feature = "qga")]
     if fd_flags & 0x0040_0000 != 0 {
         let n = crate::drivers::virtio_serial::write(data);
-        return Ok(n);
+        return Ok((n, offset));
     }
 
     // Snapshot the FS handle once and drop MOUNTS before the FS dispatch:
@@ -3677,7 +3790,12 @@ pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usi
             // Copy the user bytes into the kernel bounce buffer (the read of
             // `data` may fault the user pages in — MOUNTS already dropped).
             bounce[..want].copy_from_slice(&data[done..done + want]);
-            let put = fs.write(inode, write_offset + done as u64, &bounce[..want])?;
+            let put = match fs.write(inode, write_offset + done as u64, &bounce[..want]) {
+                Ok(put) => put,
+                // What was written before counts, and moves the offset.
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            };
             done += put;
             if put < want {
                 break; // short write — the backing store accepted no more.
@@ -3699,22 +3817,13 @@ pub fn fd_write(pid: crate::proc::Pid, fd_num: usize, buf: *const u8, count: usi
         crate::mm::cache::update_range(mount_idx, inode, write_offset, &data[..n]);
     }
 
-    // Update offset.
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let proc = procs.iter_mut().find(|p| p.pid == pid).unwrap();
-        if let Some(Some(fd)) = proc.file_descriptors.get_mut(fd_num) {
-            fd.offset = write_offset + n as u64;
-        }
-    }
-
     // Fire IN_MODIFY on the parent directory (and self-watches on the file).
     if file_type == FileType::RegularFile && mount_idx != usize::MAX {
         let (parent_dir, filename) = split_parent_name(&open_path);
         crate::ipc::inotify::notify_event(parent_dir, filename, crate::ipc::inotify::IN_MODIFY, 0);
     }
 
-    Ok(n)
+    Ok((n, write_offset + n as u64))
 }
 
 // ── Runtime mount / umount ────────────────────────────────────────────────────

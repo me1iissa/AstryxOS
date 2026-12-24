@@ -172,7 +172,7 @@ pub fn dispatch(
                         let mut procs = crate::proc::PROCESS_TABLE.lock();
                         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                             if let Some(Some(f)) = p.file_descriptors.get_mut(fd_num) {
-                                f.flags |= 0x0040_0000;
+                                f.set_flags(0x0040_0000, 0x0040_0000);
                             }
                         }
                         return fd_num as i64;

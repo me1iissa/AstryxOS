@@ -2696,13 +2696,13 @@ fn op_fd_table(req: &str, out: &mut String) {
                     Row {
                         fd: i,
                         kind: ftype_str(fd.file_type),
-                        access: fd_access_mode_str(fd.flags),
-                        flags: fd.flags,
+                        access: fd_access_mode_str(fd.flags()),
+                        flags: fd.flags(),
                         cloexec: fd.cloexec,
                         is_console: fd.is_console,
                         inode: fd.inode,
                         mount_idx: fd.mount_idx,
-                        offset: fd.offset,
+                        offset: fd.offset(),
                         label,
                     }
                 })).collect()
@@ -3018,7 +3018,7 @@ fn op_fd_map(req: &str, out: &mut String) {
                         fd:        i,
                         file_type: fd.file_type,
                         inode:     fd.inode,
-                        flags:     fd.flags,
+                        flags:     fd.flags(),
                         path:      fd.open_path.clone(),
                     });
                 }
@@ -3538,7 +3538,7 @@ fn op_thread_park_audit(req: &str, out: &mut String) {
                 proc_name_string(&p.name),
                 p.file_descriptors.iter().enumerate()
                     .filter_map(|(i, fd)| fd.as_ref().map(|fd|
-                        (i, fd.file_type, fd.inode, fd.flags, fd.open_path.clone())))
+                        (i, fd.file_type, fd.inode, fd.flags(), fd.open_path.clone())))
                     .collect::<Vec<_>>(),
             )).collect(),
         None => Vec::new(), // best-effort: emit per-thread state without FD resolution

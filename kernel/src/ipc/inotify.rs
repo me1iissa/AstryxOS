@@ -121,10 +121,6 @@ struct WatchEntry {
 // ── InotifyInstance ───────────────────────────────────────────────────────────
 
 struct InotifyInstance {
-    /// Descriptors that refer to this instance, in any process's table or in
-    /// flight in an SCM_RIGHTS message.  fork(2) and dup(2) copies refer to the
-    /// same open file description, and close(2) releases it with the last one.
-    refs:    u32,
     watches: Vec<WatchEntry>,
     queue:   Vec<QueuedEvent>,
     /// True when an overflow event is already queued (avoid duplicates).
@@ -134,7 +130,6 @@ struct InotifyInstance {
 impl InotifyInstance {
     fn new() -> Self {
         InotifyInstance {
-            refs:    1,
             watches: Vec::new(),
             queue:   Vec::new(),
             overflow_queued: false,
@@ -288,25 +283,10 @@ pub fn unread_bytes(id: u64) -> usize {
         .map_or(0, |inst| inst.queue.iter().map(QueuedEvent::abi_size).sum())
 }
 
-/// Count one more descriptor that refers to the instance: fork(2) without
-/// CLONE_FILES, dup(2), or a descriptor put into an SCM_RIGHTS message.
-pub fn inc_ref(id: u64) {
-    if let Some(inst) = TABLE.lock().get_mut(id as usize).and_then(|s| s.as_deref_mut()) {
-        inst.refs = inst.refs.saturating_add(1);
-    }
-}
-
-/// Drop one descriptor's reference.  The last one frees the instance, its
-/// watches and its queued events (close(2), inotify(7)).
+/// Free the instance, its watches and its queued events: the last descriptor of
+/// its open file description is closed (`vfs::open_file::last_close`).
 pub fn close(id: u64) {
-    let last = {
-        let mut table = TABLE.lock();
-        let Some(slot) = table.get_mut(id as usize) else { return };
-        match slot {
-            Some(inst) if inst.refs > 1 => { inst.refs -= 1; None }
-            _ => slot.take(),
-        }
-    };
+    let last = TABLE.lock().get_mut(id as usize).and_then(|slot| slot.take());
     drop(last); // a full queue is large: free it with the table unlocked
 }
 

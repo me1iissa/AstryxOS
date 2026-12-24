@@ -64,7 +64,7 @@ use crate::proc::Pid;
 /// The table is indexed by PID without hashing.  Out-of-range PIDs silently
 /// no-op.  About 140 bytes of static memory per entry, and none of the stack:
 /// the report walks the table on whatever kernel stack the timer interrupted.
-pub const METRICS_TABLE_SIZE: usize = if cfg!(feature = "test-mode") { 4096 } else { 1024 };
+pub const METRICS_TABLE_SIZE: usize = if cfg!(feature = "test-mode") { 8192 } else { 1024 };
 
 /// One per-process activity record.  All fields are `AtomicU64` so any CPU
 /// can update them with a single `fetch_add(Relaxed)` in hot paths.

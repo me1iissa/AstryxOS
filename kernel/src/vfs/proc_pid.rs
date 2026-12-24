@@ -220,11 +220,11 @@ pub(crate) fn descriptor_target(fd: &FileDescriptor) -> String {
     if fd.is_console && fd.open_path.is_empty() {
         return String::from("/dev/console"); // one that a session starts with
     }
-    if fd.mount_idx == usize::MAX && fd.flags & 0x4000_0000 != 0 {
+    if fd.mount_idx == usize::MAX && fd.flags() & 0x4000_0000 != 0 {
         // A socket.  An equal number means the same socket, but the two families
         // number theirs independently: AF_UNIX has the slots of its table, and
         // the others follow after them.
-        let first = if fd.flags & crate::syscall::UNIX_SOCKET_FLAG != 0 { 0 }
+        let first = if fd.flags() & crate::syscall::UNIX_SOCKET_FLAG != 0 { 0 }
             else { crate::net::unix::MAX_UNIX_SOCKETS as u64 };
         return format!("socket:[{}]", first + fd.inode);
     }
