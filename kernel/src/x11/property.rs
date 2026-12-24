@@ -52,6 +52,11 @@ impl PropertyList {
 
     fn find(&self, name: u32) -> Option<usize> { self.0.iter().position(|p| p.name == name) }
 
+    /// Type, format and value of a property.
+    pub(super) fn get(&self, name: u32) -> Option<(u32, u8, &[u8])> {
+        self.find(name).map(|i| { let p = &self.0[i]; (p.type_, p.format, &p.data[..]) })
+    }
+
     /// ChangeProperty: `mode` is 0 Replace, 1 Prepend or 2 Append.  Returns the
     /// error code when the property is left as it was.
     pub(super) fn change(&mut self, name: u32, type_: u32, format: u8, value: &[u8], mode: u8)
@@ -108,6 +113,7 @@ impl Server {
     fn property_notify(&self, window: u32, atom: u32, deleted: bool) {
         let ev = event::encode_property_notify(0, window, atom, server_time(), deleted);
         deliver(self, window, proto::EVENT_MASK_PROPERTY_CHANGE, ev);
+        frame::property_changed(self, window, atom);
     }
 }
 

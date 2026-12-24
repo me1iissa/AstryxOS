@@ -854,6 +854,7 @@ fn cmd_desktop() {
         return;
     }
     orbit_println!("Launching desktop...");
+    crate::x11::frame::set_enabled(true);
     crate::gui::desktop::launch_desktop();
     crate::gui::desktop::run_desktop_loop();
 }

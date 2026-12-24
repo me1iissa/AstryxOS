@@ -1728,6 +1728,7 @@ user_pref("security.sandbox.content.level", 0);
             let gui_mode = boot_config::ff_gui_mode();
             crate::gui::terminal::FF_GUI_MODE
                 .store(gui_mode, core::sync::atomic::Ordering::Release);
+            crate::x11::frame::set_enabled(gui_mode);
             serial_println!("[FFTEST] launch mode: {}", if gui_mode { "GUI/X11" } else { "headless" });
             // Debug-only: arm a CoW-private userspace breakpoint at
             // libxul_load_base + <astryx.ubreak=offset> for every Linux process
@@ -1865,7 +1866,8 @@ user_pref("security.sandbox.content.level", 0);
             let mut reactor_iters: u64 = 0;
             loop {
                 reactor_iters += 1;
-                gui::input::pump_input();
+                // The window's title bar works through window messages.
+                if gui_mode { gui::desktop::serve_input(); } else { gui::input::pump_input(); }
                 crate::net::poll();
                 crate::x11::poll();
 
