@@ -3010,8 +3010,8 @@ pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
 }
 
 /// Write a 32-bit value to a virtual address in the CURRENT process's page tables.
-/// Used for CLONE_CHILD_SETTID / CLONE_PARENT_SETTID in the clone3 thread path
-/// (CLONE_VM: parent and child share address space → same CR3).
+/// Used for CLONE_CHILD_SETTID / CLONE_PARENT_SETTID of a new thread
+/// (CLONE_VM: creator and thread share address space → same CR3).
 pub(crate) unsafe fn write_u32_to_user_current(vaddr: u64, val: u32) {
     let cr3 = crate::mm::vmm::get_cr3();
     write_u32_to_user(cr3, vaddr, val);

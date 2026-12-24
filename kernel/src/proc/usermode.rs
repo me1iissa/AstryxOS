@@ -15,6 +15,44 @@ use crate::arch::x86_64::gdt;
 use crate::proc::{self, elf, PROCESS_TABLE, THREAD_TABLE};
 use core::arch::asm;
 
+pub(crate) const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub(crate) const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub(crate) const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+/// Where clone(2) / clone3(2) is to store the ID of a new thread, and which word
+/// to clear when it exits.  User addresses that the caller has range-checked;
+/// 0 = not asked for.
+pub struct ThreadIdWords {
+    parent: u64,
+    child: u64,
+    clear_at_exit: u64,
+}
+
+impl ThreadIdWords {
+    /// From the call's flags and its `parent_tid` and `child_tid` arguments.
+    pub fn from_clone(flags: u64, parent_tid: u64, child_tid: u64) -> Self {
+        let wanted = |flag: u64, addr: u64| if flags & flag != 0 { addr } else { 0 };
+        ThreadIdWords {
+            parent: wanted(CLONE_PARENT_SETTID, parent_tid),
+            child: wanted(CLONE_CHILD_SETTID, child_tid),
+            clear_at_exit: wanted(CLONE_CHILD_CLEARTID, child_tid),
+        }
+    }
+
+    /// Store `tid` in the caller's address space, which is the new thread's too.
+    /// May allocate a page or break copy-on-write: call with no lock held.  A
+    /// word that cannot be written is left alone, and the thread starts anyway.
+    fn store(&self, tid: proc::Tid) {
+        for addr in [self.parent, self.child] {
+            if addr != 0 {
+                // SAFETY: range-checked user address; the store goes through the
+                // page tables in use, with the rights the mapping gives.
+                unsafe { crate::syscall::write_u32_to_user_current(addr, tid as u32); }
+            }
+        }
+    }
+}
+
 /// Create a user-mode thread in an existing process (for clone(CLONE_THREAD)).
 ///
 /// Allocates a kernel stack, starts the thread at `user_mode_bootstrap`,
@@ -22,12 +60,18 @@ use core::arch::asm;
 /// (if `tls != 0`).  Every other register is the caller's at its clone(2) or
 /// clone3(2) call, see [`proc::ForkUserRegs`].
 ///
+/// Everything `id_words` asks for is in place before the thread can run.  Once it
+/// is Ready it may be in user mode, or have exited, before this function returns;
+/// a C library has it read its own ID from the word stored here, and
+/// pthread_join() waits for the word cleared at its exit (clone(2)).
+///
 /// Returns the new thread's TID on success.
 pub fn create_user_thread(
     pid: proc::Pid,
     user_rip: u64,
     user_rsp: u64,
     tls: u64,
+    id_words: ThreadIdWords,
 ) -> Option<proc::Tid> {
     // Capture the parent's register snapshot from the syscall entry frame
     // before creating anything, so a missing frame fails the clone cleanly.
@@ -50,6 +94,12 @@ pub fn create_user_thread(
         proc::kill_unstarted_thread(tid);
         return None;
     };
+
+    // The thread is still Blocked, and no lock is held.  A group exit that begins
+    // after the check above marks the thread Dead, and waits for this CPU to leave
+    // the process's page tables before it frees them (for a limited time, see
+    // `free_process_memory`), so the store does no harm.
+    id_words.store(tid);
 
     // The creator's floating-point environment (POSIX pthread_create); taken
     // here, in the creator's own system call, where its state is live.
@@ -75,11 +125,15 @@ pub fn create_user_thread(
             t.fork_user_regs = parent_regs;
             // Safe to schedule now, unless a group exit has marked it Dead.
             if t.state == proc::ThreadState::Blocked {
+                t.clear_child_tid = id_words.clear_at_exit;
                 t.state = proc::ThreadState::Ready;
             }
         }
     }
 
+    // The thread may be running, or gone, from here on: nothing it needs may be
+    // done later.  The test holds the creator at this hook to check that, so keep
+    // the hook directly behind the region above.
     #[cfg(feature = "test-mode")]
     proc::exit_test_hook::after_clone(tid);
 

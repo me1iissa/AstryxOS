@@ -3519,18 +3519,56 @@ pub mod exit_test_hook {
     /// exit has already marked its threads Dead, the calling one included, and
     /// left this one able to run.  Not decided from the process state: between
     /// the claim of an exit and that marking, a live `tid` is no error.
+    /// Then holds the caller if op 7 of the side channel asked for it (`at_syscall_end`).
     pub fn after_clone(tid: super::Tid) {
         let caller = super::current_tid();
-        let threads = super::THREAD_TABLE.lock();
-        let state = |tid| threads.iter().find(|t| t.tid == tid).map(|t| t.state);
-        let dead = Some(super::ThreadState::Dead);
-        if state(caller) == dead && !matches!(state(tid), None | Some(super::ThreadState::Dead)) {
-            LATE_THREADS.fetch_add(1, Ordering::SeqCst);
+        {
+            let threads = super::THREAD_TABLE.lock();
+            let state = |tid| threads.iter().find(|t| t.tid == tid).map(|t| t.state);
+            let dead = Some(super::ThreadState::Dead);
+            if state(caller) == dead && !matches!(state(tid), None | Some(super::ThreadState::Dead)) {
+                LATE_THREADS.fetch_add(1, Ordering::SeqCst);
+            }
         }
+        if HOLD_CREATOR.compare_exchange(caller, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            hold_until_ended(tid);
+        }
+    }
+
+    /// Thread whose next clone(CLONE_THREAD) is to be held in `after_clone`, once;
+    /// 0 = none.
+    static HOLD_CREATOR: AtomicU64 = AtomicU64::new(0);
+    /// Creators held until their new thread had ended, and those let go because
+    /// it had not within 5 s.
+    static CREATORS_HELD: AtomicU32 = AtomicU32::new(0);
+    static CREATOR_HOLDS_EXPIRED: AtomicU32 = AtomicU32::new(0);
+    /// The two counts above, for a test to compare over its run.
+    pub fn creator_holds() -> [u32; 2] {
+        [&CREATORS_HELD, &CREATOR_HOLDS_EXPIRED].map(|c| c.load(Ordering::SeqCst))
+    }
+
+    /// Sleep, so that the new thread `tid` runs even on one CPU, until it is Dead:
+    /// whatever its creator does after this comes too late for all of its life.
+    /// No lock held, and none taken for longer than one look.
+    fn hold_until_ended(tid: super::Tid) {
+        let ended = || !super::THREAD_TABLE.lock().iter()
+            .any(|t| t.tid == tid && t.state != super::ThreadState::Dead);
+        let ticks = crate::arch::x86_64::irq::get_ticks;
+        let start = ticks();
+        while !ended() {
+            if ticks().wrapping_sub(start) >= 500 {
+                CREATOR_HOLDS_EXPIRED.fetch_add(1, Ordering::SeqCst);
+                crate::serial_println!("[CLONE_TID] new thread {} has not ended after 5 s", tid);
+                return;
+            }
+            super::sleep_ticks(1);
+        }
+        CREATORS_HELD.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn count_lives(on: bool) {
         HOLD.store(false, Ordering::SeqCst);
+        HOLD_CREATOR.store(0, Ordering::SeqCst);
         if on {
             for c in &LIFE { c.store(0, Ordering::SeqCst); }
             LATE_THREADS.store(0, Ordering::SeqCst);
@@ -3659,10 +3697,11 @@ pub mod exit_test_hook {
         }
     }
 
-    /// Every thread of `pid` is waiting for something.
+    /// Every thread of `pid`, except the calling one, is waiting for something.
     pub fn asleep(pid: super::Pid) -> bool {
         use super::ThreadState::{Blocked, Sleeping};
-        super::THREAD_TABLE.lock().iter().filter(|t| t.pid == pid)
+        let me = super::current_tid();
+        super::THREAD_TABLE.lock().iter().filter(|t| t.pid == pid && t.tid != me)
             .all(|t| matches!(t.state, Blocked | Sleeping))
     }
 
@@ -3673,10 +3712,12 @@ pub mod exit_test_hook {
     /// killed by a group exit that ran to completion while it was in the
     /// kernel, which otherwise takes a sibling on another CPU; op 3 makes the
     /// same happen at a point inside a later system call (`arm_group_exit`,
-    /// arg = point << 8 | status); op 4 waits (5 s at most) until every thread
-    /// of process `arg` is asleep, i.e. off the CPU until something wakes it;
+    /// arg = point << 8 | status); op 4 waits (5 s at most) until every other
+    /// thread of process `arg` is asleep, i.e. off the CPU until something wakes it;
     /// op 5 records a stop or continue of a process (`post_child_event`,
-    /// arg = pid << 8 | stop signal, or 0 there for a continue).
+    /// arg = pid << 8 | stop signal, or 0 there for a continue); op 7 holds the
+    /// caller's next clone(CLONE_THREAD) until the new thread has ended
+    /// (`after_clone`).
     ///
     /// Then holds a killed thread, off its address space, until every other
     /// thread of its process is Dead (0.5 s at most), as if the CPU had been
@@ -3691,6 +3732,7 @@ pub mod exit_test_hook {
         if num == 39 && a1 == CTL_MAGIC {
             match op {
                 6 => SIGNAL_AT_FAULT.store(pid << 8 | arg & 0xff, Ordering::SeqCst),
+                7 => HOLD_CREATOR.store(super::current_tid(), Ordering::SeqCst),
                 1 => HOLD.store(arg != 0, Ordering::SeqCst),
                 2 => {
                     super::leave_user_address_space();

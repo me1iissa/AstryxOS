@@ -1311,6 +1311,8 @@ pub fn run() -> ! {
     total += 1;
     if test_exit_release_before_wait() { passed += 1; }
     total += 1;
+    if test_clone_stores_ids_before_thread_runs() { passed += 1; }
+    total += 1;
     if test_fatal_signal_ends_user_mode_loop() { passed += 1; }
     total += 1;
     if test_fatal_signal_ends_loop_on_each_cpu() { passed += 1; }
@@ -18383,6 +18385,72 @@ fn blocked_user_process(name: &str, elf: &[u8], args: &[&str]) -> Option<u64> {
     p.subsystem = crate::win32::SubsystemType::Linux;
     p.parent_pid = 0;
     Some(pid)
+}
+
+/// A new thread finds its ID stored when it starts to run, and its exit clears
+/// the ID and wakes a waiter even if it comes at once (clone(2): the SETTID and
+/// CLEARTID flags; futex(2)).
+///
+/// Runs /disk/bin/clone_tid_test (userspace/clone_tid_test.c), which decides each
+/// case.  Its creating thread is kept in the kernel, just after it made the new
+/// thread runnable, until that has ended (`hook::after_clone`): on its own the
+/// creator nearly always finishes first and hides a store that comes too late.
+/// So a case counts only if the hold happened and did not run into its limit.
+fn test_clone_stores_ids_before_thread_runs() -> bool {
+    use crate::proc::{exit_test_hook as hook, ProcessState, PROCESS_TABLE};
+    const NAME: &str = "clone stores thread IDs before the thread runs";
+    /// clone(2) and clone3(2): three SETTID cases and one CLEARTID case each.
+    const CASES: u32 = 8;
+    test_header!(NAME);
+    let Some(pid) = crate::vfs::read_file("/disk/bin/clone_tid_test").ok()
+        .and_then(|elf| blocked_user_process("clone_tid_test", &elf, &["clone_tid_test"]))
+    else {
+        test_fail!(NAME, "cannot start /disk/bin/clone_tid_test — rebuild data.img");
+        return false;
+    };
+    let pipe = crate::ipc::pipe::create_pipe();
+    crate::proc::attach_stdout_pipe(pid, pipe);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let before = hook::creator_holds();
+    hook::count_lives(true); // opens the program's side channel
+    crate::proc::unblock_process(pid);
+
+    let mut out = alloc::vec::Vec::new();
+    let mut end = None;
+    // Every case can take 5 s for the hold and 5 s for the waiter.
+    yield_until_ticks(100 * crate::arch::x86_64::irq::TICK_HZ, || {
+        let mut buf = [0u8; 512];
+        while let Some(n) = crate::ipc::pipe::pipe_read(pipe, &mut buf) {
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
+        }
+        end = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+            .map(|p| (p.state, p.exit_code, p.term_signal));
+        !matches!(end, Some((s, ..)) if s != ProcessState::Zombie)
+    });
+    hook::count_lives(false);
+    crate::ipc::pipe::pipe_close_reader(pipe);
+    for l in alloc::string::String::from_utf8_lossy(&out).lines() { test_println!("  {}", l); }
+    if !matches!(end, Some((ProcessState::Zombie, ..))) { crate::proc::exit_group_pid(pid, 1); }
+    let _ = crate::proc::waitpid(0, pid as i64);
+    if !was_active { crate::sched::disable(); }
+
+    let now = hook::creator_holds();
+    let [held, expired] = core::array::from_fn(|i| now[i] - before[i]);
+    test_println!("  creators held until their thread had ended: {}, let go after 5 s: {}", held, expired);
+    if held != CASES || expired != 0 {
+        test_fail!(NAME, "nothing proved: {} of {} creators were held until their thread had ended, \
+            {} let go after 5 s; end {:?}", held, CASES, expired, end);
+        return false;
+    }
+    if end != Some((ProcessState::Zombie, 0, 0)) {
+        test_fail!(NAME, "(state, failed cases, signal)={:?} (Zombie expected within 100 s); \
+            see [CLONE_TID] FAIL lines", end);
+        return false;
+    }
+    test_pass!(NAME);
+    true
 }
 
 /// A signal whose action is to end the process ends a program that runs in user
