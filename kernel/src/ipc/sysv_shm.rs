@@ -487,7 +487,7 @@ fn pick_vaddr(pid: u64, size: u64) -> u64 {
     while candidate + size < hint_end {
         let conflict = vs.areas.iter().any(|a| {
             candidate < a.base + a.length && candidate + size > a.base
-        });
+        }) || crate::mm::vma::teardown_conflict(vs.cr3, candidate, candidate + size).is_some();
         if !conflict {
             return candidate;
         }

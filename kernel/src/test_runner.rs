@@ -3461,6 +3461,16 @@ pub fn run() -> ! {
     total += 1;
     if test_746_mapfixed_commit_respects_teardown() { passed += 1; }
 
+    // ── The range of a MAP_FIXED stays reserved until its mapping is recorded ──
+    // First each step in turn, with another thread's calls made at the two
+    // moments that need a second CPU; then a program with five threads.
+    total += 1;
+    if test_map_fixed_range_reserved_until_recorded() { passed += 1; }
+    total += 1;
+    if test_overlapping_map_fixed_calls_take_turns() { passed += 1; }
+    total += 1;
+    if test_map_fixed_threads_program() { passed += 1; }
+
     // ── Test 747: vfork range teardown removes records before clearing PTEs ──
     // The two vfork cleanups ran the phases in the inverse order, leaving a
     // stale record over a range whose entries were being cleared.  Sampled at
@@ -80947,6 +80957,267 @@ fn test_746_mapfixed_commit_respects_teardown() -> bool {
         return false;
     }
 
+    test_pass!(NAME);
+    true
+}
+
+// ── The range of a MAP_FIXED stays reserved until its mapping is recorded ────
+//
+// POSIX.1-2017 mmap(): MAP_FIXED replaces the pages of the range it names.  The
+// range belongs to that call from the moment the old mapping goes until the new
+// one is recorded.  If another thread's mmap() is given an address inside it in
+// between, that thread's new mapping is replaced under it.
+
+const MF_PAGE: u64 = 0x1000;
+const MF_LEN: u64 = 4 * MF_PAGE;
+const MF_RO: u64 = 1;
+const MF_RW: u64 = 3;
+
+fn mf_mmap(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
+    let flags = 0x22 | if fixed { 0x10 } else { 0 }; // MAP_PRIVATE | MAP_ANONYMOUS
+    crate::syscall::dispatch_linux_kernel(9, addr, len, prot, flags, u64::MAX, 0)
+}
+
+fn mf_munmap(addr: i64, len: u64) {
+    if addr > 0 { let _ = crate::syscall::dispatch_linux_kernel(11, addr as u64, len, 0, 0, 0, 0); }
+}
+
+/// The caller's page tables, and the protection of its mapping at `va`.
+fn mf_look(va: u64) -> (u64, Option<u32>) {
+    let pid = crate::proc::current_pid_lockless();
+    let procs = crate::proc::PROCESS_TABLE.lock();
+    procs.iter().find(|p| p.pid == pid).and_then(|p| p.vm_space.as_ref())
+        .map_or((0, None), |s| (s.cr3, s.find_vma(va).map(|v| v.prot as u32)))
+}
+
+/// Back `va` with a fresh frame, as the first write to it would.
+fn mf_touch(va: u64) -> u64 {
+    use crate::mm::vmm::{PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
+    let Some(frame) = crate::mm::pmm::alloc_page() else { return 0 };
+    crate::mm::refcount::page_ref_set(frame, 1);
+    crate::mm::vmm::map_page_in(mf_look(va).0, va, frame, PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE);
+    frame
+}
+
+/// What the other thread was given, the frame behind it, and the reservation
+/// that stands for its munmap().
+static MF_OTHER: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+static MF_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MF_FOREIGN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Another thread maps memory where the system chooses, and writes to it.
+fn mf_other_maps(_base: u64, _len: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    let va = mf_mmap(0, MF_LEN, MF_RW, false);
+    MF_OTHER.store(va, SeqCst);
+    if va > 0 { MF_FRAME.store(mf_touch(va as u64), SeqCst); }
+}
+
+/// Another thread's munmap() of the range is under way, so the replacement has
+/// to wait for it ...
+fn mf_other_unmaps(base: u64, len: u64) {
+    use crate::syscall::map_fixed_test_hook as hook;
+    let slot = crate::mm::vma::teardown_publish(mf_look(base).0, base, base + len);
+    MF_FOREIGN.store(slot, core::sync::atomic::Ordering::SeqCst);
+    hook::arm(&hook::IN_WAIT, mf_other_unmapped);
+}
+
+/// ... and once it is done a third thread maps memory.
+fn mf_other_unmapped(base: u64, len: u64) {
+    crate::mm::vma::teardown_retire(MF_FOREIGN.load(core::sync::atomic::Ordering::SeqCst));
+    mf_other_maps(base, len);
+}
+
+fn test_map_fixed_range_reserved_until_recorded() -> bool {
+    use crate::mm::{pmm::free_page_count, vma::teardown_in_flight_count, vmm::virt_to_phys_in};
+    use crate::syscall::map_fixed_test_hook as hook;
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "MAP_FIXED keeps its range until the mapping is recorded";
+    test_header!(NAME);
+
+    let live = teardown_in_flight_count();
+    let mut free = [0u64; 2];
+    let mut ok = true;
+    // The first round also builds the page tables, so frames are compared after it.
+    for round in 0..2 {
+        let cases: [(&str, fn(u64, u64)); 2] = [
+            ("before the new mapping is recorded", mf_other_maps),
+            ("while waiting for a munmap of the range", mf_other_unmaps),
+        ];
+        for (what, in_gap) in cases {
+            // The highest gap that fits, so also the next one to be handed out
+            // once nothing describes it.
+            let base = mf_mmap(0, MF_LEN, MF_RW, false);
+            if base <= 0 { test_fail!(NAME, "no memory to replace: {}", base); return false; }
+            mf_touch(base as u64);
+            MF_OTHER.store(0, SeqCst);
+            hook::arm(&hook::IN_GAP, in_gap);
+            let got = mf_mmap(base as u64, MF_LEN, MF_RO, true);
+            let (other, frame) = (MF_OTHER.load(SeqCst), MF_FRAME.load(SeqCst));
+            let (cr3, prot) = mf_look(other as u64);
+            let kept = other > 0 && prot == Some(MF_RW as u32)
+                && virt_to_phys_in(cr3, other as u64).map(|p| p & !0xFFF) == Some(frame);
+            test_println!("  round {}, {}: MAP_FIXED at {:#x} = {:#x}, other thread got {:#x}, kept: {}",
+                round, what, base, got, other, kept);
+            if got != base || !kept || teardown_in_flight_count() != live {
+                test_fail!(NAME, "{}: mmap {:#x} (want {:#x}), the other thread's mapping {:#x} kept: {}, \
+                    reservations {} -> {}", what, got, base, other, kept, live, teardown_in_flight_count());
+                ok = false;
+            }
+            mf_munmap(base, MF_LEN);
+            mf_munmap(other, MF_LEN);
+        }
+        free[round] = free_page_count() as u64;
+    }
+    if free[0] != free[1] {
+        test_fail!(NAME, "free frames {} -> {} over the second round", free[0], free[1]);
+        ok = false;
+    }
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+/// Set when the first of two overlapping replacements has its range cleared, and
+/// when the second has to wait; what the first returned; how many reservations
+/// there were while the second waited.
+static MF_FIRST_IN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MF_WAITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MF_FIRST_GOT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+static MF_LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn mf_second_waits(base: u64, len: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    MF_LIVE.store(crate::mm::vma::teardown_in_flight_count(), SeqCst);
+    mf_other_maps(base, len);
+    MF_WAITED.store(true, SeqCst);
+}
+
+/// Only a test may give up the CPU here: this thread is not going to be killed.
+fn mf_first_in_gap(_base: u64, _len: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    MF_FIRST_IN.store(true, SeqCst);
+    yield_until_ticks(100, || MF_WAITED.load(SeqCst));
+}
+
+fn mf_first_thread() {
+    use core::sync::atomic::Ordering::SeqCst;
+    crate::hal::enable_interrupts();
+    let got = mf_mmap(MF_OTHER.load(SeqCst) as u64, MF_LEN, MF_RO, true);
+    MF_FIRST_GOT.store(got, SeqCst);
+    crate::proc::exit_thread(0);
+}
+
+/// Two threads replace overlapping ranges while a third asks for memory: both
+/// succeed, the one that had to wait for the other wins the pages they share,
+/// and it holds no reservation while it waits (POSIX.1-2017 mmap()).
+fn test_overlapping_map_fixed_calls_take_turns() -> bool {
+    use crate::mm::vma::teardown_in_flight_count;
+    use crate::syscall::{map_fixed_test_hook as hook, mmap_fixed_teardown_denied_count as denied};
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "overlapping MAP_FIXED calls take turns";
+    test_header!(NAME);
+    let (live, refused) = (teardown_in_flight_count(), denied());
+    let area = mf_mmap(0, 2 * MF_LEN, MF_RW, false);
+    if area <= 0 { test_fail!(NAME, "no memory to replace: {}", area); return false; }
+    let middle = area + (MF_LEN / 2) as i64;
+    mf_touch(middle as u64);
+
+    MF_FIRST_IN.store(false, SeqCst);
+    MF_WAITED.store(false, SeqCst);
+    MF_FIRST_GOT.store(0, SeqCst);
+    MF_OTHER.store(area, SeqCst); // where the first thread maps
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    hook::arm(&hook::IN_GAP, mf_first_in_gap);
+    let started = crate::proc::create_thread(
+        crate::proc::current_pid_lockless(), "map-fixed-first", mf_first_thread as *const () as u64);
+    let first_in = started.is_some() && yield_until_ticks(500, || MF_FIRST_IN.load(SeqCst));
+    hook::arm(&hook::IN_WAIT, mf_second_waits);
+    let second = mf_mmap(middle as u64, MF_LEN, MF_RW, true);
+    yield_until_ticks(500, || MF_FIRST_GOT.load(SeqCst) != 0);
+    if !was_active { crate::sched::disable(); }
+    hook::IN_WAIT.store(0, SeqCst);
+
+    let first = MF_FIRST_GOT.load(SeqCst);
+    let (waited, during) = (MF_WAITED.load(SeqCst), MF_LIVE.load(SeqCst));
+    let third = MF_OTHER.load(SeqCst);
+    let third_ok = third > 0 && (third >= area + 2 * MF_LEN as i64 || third + MF_LEN as i64 <= area)
+        && mf_look(third as u64).1 == Some(MF_RW as u32);
+    let prots = [area, middle, middle + (MF_LEN - MF_PAGE) as i64].map(|va| mf_look(va as u64).1);
+    let left = teardown_in_flight_count();
+    mf_munmap(area, 2 * MF_LEN);
+    if third != area { mf_munmap(third, MF_LEN); }
+    test_println!("  first {:#x}, second {:#x} (waited: {}), third {:#x}; protections {:?}; \
+        reservations {} -> {} -> {}", first, second, waited, third, prots, live, during, left);
+    let want = [Some(MF_RO as u32), Some(MF_RW as u32), Some(MF_RW as u32)];
+    if !first_in || first != area || second != middle || !waited || !third_ok || prots != want
+        || during != live + 1 || left != live || denied() != refused
+    {
+        test_fail!(NAME, "see the line above; want {:#x}, {:#x}, a wait, a third mapping elsewhere, \
+            {:?}, one reservation during the wait and none left; refused {}",
+            area, middle, want, denied() - refused);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Runs /disk/bin/map_fixed_test (userspace/map_fixed_test.c) twice: threads that
+/// replace, map and unmap at the same time, and processes that exit meanwhile.
+/// Afterwards no reservation is left, none was refused, and the second run gave
+/// back every frame.
+fn test_map_fixed_threads_program() -> bool {
+    use crate::mm::{pmm::free_page_count, vma};
+    use crate::proc::{ProcessState, PROCESS_TABLE};
+    const NAME: &str = "MAP_FIXED under load leaves other threads' memory alone";
+    /// The per-CPU stack caches and the kernel heap move by a few frames.
+    const SLACK: u64 = 64;
+    test_header!(NAME);
+    let state = || (vma::teardown_in_flight_count(), vma::teardown_unreserved_count(),
+                    crate::syscall::mmap_fixed_teardown_denied_count());
+    let before = state();
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let mut free = [0u64; 2];
+    let mut end = None;
+    for f in &mut free {
+        let Some(pid) = crate::vfs::read_file("/disk/bin/map_fixed_test").ok()
+            .and_then(|elf| blocked_user_process("map_fixed_test", &elf, &["map_fixed_test"]))
+        else {
+            if !was_active { crate::sched::disable(); }
+            test_fail!(NAME, "cannot start /disk/bin/map_fixed_test — rebuild data.img");
+            return false;
+        };
+        let pipe = crate::ipc::pipe::create_pipe();
+        crate::proc::attach_stdout_pipe(pid, pipe);
+        crate::proc::unblock_process(pid);
+        let mut out = alloc::vec::Vec::new();
+        yield_until_ticks(120 * crate::arch::x86_64::irq::TICK_HZ, || {
+            let mut buf = [0u8; 512];
+            while let Some(n) = crate::ipc::pipe::pipe_read(pipe, &mut buf) {
+                if n == 0 { break; }
+                out.extend_from_slice(&buf[..n]);
+            }
+            end = PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+                .map(|p| (p.state, p.exit_code, p.term_signal));
+            !matches!(end, Some((s, ..)) if s != ProcessState::Zombie)
+        });
+        crate::ipc::pipe::pipe_close_reader(pipe);
+        for l in alloc::string::String::from_utf8_lossy(&out).lines() { test_println!("  {}", l); }
+        if !matches!(end, Some((ProcessState::Zombie, ..))) { crate::proc::exit_group_pid(pid, 1); }
+        crate::sched::wait_dead_stacks_quiesced();
+        let _ = crate::proc::waitpid(0, pid as i64);
+        *f = free_page_count() as u64;
+        if end != Some((ProcessState::Zombie, 0, 0)) { break; }
+    }
+    if !was_active { crate::sched::disable(); }
+    let after = state();
+    test_println!("  end {:?}; (reservations left, not taken, refused) {:?} -> {:?}; free frames {} -> {}",
+        end, before, after, free[0], free[1]);
+    if end != Some((ProcessState::Zombie, 0, 0)) || after != before || free[1] + SLACK < free[0] {
+        test_fail!(NAME, "see the line above: want (Zombie, 0, 0), equal counts, frames within {}", SLACK);
+        return false;
+    }
     test_pass!(NAME);
     true
 }
