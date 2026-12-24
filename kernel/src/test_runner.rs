@@ -1722,6 +1722,15 @@ pub fn run() -> ! {
     if test_x11_graphics_context() { passed += 1; }
 
     total += 1;
+    if test_x11_text_placement() { passed += 1; }
+
+    total += 1;
+    if test_x11_text_items() { passed += 1; }
+
+    total += 1;
+    if test_x11_font_queries() { passed += 1; }
+
+    total += 1;
     if test_x11_copy_area() { passed += 1; }
 
     total += 1;
@@ -30377,6 +30386,8 @@ fn test_x11_graphics_context() -> bool {
     fn run() -> X11Check {
         let mut c = x11_open()?;
         let (win, gc, plain, pix, kid) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 5);
+        let font = c.base + 6;
+        c.req_name(45, &[font], b"fixed");
         x11_window(&mut c, win, 1, [0, 0, 40, 40], 1, 2, &[0]);
         c.req32(8, 0, &[win]);
         c.req32(53, 24, &[pix, win, x11_pair(40, 40)]);
@@ -30384,7 +30395,7 @@ fn test_x11_graphics_context() -> bool {
         // Every field, in mask order: xor, planes 0x00FF00, foreground 0x00FFFF,
         // tile and stipple, a font, no exposures, no clip mask, dashes.
         c.req32(55, 0, &[gc, win, 0x7F_FFFF, 6, 0xFF00, 0xFFFF, 0x77, 3, 1, 2, 1, 0, 1,
-                         pix, pix, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0]);
+                         pix, pix, 0, 0, font, 0, 0, 0, 0, 0, 1, 2, 0]);
         c.sync_clean()?;
         x11_fill(&mut c, win, gc, [0, 0, 8, 8]);
         x11_pixels("xor through a plane mask", win, &[(0, 0, 0xFF00), (7, 7, 0xFF00), (8, 0, 0)])?;
@@ -30458,6 +30469,311 @@ fn test_x11_graphics_context() -> bool {
         c.sync_error(2, 59, 4)?;
         c.req32(59, 0, &[win, 0]);
         c.sync_error(13, 59, win)
+    }
+    x11_report(NAME, run())
+}
+
+/// What text does to the pixel at (`x`, `y`) when `text` is written with its origin
+/// at `at`: `None` outside the rectangle ImageText fills, or whether the pixel
+/// belongs to a character.
+fn x11_ink(text: &[u8], bold: bool, at: (i32, i32), x: i32, y: i32) -> Option<bool> {
+    let (across, row) = (x - at.0, y - (at.1 - 12));
+    if across < 0 || !(0..16).contains(&row) { return None; }
+    let bits = match *text.get(across as usize / 8)? {
+        ch @ 0x20..=0x7E => crate::gui::compositor::VGA_FONT_8X16[(ch as usize - 0x20) * 16 + row as usize],
+        _ => 0,
+    };
+    let bits = if bold { bits | bits >> 1 } else { bits };
+    Some(bits >> (7 - across % 8) & 1 != 0)
+}
+
+/// Fail unless every pixel of a 64x40 window is as `want` says, then clear it.
+fn x11_picture(c: &mut X11TestClient, what: &str, id: u32, want: impl Fn(i32, i32) -> u32) -> X11Check {
+    c.sync_clean().map_err(|e| alloc::format!("{}: {}", what, e))?;
+    for (x, y) in (0..40).flat_map(|y| (0..64).map(move |x| (x, y))) {
+        let (got, want) = (x11_pixel(id, x as u32, y as u32), want(x, y));
+        x11_want!(got == want, "{}: pixel ({},{}) is {:#x}, want {:#x}", what, x, y, got, want);
+    }
+    c.req32(61, 0, &[id, 0, 0]);
+    Ok(())
+}
+
+/// One of the four text requests; `tail` is a string or a list of items.
+fn x11_text(c: &mut X11TestClient, op: u8, count: u8, draw: u32, gc: u32, at: (i32, i32), tail: &[u8]) {
+    let mut body = x11_words(&[draw, gc, x11_pair(at.0, at.1)]);
+    body.extend_from_slice(tail);
+    c.req(op, count, &body);
+}
+
+/// The y of a text request is the baseline, in windows and in pixmaps, and text
+/// obeys the graphics context.
+fn test_x11_text_placement() -> bool {
+    const NAME: &str = "X11 core text stands on its baseline and obeys the graphics context";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const PAPER: u32 = 0x10;
+        const FG: u32 = 0xF0;
+        const BG: u32 = 0xB0;
+        let mut c = x11_open()?;
+        let (win, gc, plain, pix, bare) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 5);
+        x11_window(&mut c, win, 1, [0, 0, 64, 40], 1, 2, &[PAPER]);
+        c.req32(8, 0, &[win]);
+        c.req32(55, 0, &[gc, win, 0xC, FG, BG]);
+        c.req32(55, 0, &[plain, win, 4, PAPER]);
+        c.req32(53, 24, &[pix, win, x11_pair(64, 40)]);
+        // The third character has no glyph: it is blank, and as wide as the others.
+        let text = b"Ag\xE9|";
+        let poly = [&[4, 0], &text[..]].concat();
+        let image = |at, x, y| x11_ink(text, false, at, x, y).map_or(PAPER, |ink| if ink { FG } else { BG });
+        let glyphs = |at, x, y| if x11_ink(text, false, at, x, y) == Some(true) { FG } else { PAPER };
+        // Well inside, and cut off at each edge.
+        for at in [(5, 20), (-12, 5), (45, 38), (0, 60), (0, -20)] {
+            x11_text(&mut c, 76, 4, win, gc, at, text);
+            x11_picture(&mut c, "ImageText8", win, |x, y| image(at, x, y))?;
+            x11_text(&mut c, 74, 0, win, gc, at, &poly);
+            x11_picture(&mut c, "PolyText8", win, |x, y| glyphs(at, x, y))?;
+        }
+        let at = (5, 20);
+        for (op, count, tail) in [(76, 4, &text[..]), (74, 0, &poly[..])] {
+            x11_fill(&mut c, pix, plain, [0, 0, 64, 40]);
+            x11_text(&mut c, op, count, pix, gc, at, tail);
+            c.req32(62, 0, &[pix, win, plain, 0, 0, x11_pair(64, 40)]);
+            x11_picture(&mut c, "text in a pixmap", win,
+                |x, y| if op == 76 { image(at, x, y) } else { glyphs(at, x, y) })?;
+        }
+
+        // PolyText goes through the function, which ImageText ignores.
+        c.req32(56, 0, &[gc, 1, 6]);
+        x11_text(&mut c, 74, 0, win, gc, at, &poly);
+        x11_picture(&mut c, "PolyText8 with xor", win,
+            |x, y| if glyphs(at, x, y) == FG { PAPER ^ FG } else { PAPER })?;
+        x11_text(&mut c, 76, 4, win, gc, at, text);
+        x11_picture(&mut c, "ImageText8 with xor", win, |x, y| image(at, x, y))?;
+        c.req32(56, 0, &[gc, 1, 3]);
+
+        c.req32(59, 0, &[gc, 0, x11_pair(8, 11), x11_pair(9, 7)]);
+        let inside = |x, y| (8..17).contains(&x) && (11..18).contains(&y);
+        x11_text(&mut c, 76, 4, win, gc, at, text);
+        x11_picture(&mut c, "clipped ImageText8", win, |x, y| if inside(x, y) { image(at, x, y) } else { PAPER })?;
+        x11_text(&mut c, 74, 0, win, gc, at, &poly);
+        x11_picture(&mut c, "clipped PolyText8", win, |x, y| if inside(x, y) { glyphs(at, x, y) } else { PAPER })?;
+        c.req32(56, 0, &[gc, 1 << 19, 0]);
+
+        // Between the glyphs of PolyText a window without a background stays unpainted.
+        c.req32(10, 0, &[win]);
+        x11_window(&mut c, bare, 1, [0, 0, 64, 40], 1, 0, &[]);
+        c.req32(8, 0, &[bare]);
+        x11_text(&mut c, 74, 0, bare, gc, at, &poly);
+        c.sync_clean()?;
+        let screen = x11_screen();
+        for (x, y) in (0..40).flat_map(|y| (0..64).map(move |x| (x, y))) {
+            let want = if glyphs(at, x, y) == FG { FG } else { X11_DESKTOP };
+            let got = screen[(y * 1024 + x) as usize];
+            x11_want!(got == want, "unpainted window: ({},{}) is {:#x}, want {:#x}", x, y, got, want);
+        }
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// PolyText8, PolyText16 and ImageText16: items, fonts, two-byte characters, errors.
+fn test_x11_text_items() -> bool {
+    const NAME: &str = "X11 text items: strings, deltas, font changes, two-byte characters, errors";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const PAPER: u32 = 0x10;
+        const FG: u32 = 0xF0;
+        const BG: u32 = 0xB0;
+        const LENGTH: u8 = 16;
+        let mut c = x11_open()?;
+        let (win, gc, thin, bold, none) = (c.base + 1, c.base + 2, c.base + 3, c.base + 4, c.base + 9);
+        x11_window(&mut c, win, 1, [0, 0, 64, 40], 1, 2, &[PAPER]);
+        c.req32(8, 0, &[win]);
+        c.req_name(45, &[thin], b"fixed");
+        c.req_name(45, &[bold], b"-*-fixed-bold-r-*-iso8859-1");
+        c.req32(55, 0, &[gc, win, 0x400C, FG, BG, thin]);
+        c.sync_clean()?;
+        let at = (4, 20);
+        // Characters with their weight and x position, as they should appear.
+        let drawn = |parts: &[(&[u8], bool, i32)], x: i32, y: i32| {
+            let ink = parts.iter().any(|p| x11_ink(p.0, p.1, (p.2, 20), x, y) == Some(true));
+            if ink { FG } else { PAPER }
+        };
+        let shift = |id: u32| { let b = id.to_be_bytes(); [255, b[0], b[1], b[2], b[3]] };
+        let cases: [(&str, u8, alloc::vec::Vec<u8>, &[(&[u8], bool, i32)]); 7] = [
+            ("two strings", 74, b"\x01\x00A\x02\x03bc".to_vec(), &[(b"A", false, 4), (b"bc", false, 15)]),
+            ("a delta alone, and one to the left", 74, b"\x00\x0A\x01\x00A\x01\xE0b".to_vec(),
+                &[(b"A", false, 14), (b"b", false, -10)]),
+            // Two bytes are left over; what is in them does not matter.
+            ("padding", 74, b"\x02\x00AB\x02\x00CD\x00\x00xy".to_vec(), &[(b"ABCD", false, 4)]),
+            ("two-byte characters", 75, b"\x03\x00\x00A\x01A\x00b\x01\x01\x00c".to_vec(),
+                &[(b"A b", false, 4), (b"c", false, 29)]),
+            ("no item", 74, alloc::vec![], &[]),
+            ("a change to bold", 74, [&b"\x01\x00A"[..], &shift(bold), b"\x01\x00B"].concat(),
+                &[(b"A", false, 4), (b"B", true, 12)]),
+            ("which stays in the context", 75, b"\x01\x00\x00M".to_vec(), &[(b"M", true, 4)]),
+        ];
+        for (what, op, items, parts) in cases {
+            x11_text(&mut c, op, 0, win, gc, at, &items);
+            x11_picture(&mut c, what, win, |x, y| drawn(parts, x, y))?;
+        }
+        // A context keeps its font when the font is closed.
+        c.req32(46, 0, &[bold]);
+        x11_text(&mut c, 77, 3, win, gc, at, b"\x00M\x01M\x00g");
+        x11_picture(&mut c, "ImageText16", win, |x, y| match x11_ink(b"M g", true, at, x, y) {
+            None => PAPER, Some(true) => FG, Some(false) => BG,
+        })?;
+        c.req32(56, 0, &[gc, 1 << 14, thin]);
+        c.sync_clean()?;
+
+        // Refused before anything is drawn, the good items in front included.
+        for (what, op, count, tail, code, value) in [
+            ("string behind the end", 74, 0, b"\x01\x00A\xC8\x00B\x00\x00".to_vec(), LENGTH, 0),
+            ("wide string behind the end", 75, 0, b"\x01\x00\x00A\x02\x00\x00B".to_vec(), LENGTH, 0),
+            ("font cut short", 74, 0, b"\x02\x00AB\xFF\x00\x00\x00".to_vec(), LENGTH, 0),
+            ("ImageText16 cut short", 77, 3, b"\x00A".to_vec(), LENGTH, 0),
+            ("ImageText8 too long", 76, 1, b"A\0\0\0\0\0\0\0".to_vec(), LENGTH, 0),
+            ("unknown font", 74, 0, [&b"\x01\x00A"[..], &shift(none)].concat(), 7, none),
+            ("a window as font", 75, 0, [&b"\x01\x00\x00A"[..], &shift(win), b"\0\0\0"].concat(), 7, win),
+        ] {
+            x11_text(&mut c, op, count, win, gc, at, &tail);
+            c.sync_error(code, op, value).map_err(|e| alloc::format!("{}: {}", what, e))?;
+            x11_picture(&mut c, what, win, |_, _| PAPER)?;
+        }
+        for op in [74, 75, 76, 77] {
+            x11_text(&mut c, op, 0, none, gc, at, b"");
+            c.sync_error(9, op, none)?;
+            x11_text(&mut c, op, 0, win, none, at, b"");
+            c.sync_error(13, op, none)?;
+        }
+        // An unknown font in a value list; the colour in front of it is not taken.
+        c.req32(56, 0, &[gc, 0x4004, 0x99, none]);
+        c.sync_error(7, 56, none)?;
+        c.req32(55, 0, &[none, win, 0x4000, win]);
+        c.sync_error(7, 55, win)?;
+        x11_text(&mut c, 74, 0, win, gc, at, b"\x01\x00A");
+        x11_picture(&mut c, "after the errors", win, |x, y| drawn(&[(b"A", false, 4)], x, y))
+    }
+    x11_report(NAME, run())
+}
+
+/// Opening, listing and measuring fonts: every name a listing gives can be opened,
+/// and what is said about it is what is drawn.
+fn test_x11_font_queries() -> bool {
+    const NAME: &str = "X11 fonts: names, patterns, listings and metrics agree";
+    test_header!(NAME);
+    type Names = alloc::vec::Vec<alloc::vec::Vec<u8>>;
+    fn list(c: &mut X11TestClient, max: u16, pattern: &[u8]) -> Result<Names, alloc::string::String> {
+        let mut body = [max.to_le_bytes(), (pattern.len() as u16).to_le_bytes()].concat();
+        body.extend_from_slice(pattern);
+        c.req(49, 0, &body);
+        let m = c.answer().ok_or("no reply to ListFonts")?;
+        x11_want!(m[0] == 1, "ListFonts: error {}", m[1]);
+        let (mut names, mut at) = (Names::new(), 32);
+        for _ in 0..X11TestClient::u16_at(&m, 8) {
+            let end = at + 1 + m[at] as usize;
+            names.push(m[at + 1..end].to_vec());
+            at = end;
+        }
+        x11_want!((at + 3) & !3 == m.len(), "ListFonts: {} bytes of names in a reply of {}", at, m.len());
+        // ListFontsWithInfo gives the same names in the same order, then the end.
+        let seq = c.req(50, 0, &body);
+        for name in names.iter().map(|n| &n[..]).chain([&b""[..]]) {
+            let m = c.answer().ok_or("a reply of ListFontsWithInfo is missing")?;
+            x11_want!(m[0] == 1 && X11TestClient::u16_at(&m, 2) == seq, "ListFontsWithInfo: {:x?}", &m[..32]);
+            let at = 60 + 8 * X11TestClient::u16_at(&m, 46) as usize;
+            x11_want!(m[1] as usize == name.len() && m[at..].starts_with(name)
+                && m.len() == at + (name.len() + 3 & !3), "ListFontsWithInfo: {:x?}, want {:x?}", m, name);
+        }
+        Ok(names)
+    }
+    /// QueryFont for a font or a graphics context.
+    fn query(c: &mut X11TestClient, id: u32) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+        c.req32(47, 0, &[id]);
+        let m = c.answer().ok_or("no reply to QueryFont")?;
+        x11_want!(m[0] == 1, "QueryFont: error {}", m[1]);
+        // One description for all characters, as large as the 8x16 cell.
+        let cell = [0u16, 8, 8, 12, 4, 0];
+        for (at, want) in cell.iter().enumerate() {
+            for bounds in [8, 24] {
+                let got = X11TestClient::u16_at(&m, bounds + 2 * at);
+                x11_want!(got == *want, "CHARINFO field {} is {}, want {}", at, got, want);
+            }
+        }
+        let range = [40, 42, 44, 52, 54].map(|at| X11TestClient::u16_at(&m, at));
+        x11_want!(range == [0x20, 0x7E, 0x20, 12, 4] && m[48..52] == [0, 0, 0, 1]
+            && X11TestClient::u32_at(&m, 56) == 0, "QueryFont: {:x?}", m);
+        Ok(m)
+    }
+    fn run() -> X11Check {
+        let mut c = x11_open()?;
+        let (id, gc) = (c.base + 1, c.base + 2);
+        c.req32(55, 0, &[gc, 1, 0]);
+        // Default fonts of common clients, as they ask for them; bold or not.
+        for (name, bold) in [
+            ("fixed", false), ("FiXeD", false), ("variable", false), ("6x13", false), ("8x13", false),
+            ("6x13bold", true), ("8x13bold", true), ("cursor", false),
+            ("-*-*-*-R-*-*-*-120-*-*-*-*-ISO8859-*", false), ("-*-*-*-r-*-*-*-120-*-*-*-*-iso10646-1", false),
+            ("-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1", false),
+            ("-misc-fixed-bold-r-normal--16-150-75-75-c-80-iso8859-1", true),
+            ("-adobe-helvetica-bold-r-normal--*-120-*-*-*-*-*-*", true),
+            ("-adobe-helvetica-bold-r-normal--*-100-*-*-*", true),
+        ] {
+            c.req_name(45, &[id], name.as_bytes());
+            c.sync_clean().map_err(|e| alloc::format!("{}: {}", name, e))?;
+            let m = query(&mut c, id)?;
+            // The FONT property is the full name of the face that is drawn.
+            x11_want!(X11TestClient::u16_at(&m, 46) == 1 && X11TestClient::u32_at(&m, 60) == 18,
+                "{}: properties {:x?}", name, &m[60..]);
+            c.req32(17, 0, &[X11TestClient::u32_at(&m, 64)]);
+            let atom = c.answer().ok_or("no reply to GetAtomName")?;
+            let full = core::str::from_utf8(&atom[32..]).unwrap_or("");
+            let weight = if bold { "-misc-fixed-bold-r-normal--16-" } else { "-misc-fixed-medium-r-normal--16-" };
+            x11_want!(full.starts_with(weight), "{} is {}, want {}", name, full, weight);
+            c.req32(46, 0, &[id]);
+        }
+        for name in ["nosuchfont", "", "fixe", "fixedd", "?ixe", "-*-*-*-o-*-*-*-*-*-*-*-*-*-*"] {
+            c.req_name(45, &[id], name.as_bytes());
+            c.sync_error(15, 45, 0).map_err(|e| alloc::format!("{:?}: {}", name, e))?;
+        }
+
+        let all = list(&mut c, 1000, b"*")?;
+        x11_want!(all.len() > 10, "{} names", all.len());
+        for name in &all {
+            x11_want!(!name.iter().any(u8::is_ascii_uppercase), "{:?} is not in lower case", name);
+            x11_want!(list(&mut c, 1000, name)? == [name.clone()], "{:x?} does not list itself", name);
+            c.req_name(45, &[id], name);
+            query(&mut c, id)?;
+            c.req32(46, 0, &[id]);
+        }
+        x11_want!(list(&mut c, 3, b"**")? == all[..3], "max-names 3");
+        x11_want!(list(&mut c, 0, b"*")?.is_empty(), "max-names 0");
+        x11_want!(list(&mut c, 9, b"?X1?")? == [b"6x13", b"7x13", b"8x13", b"8x16", b"9x15"], "?X1?");
+        x11_want!(list(&mut c, 9, b"*-BOLD-*-iso10646-1*")?.len() == 2, "bold names for iso10646-1");
+        x11_want!(list(&mut c, 9, b"nosuchfont")?.is_empty(), "nosuchfont is listed");
+
+        // Three characters, then two and padding; a context stands for its font.
+        query(&mut c, gc)?;
+        for (id, odd, words, width) in [(gc, 0, &[0x4200_4100][..], 16), (gc, 1, &[0x4200_4100], 8),
+                                        (gc, 1, &[0x4200_4100, 0x0141], 24), (gc, 0, &[], 0)] {
+            c.req32(48, odd, &[&[id], words].concat());
+            let m = c.answer().ok_or("no reply to QueryTextExtents")?;
+            let (up, down) = if width > 0 { (12, 4) } else { (0, 0) };
+            let want: alloc::vec::Vec<u8> = [12u16, 4, up, down].iter().flat_map(|v| v.to_le_bytes())
+                .chain(x11_words(&[width, 0, width, 0])).collect();
+            x11_want!(m[..2] == [1, 0] && m[4..8] == [0; 4] && m[8..] == want[..], "extents: {:x?}, want {:x?}", m, want);
+        }
+        c.req32(48, 1, &[gc]);
+        c.sync_error(16, 48, 0)?;
+        for op in [47, 48] {
+            c.req32(op, 0, &[id]);
+            c.sync_error(7, op, id)?;
+        }
+        for (op, words) in [(45, &[id, 200][..]), (49, &[200 << 16 | 1]), (50, &[200 << 16 | 1])] {
+            c.req32(op, 0, words);
+            c.sync_error(16, op, 0)?;
+        }
+        Ok(())
     }
     x11_report(NAME, run())
 }
@@ -30821,6 +31137,9 @@ fn test_x11_malformed_drawing_requests() -> bool {
             ("a context as drawable", 70, 0, &[gc, gc, 0, MAX], 9),
             ("text cut short", 76, 200, &[win, gc, 0], 16),
             ("text at the far corner", 76, 4, &[win, gc, HIGH, 0x41414141], NONE),
+            ("wide text at the other", 77, 2, &[win, gc, LOW, 0x41004100], NONE),
+            ("text items, extreme", 74, 0, &[win, gc, HIGH, 0x4141_7F02, 0x4141_8002, 0x4141_7F02], NONE),
+            ("text item cut short", 75, 0, &[win, gc, LOW, 0x4100_00FE], 16),
             ("composite, extreme", render, 8, &[3, pic, 0, pic, HIGH, 0, LOW, MAX], NONE),
             ("composite from far away", render, 8, &[1, pic, 0, pic, LOW, 0, HIGH, MAX], NONE),
             ("composite cut short", render, 8, &[3, pic, 0, pic], 16),
@@ -31185,8 +31504,9 @@ fn test_x11_work_without_pixels_is_bounded() -> bool {
     /// Long lists beside the window, gone through for each of its inferiors.
     fn beside() -> X11Check {
         let mut c = x11_open()?;
-        let (win, gc) = (c.base + 1, c.base + 2);
+        let (win, gc, font) = (c.base + 1, c.base + 2, c.base + 3);
         x11_window(&mut c, win, 1, [0, 0, 100, 100], 1, 2, &[0]);
+        c.req_name(45, &[font], b"fixed");
         c.req32(8, 0, &[win]);
         for child in win + 9..win + 489 {
             let i = (child - win) as i32;
@@ -31199,7 +31519,12 @@ fn test_x11_work_without_pixels_is_bounded() -> bool {
         // Across the rows of the windows, but to the right of them.
         let right = |i: i32| x11_pair(2000 + i % 1000, (i & 1) * 200 - 50);
         let render = crate::x11::proto::RENDER_MAJOR_OPCODE;
-        let cases: [(&str, u8, u8, &[u32], i32, &dyn Fn(i32) -> u32); 7] = [
+        let id = font.to_be_bytes();
+        let change = [255, id[0], id[1], id[2], id[3]]; // a font item, five bytes
+        let cases: [(&str, u8, u8, &[u32], i32, &dyn Fn(i32) -> u32); 9] = [
+            ("strings", 74, 0, &[win, gc, far(0)], 1_000_000, &|_| 0x4141_0002),
+            ("font changes", 74, 0, &[win, gc, far(0)], 1_000_000,
+                &|i| u32::from_le_bytes([0, 1, 2, 3].map(|n| change[(i as usize * 4 + n) % 5]))),
             ("points", 64, 0, &[win, gc], 1_000_000, &far),
             ("a line", 65, 0, &[win, gc], 1_000_000, &far),
             ("segments", 66, 0, &[win, gc], 1_000_000, &far),
