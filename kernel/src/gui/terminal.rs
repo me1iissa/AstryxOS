@@ -1191,7 +1191,7 @@ fn spawn_async(cmd: &str) -> Result<(u64, u64), alloc::string::String> {
     let gui_mode = FF_GUI_MODE.load(Ordering::Acquire);
     let mut envp_vec: alloc::vec::Vec<&str> = alloc::vec![
         "HOME=/home/user",
-        "PATH=/bin:/disk/bin",
+        crate::init::SESSION_PATH,
         "TCCDIR=/disk/lib/tcc",
         "TMPDIR=/tmp",
         "DISPLAY=:0",

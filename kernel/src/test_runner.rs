@@ -1253,6 +1253,9 @@ pub fn run() -> ! {
         if test_desktop_program_that_prints_beside_busy_ones() { passed += 1; }
 
         total += 1;
+        if test_desktop_program_search_path() { passed += 1; }
+
+        total += 1;
         if test_desktop_launch_refusals_stay_visible() { passed += 1; }
     }
     total += 1;
@@ -17547,6 +17550,40 @@ fn test_desktop_program_that_prints_beside_busy_ones() -> bool {
             test_pass!("a desktop program that prints runs beside two busy processes"); true
         }
     }
+}
+
+/// A program started from the desktop's Terminal window finds programs in the same
+/// places as one started from a login shell on the console.
+#[cfg(feature = "test-mode")]
+fn test_desktop_program_search_path() -> bool {
+    use crate::gui::{desktop, terminal};
+    const NAME: &str = "desktop programs get the search path of the console session";
+    test_header!(NAME);
+    if terminal::terminal_handle().is_none() || terminal::drain_thread_owns_pipe()
+        || terminal::exec_pid() != 0
+    {
+        test_fail!(NAME, "no terminal window, or a program is already attached");
+        return false;
+    }
+    let was_active = crate::sched::is_active();
+    let (mut launched, start) = (false, crate::arch::x86_64::irq::get_ticks());
+    type_in_desktop_terminal("/disk/bin/desktopecho path");
+    desktop::run_desktop_until(|| {
+        let running = terminal::exec_pid() != 0;
+        launched |= running;
+        (launched && !running) || crate::arch::x86_64::irq::get_ticks() - start > 2000
+    });
+    let text = terminal::test_grid_text();
+    let stopped = detach_desktop_terminal();
+    if !was_active { crate::sched::disable(); }
+    let want = "PATH=/bin:/usr/bin:/sbin:/usr/sbin";
+    if !stopped || !text.lines().any(|l| l == want) {
+        test_fail!(NAME, "want {} (launched: {}, drain thread stopped: {}); the window shows:\n{}",
+            want, launched, stopped, text);
+        return false;
+    }
+    test_pass!(NAME);
+    true
 }
 
 /// What `launch_process` (the start menu's way in) writes when it cannot start

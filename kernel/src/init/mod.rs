@@ -31,10 +31,13 @@ use crate::proc::{self, ChildExit, Pid, WaitMode, WaitScan, WaitSelector};
 /// Environment of init(8).
 const INIT_ENV: &[&str] = &["HOME=/", "PATH=/sbin:/usr/sbin:/bin:/usr/bin", "TERM=linux"];
 
+/// Where a session on the console and one in a window of the desktop find programs.
+pub const SESSION_PATH: &str = "PATH=/bin:/usr/bin:/sbin:/usr/sbin";
+
 /// Environment of a login shell on the console: the variables login(1) sets.
 pub const LOGIN_ENV: &[&str] = &[
     "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh",
-    "PATH=/bin:/usr/bin:/sbin:/usr/sbin", "TERM=linux",
+    SESSION_PATH, "TERM=linux",
 ];
 
 /// Which session a boot starts.

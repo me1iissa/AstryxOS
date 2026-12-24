@@ -14,6 +14,7 @@
  *
  * "desktopecho WORD COUNT" instead writes COUNT numbered lines, one write(2)
  * each, and then "WORD end".  "desktopecho busy" computes and never ends.
+ * "desktopecho path" prints its search path, as "PATH=...".
  */
 #define _GNU_SOURCE
 #include <poll.h>
@@ -114,6 +115,8 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "busy"))
         for (;;)
             ;
+    if (argc == 2 && !strcmp(argv[1], "path"))
+        return printf("PATH=%s\n", getenv("PATH")) < 0;
     if (argc == 3)
         return print_lines(argv[1], atoi(argv[2]));
     if (argc != 2 || say(argv[1], " begin\n"))
