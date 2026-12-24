@@ -397,6 +397,17 @@ pub fn destroy_window(handle: WindowHandle) {
         });
     }
 
+    unregister(handle);
+    // Last: a drag that begins until then is found and ended (see
+    // `interaction::begin`).
+    crate::gui::interaction::window_destroyed(handle);
+
+    crate::serial_println!("[WM] Destroyed window #{}", handle);
+}
+
+/// Take a window out of the desktop and the registry.  Only a part of destroying
+/// it: use [`destroy_window`].
+pub(crate) fn unregister(handle: WindowHandle) {
     // Remove from desktop z-order.
     desktop::with_desktop_mut(|desk| {
         desk.windows.retain(|&h| h != handle);
@@ -408,13 +419,8 @@ pub fn destroy_window(handle: WindowHandle) {
         }
     });
 
-    {
-        let mut registry = WINDOW_REGISTRY.lock();
-        registry.remove(&handle);
-    }
-    crate::gui::interaction::window_destroyed(handle);
-
-    crate::serial_println!("[WM] Destroyed window #{}", handle);
+    let mut registry = WINDOW_REGISTRY.lock();
+    registry.remove(&handle);
 }
 
 /// Show or hide a window.

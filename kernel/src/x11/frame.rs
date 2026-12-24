@@ -19,7 +19,9 @@
 //! manager, the message queues, the drag state and the damage list, which are
 //! taken briefly and never around a call into X.  All changes of a frame, of the
 //! stacking order and of the active window are made with SERVER held, because the
-//! X server runs on any CPU.
+//! X server runs on any CPU.  The one exception is the creation of a native
+//! window, which puts it on top in one step: that changes neither the order of
+//! the others nor the active window.
 //!
 //! The rules clients rely on are in the ICCCM: section 4.1.2.3 (size hints and
 //! gravity), 4.1.5 (configuring), 4.1.2.1 (WM_NAME) and 4.2.8 (closing).
@@ -228,9 +230,11 @@ pub(super) fn unmanage(srv: &mut Server, id: u32) {
     queue::destroy_queue(link.handle);
 }
 
-/// A native window has been destroyed: another one may have to become active.
-pub fn native_closed() {
-    if enabled() { input::windows_changed(); }
+/// Destroy a native window.  With frames, another one may have to become active.
+pub fn close_native(h: WindowHandle) {
+    let srv = &mut *SERVER.lock();
+    native::destroy_window(h);
+    if enabled() { input::windows_changed_locked(srv); }
 }
 
 // ── Stacking order and active window ─────────────────────────────────────────
@@ -309,12 +313,14 @@ pub(super) fn successor(viewable: impl Fn(u32) -> bool) -> Option<Option<u32>> {
 
 // ── Requests of the client ───────────────────────────────────────────────────
 
-/// ConfigureWindow asks for this position on one axis or both: it is that of the
-/// reference point, as when the window was mapped.  Returns that of the contents.
-pub(super) fn requested(srv: &Server, id: u32, x: Option<i16>, y: Option<i16>) -> Option<(i16, i16)> {
+/// ConfigureWindow asks for a framed window that is `width` wide, and perhaps for
+/// a position: it is that of the reference point, as when the window was mapped.
+/// Returns that of the contents.  It can be another one than now without a
+/// request for it, because a window that gets narrower may end off the screen.
+pub(super) fn requested(srv: &Server, id: u32, x: Option<i16>, y: Option<i16>, width: u16) -> Option<(i16, i16)> {
     let w = draw::window(srv, id).filter(|w| w.frame.is_some())?;
-    let to = contents_at(w, x.unwrap_or(0) as i32, y.unwrap_or(0) as i32);
-    Some((x.map_or(w.x, |_| to.0), y.map_or(w.y, |_| to.1)))
+    let ((dx, dy), now) = (reference(w), outer(w));
+    Some(reachable(width, x.map_or(now.0, |x| x as i32 - dx), y.map_or(now.1, |y| y as i32 - dy)))
 }
 
 /// ConfigureWindow has changed the place of child `id` of the root among its
@@ -381,8 +387,12 @@ pub fn move_frame(h: WindowHandle, x: i32, y: i32, pointer: (i32, i32), last: bo
 /// 4.2.8.1), and otherwise disconnect it.  [`poll`] does the latter, once no CPU
 /// is serving the client.
 pub fn request_close(h: WindowHandle) {
-    let Some(id) = contents(h) else { return };
+    #[cfg(feature = "test-mode")]
+    crate::gui::interaction::test_meanwhile(h);
     let srv = &mut *SERVER.lock();
+    // Looked up only now: the client may just have withdrawn the window, and
+    // then there is nothing to close.
+    let Some(id) = contents(h) else { return };
     let Some(w) = draw::window(srv, id) else { return };
     let asks = w.properties.get(atoms::ATOM_WM_PROTOCOLS).map_or(false, |(_, format, v)| format == 32
         && v.chunks_exact(4).any(|a| r32(a, 0) == atoms::ATOM_WM_DELETE_WINDOW));
@@ -475,6 +485,13 @@ impl Scene {
 #[cfg(feature = "test-mode")]
 pub fn test_frame(id: u32) -> Option<WindowHandle> { frame_of(&SERVER.lock(), id) }
 
+/// Take the frame from its X window, as when the client withdraws that.
+#[cfg(feature = "test-mode")]
+pub fn test_unmanage(h: WindowHandle) {
+    let srv = &mut *SERVER.lock();
+    if let Some(id) = contents(h) { unmanage(srv, id); }
+}
+
 /// Pretend that another CPU is serving the client that owns window `id`.
 #[cfg(feature = "test-mode")]
 pub fn test_serving(id: u32, on: bool) {
@@ -484,6 +501,7 @@ pub fn test_serving(id: u32, on: bool) {
 /// Compare what X and the window manager know of each other.
 #[cfg(feature = "test-mode")]
 pub fn test_check() -> Result<(), String> {
+    crate::gui::interaction::test_check()?;
     let srv = &*SERVER.lock();
     let bad = |what: &str, id: u32| Err(alloc::format!("{} (window {:#x})", what, id));
     let stacked: Vec<(WindowHandle, u32)> = zorder::get_z_order().into_iter()
