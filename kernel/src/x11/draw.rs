@@ -241,6 +241,7 @@ mod field {
     pub const BACKGROUND: usize = 3;
     pub const CAP_STYLE: usize = 6;
     pub const FILL_RULE: usize = 9;
+    pub const FONT: usize = 14;
     pub const SUBWINDOW_MODE: usize = 15;
     pub const GRAPHICS_EXPOSURES: usize = 16;
     pub const CLIP_X: usize = 17;
@@ -264,6 +265,7 @@ const GC_LIMITS: [u32; field::COUNT] =
 #[derive(Clone)]
 pub struct GcData {
     values: [u32; field::COUNT],
+    font:   font::Face,
     /// Clip rectangles; `None` clips nothing.
     clip:   Option<Arc<ClipList>>,
     /// Dash list from SetDashes; `None` while the single DASHES value holds.
@@ -271,20 +273,23 @@ pub struct GcData {
 }
 
 impl GcData {
-    pub fn default() -> Self { GcData { values: DEFAULT_GC, clip: None, dashes: None } }
+    pub fn default() -> Self { GcData { values: DEFAULT_GC, font: font::Face::DEFAULT, clip: None, dashes: None } }
 
     /// Set the fields named in `mask` from a value list, which holds one 32-bit
-    /// value for each bit set, lowest bit first.  On a bad value nothing is
-    /// changed and the value is returned.
-    pub fn apply_value_list(&mut self, mask: u32, list: &[u8]) -> Result<(), u32> {
-        if mask >> field::COUNT != 0 { return Err(mask); }
+    /// value for each bit set, lowest bit first.  `font` is the face of the font
+    /// in it, see `listed_font`.  On a bad value nothing is changed and the error is
+    /// returned.
+    fn apply_value_list(&mut self, mask: u32, list: &[u8], font: Option<font::Face>) -> Result<(), (u8, u32)> {
+        if mask >> field::COUNT != 0 { return Err((ERR_VALUE, mask)); }
         let mut values = self.values;
         for (n, i) in (0..field::COUNT).filter(|i| mask >> i & 1 != 0).enumerate() {
             let v = r32(list, n * 4);
-            if v > GC_LIMITS[i] || (i == field::DASHES && v == 0) { return Err(v); }
+            if v > GC_LIMITS[i] || (i == field::DASHES && v == 0) { return Err((ERR_VALUE, v)); }
+            if i == field::FONT && font.is_none() { return Err((ERR_FONT, v)); }
             values[i] = v;
         }
         self.values = values;
+        self.font = font.unwrap_or(self.font);
         if mask >> field::CLIP_MASK & 1 != 0 { self.clip = None; }
         if mask >> field::DASHES & 1 != 0 { self.dashes = None; }
         Ok(())
@@ -292,12 +297,15 @@ impl GcData {
 
     fn copy_fields(&mut self, src: &GcData, mask: u32) {
         for i in (0..field::COUNT).filter(|i| mask >> i & 1 != 0) { self.values[i] = src.values[i]; }
+        if mask >> field::FONT & 1 != 0 { self.font = src.font; }
         if mask >> field::CLIP_MASK & 1 != 0 { self.clip = src.clip.clone(); }
         if mask >> field::DASHES & 1 != 0 { self.dashes = src.dashes.clone(); }
     }
 
     pub fn foreground(&self) -> u32 { self.values[field::FOREGROUND] }
     pub fn background(&self) -> u32 { self.values[field::BACKGROUND] }
+    pub(super) fn font(&self) -> font::Face { self.font }
+    pub(super) fn set_font(&mut self, font: font::Face) { self.font = font; }
 
     /// This context with its clip, but copying whole pixels, as backgrounds are
     /// painted.
@@ -340,7 +348,7 @@ fn combine(function: u32, s: u32, d: u32) -> u32 {
 /// The server is locked and the CPU cannot be preempted while a request is
 /// served, so there has to be an end; a request that reaches it gets an Alloc
 /// error and is not completed.
-const REQUEST_WORK: i64 = 128 << 20;
+pub(super) const REQUEST_WORK: i64 = 128 << 20;
 /// What looking up a resource costs: the tables are searched from the start.
 pub(super) const LOOKUP_WORK: i64 = 512;
 /// Lookups for each surface that is painted, and for a background besides.
@@ -435,7 +443,7 @@ impl Painter<'_> {
     pub fn ignore_function(&mut self) { self.function = GX_COPY; }
 
     /// A rectangle that holds everything that can be drawn.
-    fn extent(&self) -> Rect {
+    pub(super) fn extent(&self) -> Rect {
         self.clip.map_or(self.within, |c| c.hull.shift(self.clip_at.0, self.clip_at.1).and(self.within))
     }
 
@@ -565,11 +573,11 @@ impl Painter<'_> {
 // ── Looking things up ────────────────────────────────────────────────────────
 
 /// Any client's resource.  The upper bits of an id name the client's slot.
-fn body(srv: &Server, id: u32) -> Option<&ResourceBody> {
+pub(super) fn body(srv: &Server, id: u32) -> Option<&ResourceBody> {
     let slot = ((id >> RESOURCE_ID_BITS) as usize).checked_sub(1)?;
     srv.clients.get(slot)?.as_ref()?.resources.iter_all().find(|(i, _)| *i == id).map(|(_, b)| b)
 }
-fn body_mut(srv: &mut Server, id: u32) -> Option<&mut ResourceBody> {
+pub(super) fn body_mut(srv: &mut Server, id: u32) -> Option<&mut ResourceBody> {
     let slot = ((id >> RESOURCE_ID_BITS) as usize).checked_sub(1)?;
     srv.clients.get_mut(slot)?.as_mut()?.resources.entries.iter_mut()
         .filter_map(|s| s.as_mut()).find(|r| r.id == id).map(|r| &mut r.body)
@@ -583,13 +591,13 @@ fn window_mut(srv: &mut Server, id: u32) -> Option<&mut WindowData> {
 
 /// What a request needs to know about the drawable it names.
 #[derive(Clone, Copy)]
-struct Drawable { depth: u8, bounds: Rect, window: bool,
+pub(super) struct Drawable { depth: u8, bounds: Rect, window: bool,
     /// The part whose pixels are kept.
     held: Rect }
 
 /// Look up a drawable, or say which error the request gets: Match for an
 /// InputOnly window, which has no contents, and Drawable for anything else.
-fn drawable(srv: &Server, id: u32) -> Result<Drawable, u8> {
+pub(super) fn drawable(srv: &Server, id: u32) -> Result<Drawable, u8> {
     let whole = |w: u16, h: u16| Rect::new(0, 0, w as i32, h as i32);
     let (depth, bounds, held) = match body(srv, id) {
         _ if id == ROOT_WINDOW_ID => {
@@ -686,7 +694,7 @@ impl Tree {
 /// Major and minor opcode of the request being served, for its errors.
 pub(super) type Op = (u8, u8);
 
-fn error(srv: &Server, fd: u64, op: Op, code: u8, value: u32) {
+pub(super) fn error(srv: &Server, fd: u64, op: Op, code: u8, value: u32) {
     if let Some(c) = srv.clients.iter().flatten().find(|c| c.fd == fd) {
         c.send_error_minor(code, value, op.1, op.0);
     }
@@ -704,7 +712,12 @@ pub(super) fn length_ok(data: &[u8]) -> bool {
         OP_CREATE_WINDOW => n >= 32 && n >= 32 + 4 * (r32(data, 28) & 0x7FFF).count_ones() as usize,
         OP_CHANGE_WINDOW_ATTRS => n >= 12 && n >= 12 + 4 * (r32(data, 8) & 0x7FFF).count_ones() as usize,
         OP_DESTROY_WINDOW | OP_DESTROY_SUBWINDOWS | OP_MAP_WINDOW | OP_MAP_SUBWINDOWS
-        | OP_UNMAP_WINDOW | OP_UNMAP_SUBWINDOWS | OP_FREE_PIXMAP | OP_FREE_GC | OP_CLOSE_FONT => n == 8,
+        | OP_UNMAP_WINDOW | OP_UNMAP_SUBWINDOWS | OP_FREE_PIXMAP | OP_FREE_GC | OP_CLOSE_FONT
+        | OP_QUERY_FONT => n == 8,
+        OP_OPEN_FONT => n >= 12 && n == 12 + pad4(r16(data, 8) as usize),
+        OP_LIST_FONTS | OP_LIST_FONTS_WITH_INFO => n >= 8 && n == 8 + pad4(r16(data, 6) as usize),
+        // The second byte says that the last two are padding, so there are some.
+        OP_QUERY_TEXT_EXTENTS => n >= 8 && (data[1] == 0 || n > 8),
         OP_CONFIGURE_WINDOW => values(12, r16(data, 8) as u32 & 0x7F),
         OP_CREATE_PIXMAP | OP_COPY_GC | OP_CLEAR_AREA => n == 16,
         OP_CREATE_GC => values(16, r32(data, 12) & 0x7F_FFFF),
@@ -717,7 +730,9 @@ pub(super) fn length_ok(data: &[u8]) -> bool {
         OP_FILL_POLY => list(16, 4),
         OP_PUT_IMAGE => n >= 24,
         OP_GET_IMAGE => n == 20,
+        OP_POLY_TEXT8 | OP_POLY_TEXT16 => n >= 16, // and see `font::text`
         OP_IMAGE_TEXT8 => n == 16 + pad4(data[1] as usize),
+        OP_IMAGE_TEXT16 => n == 16 + pad4(2 * data[1] as usize),
         OP_QUERY_BEST_SIZE => n == 12,
         RENDER_MAJOR_OPCODE => match data[1] {
             RENDER_CREATE_PICTURE => values(20, r32(data, 16) & 0x1FFF),
@@ -747,7 +762,7 @@ pub(super) fn length_ok(data: &[u8]) -> bool {
 ///
 /// `work` is what is left of `REQUEST_WORK`, for everything the request does.
 /// Err(Alloc) also says that it was used up; what was drawn until then stays.
-fn paint_on(srv: &mut Server, draw: u32, gc: &GcData, work: &mut i64,
+pub(super) fn paint_on(srv: &mut Server, draw: u32, gc: &GcData, work: &mut i64,
             f: impl FnMut(&mut Painter, &Server) -> Result<(), u8>) -> Result<(), u8> {
     let all = if window(srv, draw).is_some() { shown(srv) } else { Vec::new() };
     paint_in(srv, &all, draw, gc, work, f)
@@ -1343,7 +1358,7 @@ pub(super) fn free(fd: u64, data: &[u8]) {
     let (right, code) = match op {
         (OP_FREE_PIXMAP, _) => (matches!(kind, Some(ResourceBody::Pixmap(_))), ERR_PIXMAP),
         (OP_FREE_GC, _) => (matches!(kind, Some(ResourceBody::Gc(_))), ERR_GC),
-        (OP_CLOSE_FONT, _) => (matches!(kind, Some(ResourceBody::Font)), ERR_FONT),
+        (OP_CLOSE_FONT, _) => (matches!(kind, Some(ResourceBody::Font(_))), ERR_FONT),
         (_, RENDER_FREE_PICTURE) => (matches!(kind, Some(ResourceBody::Picture(_))), RENDER_ERR_PICTURE),
         _ => (matches!(kind, Some(ResourceBody::GlyphSet(_))), RENDER_ERR_GLYPH_SET),
     };
@@ -1366,15 +1381,23 @@ pub(super) fn create_pixmap(fd: u64, data: &[u8]) {
     }
 }
 
+/// The face of the font a value list for a graphics context names, if it does.
+fn listed_font(srv: &Server, mask: u32, list: &[u8]) -> Option<font::Face> {
+    if mask >> field::FONT & 1 == 0 { return None; }
+    let before = (mask & ((1 << field::FONT) - 1)).count_ones() as usize;
+    font::font(srv, r32(list, before * 4))
+}
+
 pub(super) fn create_gc(fd: u64, data: &[u8]) {
     let op = (OP_CREATE_GC, 0);
     let mut gc = GcData::default();
-    let set = gc.apply_value_list(r32(data, 12), &data[16..]);
     let srv = &mut *SERVER.lock();
+    let (mask, list) = (r32(data, 12), &data[16..]);
+    let set = gc.apply_value_list(mask, list, listed_font(srv, mask, list));
     match (drawable(srv, r32(data, 8)), set) {
         // An InputOnly window has a screen, which is all this drawable is for.
         (Err(ERR_DRAWABLE), _) => error(srv, fd, op, ERR_DRAWABLE, r32(data, 8)),
-        (_, Err(value)) => error(srv, fd, op, ERR_VALUE, value),
+        (_, Err((code, value))) => error(srv, fd, op, code, value),
         _ => insert(srv, fd, op, r32(data, 4), ResourceBody::Gc(gc)),
     }
 }
@@ -1390,8 +1413,9 @@ fn with_gc(fd: u64, op: Op, id: u32, f: impl FnOnce(&mut GcData) -> Result<(), (
 }
 
 pub(super) fn change_gc(fd: u64, data: &[u8]) {
-    with_gc(fd, (OP_CHANGE_GC, 0), r32(data, 4), |gc|
-        gc.apply_value_list(r32(data, 8), &data[12..]).map_err(|v| (ERR_VALUE, v)));
+    let (mask, list) = (r32(data, 8), &data[12..]);
+    let font = listed_font(&SERVER.lock(), mask, list);
+    with_gc(fd, (OP_CHANGE_GC, 0), r32(data, 4), |gc| gc.apply_value_list(mask, list, font));
 }
 
 pub(super) fn copy_gc(fd: u64, data: &[u8]) {

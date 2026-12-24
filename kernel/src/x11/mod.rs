@@ -12,12 +12,14 @@
 //!   RotateProperties(114).
 //! - Input: SelectInput(25), grabs and AllowEvents(26-35), QueryPointer(38), WarpPointer(41),
 //!   SetInputFocus(42), GetInputFocus(43), QueryKeymap(44).
-//! - Fonts: OpenFont(45), CloseFont(46), QueryFont(47), ListFonts(49).
+//! - Fonts: OpenFont(45), CloseFont(46), QueryFont(47), QueryTextExtents(48),
+//!   ListFonts(49), ListFontsWithInfo(50).
 //! - Pixmaps: CreatePixmap(53), FreePixmap(54), QueryBestSize(97).
 //! - GCs: CreateGC(55), ChangeGC(56), CopyGC(57), SetDashes(58),
 //!   SetClipRectangles(59), FreeGC(60).
 //! - Drawing (see `draw`): ClearArea(61), CopyArea(62), PolyPoint(64) to
-//!   PolyFillArc(71), PutImage(72), GetImage(73), ImageText8(76), ImageText16(77).
+//!   PolyFillArc(71), PutImage(72), GetImage(73).
+//! - Text (see `font`): PolyText8(74), PolyText16(75), ImageText8(76), ImageText16(77).
 //! - Colormaps: CreateColormap(78), FreeColormap(79), AllocColor(84), AllocNamedColor(85),
 //!   FreeColors(88), QueryColors(91), LookupColor(92).
 //! - Cursors: CreateCursor(93), CreateGlyphCursor(94), FreeCursor(95), RecolorCursor(96).
@@ -30,6 +32,7 @@
 pub mod atoms;
 mod colors;
 mod extreq;
+mod font;
 mod input;
 mod interclient;
 pub mod draw;
@@ -1060,10 +1063,11 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_SET_INPUT_FOCUS       => input::op_set_input_focus(fd, data),
         proto::OP_GET_INPUT_FOCUS       => input::op_get_input_focus(fd, seq),
         proto::OP_QUERY_KEYMAP          => op_query_keymap(fd, seq),
-        proto::OP_OPEN_FONT             => op_open_font(fd, data),
+        proto::OP_OPEN_FONT             => font::open_font(fd, data),
         proto::OP_CLOSE_FONT | proto::OP_FREE_PIXMAP | proto::OP_FREE_GC => draw::free(fd, data),
-        proto::OP_QUERY_FONT            => op_query_font(fd, seq),
-        proto::OP_LIST_FONTS            => op_list_fonts(fd, seq),
+        proto::OP_QUERY_FONT            => font::query_font(fd, data, seq),
+        proto::OP_QUERY_TEXT_EXTENTS    => font::query_text_extents(fd, data, seq),
+        proto::OP_LIST_FONTS | proto::OP_LIST_FONTS_WITH_INFO => font::list_fonts(fd, data, seq),
         proto::OP_CREATE_PIXMAP         => draw::create_pixmap(fd, data),
         proto::OP_CREATE_GC             => draw::create_gc(fd, data),
         proto::OP_CHANGE_GC             => draw::change_gc(fd, data),
@@ -1096,8 +1100,8 @@ fn handle_request(fd: u64, data: &[u8]) {
         proto::OP_PUT_IMAGE             => draw::put_image(fd, data),
         proto::OP_GET_IMAGE             => draw::get_image(fd, data, seq),
         proto::OP_QUERY_BEST_SIZE       => draw::query_best_size(fd, data, seq),
-        proto::OP_IMAGE_TEXT8           => op_image_text8(fd, data),
-        proto::OP_IMAGE_TEXT16          => {}
+        proto::OP_POLY_TEXT8 | proto::OP_POLY_TEXT16
+        | proto::OP_IMAGE_TEXT8 | proto::OP_IMAGE_TEXT16 => font::text(fd, data),
         proto::OP_CREATE_COLORMAP       => op_create_colormap(fd, data),
         proto::OP_FREE_COLORMAP         => op_free_colormap(fd, data),
         proto::OP_ALLOC_COLOR           => op_alloc_color(fd, data, seq),
@@ -1159,7 +1163,7 @@ fn x11_op_changes_screen(opcode: u8) -> bool {
         | OP_CLEAR_AREA | OP_COPY_AREA | OP_POLY_POINT | OP_POLY_LINE
         | OP_POLY_SEGMENT | OP_POLY_RECTANGLE | OP_POLY_ARC | OP_FILL_POLY
         | OP_POLY_FILL_RECTANGLE | OP_POLY_FILL_ARC | OP_PUT_IMAGE
-        | OP_IMAGE_TEXT8 | OP_IMAGE_TEXT16
+        | OP_POLY_TEXT8 | OP_POLY_TEXT16 | OP_IMAGE_TEXT8 | OP_IMAGE_TEXT16
         // Extension draw paths.
         | RENDER_MAJOR_OPCODE | SHM_MAJOR_OPCODE | COMPOSITE_MAJOR_OPCODE
         | XFIXES_MAJOR_OPCODE
@@ -1591,68 +1595,6 @@ fn op_query_keymap(fd: u64, seq: u16) {
     let mut b = vec![0u8; 40]; b[0]=1; w16(&mut b,2,seq); w32(&mut b,4,2);
     b[8..40].copy_from_slice(SERVER.lock().input.keys_down());
     with_client(fd, |c| c.send(&b));
-}
-
-// ── OpenFont (45) ────────────────────────────────────────────────────────────
-
-fn op_open_font(fd: u64, data: &[u8]) {
-    if data.len() < 12 { return; }
-    let fid = r32(data, 4);
-    with_client(fd, |c| if !c.resources.insert(fid, ResourceBody::Font) {
-        c.send_error(proto::ERR_ALLOC, fid, proto::OP_OPEN_FONT);
-    });
-}
-
-// ── QueryFont (47) ────────────────────────────────────────────────────────────
-//   Returns minimal 8x16 fixed font metrics.
-
-fn op_query_font(fd: u64, seq: u16) {
-    // reply-length field = (60-8)/4 = 13 words?  Actually the fixed part is:
-    // 32-byte header + 28 bytes body = 60 total.
-    // reply-length = (60-32)/4 = 7 (extra words beyond the 32-byte minimum).
-    let mut b = [0u8; 60];
-    b[0]=1; w16(&mut b,2,seq); w32(&mut b,4,7);
-    // min-bounds charinfo at offset 8 (12 bytes)
-    w16(&mut b,8,0); w16(&mut b,10,8); w16(&mut b,12,8); w16(&mut b,14,12); w16(&mut b,16,4);
-    // max-bounds charinfo at offset 24
-    w16(&mut b,24,0); w16(&mut b,26,8); w16(&mut b,28,8); w16(&mut b,30,12); w16(&mut b,32,4);
-    w16(&mut b,40,32); w16(&mut b,42,127); // min/max char
-    w16(&mut b,44,32);   // default char
-    w16(&mut b,52,12);   // font-ascent
-    w16(&mut b,54,4);    // font-descent
-    with_client(fd, |c| c.send(&b));
-}
-
-// ── ListFonts (49) ────────────────────────────────────────────────────────────
-
-fn op_list_fonts(fd: u64, seq: u16) {
-    let nm = b"fixed"; let sl = 1+nm.len(); let pd = proto::pad4(sl);
-    let tot = 32+pd; let mut rep = vec![0u8; tot];
-    rep[0]=1; w16(&mut rep,2,seq); w32(&mut rep,4,(pd/4) as u32); w16(&mut rep,8,1);
-    rep[32] = nm.len() as u8;
-    rep[33..33+nm.len()].copy_from_slice(nm);
-    with_client(fd, |c| c.send(&rep));
-}
-
-// ── ImageText8 (76) ──────────────────────────────────────────────────────────
-
-fn op_image_text8(fd: u64, data: &[u8]) {
-    if data.len() < 16 { return; }
-    let nc = data[1] as usize; let draw = r32(data, 4); let gcid = r32(data, 8);
-    let tx = r16(data, 12) as i16 as i32; let ty = r16(data, 14) as i16 as i32;
-    let text = &data[16..16 + nc];
-    draw::paint(fd, (proto::OP_IMAGE_TEXT8, 0), draw, gcid, |p, gc| {
-        p.ignore_function();
-        for (i, &ch) in text.iter().enumerate() {
-            let glyph = (ch as usize).checked_sub(0x20).filter(|g| *g <= 0x5E).map(|g| g * 16);
-            let (x0, y0) = (tx + i as i32 * 8, ty);
-            p.draw(draw::Rect::new(x0, y0, 8, 16), |x, y| {
-                let row = glyph.map_or(0, |g| crate::gui::compositor::VGA_FONT_8X16[g + (y - y0) as usize]);
-                if row >> (7 - (x - x0)) & 1 != 0 { gc.foreground() } else { gc.background() }
-            });
-        }
-        Ok(())
-    });
 }
 
 /// Return the (x,y) screen-space origin of a window resource, or (0,0).

@@ -327,8 +327,8 @@ pub enum ResourceBody {
     Window(WindowData),
     Pixmap(PixmapData),
     Gc(GcData),
-    /// An open font: there is only one, so there is nothing to keep.
-    Font,
+    /// An open font.
+    Font(super::font::Face),
     Picture(PictureData),
     GlyphSet(alloc::boxed::Box<GlyphSet>),
 }
@@ -524,7 +524,7 @@ impl ResourceTable {
                         ResourceBody::Window(w)   => Some((w.width, w.height, w.depth)),
                         ResourceBody::Pixmap(p)   => Some((p.width, p.height, p.depth)),
                         ResourceBody::Gc(_)       => None,
-                        ResourceBody::Font        => None,
+                        ResourceBody::Font(_)     => None,
                         ResourceBody::Picture(_)  => None,
                         ResourceBody::GlyphSet(_) => None,
                     };
