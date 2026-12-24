@@ -1207,6 +1207,7 @@ build_test_prog musl console_tty_test
 build_test_prog musl session_test
 build_test_prog musl pty_test
 build_test_prog musl desktopecho
+build_test_prog musl isatty_test
 if [ "${FIREFOX_VARIANT}" = glibc ]; then
     build_test_prog glibc glibc_hello
 else

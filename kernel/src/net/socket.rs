@@ -770,6 +770,21 @@ pub fn socket_has_data(id: u64) -> bool {
     }
 }
 
+/// FIONREAD: unread bytes of a TCP stream, or the size of the next UDP datagram
+/// (0 if there is none).  A listening TCP socket is EINVAL (tcp(7), udp(7)).
+pub fn socket_unread_bytes(id: u64) -> Result<i64, i64> {
+    let sockets = SOCKETS.lock();
+    let Some(sock) = sockets.iter().find(|s| s.id == id) else { return Ok(0) };
+    if !sock.bound { return Ok(0); }
+    Ok(match sock.socket_type {
+        SocketType::Udp => super::udp::next_len(sock.local_port),
+        SocketType::Tcp if sock.connected =>
+            super::tcp::unread_for(sock.local_port, sock.remote_ip, sock.remote_port),
+        SocketType::Tcp if super::tcp::is_listening(sock.local_port) => return Err(-22), // EINVAL
+        SocketType::Tcp => 0,
+    } as i64)
+}
+
 /// True if a `recv(2)` on this socket would return *without blocking* — i.e.
 /// a message/bytes are queued, OR the read side is at end-of-stream (an
 /// orderly EOF, which `recv` reports as a 0-length return).  This is the

@@ -194,35 +194,16 @@ pub fn poll(pid: Pid, fd: usize) -> Option<u16> {
     lookup(pid, fd).map(|(terminal, end, _)| terminal.poll_end(end))
 }
 
-/// ioctl(2) on a descriptor for a pseudo-terminal, or `None`.
+/// ioctl(2) on a descriptor for a pseudo-terminal, or `None`.  Requests about
+/// the descriptor itself, such as FIONBIO, are `syscall::sys_ioctl`'s.
 pub fn ioctl(pid: Pid, fd: usize, request: u64, arg: u64) -> Option<i64> {
     use crate::mm::uaccess::{get_user_u32, put_user_u32};
     const TIOCGPTN: u64 = 0x8004_5430;
     const TIOCSPTLCK: u64 = 0x4004_5431;
     const TIOCGPTLCK: u64 = 0x8004_5439;
     const TIOCGPTPEER: u64 = 0x5441;
-    // About the descriptor (ioctl(2) on any file): O_NONBLOCK and close-on-exec.
-    const FIONBIO: u64 = 0x5421;
-    const FIONCLEX: u64 = 0x5450;
-    const FIOCLEX: u64 = 0x5451;
     let (terminal, end, open_flags) = lookup(pid, fd)?;
     let may_read = open_flags & 3 != flags::O_WRONLY;
-    if let FIONBIO | FIONCLEX | FIOCLEX = request {
-        let on = match request {
-            FIONBIO => match get_user_u32(arg) { Ok(v) => v != 0, Err(e) => return Some(e.errno()) },
-            _ => request == FIOCLEX,
-        };
-        let mut procs = PROCESS_TABLE.lock();
-        let f = procs.iter_mut().find(|p| p.pid == pid)?.file_descriptors.get_mut(fd)?.as_mut()?;
-        if request != FIONBIO {
-            f.cloexec = on;
-        } else if on {
-            f.flags |= O_NONBLOCK;
-        } else {
-            f.flags &= !O_NONBLOCK;
-        }
-        return Some(0);
-    }
     if end == End::Slave { return Some(terminal.slave_ioctl(request, arg, may_read)); }
     let store = |v: u32| put_user_u32(arg, v).map_or_else(|e| e.errno(), |_| 0);
     let n = terminal.unit() as u64;

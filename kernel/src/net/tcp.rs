@@ -1742,6 +1742,15 @@ pub fn has_data_for(local_port: u16,
                  && !c.recv_buffer.is_empty())
 }
 
+/// Bytes that [`read_from`] could return now for this connection.
+pub fn unread_for(local_port: u16, remote_ip: Ipv4Address, remote_port: u16) -> usize {
+    TCP_CONNECTIONS.lock().iter()
+        .find(|c| c.local_port == local_port && c.remote_ip == remote_ip
+                  && c.remote_port == remote_port
+                  && matches!(c.state, TcpState::Established | TcpState::CloseWait))
+        .map_or(0, |c| c.recv_buffer.len())
+}
+
 /// Dequeue up to `max_len` bytes from the receive buffer of the
 /// Established TCB on `port`, leaving any surplus queued for the next
 /// read.

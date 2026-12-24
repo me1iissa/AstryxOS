@@ -1262,6 +1262,17 @@ pub fn bytes_available(id: u64) -> usize {
     }
 }
 
+/// FIONREAD: all unread data in the receive buffer, for stream and packet
+/// sockets alike; EINVAL for a listening socket (unix(7)).
+pub fn unread_bytes(id: u64) -> Result<i64, i64> {
+    let t = TABLE.lock();
+    match t.0.get(id as usize) {
+        Some(s) if s.state == UnixState::Listening => Err(-22), // EINVAL
+        Some(s) => Ok(s.recv_available() as i64),
+        None => Ok(0),
+    }
+}
+
 /// Absolute stream position (total bytes ever pushed into the recv ring) at
 /// which a freshly-sent `SCM_RIGHTS` batch should attach.  An ancillary-only
 /// frame (`iov_len == 0`) pushes no bytes, so its fds attach *after* every

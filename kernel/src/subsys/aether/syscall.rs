@@ -327,18 +327,9 @@ pub fn dispatch(
             crate::syscall::sys_sigreturn()
         }
         SYS_IOCTL => {
-            let fd = arg1;
-            let request = arg2;
-            let arg_ptr = arg3 as *mut u8;
-            // TTY ioctls apply to fd 0, 1, or 2 (stdin/stdout/stderr)
-            let pid = crate::proc::current_pid();
-            if let Some(r) = crate::drivers::pty::ioctl(pid, fd as usize, request, arg3) {
-                r
-            } else if fd <= 2 {
-                crate::drivers::tty::tty_ioctl(request, arg_ptr)
-            } else {
-                -25 // ENOTTY
-            }
+            // The descriptor decides, not its number: standard output may be a
+            // file or a pipe.
+            crate::syscall::sys_ioctl(arg1 as usize, arg2, arg3 as *mut u8)
         }
         SYS_CHMOD => {
             // chmod(path_ptr, path_len, mode) -> 0 or -errno

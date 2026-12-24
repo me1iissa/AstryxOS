@@ -507,6 +507,11 @@ pub fn pipe_set_capacity(pipe_id: u64, want: usize) -> Result<usize, i32> {
     res
 }
 
+/// Unread bytes in a pipe (FIONREAD, pipe(7)).
+pub fn pipe_unread(pipe_id: u64) -> usize {
+    PIPE_TABLE.lock().iter().find(|p| p.id == pipe_id).map_or(0, |p| p.available())
+}
+
 /// Check if a pipe has data.
 pub fn pipe_has_data(pipe_id: u64) -> bool {
     let pipes = PIPE_TABLE.lock();

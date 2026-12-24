@@ -282,6 +282,12 @@ pub fn is_readable(id: u64) -> bool {
     }
 }
 
+/// Size of the pending events as read(2) returns them (FIONREAD, inotify(7)).
+pub fn unread_bytes(id: u64) -> usize {
+    TABLE.lock().get(id as usize).and_then(|s| s.as_deref())
+        .map_or(0, |inst| inst.queue.iter().map(QueuedEvent::abi_size).sum())
+}
+
 /// Count one more descriptor that refers to the instance: fork(2) without
 /// CLONE_FILES, dup(2), or a descriptor put into an SCM_RIGHTS message.
 pub fn inc_ref(id: u64) {

@@ -213,6 +213,13 @@ pub fn has_data(port: u16) -> bool {
     bindings.iter().any(|b| b.port == port && !b.queue.is_empty())
 }
 
+/// Size of the datagram that the next `recv` returns, 0 if there is none.
+pub fn next_len(port: u16) -> usize {
+    UDP_BINDINGS.lock().iter().find(|b| b.port == port)
+        .and_then(|b| b.queue.front())
+        .map_or(0, |d| d.data.len())
+}
+
 /// Returns true if `port` already has a UDP binding.  Used by the
 /// ephemeral-port allocator to probe for collisions.
 pub fn is_bound(port: u16) -> bool {

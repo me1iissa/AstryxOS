@@ -913,6 +913,21 @@ pub fn run() -> ! {
     if test_console_not_held_by_the_dead() { passed += 1; }
 
     total += 1;
+    if test_isatty_only_on_terminals() { passed += 1; }
+
+    total += 1;
+    if test_terminal_requests_are_enotty_elsewhere() { passed += 1; }
+
+    total += 1;
+    if test_descriptor_ioctls() { passed += 1; }
+
+    total += 1;
+    if test_native_ioctl_by_descriptor() { passed += 1; }
+
+    total += 1;
+    if test_tcp_unread_count() { passed += 1; }
+
+    total += 1;
     if test_terminal_output_lock() { passed += 1; }
 
     // ── Test 16: FAT32 Write Support ────────────────────────────────
@@ -7421,6 +7436,123 @@ fn test_pty_blocking_and_readiness() -> bool { run_pty_test("wait") }
 fn test_pty_names() -> bool { run_pty_test("names") }
 fn test_pty_sessions() -> bool { run_pty_test("session") }
 fn test_pty_hangup_and_release() -> bool { run_pty_test("hangup") }
+
+/// /disk/bin/isatty_test (userspace/isatty_test.c), one mode: which descriptors
+/// answer terminal requests, and which requests of ioctl(2) the others know.
+fn run_isatty_test(mode: &str) -> bool {
+    test_header!(alloc::format!("ioctl by kind of descriptor: {}", mode));
+    let ok = run_terminal_test("isatty_test", mode);
+    if ok { test_pass!(alloc::format!("ioctl by kind of descriptor: {}", mode).as_str()); }
+    ok
+}
+
+fn test_isatty_only_on_terminals() -> bool { run_isatty_test("isatty") }
+fn test_terminal_requests_are_enotty_elsewhere() -> bool { run_isatty_test("enotty") }
+fn test_descriptor_ioctls() -> bool { run_isatty_test("generic") }
+
+/// The native ioctl call, which no program under userspace/ makes: like the
+/// Linux one it goes by what the descriptor is, not by its number.  Runs on a
+/// descriptor table of its own: a pipe as 0 and 1, the console as 2, then the
+/// two ends of a pseudo-terminal, which open(2) puts at 3 and 4.
+fn test_native_ioctl_by_descriptor() -> bool {
+    use crate::drivers::tty::{Winsize, TIOCGWINSZ, TIOCSWINSZ};
+    use crate::proc::PROCESS_TABLE;
+    use crate::vfs::FileDescriptor;
+    const NAME: &str = "native ioctl goes by the descriptor, not its number";
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    test_header!(NAME);
+    let pid = crate::proc::current_pid_lockless();
+    let swap_table = |table| PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == pid)
+        .map(|p| core::mem::replace(&mut p.file_descriptors, table));
+    let pipe = crate::ipc::pipe::create_pipe();
+    let Some(saved) = swap_table(alloc::vec![
+        Some(FileDescriptor::pipe_read_end(pipe)), Some(FileDescriptor::pipe_write_end(pipe)),
+        Some(FileDescriptor::console_stderr())])
+    else {
+        crate::ipc::pipe::pipe_close_writer(pipe);
+        crate::ipc::pipe::pipe_close_reader(pipe);
+        test_fail!(NAME, "the test thread has no process");
+        return false;
+    };
+
+    let (mut n, mut unlock) = (u32::MAX, 0i32);
+    let master = crate::syscall::sys_open_test("/dev/ptmx", 2); // O_RDWR
+    let got_n = crate::syscall::sys_ioctl_test(master as usize, TIOCGPTN, &mut n as *mut u32 as *mut u8);
+    let unlocked =
+        crate::syscall::sys_ioctl_test(master as usize, TIOCSPTLCK, &mut unlock as *mut i32 as *mut u8);
+    let slave = crate::syscall::sys_open_test(&alloc::format!("/dev/pts/{}", n), 2);
+    let mut ok = (master, got_n, unlocked, slave) == (3, 0, 0, 4);
+    if !ok {
+        test_fail!(NAME, "no pseudo-terminal at 3 and 4: open {}, TIOCGPTN {}, TIOCSPTLCK {}, open {}",
+            master, got_n, unlocked, slave);
+    } else {
+        let _g = crate::syscall::KernelDispatchGuard::new(); // `ws` is kernel-resident
+        let native = |fd: u64, request: u64, ws: &mut Winsize| crate::syscall::dispatch_aether(
+            astryx_shared::syscall::SYS_IOCTL, fd, request, ws as *mut Winsize as u64, 0, 0, 0);
+        // A size that no other terminal has, so the answer shows who gave it.
+        let mut size = Winsize { ws_row: 51, ws_col: 133, ws_xpixel: 0, ws_ypixel: 0 };
+        let set = native(4, TIOCSWINSZ, &mut size);
+        if set != 0 {
+            test_fail!(NAME, "TIOCSWINSZ on the slave (descriptor 4) returned {}, want 0", set);
+            ok = false;
+        }
+        for (fd, what, want, is_pty) in [
+            (0, "pipe, read end", -25, false), (1, "pipe, write end", -25, false),
+            (2, "console", 0, false), (3, "master", 0, true), (4, "slave", 0, true),
+            (5, "closed", -9, false),
+        ] {
+            let mut ws = Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+            let r = native(fd, TIOCGWINSZ, &mut ws);
+            let from_pty = (ws.ws_row, ws.ws_col) == (51, 133);
+            test_println!("  TIOCGWINSZ on descriptor {} ({}): {}, {}x{}", fd, what, r, ws.ws_col, ws.ws_row);
+            if r != want || from_pty != is_pty {
+                test_fail!(NAME, "TIOCGWINSZ on descriptor {} ({}) returned {}, want {}; size {}x{}",
+                    fd, what, r, want, ws.ws_col, ws.ws_row);
+                ok = false;
+            }
+        }
+    }
+
+    for fd in (0..5).rev() { let _ = crate::syscall::sys_close_test(fd); }
+    let _ = swap_table(saved);
+    if ok { test_pass!(NAME); }
+    ok
+}
+
+/// FIONREAD on a TCP socket is what read(2) could return now (tcp(7)): all of
+/// it, what a partial read left, and nothing after that.
+fn test_tcp_unread_count() -> bool {
+    use crate::net::{socket, tcp};
+    const NAME: &str = "FIONREAD: unread bytes of a TCP connection";
+    const PORT: u16 = 47271;
+    const PEER: [u8; 4] = [127, 0, 0, 14];
+    test_header!(NAME);
+    let id = socket::socket_create(socket::SocketType::Tcp);
+    if let Some(s) = socket::SOCKETS.lock().iter_mut().find(|s| s.id == id) {
+        (s.local_port, s.remote_ip, s.remote_port) = (PORT, PEER, 51114);
+        (s.bound, s.connected) = (true, true);
+    }
+    let pid = crate::proc::current_pid_lockless();
+    let fd = crate::syscall::alloc_socket_fd(pid, id, 1, false, false);
+    if fd < 0 { test_fail!(NAME, "no descriptor: {}", fd); return false; }
+    let injected = tcp::test_inject_established(PORT, PEER, 51114, b"0123456").is_ok();
+    let unread = || {
+        let mut n = -1000i32;
+        let r = crate::syscall::sys_ioctl_test(fd as usize, 0x541B, &mut n as *mut i32 as *mut u8);
+        if r < 0 { r } else { n as i64 }
+    };
+    let mut buf = [0u8; 16];
+    let mut read = |len| crate::syscall::sys_read_test(fd as usize, buf.as_mut_ptr(), len);
+    let got = [unread(), read(3), unread(), read(16), unread()];
+    let _ = crate::syscall::sys_close_test(fd as usize);
+    if !injected || got != [7, 3, 4, 4, 0] {
+        test_fail!(NAME, "connection {}, got {:?}, want [7, 3, 4, 4, 0]", injected, got);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
 
 /// A session whose leader's exit has begun cannot get the console: the exit has
 /// looked at the terminal already, so nothing would release it again.
@@ -35561,7 +35693,14 @@ fn test_inotify_create_event() -> bool {
 
     // Read the event into a stack buffer (inotify_event = 16 bytes + name).
     let mut buf = [0u8; 512];
+    let announced = inotify::unread_bytes(id); // FIONREAD
     match inotify::read(id, buf.as_mut_ptr(), buf.len()) {
+        Ok(n) if n != announced => {
+            test_fail!("inotify_create_event", "FIONREAD said {} bytes, read returned {}", announced, n);
+            let _ = crate::vfs::remove("/tmp/inotify_test_create.txt");
+            inotify::close(id);
+            return false;
+        }
         Ok(n) if n >= 16 => {
             // Decode wd, mask from the first event.
             let ev_wd   = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
