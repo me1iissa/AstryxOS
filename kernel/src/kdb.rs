@@ -302,7 +302,11 @@ fn handle_request(line: &[u8]) -> String {
     }
     out.push('\n');
     if out.len() > MAX_RESP_BYTES {
-        out.truncate(MAX_RESP_BYTES);
+        // `truncate` panics inside a character, and log text has some that are
+        // longer than a byte.
+        let mut end = MAX_RESP_BYTES;
+        while !out.is_char_boundary(end) { end -= 1; }
+        out.truncate(end);
         out.push('\n');
     }
     out

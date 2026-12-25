@@ -145,8 +145,8 @@ pub fn init() -> bool {
     }
     RING_BASE.store(virt, Ordering::Release);
     crate::serial_println!(
-        "[LOG-RING] backing buffer ready: {} bytes at phys={:#x} virt={:#x} (cheap log transport)",
-        CAP, phys, virt
+        "[LOG-RING] backing buffer ready: {} bytes at phys={:#x} virt={:#x} cursor_phys={:#x} (cheap log transport)",
+        CAP, phys, virt, &CURSOR as *const _ as u64 - astryx_shared::KERNEL_VIRT_BASE
     );
     true
 }
