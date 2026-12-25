@@ -325,6 +325,71 @@ static int c_unreadable(void) {
     return 0;
 }
 
+/* An SA_SIGINFO handler returns to the context that its third argument then
+ * holds (sigaction(2)): the blocked set, the general registers and the flags,
+ * RIP and RSP.  What a program may not set, it does not get that way. */
+#define CF    1UL
+#define IOPL  (3UL << 12)
+#define NT    (1UL << 14)
+#define VM    (1UL << 17)
+enum { VALUES, JUMP, SKIP, RIP_KERNEL, RIP_NONE, RSP_KERNEL, SEGMENT };
+static volatile int change;
+static void landed(void) { _exit(ran == 1 ? 5 : 6); }
+static void on_change(int sig, siginfo_t *si, void *arg) {
+    ucontext_t *uc = arg;
+    greg_t *reg = uc->uc_mcontext.gregs;
+    (void)sig; (void)si;
+    if (ran++) _exit(8);
+    switch (change) {
+    case VALUES:
+        sigaddset(&uc->uc_sigmask, SIGUSR2);
+        reg[REG_R12] = 0x1234;
+        reg[REG_RAX] = 77;
+        reg[REG_EFL] |= CF | IOPL | NT | VM | 0xFFFFFFFFUL << 32;
+        break;
+    case JUMP: reg[REG_RIP] = (greg_t)landed; reg[REG_RSP] = ((reg[REG_RSP] - 256) & ~15L) - 8; break;
+    case SKIP: reg[REG_RIP] += 3; break;
+    case RIP_KERNEL: reg[REG_RIP] = 0xFFFF800000100000L; break;
+    case RIP_NONE: reg[REG_RIP] = 1L << 62; break;
+    case RSP_KERNEL: reg[REG_RSP] = 0xFFFF800000200000L; break;
+    case SEGMENT: reg[REG_CSGSFS] = 0x08; break;
+    }
+}
+static int context_child(int how) {
+    long pid = getpid(), rax;
+    unsigned long r12, flags;
+    sigset_t now;
+    change = how;
+    install(SIGUSR1, on_change, SA_SIGINFO);
+    install(SIGSEGV, on_change, SA_SIGINFO);
+    if (how == SKIP) {
+        __asm__ volatile("movb $1, (%%rax)" :: "a"(8L) : "memory");  /* three bytes */
+        return ran == 1 ? 5 : 6;
+    }
+    if (how >= RIP_KERNEL) install(SIGSEGV, SIG_DFL, 0);
+    __asm__ volatile("sub $128, %%rsp; mov $5, %%r12d; clc; syscall; pushfq; pop %[fl];"
+        "add $128, %%rsp; mov %%r12, %[r12]"
+        : "=a"(rax), [fl] "=&r"(flags), [r12] "=&r"(r12) : "a"(SYS_kill), "D"(pid), "S"((long)SIGUSR1)
+        : "r12", "rcx", "r11", "memory");
+    if (how == SEGMENT) return 5;
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    return ran == 1 && rax == 77 && r12 == 0x1234 && (flags & (CF | IOPL | NT | VM)) == CF
+        && sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1) ? 5 : 7;
+}
+static int c_context(void) {
+    for (int how = VALUES; how <= SEGMENT; how++) {
+        int st = -1;
+        pid_t pid = fork();
+        if (pid == 0) _exit(context_child(how));
+        CHECK(waitpid(pid, &st, 0) == pid);
+        printf("[SIGFRAME] context change %d: status %#x\n", how, st);
+        int segv = WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV, back = st == 5 << 8;
+        /* A bad code segment: ignored, or refused. */
+        CHECK(how == SEGMENT ? segv || back : how < RIP_KERNEL ? back : segv);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         { "untouched", c_untouched }, { "untouched-siginfo", c_untouched_siginfo },
@@ -333,6 +398,7 @@ int main(int argc, char **argv) {
         { "children", c_children }, { "threads", c_threads },
         { "fault-and-fork", c_fault_and_fork }, { "registers", c_registers },
         { "unwritable", c_unwritable }, { "unreadable", c_unreadable },
+        { "context", c_context },
     };
     for (size_t i = 0; argc > 1 && i < sizeof cases / sizeof *cases; i++)
         if (!strcmp(argv[1], cases[i].name)) return cases[i].fn();
