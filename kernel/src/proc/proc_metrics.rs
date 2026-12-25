@@ -98,13 +98,13 @@ pub struct ProcessMetrics {
     pub net_r_bytes: AtomicU64,
     pub net_w_bytes: AtomicU64,
 
-    /// Last syscall number observed for this PID (any thread).
-    /// Updated at dispatch entry; cleared to `-1` at dispatch exit.
-    /// `i32` (signed) so the "no current syscall" sentinel can be a
-    /// negative value, distinguishing it from legitimate syscall 0 (read).
-    pub last_sc_nr: AtomicI32,
+    /// The system call this process is in, by any thread; -1 for none.  Read and
+    /// written through [`last_sc_nr`](Self::last_sc_nr) and `set_last_sc_nr`,
+    /// which keep it inverted: -1 is stored as 0.  A new entry is then all zero
+    /// bytes and the table takes no space in the kernel's file (.bss).
+    inverted_sc_nr: AtomicI32,
     /// Tick value captured at the last syscall entry.  Together with
-    /// `last_sc_nr` this lets the periodic dump compute
+    /// the number above this lets the periodic dump compute
     /// `(now - last_sc_tick)` to flag threads stuck in the kernel.
     pub last_sc_tick: AtomicU64,
 
@@ -139,12 +139,20 @@ impl ProcessMetrics {
             disk_r_reqs:  AtomicU64::new(0),
             net_r_bytes:  AtomicU64::new(0),
             net_w_bytes:  AtomicU64::new(0),
-            last_sc_nr:   AtomicI32::new(-1),
+            inverted_sc_nr: AtomicI32::new(0),
             last_sc_tick: AtomicU64::new(0),
             reported:     AtomicU64::new(0),
             reported_in_call: AtomicBool::new(false),
             exit_state:   AtomicU8::new(ALIVE),
         }
+    }
+
+    pub fn last_sc_nr(&self) -> i32 {
+        !self.inverted_sc_nr.load(Ordering::Relaxed)
+    }
+
+    fn set_last_sc_nr(&self, nr: i32) {
+        self.inverted_sc_nr.store(!nr, Ordering::Relaxed);
     }
 
     fn reset(&self) {
@@ -161,7 +169,7 @@ impl ProcessMetrics {
         self.disk_r_reqs.store(0, Ordering::Relaxed);
         self.net_r_bytes.store(0, Ordering::Relaxed);
         self.net_w_bytes.store(0, Ordering::Relaxed);
-        self.last_sc_nr.store(-1, Ordering::Relaxed);
+        self.set_last_sc_nr(-1);
         self.last_sc_tick.store(0, Ordering::Relaxed);
         self.reported.store(0, Ordering::Relaxed);
         self.reported_in_call.store(false, Ordering::Relaxed);
@@ -280,7 +288,7 @@ pub fn syscall_category(nr: u64) -> SyscallCategory {
 #[inline]
 pub fn enter_syscall(pid: Pid, nr: u64, tick: u64) {
     let Some(m) = lookup(pid) else { return };
-    m.last_sc_nr.store(nr as i32, Ordering::Relaxed);
+    m.set_last_sc_nr(nr as i32);
     m.last_sc_tick.store(tick, Ordering::Relaxed);
     let counter = match syscall_category(nr) {
         SyscallCategory::Vm     => &m.sc_vm,
@@ -300,7 +308,7 @@ pub fn enter_syscall(pid: Pid, nr: u64, tick: u64) {
 #[inline]
 pub fn leave_syscall(pid: Pid) {
     if let Some(m) = lookup(pid) {
-        m.last_sc_nr.store(-1, Ordering::Relaxed);
+        m.set_last_sc_nr(-1);
     }
 }
 
@@ -316,7 +324,7 @@ pub fn leave_syscall(pid: Pid) {
 /// user mode.  Wait-free, takes no locks.
 pub fn mark_exited(pid: Pid) {
     if let Some(m) = lookup(pid) {
-        m.last_sc_nr.store(-1, Ordering::Relaxed);
+        m.set_last_sc_nr(-1);
         // Not over FINAL_LINE_PRINTED: a second call must not print again.
         let _ = m.exit_state.compare_exchange(
             ALIVE, HAS_EXITED, Ordering::Release, Ordering::Relaxed);
@@ -422,7 +430,7 @@ pub fn snapshot(pid: Pid) -> Option<MetricsSnap> {
         disk_r_reqs:  m.disk_r_reqs.load(Ordering::Relaxed),
         net_r_bytes:  m.net_r_bytes.load(Ordering::Relaxed),
         net_w_bytes:  m.net_w_bytes.load(Ordering::Relaxed),
-        last_sc_nr:   m.last_sc_nr.load(Ordering::Relaxed),
+        last_sc_nr:   m.last_sc_nr(),
         last_sc_tick: m.last_sc_tick.load(Ordering::Relaxed),
     })
 }
@@ -532,7 +540,7 @@ fn classify(idx: usize, tick: u64) -> u8 {
     let activity = m.activity();
     if exit == FINAL_LINE_PRINTED || activity == 0 { return SILENT; }
     if exit == HAS_EXITED { return EXITED; }
-    if m.last_sc_nr.load(Ordering::Relaxed) >= 0 {
+    if m.last_sc_nr() >= 0 {
         let since = m.last_sc_tick.load(Ordering::Relaxed);
         return if tick.saturating_sub(since) >= STUCK_TICKS { STUCK } else { IN_CALL };
     }
