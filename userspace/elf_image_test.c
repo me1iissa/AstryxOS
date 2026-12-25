@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -72,6 +73,13 @@ static void expect(const char *name, long want)
     report(got == want, name, got, want);
 }
 
+static long free_pages(void)
+{
+    struct sysinfo si;
+    sysinfo(&si);
+    return si.freeram * (si.mem_unit ? si.mem_unit : 1) / 4096;
+}
+
 static void interpreter(void)
 {
     const Elf64_Phdr image[] = { CODE, {PT_INTERP, PF_R, 0x2000, 0, 0, sizeof INTERP, sizeof INTERP, 1} };
@@ -92,6 +100,21 @@ static void interpreter(void)
         expect(bad[i].name, 1000 + EINVAL);
     }
     unlink("/disk" INTERP);
+}
+
+/* The second segment is refused after the first, of 256 pages, was mapped.  A
+ * load uses at least 4 more for the page tables. */
+static void refused_image_memory(void)
+{
+    enum { ROUNDS = 20 };
+    const Elf64_Phdr ph[] = { {PT_LOAD, PF_R | PF_X, 0x1000, 0x400000, 0, 64, 0x100000, 0x1000},
+                              {PT_LOAD, PF_R | PF_W, 0, 1ul << 47, 0, 0, 16, 0x1000} };
+    write_elf(IMAGE, ET_EXEC, 0x400000, ph, 2);
+    expect("segment beyond the user half", 1000 + EINVAL);
+    long before = free_pages();
+    for (int i = 0; i < ROUNDS; i++) run();
+    long lost = before - free_pages();
+    report(labs(lost) < 40, "a refused image keeps no memory (pages lost)", lost, 0);
 }
 
 /* 128000 bytes, more than the stack is given at first. */
@@ -123,6 +146,7 @@ int main(int argc, char **argv)
     write_elf(IMAGE, ET_EXEC, 0x400000, code, 1);
     expect("well-formed image", 77);
     interpreter();
+    refused_image_memory();
     long_arguments(argv[0]);
     unlink(IMAGE);
     printf("[ELFIMG] done failures=%d\n", failures);
