@@ -332,8 +332,13 @@ static int c_unreadable(void) {
 #define IOPL  (3UL << 12)
 #define NT    (1UL << 14)
 #define VM    (1UL << 17)
-enum { VALUES, JUMP, SKIP, RIP_KERNEL, RIP_NONE, RSP_KERNEL, SEGMENT };
+enum { VALUES, JUMP, SKIP, RIP_KERNEL, RIP_NONE, RSP_KERNEL, RSP_ABOVE, RSP_TOP, SEGMENT };
 static volatile int change;
+/* The address no mapping can reach: a stack may end there, so RSP can be equal to
+ * it, but not higher. */
+#define USER_TOP 0x7FFFFFFFF000L
+extern char no_stack[];                 /* exits with status 5, without a stack */
+__asm__(".text\nno_stack: mov $5, %edi; mov $60, %eax; syscall");
 static void landed(void) { _exit(ran == 1 ? 5 : 6); }
 static void on_change(int sig, siginfo_t *si, void *arg) {
     ucontext_t *uc = arg;
@@ -352,6 +357,8 @@ static void on_change(int sig, siginfo_t *si, void *arg) {
     case RIP_KERNEL: reg[REG_RIP] = 0xFFFF800000100000L; break;
     case RIP_NONE: reg[REG_RIP] = 1L << 62; break;
     case RSP_KERNEL: reg[REG_RSP] = 0xFFFF800000200000L; break;
+    case RSP_ABOVE: reg[REG_RSP] = USER_TOP + 1; reg[REG_RIP] = (greg_t)no_stack; break;
+    case RSP_TOP: reg[REG_RSP] = USER_TOP; reg[REG_RIP] = (greg_t)no_stack; break;
     case SEGMENT: reg[REG_CSGSFS] = 0x08; break;
     }
 }
@@ -385,7 +392,7 @@ static int c_context(void) {
         printf("[SIGFRAME] context change %d: status %#x\n", how, st);
         int segv = WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV, back = st == 5 << 8;
         /* A bad code segment: ignored, or refused. */
-        CHECK(how == SEGMENT ? segv || back : how < RIP_KERNEL ? back : segv);
+        CHECK(how == SEGMENT ? segv || back : how < RIP_KERNEL || how == RSP_TOP ? back : segv);
     }
     return 0;
 }

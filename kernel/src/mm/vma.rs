@@ -1558,6 +1558,10 @@ impl VmSpace {
     /// Insert a new VMA, maintaining sorted order by base address.
     /// Returns an error if the new VMA overlaps with any existing one.
     pub fn insert_vma(&mut self, vma: VmArea) -> Result<(), VmaError> {
+        // No mapping ends above the limit, whichever call creates it.
+        if crate::syscall::user_mapping_range(vma.base, vma.length).is_err() {
+            return Err(VmaError::InvalidArg);
+        }
         // Check for overlaps
         for existing in &self.areas {
             if existing.overlaps(vma.base, vma.length) {

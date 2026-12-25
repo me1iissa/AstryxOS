@@ -238,7 +238,7 @@ pub fn shmat(shmid: u32, shmaddr: u64, shmflg: i32) -> i64 {
     let named = shmaddr & !(PAGE_SIZE - 1);
     // POSIX shmat: EINVAL when shmaddr "is an illegal address for attaching
     // shared memory": the whole segment must lie in the user half.
-    if shmaddr != 0 && crate::syscall::user_page_range(named, size).is_err() {
+    if shmaddr != 0 && crate::syscall::user_mapping_range(named, size).is_err() {
         return -22; // EINVAL
     }
     // shmat(2), SHM_REMAP: replace what is mapped at shmaddr, which must be given.

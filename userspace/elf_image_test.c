@@ -99,6 +99,8 @@ static void interpreter(void)
         write_elf("/disk" INTERP, ET_DYN, 0, ip, 2);
         expect(bad[i].name, 1000 + EINVAL);
     }
+    write_elf("/disk" INTERP, ET_DYN, 1ul << 47, ip, 1);
+    expect("interpreter entry point beyond the user half", 1000 + EINVAL);
     unlink("/disk" INTERP);
 }
 
@@ -145,6 +147,8 @@ int main(int argc, char **argv)
     const Elf64_Phdr code[] = { CODE };
     write_elf(IMAGE, ET_EXEC, 0x400000, code, 1);
     expect("well-formed image", 77);
+    write_elf(IMAGE, ET_EXEC, 0x7ffffffff000, code, 1);
+    expect("entry point at the end of the user half", 1000 + EINVAL);
     interpreter();
     refused_image_memory();
     long_arguments(argv[0]);

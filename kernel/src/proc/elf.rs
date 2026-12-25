@@ -380,7 +380,7 @@ fn check_segment<'a>(data: &'a [u8], ph: &Elf64Phdr, bias: u64) -> Result<(u64, 
     let vaddr = ph.p_vaddr.wrapping_add(bias);
     // The whole segment must be in the user half, not only its start: the page
     // tables above it are shared by every process.
-    if crate::syscall::user_page_range(vaddr, ph.p_memsz).is_err() {
+    if crate::syscall::user_mapping_range(vaddr, ph.p_memsz).is_err() {
         return Err(ElfError::AddressInKernelSpace);
     }
     // gABI ch. 5: the file image is the beginning of the memory image, "the file
@@ -402,6 +402,18 @@ fn check_segment<'a>(data: &'a [u8], ph: &Elf64Phdr, bias: u64) -> Result<(u64, 
         return Err(ElfError::OutOfMemory);
     }
     Ok((vaddr, file))
+}
+
+/// The entry point of an image loaded with `bias`: the first RIP the kernel
+/// returns to.  One that is in no segment is an ordinary fault of the new image;
+/// one that no user mapping can ever hold is refused here, because a return to a
+/// non-canonical address faults in ring 0 (Intel SDM Vol. 2, IRET and SYSRET).
+fn check_entry(header: &Elf64Header, bias: u64) -> Result<u64, ElfError> {
+    let entry = header.e_entry.wrapping_add(bias);
+    if entry >= crate::syscall::USER_VA_LIMIT {
+        return Err(ElfError::AddressInKernelSpace);
+    }
+    Ok(entry)
 }
 
 /// The TLS template in the file, and the offset of the thread control block in
@@ -896,6 +908,8 @@ fn load_image(
         0
     };
 
+    let main_entry = check_entry(header, pie_bias)?;
+
     // ── Second pass: load PT_LOAD segments ──────────────────────────
     for phdr in &phdrs {
         if phdr.p_type != PT_LOAD {
@@ -1090,7 +1104,7 @@ fn load_image(
 
     // ── Load interpreter if PT_INTERP was found ─────────────────────
     // For PIE binaries, apply the bias to get the actual loaded entry point.
-    let mut actual_entry = header.e_entry.wrapping_add(pie_bias);
+    let mut actual_entry = main_entry;
     let mut interp_base_for_auxv: u64 = 0;
 
     if let Some(ref path) = interp_path {
@@ -1214,7 +1228,7 @@ fn load_image(
         stack_bottom,
         argv,
         envp,
-        header.e_entry.wrapping_add(pie_bias), // AT_ENTRY
+        main_entry, // AT_ENTRY
         &extra_auxv,
     );
 
@@ -1242,7 +1256,7 @@ fn load_image(
     auxv_snap.push((AT_HWCAP2_AUX, at_hwcap2));
     auxv_snap.push((AT_CLKTCK, 100));
     auxv_snap.push((AT_RANDOM, at_random_va));
-    auxv_snap.push((AT_ENTRY,  header.e_entry.wrapping_add(pie_bias)));
+    auxv_snap.push((AT_ENTRY,  main_entry));
     auxv_snap.push((AT_UID,    0));
     auxv_snap.push((AT_EUID,   0));
     auxv_snap.push((AT_GID,    0));
@@ -1599,6 +1613,7 @@ fn load_elf_dyn(
 
     // bias = base - page-aligned min_vaddr
     let bias = base.wrapping_sub(min_vaddr & !0xFFF);
+    let entry = check_entry(header, bias)?;
     let mut mapped_pages: Vec<(u64, u64)> = Vec::new();
 
     for phdr in &phdrs {
@@ -1708,7 +1723,7 @@ fn load_elf_dyn(
     //
     // Fix: leave the interpreter pages unpatched; let ld-linux relocate itself.
 
-    Ok(header.e_entry.wrapping_add(bias))
+    Ok(entry)
 }
 
 // ── Linux ABI initial stack layout ──────────────────────────────────────────

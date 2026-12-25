@@ -3527,7 +3527,7 @@ fn read_at(
             // present by construction, and the resolver would correctly refuse
             // to find a VMA for it — so pre-flighting those would turn every
             // in-kernel read into EFAULT.
-            const USER_ADDR_END: u64 = 0x0000_8000_0000_0000;
+            const USER_ADDR_END: u64 = crate::syscall::USER_VA_LIMIT;
             let preflight_dest = (buf as u64) < USER_ADDR_END
                 && !crate::syscall::preflight_would_deadlock();
             // Intel SDM Vol. 3A §4.5: CR3 holds the physical base of the active

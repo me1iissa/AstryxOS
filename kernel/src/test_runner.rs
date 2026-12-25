@@ -3926,6 +3926,8 @@ pub fn run() -> ! {
         total += 1;
         if test_mm_walkers_refuse_kernel_half() { passed += 1; }
         total += 1;
+        if test_user_return_address_at_end_of_half() { passed += 1; }
+        total += 1;
         if test_elf_loader_checks_header_fields() { passed += 1; }
         total += 1;
         if run_case_program("execve(2) of malformed images and long argument lists",
@@ -12738,7 +12740,7 @@ fn test_signal_subsystem() -> bool {
     test_println!("  SignalFrame size = {} bytes (22 × 8) ✓", frame_size);
 
     // 6. Trampoline virtual address constant
-    if crate::signal::TRAMPOLINE_VADDR != 0x0000_7FFF_FFFF_F000 {
+    if crate::signal::TRAMPOLINE_VADDR != 0x0000_7FFF_FFFF_E000 {
         test_fail!("Signal subsystem", "TRAMPOLINE_VADDR mismatch");
         return false;
     }
@@ -70191,8 +70193,8 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         ("brk(0) reports the initial break", BRK, [0, 0, 0, 0, 0, 0], BREAK),
         ("munmap last user page", MUNMAP, [LIMIT - 0x1000, 0x1000, 0, 0, 0, 0], 0),
         ("munmap length rounding up to the limit", MUNMAP, [LIMIT - 0x2000, 0x1FFF, 0, 0, 0, 0], 0),
-        ("mmap MAP_FIXED last user page", MMAP, [LIMIT - 0x1000, 0x1000, RW, ANON_FIXED, NONE, 0], SAME),
-        ("mmap NOREPLACE rounding up to the limit", MMAP, [LIMIT - 0x2000, 0x1FFF, RW, ANON_NOREPLACE, NONE, 0], SAME),
+        ("mmap MAP_FIXED highest page a program can map", MMAP, [LIMIT - 0x2000, 0x1000, RW, ANON_FIXED, NONE, 0], SAME),
+        ("mmap NOREPLACE rounding up to the end of that page", MMAP, [LIMIT - 0x3000, 0x1FFF, RW, ANON_NOREPLACE, NONE, 0], SAME),
         ("mprotect own text R+X", MPROTECT, [CODE, 0x1000, RX, 0, 0, 0], 0),
         ("madvise last user page", MADVISE, [LIMIT - 0x1000, 0x1000, MADV_DONTNEED, 0, 0, 0], 0),
         ("mremap same size", MREMAP, [CODE, 0x1000, 0x1000, 0, 0, 0], SAME),
@@ -70212,7 +70214,23 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
         crate::ipc::sysv_shm::IPC_PRIVATE, 0x2000, crate::ipc::sysv_shm::IPC_CREAT | 0o600);
     let shm = if shmid >= 0 { shmid as u64 } else { u64::MAX };
     // Phase 2 — only once phase 1 has shown the check is present.
-    let phase2: [(&str, u64, [u64; 6], i32); 40] = [
+    // The last page of the user half and the trampoline's below it are not
+    // mappable (written out, so that these rows do not move with the constant
+    // they check); the next page is.
+    const LAST: u64 = 0x7FFF_FFFF_F000;
+    let phase2: [(&str, u64, [u64; 6], i32); 52] = [
+        ("mmap MAP_FIXED last page of the half", MMAP, [LAST, 0x1000, RW, ANON_FIXED, NONE, 0], ENOMEM),
+        ("mmap NOREPLACE last page of the half", MMAP, [LAST, 0x1000, RW, ANON_NOREPLACE, NONE, 0], ENOMEM),
+        ("mmap MAP_FIXED range ending with the half", MMAP, [LAST - 0x1000, 0x2000, RW, ANON_FIXED, NONE, 0], ENOMEM),
+        ("mremap MREMAP_FIXED to the last page", MREMAP, [CODE, 0x1000, 0x1000, MREMAP_MAYMOVE_FIXED, LAST, 0], EINVAL),
+        ("munmap last page of the half", MUNMAP, [LAST, 0x1000, 0, 0, 0, 0], EINVAL),
+        ("mprotect last page of the half", MPROTECT, [LAST, 0x1000, RX, 0, 0, 0], ENOMEM),
+        ("shmat range ending with the half", SHMAT, [shm, LAST - 0x1000, 0, 0, 0, 0], EINVAL),
+        ("mmap MAP_FIXED trampoline page", MMAP, [LAST - 0x1000, 0x1000, RW, ANON_FIXED, NONE, 0], ENOMEM),
+        ("mremap MREMAP_FIXED to the trampoline page", MREMAP, [CODE, 0x1000, 0x1000, MREMAP_MAYMOVE_FIXED, LAST - 0x1000, 0], EINVAL),
+        ("shmat range ending with the trampoline page", SHMAT, [shm, LAST - 0x2000, 0, 0, 0, 0], EINVAL),
+        ("shmat range ending below the trampoline page", SHMAT, [shm, LAST - 0x3000, 0, 0, 0, 0], 0),
+        ("mmap MAP_FIXED highest allowed page", MMAP, [LAST - 0x2000, 0x1000, RW, ANON_FIXED, NONE, 0], SAME),
         // Wrapping lengths.
         ("munmap wrapping length", MUNMAP, [W, WLEN, 0, 0, 0, 0], EINVAL),
         ("munmap length u64::MAX", MUNMAP, [W, u64::MAX, 0, 0, 0, 0], EINVAL),
@@ -70276,7 +70294,7 @@ fn test_mm_syscalls_refuse_non_user_ranges() -> bool {
     let brk_at_limit = crate::syscall::user_page_range(0, LIMIT);
     let brk_past_limit = crate::syscall::user_page_range(0, LIMIT + 1);
     test_println!("  brk gate: break=LIMIT -> {:?}, break=LIMIT+1 -> {:?}", brk_at_limit, brk_past_limit);
-    if brk_at_limit != Ok((0, LIMIT)) || brk_past_limit.is_ok() {
+    if LIMIT != LAST || brk_at_limit != Ok((0, LIMIT)) || brk_past_limit.is_ok() {
         test_fail!(NAME, "brk gate: LIMIT -> {:?} (want accepted), LIMIT+1 -> {:?} (want refused)",
             brk_at_limit, brk_past_limit);
         ok = false;
@@ -70355,6 +70373,168 @@ fn test_mm_walkers_refuse_kernel_half() -> bool {
     }
 
     owned.release();
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
+}
+
+/// A ring-3 context whose RIP or RSP is not usable ends in ring 3, not in a
+/// fault of the kernel's own return instruction (SYSRETQ or IRETQ).
+///
+/// The programs run from a page at the end of the user half that this test maps
+/// itself, below the checks that refuse such a mapping, so the return paths are
+/// tested on their own.  Without them the kernel stops here.
+///
+/// Whether the processor faults in ring 0 or in ring 3 depends on the vendor
+/// (Intel SDM Vol. 2B SYSRET, AMD APM Vol. 3 SYSRET), and an emulated CPU does
+/// not check at all, so only a run with KVM can show the defect; the expected
+/// result is the same everywhere.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_user_return_address_at_end_of_half() -> bool {
+    use crate::mm::vmm::{PAGE_PRESENT, PAGE_USER};
+    use crate::proc::pf_probe_elf::jump_probe;
+    const NAME: &str = "return to ring 3 at the end of the user half";
+    test_header!(NAME);
+    const LAST: u64 = 0x7FFF_FFFF_F000;  // the unmappable last page
+    const TOP: u64 = LAST - 0x1000;      // the trampoline's; the highest with code
+    const FREE: u64 = TOP - 0x1000;      // the highest page a program can map
+    // Killed by SIGSEGV: the exit code is -11 after #PF, -vector after #GP.
+    const SEGV: &[Option<i32>] = &[Some(-11), Some(-13)];
+    const HOLE: u64 = 0x8000_0000_0000;  // non-canonical
+    const KERNEL: u64 = 0xFFFF_8000_0010_0000;
+
+    // One frame for every program.  No VMA describes it and its mappings are not
+    // counted, so no teardown frees it (as for the signal trampoline).
+    let Some(f) = crate::mm::pmm::alloc_page() else {
+        test_fail!(NAME, "no frame");
+        return false;
+    };
+    // Run `code` as the last bytes of `page`.
+    let run = |page: u64, code: &[u8]| {
+        let va = (astryx_shared::KERNEL_VIRT_BASE + f) as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(va, 0xF4, 0x1000);
+            core::ptr::copy_nonoverlapping(code.as_ptr(), va.add(0x1000 - code.len()), code.len());
+        }
+        run_pf_probe_with(NAME, "ret_end", &jump_probe(page + 0x1000 - code.len() as u64), &mut |_, cr3| {
+            crate::mm::vmm::map_page_in(cr3, page, f, PAGE_PRESENT | PAGE_USER)
+        })
+    };
+    let mut ok = true;
+    let mut check = |what: &str, got: Option<i32>, want: &[Option<i32>]| {
+        test_println!("  {}: exit={:?}", what, got);
+        if !want.contains(&got) {
+            test_fail!(NAME, "{}: exit {:?}, want {:?}", what, got, want);
+            ok = false;
+        }
+    };
+
+    const GETPID: [u8; 5] = [0xB8, 39, 0, 0, 0];                // mov eax, 39
+    let ends: [(&str, &[u8]); 4] = [
+        ("nop", &[0x90]), ("syscall", &[0x0F, 0x05]), ("int 0x80", &[0xCD, 0x80]), ("int3", &[0xCC]),
+    ];
+    for (what, insn) in ends {
+        let code = [&GETPID[..], insn].concat();
+        check(&alloc::format!("{} ends the user half", what), run(LAST, &code), SEGV);
+        check(&alloc::format!("{} ends the page below", what), run(TOP, &code), SEGV);
+    }
+    // mov edi, 77; mov eax, 60; syscall: the page below it does run.
+    const EXIT77: [u8; 12] = [0xBF, 77, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05];
+    check("exit from the page below", run(TOP, &EXIT77), &[Some(77)]);
+
+    // An unusable RSP across SYSCALL, INT 0x80 and timer interrupts: nothing in
+    // ring 3 uses it, so the program exits normally, or the CPU refuses it.
+    for rsp in [LAST, HOLE, KERNEL, u64::MAX, 0] {
+        let mut code = alloc::vec![0x48u8, 0xBC];               // movabs rsp, imm64
+        code.extend_from_slice(&rsp.to_le_bytes());
+        code.extend_from_slice(&GETPID);
+        code.extend_from_slice(&[0x0F, 0x05]);                  // syscall
+        code.extend_from_slice(&GETPID);
+        code.extend_from_slice(&[0xCD, 0x80]);                  // int 0x80
+        // rdtsc; shl rdx,32; or rax,rdx; mov rbx,rax -- then spin for 2^27 cycles
+        // (tens of ms: several timer interrupts) and exit.
+        code.extend_from_slice(&[0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0, 0x48, 0x89, 0xC3]);
+        code.extend_from_slice(&[0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0, 0x48, 0x29, 0xD8]); // ..; sub rax,rbx
+        code.extend_from_slice(&[0x48, 0xC1, 0xE8, 27, 0x74, 0xEE]); // shr rax,27; jz back to rdtsc
+        code.extend_from_slice(&EXIT77);
+        check(&alloc::format!("RSP {:#x} across system calls and interrupts", rsp),
+            run(TOP, &code), &[Some(77), Some(-11), Some(-13)]);
+        // The same RSP when ring 3 faults.
+        let code = [&[0x48u8, 0xBC][..], &rsp.to_le_bytes(), &[0xF4]].concat(); // hlt: #GP
+        check(&alloc::format!("RSP {:#x} at a ring-3 fault", rsp), run(TOP, &code), SEGV);
+    }
+
+    crate::mm::pmm::free_page(f);
+
+    // The first RIP and RSP of a thread.
+    for (rip, rsp) in [(LAST, 0u64), (HOLE, 0), (KERNEL, 0), (0x40_0078, HOLE)] {
+        let got = run_pf_probe_with(NAME, "ret_first", &jump_probe(TOP), &mut |pid, _| {
+            let mut threads = crate::proc::THREAD_TABLE.lock();
+            let Some(t) = threads.iter_mut().find(|t| t.pid == pid) else { return false };
+            (t.user_entry_rip, t.user_entry_rsp) = (rip, rsp);
+            true
+        });
+        check(&alloc::format!("a thread starts at RIP {:#x}, RSP {:#x}", rip, rsp), got, SEGV);
+    }
+    // The loader refuses such an entry point (e_entry at 0x18).
+    for entry in [LAST, HOLE, KERNEL] {
+        let mut image = jump_probe(0);
+        image[0x18..0x20].copy_from_slice(&entry.to_le_bytes());
+        let r = crate::proc::usermode::create_user_process_with_args_blocked("ret_entry", &image, &["ret_entry"], &[]);
+        test_println!("  entry point {:#x}: {:?}", entry, r);
+        if !matches!(r, Err(crate::proc::elf::ElfError::AddressInKernelSpace)) {
+            test_fail!(NAME, "entry point {:#x}: {:?}, want AddressInKernelSpace", entry, r);
+            return false;
+        }
+    }
+    // No VMA can cover the two pages, whoever inserts it.
+    let mut space = crate::mm::vma::VmSpace::new_user().expect("a page table");
+    for (base, length, want) in [(LAST, 0x1000, false), (TOP, 0x1000, false), (FREE, 0x2000, false), (FREE, 0x1000, true)] {
+        use crate::mm::vma::{VmArea, VmBacking, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ};
+        let r = space.insert_vma(VmArea {
+            base, length, prot: PROT_READ, flags: MAP_PRIVATE | MAP_ANONYMOUS,
+            backing: VmBacking::Anonymous, name: "[test]",
+        });
+        if r.is_ok() != want {
+            test_fail!(NAME, "insert_vma {:#x}+{:#x}: {:?}", base, length, r);
+            ok = false;
+        }
+    }
+    crate::proc::free_vm_space(space);
+    // A segment (p_vaddr at 0x50, p_memsz at 0x68) must end at or under TOP.
+    for (vaddr, memsz) in [(LAST, 0x9Cu64), (TOP, 0x1000), (FREE, 0x1001), (HOLE, 0x9C), (0x40_0000, u64::MAX - 0xFFF)] {
+        let mut image = jump_probe(0);
+        image[0x50..0x58].copy_from_slice(&vaddr.to_le_bytes());
+        image[0x68..0x70].copy_from_slice(&memsz.to_le_bytes());
+        match crate::proc::usermode::create_user_process_with_args_blocked("ret_seg", &image, &["ret_seg"], &[]) {
+            Err(e) => test_println!("  segment at {:#x}+{:#x}: {:?}", vaddr, memsz, e),
+            Ok(pid) => {
+                crate::proc::exit_group_pid(pid, -9);
+                test_fail!(NAME, "segment at {:#x}+{:#x} was loaded", vaddr, memsz);
+                return false;
+            }
+        }
+    }
+    // The same for a PE image of one page (SizeOfImage, optional header + 56):
+    // the header page (ImageBase, + 24) in the last or the trampoline page, with
+    // no section (NumberOfSections, - 18), then the one section in the latter.
+    // AddressOfEntryPoint (+ 16) is 0, none; last, one behind the image.
+    let pe = crate::proc::hello_win32_pe::HELLO_WIN32_PE;
+    let opt = u32::from_le_bytes([pe[0x3C], pe[0x3D], pe[0x3E], pe[0x3F]]) as usize + 24;
+    for (base, sections, entry) in [(LAST, 0u8, 0u32), (TOP, 0, 0), (FREE, 1, 0), (0x40_0000, 0, 0x1000)] {
+        let mut image = pe.to_vec();
+        image[opt - 18] = sections;
+        image[opt + 16..opt + 20].copy_from_slice(&entry.to_le_bytes());
+        image[opt + 24..opt + 32].copy_from_slice(&base.to_le_bytes());
+        image[opt + 56..opt + 60].copy_from_slice(&0x1000u32.to_le_bytes());
+        let r = crate::proc::usermode::create_win32_process("ret_seg.exe", &image);
+        test_println!("  PE image at {:#x}: {:?}", base, r);
+        if !matches!(r, Err(crate::proc::pe::PeError::BadImageBase)) {
+            test_fail!(NAME, "PE image at {:#x}: {:?}, want BadImageBase", base, r);
+            ok = false;
+        }
+    }
     if ok {
         test_pass!(NAME);
     }

@@ -106,7 +106,8 @@ const fn handler_entry_rflags(interrupted: u64) -> u64 {
 /// user-mode process.  The page contains two entry points:
 ///   offset 0:  AstryxOS sigreturn (syscall 39)
 ///   offset 16: Linux rt_sigreturn  (syscall 15)
-pub const TRAMPOLINE_VADDR: u64 = 0x0000_7FFF_FFFF_F000;
+/// No program can map this page (`syscall::user_mapping_range`).
+pub const TRAMPOLINE_VADDR: u64 = crate::syscall::USER_VA_LIMIT - 0x1000;
 
 /// Linux ABI trampoline entry is at offset 16 within the trampoline page.
 pub const TRAMPOLINE_LINUX_OFFSET: u64 = 16;
