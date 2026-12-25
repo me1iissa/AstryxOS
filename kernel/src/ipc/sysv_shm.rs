@@ -47,6 +47,9 @@ pub const IPC_RMID: i32 = 0;
 /// IPC_STAT — copy info to shmid_ds.
 pub const IPC_STAT: i32 = 2;
 
+/// SHM_REMAP — shmat replaces the mappings in the range.
+pub const SHM_REMAP: i32 = 0o40000;
+
 const MAX_SEGMENTS: usize = 64;
 const PAGE_SIZE: u64 = 4096;
 
@@ -227,8 +230,8 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
 
 /// `shmat(shmid, shmaddr, shmflg)` — attach a shared memory segment.
 /// Returns the virtual address where the segment was mapped, or -errno.
-pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
-    use crate::mm::vma::{VmArea, VmBacking, MAP_SHARED, PROT_READ, PROT_WRITE};
+pub fn shmat(shmid: u32, shmaddr: u64, shmflg: i32) -> i64 {
+    use crate::mm::vma::{teardown_conflict, VmArea, VmBacking, MAP_SHARED, PROT_READ, PROT_WRITE};
     let pid = crate::proc::current_pid();
     let Some(segment) = SegmentPin::new(shmid) else { return -22 }; // EINVAL (bad shmid)
     let size = segment.size as u64;
@@ -238,6 +241,11 @@ pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
     if shmaddr != 0 && crate::syscall::user_page_range(named, size).is_err() {
         return -22; // EINVAL
     }
+    // shmat(2), SHM_REMAP: replace what is mapped at shmaddr, which must be given.
+    if shmflg & SHM_REMAP != 0 && (named == 0 || crate::syscall::sys_munmap(named, size) != 0) {
+        return -22; // EINVAL
+    }
+
     // One hold of the lock from the choice of the address to the last page, so
     // that no other thread is given the address and none can take it away half
     // mapped.
@@ -261,8 +269,9 @@ pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
             name: "[shm]",
         };
         let flags = vma.to_page_flags();
-        // shmat(2), EINVAL: the range at shmaddr is in use.
-        if vs.insert_vma(vma).is_err() {
+        // shmat(2), EINVAL: the range at shmaddr is in use.  One that is still
+        // being cleared for munmap(2) is, too.
+        if teardown_conflict(vs.cr3, base, base + size).is_some() || vs.insert_vma(vma).is_err() {
             return -22; // EINVAL
         }
         // An entry that is there already belongs to no mapping (the kernel's own
@@ -281,22 +290,41 @@ pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
     base as i64
 }
 
-/// `shmdt(shmaddr)` — detach the shared memory segment attached at `shmaddr`.
+/// `shmdt(shmaddr)` — detach the shared memory segment attached at `shmaddr`, or
+/// what munmap(2) left of it.
 pub fn shmdt(shmaddr: u64) -> i64 {
-    use crate::mm::vma::VmBacking;
+    use crate::mm::vma::{teardown_publish, teardown_retire, VmBacking};
     let pid = crate::proc::current_pid();
 
-    let (cr3, length) = {
+    // Remove the records and reserve the range in one hold of the lock, then clear
+    // the entries without it, as munmap(2) does (`syscall::sys_munmap`).
+    let mut parts: Vec<(u64, u64)> = Vec::new();
+    let mut id = None; // one segment, not another that was attached in a hole
+    let (cr3, slot) = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         let Some(vs) = crate::proc::address_space_mut(&mut procs, pid) else { return -22 };
-        let Some(length) = vs.areas.iter()
-            .find(|v| v.base == shmaddr && matches!(v.backing, VmBacking::Shm { offset: 0, .. }))
-            .map(|v| v.length)
+        // A part starts as far into the attachment as into the segment.
+        for vma in &vs.areas {
+            if let VmBacking::Shm { shmid, offset } = vma.backing {
+                if vma.base.checked_sub(offset) == Some(shmaddr) && *id.get_or_insert(shmid) == shmid {
+                    parts.push((vma.base, vma.length));
+                }
+            }
+        }
+        let (Some(&(first, _)), Some(&(last, len))) = (parts.first(), parts.last())
             else { return -22 }; // EINVAL — not the start of an attachment
-        let _ = vs.remove_range(shmaddr, length);
-        (vs.cr3, length)
+        for &(base, length) in &parts {
+            let _ = vs.remove_range(base, length);
+        }
+        (vs.cr3, teardown_publish(vs.cr3, first, last + len))
     }; // PROCESS_TABLE released here
-    crate::mm::vmm::unmap_and_free_range_in(cr3, shmaddr, length);
+
+    #[cfg(feature = "test-mode")]
+    crate::proc::teardown_gap_observe(cr3, parts[0].0, parts[0].1);
+    for (base, length) in parts {
+        crate::mm::vmm::unmap_and_free_range_in(cr3, base, length);
+    }
+    teardown_retire(slot);
 
     crate::serial_println!("[SHM] shmdt vaddr={:#x} (pid={})", shmaddr, pid);
     0

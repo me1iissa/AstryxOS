@@ -1200,6 +1200,7 @@ build_test_prog musl clone_tid_test -pthread
 build_test_prog musl entry_df_test
 build_test_prog musl signal_loop_test -pthread
 build_test_prog musl map_fixed_test -pthread
+build_test_prog musl shm_test -pthread
 build_test_prog musl vfork_wait_test
 build_test_prog musl proc_create_test
 build_test_prog musl wait_deadline_test -pthread

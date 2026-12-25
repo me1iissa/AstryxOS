@@ -2039,6 +2039,19 @@ pub fn run() -> ! {
     if test_shm_frames_outlast_attachments() { passed += 1; }
     total += 1;
     if test_page_given_up_once_and_after_flush() { passed += 1; }
+    total += 1;
+    if test_shmat_refuses_range_being_unmapped() { passed += 1; }
+    for (name, part) in [
+        ("shared memory: the ways to detach it (userspace)", "endings"),
+        ("shared memory: fork, exec, exit and signals (userspace)", "processes"),
+        ("shared memory: threads attach at the same time (userspace)", "threads"),
+    ] {
+        total += 1;
+        if run_case_program(name, &["shm_test", part], "SHM") { passed += 1; }
+    }
+
+    total += 1;
+    if test_threads_give_up_same_pages() { passed += 1; }
 
     // ── Test 79: syscall completeness — fcntl FD_CLOEXEC, fsync, fd table ────
 
@@ -37430,6 +37443,10 @@ fn test_shm_frames_outlast_attachments() -> bool {
         ("madvise(MADV_FREE)", false, &|va| sys(28, va, LEN, 8, 0)),
     ];
     let mut bad = 0;
+    // Entries that were cleared with their range neither recorded nor reserved.
+    let gaps = || crate::proc::teardown_unaccounted_count() + crate::proc::teardown_stale_record_count();
+    let full = crate::mm::vma::teardown_unreserved_count();
+    let before = gaps();
     for (what, ends, call) in cases {
         let id = shm::shmget(shm::IPC_PRIVATE, LEN, 0o600) as u32;
         let Some((phys, _)) = shm::segment_phys(id) else { test_fail!(NAME, "shmget"); return false; };
@@ -37449,6 +37466,11 @@ fn test_shm_frames_outlast_attachments() -> bool {
         test_println!("  {}: count {}, result {}, frames in use after one {}, both {}, IPC_RMID {}, the last {} (count {}) {}",
             what, mapped, r | rm | dt, one, none, removed, last, count, if ok { "✓" } else { "✗" });
         bad += !ok as u32;
+    }
+
+    if gaps() != before && crate::mm::vma::teardown_unreserved_count() == full {
+        test_println!("  the range was given up before its entries were cleared ✗");
+        bad += 1;
     }
 
     // An uncounted frame, mapped as device memory is.
@@ -37538,6 +37560,62 @@ fn test_page_given_up_once_and_after_flush() -> bool {
     shm::shmdt(kept as u64);
     shm::shmctl(id, shm::IPC_RMID, 0);
     if bad != 0 { test_fail!(NAME, "{} case(s); see the lines above", bad); return false; }
+    test_pass!(NAME);
+    true
+}
+
+/// Two threads of a program that munmap() or madvise() the same pages while the
+/// segment and a second attachment still have them.
+fn test_threads_give_up_same_pages() -> bool {
+    const NAME: &str = "shared memory: two threads give up the same pages (userspace)";
+    if crate::arch::x86_64::apic::cpu_count() < 2 {
+        test_header!(NAME);
+        test_skip!(NAME, "needs two CPUs");
+        return true;
+    }
+    run_case_program(NAME, &["shm_test", "together"], "SHM")
+}
+
+/// What shmat() of the segment `GU_PAGE[1]` answers while munmap() of the page
+/// `GU_PAGE[0]` still clears it: at that address, and where the system chooses.
+static SR_GOT: [core::sync::atomic::AtomicI64; 2] =
+    [const { core::sync::atomic::AtomicI64::new(0) }; 2];
+
+fn sr_attach_in_flush(lo: u64, len: u64) {
+    use crate::syscall::map_fixed_test_hook as hook;
+    use core::sync::atomic::Ordering::SeqCst;
+    let (page, id) = (GU_PAGE[0].load(SeqCst), GU_PAGE[1].load(SeqCst) as u32);
+    if !(lo..lo + len).contains(&page) { return hook::arm(&hook::IN_FLUSH, sr_attach_in_flush); }
+    for (got, at) in SR_GOT.iter().zip([page, 0]) {
+        got.store(crate::ipc::sysv_shm::shmat(id, at, 0), SeqCst);
+    }
+}
+
+/// An address that munmap() has not finished with is in use for shmat(2): EINVAL if
+/// it is asked for by name, and never the system's own choice.
+fn test_shmat_refuses_range_being_unmapped() -> bool {
+    use crate::{ipc::sysv_shm as shm, syscall::map_fixed_test_hook as hook};
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "shmat refuses a range that is still being unmapped";
+    test_header!(NAME);
+    let id = shm::shmget(shm::IPC_PRIVATE, 0x1000, 0o600) as u32;
+    let va = shm::shmat(id, 0, 0);
+    GU_PAGE[0].store(va as u64, SeqCst);
+    GU_PAGE[1].store(id as u64, SeqCst);
+    for got in &SR_GOT { got.store(0, SeqCst); }
+    hook::arm(&hook::IN_FLUSH, sr_attach_in_flush);
+    let r = crate::syscall::dispatch_linux_kernel(11, va as u64, 0x1000, 0, 0, 0, 0);
+    hook::IN_FLUSH.store(0, SeqCst);
+    let [named, chosen] = SR_GOT.each_ref().map(|v| v.load(SeqCst));
+    let after = shm::shmat(id, va as u64, 0); // free again
+    for at in [named, chosen, after] { if at > 0 { shm::shmdt(at as u64); } }
+    shm::shmctl(id, shm::IPC_RMID, 0);
+    test_println!("  munmap {:#x}: {}; shmat meanwhile: there {:#x}, anywhere {:#x}; afterwards there {:#x}",
+        va, r, named, chosen, after);
+    if va <= 0 || r != 0 || named != -22 || chosen <= 0 || chosen == va || after != va {
+        test_fail!(NAME, "want EINVAL, another address, and {:#x} afterwards", va);
+        return false;
+    }
     test_pass!(NAME);
     true
 }

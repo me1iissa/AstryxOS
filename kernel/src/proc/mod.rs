@@ -6547,7 +6547,7 @@ static TEARDOWN_UNACCOUNTED: core::sync::atomic::AtomicU64 =
 /// `vma::teardown_unreserved_count` records separately — compare the two before
 /// reading a non-zero `TEARDOWN_UNACCOUNTED` as an ordering defect.
 #[cfg(feature = "test-mode")]
-fn teardown_gap_observe(cr3: u64, base: u64, length: u64) {
+pub(crate) fn teardown_gap_observe(cr3: u64, base: u64, length: u64) {
     use core::sync::atomic::Ordering;
     let still_described = PROCESS_TABLE.lock().iter().filter_map(|p| p.vm_space.as_ref())
         .any(|s| s.cr3 == cr3 && s.find_vma(base).is_some());
