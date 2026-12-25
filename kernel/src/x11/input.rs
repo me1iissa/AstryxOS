@@ -904,7 +904,7 @@ pub(super) fn window_mapped(window: u32) {
 /// [`windows_changed_locked`], all under one lock: input that is processed in
 /// between, held or new, would find the windows still there.
 pub(super) fn windows_going(srv: &mut Server, windows: &[u32]) {
-    for &w in windows { frame::unmanage(srv, w); }
+    for &w in windows { frame::unmanage(srv, w, false); }
     let t = Tree::without(srv, windows);
     srv.settle(&t);
 }

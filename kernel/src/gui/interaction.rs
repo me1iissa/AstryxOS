@@ -218,8 +218,12 @@ fn update_drag(mouse_x: i32, mouse_y: i32, last: bool) {
             drop(state);
             let start = (orig_x, orig_y, orig_w as i32, orig_h as i32);
             let by = (mouse_x - start_x, mouse_y - start_y);
-            let (x, y, w, h) = resized(edge, start, by, |w, h| (w.max(MIN_WIDTH as i32), h.max(MIN_HEIGHT as i32)));
-            place(handle, x, y, Some((w as u32, h as u32)));
+            if crate::x11::frame::contents(handle).is_some() {
+                crate::x11::frame::resize_frame(handle, edge, start, by, (mouse_x, mouse_y), last);
+            } else {
+                let (x, y, w, h) = resized(edge, start, by, |w, h| (w.max(MIN_WIDTH as i32), h.max(MIN_HEIGHT as i32)));
+                place(handle, x, y, Some((w as u32, h as u32)));
+            }
         }
     }
 }
@@ -306,6 +310,9 @@ pub fn work_area() -> (i32, i32, u32, u32) {
 
 /// Toggle between maximized and normal states.
 fn toggle_maximize(handle: WindowHandle) {
+    if crate::x11::frame::contents(handle).is_some() {
+        return crate::x11::frame::toggle_maximize(handle);
+    }
     let full = work_area();
     let rect = window::with_window_mut(handle, |w| {
         if w.state == WindowState::Maximized {

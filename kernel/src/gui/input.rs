@@ -201,7 +201,10 @@ pub fn pump_input() -> bool {
         crate::gui::compositor::damage_rect(mx, my, CURSOR_CELL, CURSOR_CELL);
     }
 
-    // While a window is dragged or resized the mouse does nothing else.
+    // While a window is dragged or resized the mouse does nothing else: presses
+    // and releases of the right and middle buttons reach neither X nor a native
+    // window.  The left button belongs to the drag, and a program must not see
+    // another button go down or up at a place the pointer only passes.
     let left_down = buttons & 0x01 != 0;
     if crate::gui::interaction::drive_drag(mx, my, left_down) {
         if !left_down { tell_x11(mx, my, state.x11_buttons, state.x11_buttons); }
@@ -339,7 +342,9 @@ fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8, prev_buttons
 
             if left_down { queue::post_message(handle, WM_NCLBUTTONDOWN, ht_wp, lparam); }
             if left_up   { queue::post_message(handle, WM_NCLBUTTONUP,   ht_wp, lparam); }
-            // Right/middle non-client messages could be added here if needed.
+            // The right and middle buttons are dropped here: decorations have no use
+            // for them, and those of an X window are not part of what its client can
+            // see (`frame::at`), so the client must not get them either.
         }
     }
     frame::contents(handle).is_none()

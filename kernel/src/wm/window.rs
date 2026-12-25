@@ -328,8 +328,8 @@ pub fn create_window(
     register(class_name, title, (x, y, width, height), style, parent, Content::Surface)
 }
 
-/// Create the frame of an X window: a window that can be moved and closed, and
-/// whose contents belong to the X server.
+/// Create the frame of an X window, whose contents belong to the X server.  The
+/// size hints of the X window decide later whether it can be resized.
 pub fn create_frame(title: &str, x: i32, y: i32, width: u32, height: u32, xid: u32) -> WindowHandle {
     let style = WindowStyle {
         has_minimize_button: false,
