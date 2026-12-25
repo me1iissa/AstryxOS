@@ -428,6 +428,8 @@ pub fn dispatch(req: &str, out: &mut String) {
         "thread-park-audit" => op_thread_park_audit(req, out),
         "rip-trace"      => op_rip_trace(req, out),
         "procmaps"       => op_procmaps(req, out),
+        #[cfg(any(feature = "firefox-test-core", feature = "test-mode-trace"))]
+        "so-map"         => op_so_map(req, out),
         #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
         "futex-stats"           => op_futex_stats(out),
         #[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
@@ -4986,6 +4988,42 @@ fn op_procmaps(req: &str, out: &mut String) {
             None    => { out.push_str(r#""first_page_phys":null"#); }
         }
         out.push('}');
+    }
+    out.push_str("]}");
+}
+
+// ── so-map ───────────────────────────────────────────────────────────────────
+//
+// {"op":"so-map","pid":N} → {"pid":N,"libs":[{"base":"0x..","end":"0x..",
+// "off":"0x..","path":".."}, ..]}: where each shared library of one process is
+// mapped now, also after an `munmap`, which the `[FFTEST/mmap-so]` lines do not
+// show.  `off`: file offset at `base`.
+
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode-trace"))]
+fn op_so_map(req: &str, out: &mut String) {
+    use crate::syscall::so_map;
+    use core::fmt::Write;
+    let Some(pid) = extract_field(req, "pid").and_then(|s| parse_u64(&s)) else {
+        out.push_str(r#"{"error":"missing or bad 'pid'"}"#);
+        return;
+    };
+    let libs = match try_lock_brief(&PROCESS_TABLE) {
+        Some(pt) => so_map::libs_of_process(&pt, pid),
+        None => { out.push_str(r#"{"busy":"PROCESS_TABLE held"}"#); return; }
+    };
+    let Some(libs) = libs else {
+        let _ = write!(out, r#"{{"error":"pid {} has no address space"}}"#, pid);
+        return;
+    };
+    let _ = write!(out, r#"{{"pid":{},"libs":["#, pid);
+    let mut sep = "";
+    for l in &libs {
+        let Some(path) = so_map::path_of(l) else { continue };
+        let _ = write!(out, r#"{}{{"base":"{:#x}","end":"{:#x}","off":"{:#x}","path":"#,
+            sep, l.base, l.end, l.offset);
+        j_str(out, &path);
+        out.push('}');
+        sep = ",";
     }
     out.push_str("]}");
 }

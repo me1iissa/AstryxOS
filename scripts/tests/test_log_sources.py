@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Host-side unit tests for the harness readers of the kernel's log: the RAM log
-ring read from guest memory (`log-ring drain`).  Standard library only; no QEMU.
+Host-side unit tests for the harness readers of the kernel's log: the library
+load-base map ([FFTEST/mmap-so] lines, kdb `so-map`) and the RAM log ring read
+from guest memory (`log-ring drain`).  Standard library only; no QEMU.
 
     python3 -m unittest discover -s scripts/tests -v
 """
@@ -24,6 +25,49 @@ _spec = importlib.util.spec_from_file_location("harness_log_sources",
                                                SCRIPTS / "qemu-harness.py")
 H = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(H)
+
+
+def so(pid, base, length, path, off=0):
+    return (f"[FFTEST/mmap-so] pid={pid} base={base:#x} len={length:#x} "
+            f"off={off:#x} prot=0x1 fd=7 path={path}")
+
+
+class LoadBases(unittest.TestCase):
+    LOG = [so(1, 0x10000, 0x5000, "/a.so"), so(1, 0x12000, 0x1000, "/a.so", 0x2000),
+           so(1, 0x20000, 0x1000, "/b.so"), so(3, 0x90000, 0x5000, "/a.so"),
+           so(1, 0x700000, 0x5000, "/a.so")]          # loaded again elsewhere
+
+    def test_segments_merge_and_a_second_load_does_not(self):
+        got = {(r["pid"], r["path"], r["base"], r["end"])
+               for r in H._build_load_base_map(self.LOG)}
+        self.assertEqual(got, {(1, "/a.so", 0x10000, 0x15000),
+                               (1, "/a.so", 0x700000, 0x705000),
+                               (1, "/b.so", 0x20000, 0x21000),
+                               (3, "/a.so", 0x90000, 0x95000)})
+
+    def test_an_offset_counts_from_the_start_of_the_file(self):
+        for log, want in ((self.LOG, 0x2010),                       # whole library
+                          ([so(1, 0x12000, 0x1000, "/a.so", 0x2000)], 0x2010),
+                          (self.LOG[1::-1], 0x2010)):               # any line order
+            self.assertEqual(H._resolve_frame_to_lib(0x12010, H._build_load_base_map(log)),
+                             ("/a.so", want))
+
+    def test_a_process_has_its_own_lines_only(self):
+        libs, src = H._libs_of_pid(H._build_load_base_map(self.LOG), 3)
+        self.assertEqual((src, [L["base"] for L in libs]), ("log", [0x90000]))
+
+    def test_the_live_process_wins_over_the_log(self):
+        reply = {"pid": 3, "libs": [{"base": "0x10000", "end": "0x11000", "off": "0x2000",
+                                    "path": "/c.so"}]}
+        with mock.patch.object(H, "_kdb_recv", return_value=json.dumps(reply).encode()):
+            libs, src = H._libs_of_pid(H._build_load_base_map(self.LOG), 3, 1)
+        self.assertEqual((src, [L["path"] for L in libs]), ("kdb", ["/c.so"]))
+        self.assertEqual(H._resolve_frame_to_lib(0x10010, libs), ("/c.so", 0x2010))
+
+    def test_an_older_kernel_falls_back_to_the_log(self):
+        with mock.patch.object(H, "_kdb_recv", return_value=b'{"error":"unknown op"}'):
+            _, src = H._libs_of_pid(H._build_load_base_map(self.LOG), 3, 1)
+        self.assertEqual(src, "log")
 
 
 class LogRing(unittest.TestCase):

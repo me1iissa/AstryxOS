@@ -2635,6 +2635,11 @@ pub fn run() -> ! {
     // serial log (the very firehose problem this transport solves).
     total += 1;
     if test_log_ring_record_drain_roundtrip() { passed += 1; }
+    #[cfg(feature = "test-mode-trace")]
+    {
+        total += 1;
+        if test_so_map_lines_and_libs() { passed += 1; }
+    }
     total += 1;
     if test_log_ring_cheaper_than_com1() { passed += 1; }
     total += 1;
@@ -59665,6 +59670,64 @@ fn test_log_ring_record_drain_roundtrip() -> bool {
     }
 
     test_pass!("log_ring record/drain round-trip (cheap log transport)");
+    true
+}
+
+// The `[FFTEST/mmap-so]` load-base lines: each distinct mapping gets one, even
+// with more of them than a Firefox boot has (1300 processes x libraries), and
+// a process's own memory areas give the same ranges back.
+#[cfg(feature = "test-mode-trace")]
+fn test_so_map_lines_and_libs() -> bool {
+    const NAME: &str = "shared-library map: one line per mapping, ranges from the areas";
+    test_header!("shared-library map: one line per mapping, ranges from the areas");
+    use crate::mm::vma::{VmArea, VmBacking, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
+    use crate::syscall::so_map;
+
+    static SEEN: so_map::Seen = so_map::Seen::new();
+    let keys = || (1..=16u64).flat_map(|pid| (0..100u64)
+        .map(move |lib| so_map::key("/usr/lib/libx.so.6", [pid, 0x7eff_0000_0000 + (lib << 20), 0x5000])));
+    let new = keys().filter(|&k| SEEN.first(k)).count();
+    let again = keys().filter(|&k| SEEN.first(k)).count();
+    test_println!("  1600 mappings: {} printed, {} printed again", new, again);
+    if (new, again) != (1600, 0) {
+        test_fail!(NAME, "{} of 1600 printed, {} printed again", new, again);
+        return false;
+    }
+
+    let area = |base: u64, pages: u64, prot, backing| VmArea {
+        base, length: pages << 12, prot, flags: MAP_PRIVATE, backing, name: "[test]",
+    };
+    let file = |inode, page: u64| VmBacking::File {
+        mount_idx: 0, inode, offset: page << 12, elf_load_delta: 0,
+    };
+    // Library 7 (its data segment repeats the last text page, bss is anonymous),
+    // library 8 right behind it, then library 7 loaded a second time, library 9,
+    // so small that all its segments are in the first file page, and library 10,
+    // whose first segment is unmapped.
+    let areas = [
+        area(0x10000, 2, PROT_READ, file(7, 0)),
+        area(0x12000, 3, PROT_READ | PROT_EXEC, file(7, 2)),
+        area(0x15000, 1, PROT_READ | PROT_WRITE, file(7, 4)),
+        area(0x16000, 1, PROT_READ | PROT_WRITE, VmBacking::Anonymous),
+        area(0x17000, 1, PROT_READ, file(8, 0)),
+        area(0x18000, 2, PROT_READ, file(7, 0)),
+        area(0x1b000, 1, PROT_READ, file(9, 0)),
+        area(0x1c000, 1, PROT_READ | PROT_EXEC, file(9, 0)),
+        area(0x1d000, 1, PROT_READ | PROT_WRITE, file(9, 0)),
+        area(0x22000, 1, PROT_READ | PROT_EXEC, file(10, 2)),
+        area(0x23000, 1, PROT_READ, file(10, 3)),
+    ];
+    let libs = so_map::libs_of(&areas);
+    let want = [(7u64, 0x10000u64, 0x16000u64, 0u64), (8, 0x17000, 0x18000, 0),
+        (7, 0x18000, 0x1a000, 0), (9, 0x1b000, 0x1e000, 0), (10, 0x22000, 0x24000, 0x2000)];
+    if !libs.iter().map(|l| (l.inode, l.base, l.end, l.offset)).eq(want) {
+        for l in &libs {
+            test_println!("  inode={} {:#x}-{:#x} off={:#x}", l.inode, l.base, l.end, l.offset);
+        }
+        test_fail!(NAME, "ranges differ from {:x?}", want);
+        return false;
+    }
+    test_pass!(NAME);
     true
 }
 

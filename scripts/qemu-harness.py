@@ -9686,6 +9686,10 @@ def _kdb_build_request(op: str, rest: list[str]) -> dict:
                 "mount": str(int(rest[0], 0)),
                 "inode": str(int(rest[1], 0)),
                 "off":   str(int(rest[2], 0))}
+    if op == "so-map":
+        # Where each shared library of one process is mapped now.
+        if not rest: raise ValueError("so-map requires <pid>")
+        return {"op": op, "pid": int(rest[0], 0)}
     if op == "procmaps":
         # Terse file-backed VMA map for ASLR-base / addr2line symbolication.
         # Emits one JSON object per VMA with first_page_phys via PML4 walk.
@@ -10456,6 +10460,8 @@ def cmd_rip_trace_resolve(args):
     except OSError:
         log_lines = []
     libs = _build_load_base_map(log_lines)
+    if int(resp.get("pid") or 0) > 0:
+        libs, resp["libs_source"] = _libs_of_pid(libs, int(resp["pid"]), port)
 
     # ── 3. Resolve each sampled RIP ──────────────────────────────────────────
     top_rips = resp.get("top_rips", [])
@@ -13798,13 +13804,14 @@ _MMAP_SO = re.compile(
 
 def _build_load_base_map(lines):
     """Walk the serial log and collect every library mmap, returning a list of
-    {pid, base, end, off, path} ranges.  Multiple LOADs of the same .so by
-    the same PID accumulate into one range (lowest base, highest end).  The
-    key is (pid, path) — a child process (PID 2+) re-mapping the SAME path
-    at a DIFFERENT base does NOT merge with the parent; it produces a
-    separate record.  Without this distinction, cross-process load-base
-    aggregation would create artificial multi-GiB ranges that swallow every
-    RIP between PID 1's and PID 2's base for the same library."""
+    {pid, base, end, off, path} ranges.  Overlapping mappings of one .so by one
+    PID (its segments) accumulate into one range.  The same path at another
+    place, in the same process or in another, is a separate record: merging
+    those would create artificial multi-GiB ranges that swallow every RIP
+    between the two.
+
+    A kernel without the full-trace features has these lines in the RAM log
+    ring: pass the lines of `_log_lines`, not of the serial log alone."""
     by_key = {}
     for ln in lines:
         m = _MMAP_SO.search(ln)
@@ -13815,20 +13822,41 @@ def _build_load_base_map(lines):
         off  = int(m.group(4), 16)
         path = m.group(7)
         end  = base + leng
-        key  = (pid, path)
-        rec  = by_key.setdefault(key, {
-            "pid": pid, "path": path, "base": base, "end": end, "off": off,
-        })
-        if base < rec["base"]: rec["base"] = base
-        if end  > rec["end"]:  rec["end"]  = end
-    return list(by_key.values())
+        recs = by_key.setdefault((pid, path), [])
+        rec  = next((r for r in recs if base <= r["end"] and r["base"] <= end), None)
+        if rec is None:
+            rec = {"pid": pid, "path": path, "base": base, "end": end, "off": off}
+            recs.append(rec)
+        if base < rec["base"]:
+            rec["base"], rec["off"] = base, off
+        rec["end"]  = max(rec["end"], end)
+    return [r for recs in by_key.values() for r in recs]
+
+
+def _libs_of_pid(libs, pid, kdb_port=0, timeout=10.0):
+    """The library ranges of process `pid`, and where they come from.
+
+    kdb `so-map` reads them from the live process.  Without an answer (older
+    kernel, process gone) `libs`, taken from the log, has to do."""
+    if kdb_port > 0:
+        try:
+            raw = _kdb_recv(kdb_port, {"op": "so-map", "pid": pid}, timeout=timeout)
+            live = json.loads(raw.strip().decode("utf-8", errors="replace"))
+            if live.get("libs"):
+                return [{"pid": pid, "path": L["path"], "off": int(L["off"], 16),
+                         "base": int(L["base"], 16), "end": int(L["end"], 16)}
+                        for L in live["libs"]], "kdb"
+        except (OSError, ValueError, KeyError):
+            pass
+    return [L for L in libs if L["pid"] == pid], "log"
 
 
 def _resolve_frame_to_lib(rip, libs):
     """Return (library, offset_from_load_base) or (None, None)."""
     for L in libs:
         if L["base"] <= rip < L["end"]:
-            return (L["path"], rip - L["base"])
+            # `off`: file offset at `base`, if the first segment is not mapped.
+            return (L["path"], rip - L["base"] + L.get("off", 0))
     return (None, None)
 
 
@@ -13892,8 +13920,6 @@ def _resolve_path_on_host(guest_path, disk_root=None):
 def cmd_ustack(args):
     """Parse [SC-USTACK] snapshots and resolve frames against [FFTEST/mmap-so]."""
     sess = _load_session(args.sid)
-    serial_log = sess["serial_log"]
-
     try:
         lines = _log_lines(sess)
     except OSError as e:
@@ -14136,13 +14162,11 @@ def cmd_rip_trace_sym(args):
         _out({"error": f"could not read serial log: {e}"})
         return 1
     libs = _build_load_base_map(log_lines)
-    # Filter to PID 1 (the target Firefox process) — the cross-process map
-    # merges all PIDs' load bases and would have e.g. libXi.so.6 spanning
-    # from PID 1's base to PID 2's base (~3 GiB), trapping every RIP in
-    # between as "libXi.so.6+0x…".  Use the response's pid to filter.
+    # Use the map of the process that was sampled: another one can have a
+    # different library at the same address.
     target_pid = int(resp.get("pid") or 0)
     if target_pid > 0:
-        libs = [L for L in libs if L.get("pid") == target_pid]
+        libs, resp["libs_source"] = _libs_of_pid(libs, target_pid, port)
     libs.sort(key=lambda L: L["base"])
 
     # Cache nm -D output per host file (one subprocess per .so).
@@ -16925,7 +16949,7 @@ def main():
         # See subsys/linux/futex_cluster.rs::recent_wakes_near + op_cond_autopsy.
         "cond-autopsy",
         # Terse file-backed VMA map; one entry per VMA with first_page_phys.
-        "procmaps",
+        "procmaps", "so-map",
         # CoW-private userspace execution breakpoints (set|clear|clear-all|
         # list|dump).  See arch::x86_64::ubreak + op_ubreak.
         "ubreak",
