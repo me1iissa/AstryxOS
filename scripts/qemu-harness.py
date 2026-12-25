@@ -918,10 +918,12 @@ class QMP:
         while time.monotonic() < deadline:
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                # Before connect(): it blocks while the socket's queue is full,
+                # which a QEMU that has stopped accepting never empties.
+                s.settimeout(3.0)
                 s.connect(self.sock_path)
                 # Read greeting
                 greeting = b""
-                s.settimeout(3.0)
                 while b"\n" not in greeting:
                     chunk = s.recv(4096)
                     if not chunk:
@@ -1539,6 +1541,7 @@ def _ll_reap_session(sid: str, qmp_sock: str, pid: int,
         f"(no gate progress for {round(frozen, 1)}s)\n")
     # Take QEMU down — same SIGTERM→(3s)→SIGKILL escalation as cmd_stop, and
     # only while the pid is still this session's QEMU.
+    _save_log_ring({"sid": sid, "qmp_sock": qmp_sock, **sess})
     _signal_session_pid(sess)
 
 
@@ -5834,6 +5837,8 @@ def cmd_stop(args):
     # session's files are still cleaned up.
     qemu_running, not_running_reason = _session_pid_check(sess)
     already_gone = not qemu_running
+    if qemu_running:
+        _save_log_ring(sess)
     _signal_session_pid(sess)
 
     # PIVOT-I2 Phase D (2026-05-23): tear down the host-side stub Conflux
@@ -5856,6 +5861,8 @@ def cmd_stop(args):
     # legacy_comm_mismatch:<comm>).
     out = {"ok": True, "session_found": True, "already_gone": already_gone,
            "cleaned": cleaned, "not_running_reason": not_running_reason}
+    if _log_ring_file(sid).exists():
+        out["log_ring"] = str(_log_ring_file(sid))
     if oracle_skip and oracle_skip != "exited":
         out["oracle_stub_not_signalled"] = oracle_skip
     _out(out)
@@ -10024,6 +10031,102 @@ def cmd_blk_trace(args):
     cmd_kdb(args)
 
 
+_LOG_RING_READY = re.compile(
+    r"\[LOG-RING\] backing buffer ready: (\d+) bytes at phys=(0x[0-9a-f]+) "
+    r"virt=\S+ cursor_phys=(0x[0-9a-f]+)")
+_LOG_RING_MAGIC = struct.pack("<I", 0x676F4C52)   # drivers/log_ring.rs REC_MAGIC
+_LOG_RING_MAX_RECORD = 1024                       # ... MAX_RECORD
+
+
+def _parse_log_ring(ring: bytes, cursor: int) -> list:
+    """Records of a raw copy of the log ring, oldest first.  `cursor` is the
+    kernel's count of bytes ever written, so the oldest byte is right behind it
+    once the ring has wrapped.  Each record is `magic, length, payload`; what is
+    not one (the overwritten rest of the oldest) is skipped."""
+    at = cursor % len(ring)
+    data = ring[at:] + ring[:at] if cursor > len(ring) else ring[:cursor]
+    out, at = [], data.find(_LOG_RING_MAGIC)
+    while at >= 0 and at + 8 <= len(data):
+        n = struct.unpack_from("<I", data, at + 4)[0]
+        if n <= _LOG_RING_MAX_RECORD and at + 8 + n <= len(data):
+            out.append(data[at + 8:at + 8 + n])
+            at += 8 + n
+        else:
+            at += 1
+        at = data.find(_LOG_RING_MAGIC, at)
+    return out
+
+
+def _read_log_ring_qmp(sess: dict, qmp: Optional["QMP"] = None) -> Optional[dict]:
+    """Read the ring from guest memory: complete, needs no kdb, and works on a
+    guest that no longer answers.  None if that is not possible, or if there is
+    no record where the ring should be.  QEMU serves one QMP connection at a
+    time: a caller that has one open passes it."""
+    try:
+        head = Path(sess.get("serial_log") or "").read_text(errors="replace")
+    except OSError:
+        return None
+    m = _LOG_RING_READY.search(head)
+    if not m or not sess.get("qmp_sock"):
+        return None
+    size, phys = int(m.group(1)), int(m.group(2), 16)
+    if not size:
+        return None
+    raw = HARNESS_DIR / f"{sess.get('sid', 'x')}.log-ring.{os.getpid()}.bin"
+
+    def memory(val, length):
+        a = {"val": val, "size": length, "filename": str(raw)}
+        r = (qmp.execute("pmemsave", a) if qmp
+             else _qmp_command(sess["qmp_sock"], "pmemsave", a))
+        if "return" not in r:
+            raise OSError(str(r))
+        return raw.read_bytes()
+
+    try:
+        cursor = struct.unpack("<Q", memory(int(m.group(3), 16), 8))[0]
+        records = _parse_log_ring(memory(phys, size), cursor)
+    except (OSError, struct.error):
+        return None
+    finally:
+        raw.unlink(missing_ok=True)
+    if not records:
+        return None
+    return {"source": "qmp", "cap": size, "total_bytes": cursor,
+            "dropped_bytes": max(0, cursor - size), "emitted_records": len(records),
+            "text": b"".join(records).decode("utf-8", errors="replace")}
+
+
+def _log_ring_file(sid: str) -> Path:
+    """Where `_save_log_ring` leaves the text of the log ring."""
+    return HARNESS_DIR / f"{sid}.log-ring.txt"
+
+
+def _save_log_ring(sess: dict):
+    """Keep the detail lines of the kernel's log, which are in guest memory only.
+    For whoever is about to end the guest, which no failure here may prevent."""
+    try:
+        ring = _read_log_ring_qmp(sess)
+        if ring:
+            _log_ring_file(sess["sid"]).write_text(ring["text"])
+    except Exception as e:  # noqa: BLE001 -- e.g. a full disk
+        sys.stderr.write(f"[HARNESS] log ring of {sess.get('sid')} not saved: {e}\n")
+
+
+def _log_lines(sess: dict, qmp: Optional["QMP"] = None) -> list:
+    """Every kernel log line of a session: the serial log, then the RAM log ring
+    (from the running guest, or as the livelock auto-reap saved it: after `stop`
+    there is no session to ask about).  Raises OSError if there is no serial
+    log."""
+    lines = Path(sess["serial_log"]).read_text(errors="replace").splitlines()
+    ring = _read_log_ring_qmp(sess, qmp)
+    if ring:
+        return lines + ring["text"].splitlines()
+    try:
+        return lines + _log_ring_file(sess["sid"]).read_text(errors="replace").splitlines()
+    except (OSError, KeyError):
+        return lines
+
+
 def cmd_log_ring(args):
     """Drain / flush / toggle the near-zero-overhead guest-RAM log ring.
 
@@ -10034,7 +10137,11 @@ def cmd_log_ring(args):
 
     Forms:
       log-ring drain <sid> [--out-file PATH]
-          -> kdb `log-ring` op: live ring as JSON
+          -> reads the ring from guest memory over QMP: {source: "qmp", cap,
+             total_bytes, dropped_bytes, emitted_records, text}.  Complete,
+             needs no kdb, and works on a hung guest.  After a livelock
+             auto-reap, the saved text: {source: "file", path, text}.  Else the
+             kdb `log-ring` op (cut at 32 KiB): live ring as JSON
              {feature, cap, total_bytes, resident_bytes, dropped_bytes,
               records, oversize_drops, text, emitted_records}.
              `text` is the recovered, newline-delimited log content. With
@@ -10048,10 +10155,23 @@ def cmd_log_ring(args):
              A/B control — `off` forces the slow per-byte COM1 path). Omit the
              state to query. Returns {prev, enabled}.
 
-    Thin wrapper over `cmd_kdb`. Requires the session to have been started with
-    `--features ...,kdb`.
+    `flush` and `enable` are thin wrappers over `cmd_kdb` and require the session
+    to have been started with `--features ...,kdb`.
     """
     sub = getattr(args, "log_action", None)
+    if sub == "drain":
+        resp = _read_log_ring_qmp(_load_session(args.sid))
+        saved = _log_ring_file(args.sid)
+        if resp is None and saved.exists():
+            resp = {"source": "file", "path": str(saved),
+                    "text": saved.read_text(errors="replace")}
+        if resp is not None:
+            if getattr(args, "out_file", None):
+                Path(args.out_file).write_text(resp["text"])
+                resp["out_file"] = args.out_file
+                resp["text"] = f"<{len(resp['text'])} characters written to {args.out_file}>"
+            _out(resp)
+            return
     op = {"drain": "log-ring",
           "flush": "log-ring-flush",
           "enable": "log-ring-enable"}.get(sub)
@@ -10331,7 +10451,7 @@ def cmd_rip_trace_resolve(args):
     # ── 2. Build load-base map from serial log ───────────────────────────────
     serial_log = sess.get("serial_log", "")
     try:
-        log_lines = Path(serial_log).read_text(errors="replace").splitlines()
+        log_lines = _log_lines(sess)
     except OSError:
         log_lines = []
     libs = _build_load_base_map(log_lines)
@@ -12399,7 +12519,7 @@ def cmd_rip_walk(args):
 
         # ── 6. Build symbol resolution context (load-base + cache) ───────
         try:
-            log_lines = Path(serial_log).read_text(errors="replace").splitlines()
+            log_lines = _log_lines(sess, qmp)
         except OSError:
             log_lines = []
         libs = _build_load_base_map(log_lines)
@@ -13774,11 +13894,10 @@ def cmd_ustack(args):
     serial_log = sess["serial_log"]
 
     try:
-        text = Path(serial_log).read_text(errors="replace")
+        lines = _log_lines(sess)
     except OSError as e:
         _err(f"could not read serial log: {e}")
         return
-    lines = text.splitlines()
 
     libs = _build_load_base_map(lines)
     libs.sort(key=lambda L: L["base"])
@@ -14011,7 +14130,7 @@ def cmd_rip_trace_sym(args):
 
     # ── 2. Build load-base map from serial log ──────────────────────────
     try:
-        log_lines = Path(sess["serial_log"]).read_text(errors="replace").splitlines()
+        log_lines = _log_lines(sess)
     except OSError as e:
         _out({"error": f"could not read serial log: {e}"})
         return 1
@@ -14168,7 +14287,7 @@ def cmd_rip_sample(args):
 
     serial_log = sess["serial_log"]
     try:
-        log_lines = Path(serial_log).read_text(errors="replace").splitlines()
+        log_lines = _log_lines(sess)
     except OSError:
         log_lines = []
     libs = _build_load_base_map(log_lines)
@@ -14315,7 +14434,7 @@ def cmd_parked_stacks(args):
     """
     sess = _load_session(args.sid)
     try:
-        lines = Path(sess["serial_log"]).read_text(errors="replace").splitlines()
+        lines = _log_lines(sess)
     except OSError as e:
         _err(f"could not read serial log: {e}")
     libs = _build_load_base_map(lines)
@@ -14407,7 +14526,7 @@ def cmd_parked_stacks(args):
 def cmd_parked_tids(args):
     sess = _load_session(args.sid)
     try:
-        lines = Path(sess["serial_log"]).read_text(errors="replace").splitlines()
+        lines = _log_lines(sess)
     except OSError as e:
         _err(f"could not read serial log: {e}")
     libs = _build_load_base_map(lines)
@@ -14513,7 +14632,7 @@ _FUTEX_WAKE_REQ_RE = re.compile(
 def cmd_wake_attempts(args):
     sess = _load_session(args.sid)
     try:
-        lines = Path(sess["serial_log"]).read_text(errors="replace").splitlines()
+        lines = _log_lines(sess)
     except OSError as e:
         _err(f"could not read serial log: {e}")
     libs = _build_load_base_map(lines)
@@ -16891,7 +17010,7 @@ def main():
              "transport). `drain` -> live ring as JSON {text, counters}; "
              "`flush` -> re-emit buffered lines to COM1 (serial-log compat); "
              "`enable on|off` -> toggle the slow COM1 fallback. "
-             "Requires --features ...,kdb at start.")
+             "flush and enable require --features ...,kdb at start.")
     p_logring.add_argument(
         "log_action", choices=["drain", "flush", "enable"],
         help="drain: dump ring as JSON. flush: emit lines to COM1 on demand. "
