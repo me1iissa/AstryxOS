@@ -1,0 +1,121 @@
+//! What programs learn of the desktop's window manager, and what they ask of it.
+//!
+//! While framing is on (see [`frame`]) the desktop manages the top-level windows,
+//! and says so the way any window manager does:
+//!
+//! - a window of the server's own ([`WM_WINDOW`]), named by
+//!   _NET_SUPPORTING_WM_CHECK, that carries the name of the window manager;
+//! - _NET_SUPPORTED, the list of what works, and nothing else;
+//! - the selection WM_S0, which tells another window manager that there is one.
+//!
+//! Requests come as ClientMessage events to the root.  Any client may name any
+//! framed window, as pagers and taskbars do; what is said about a window without a
+//! frame has no effect.
+//!
+//! The rules are those of the Extended Window Manager Hints (EWMH) and of the
+//! ICCCM: sections 2.8 (manager selections), 4.1.3.1 (WM_STATE) and 4.3.
+
+use super::*;
+use atoms::*;
+use input::server_time;
+use proto::ROOT_WINDOW_ID as ROOT;
+
+/// The window manager's own window: InputOnly, never mapped, and owned by no
+/// client, so its id lies below the ranges of all of them.
+pub(super) const WM_WINDOW: u32 = 0x100;
+
+/// What the desktop's window manager honours or sets.
+const SUPPORTED: [u32; 6] = [
+    ATOM_NET_SUPPORTED, ATOM_NET_SUPPORTING_WM_CHECK, ATOM_NET_WM_NAME, ATOM_NET_ACTIVE_WINDOW,
+    ATOM_NET_CLOSE_WINDOW, ATOM_NET_FRAME_EXTENTS,
+];
+
+/// Exists while the desktop manages windows.
+pub(super) struct Manager {
+    /// [`WM_WINDOW`].
+    pub(super) window: WindowData,
+    /// When it took WM_S0.
+    since: u32,
+}
+
+impl Server {
+    /// Whether `id` is the window manager's own window.
+    pub(super) fn is_wm_window(&self, id: u32) -> bool { id == WM_WINDOW && self.manager.is_some() }
+
+    /// Windows no client can map, move or destroy.  A request for that has no
+    /// effect, as the protocol says of the root.
+    pub(super) fn is_fixed(&self, id: u32) -> bool { id == ROOT || self.is_wm_window(id) }
+}
+
+/// Give a window a property of format 32, and tell those who watch it if that is
+/// something new.  Without memory for it the property goes, as none is better than a
+/// wrong one, and this returns false.
+pub(super) fn publish(srv: &mut Server, window: u32, name: u32, type_: u32, words: &[u32]) -> bool {
+    let value: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let Ok(list) = srv.properties(window) else { return false };
+    if list.get(name) == Some((type_, 32, &value[..])) { return true; }
+    let stored = list.change(name, type_, 32, &value, 0).is_ok();
+    if stored { srv.property_notify(window, name, false); } else { retract(srv, window, name); }
+    stored
+}
+
+pub(super) fn retract(srv: &mut Server, window: u32, name: u32) {
+    if srv.properties(window).map_or(false, |list| list.delete(name)) {
+        srv.property_notify(window, name, true);
+    }
+}
+
+/// The desktop starts to manage windows.  A client that did so until now does not
+/// any more: it loses the selection, and the redirection of requests.
+pub(super) fn start(srv: &mut Server) {
+    if srv.manager.is_some() { return; }
+    for c in srv.clients.iter_mut().flatten() { c.root_event_mask &= !proto::EVENT_MASK_SUBSTRUCTURE_REDIRECT; }
+    let mut window = WindowData::new(ROOT, 0, 0, 1, 1, 0, 0, INPUT_ONLY, proto::ROOT_VISUAL);
+    window.override_redirect = true;
+    let _ = window.properties.change(ATOM_NET_WM_NAME, ATOM_UTF8_STRING, 8, b"AstryxOS", 0);
+    let since = server_time();
+    srv.manager = Some(Manager { window, since });
+    for w in [WM_WINDOW, ROOT] { publish(srv, w, ATOM_NET_SUPPORTING_WM_CHECK, ATOM_WINDOW, &[WM_WINDOW]); }
+    publish(srv, ROOT, ATOM_NET_SUPPORTED, ATOM_ATOM, &SUPPORTED);
+    if interclient::own_selection(srv, ATOM_WM_S0, WM_WINDOW, u64::MAX, since).is_ok() {
+        let mut ev = event::encode_client_message(0, ROOT, ATOM_MANAGER, [since, ATOM_WM_S0, WM_WINDOW, 0, 0]);
+        ev[0] |= 0x80;
+        interclient::deliver(srv, ROOT, proto::EVENT_MASK_STRUCTURE_NOTIFY, ev);
+    }
+    frame::show_active(srv);
+}
+
+/// The desktop has stopped to manage windows.
+pub(super) fn stop(srv: &mut Server) {
+    if srv.manager.is_none() { return; }
+    for name in [ATOM_NET_SUPPORTING_WM_CHECK, ATOM_NET_SUPPORTED, ATOM_NET_ACTIVE_WINDOW] { retract(srv, ROOT, name); }
+    interclient::deliver(srv, WM_WINDOW, proto::EVENT_MASK_STRUCTURE_NOTIFY, event::encode_destroy_notify(0, WM_WINDOW));
+    srv.manager = None;
+    srv.forget_gone_windows();
+}
+
+/// Convert WM_S0 to `target` and put the result into a property of `requestor`.
+/// Returns false if that is refused, as MULTIPLE is, or if there is no memory.
+pub(super) fn convert(srv: &mut Server, requestor: u32, target: u32, property: u32) -> bool {
+    let Some(since) = srv.manager.as_ref().map(|m| m.since) else { return false };
+    if srv.is_wm_window(requestor) { return false; }
+    let (type_, words) = match target {
+        ATOM_VERSION => (ATOM_INTEGER, &[2, 0][..]), // of the ICCCM
+        ATOM_TIMESTAMP => (ATOM_INTEGER, &[since][..]),
+        ATOM_TARGETS => (ATOM_ATOM, &[ATOM_TARGETS, ATOM_TIMESTAMP, ATOM_VERSION][..]),
+        _ => return false,
+    };
+    publish(srv, requestor, property, type_, words)
+}
+
+/// A client has sent the root a ClientMessage of format 32 that is meant for the
+/// window manager.  All of it may be nonsense.
+pub(super) fn request(srv: &mut Server, id: u32, kind: u32, data: [u32; 5]) {
+    match kind {
+        // A request older than the last change of the focus comes too late, as in
+        // SetInputFocus.
+        ATOM_NET_ACTIVE_WINDOW => if let Some(time) = input::focus_time(srv, data[1]) { frame::bring_up(srv, id, time); },
+        ATOM_NET_CLOSE_WINDOW => frame::close(srv, id),
+        _ => {}
+    }
+}

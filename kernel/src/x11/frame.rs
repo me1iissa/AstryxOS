@@ -78,6 +78,7 @@ pub fn set_enabled(on: bool) {
         for id in draw::root_children(srv) { unmanage(srv, id, true); }
     }
     ENABLED.store(on, Ordering::Relaxed);
+    if on { ewmh::start(srv) } else { ewmh::stop(srv) }
     input::windows_changed_locked(srv);
 }
 
@@ -345,6 +346,7 @@ pub(super) fn manage(srv: &mut Server, id: u32) {
     w.frame = Some(Link { handle, told: at, tick: 0, sized: 0, moved: false });
     fit_style(w, handle);
     sync_stack(srv);
+    show_state(srv, id);
     if at != asked && !told { tell_position(srv, id); }
     damage((x, y, width, height));
     log(srv, id);
@@ -399,6 +401,19 @@ pub(super) fn unmanage(srv: &mut Server, id: u32, stays: bool) {
     }
     native::destroy_window(link.handle);
     queue::destroy_queue(link.handle);
+    ewmh::publish(srv, id, atoms::ATOM_WM_STATE, atoms::ATOM_WM_STATE, &[WITHDRAWN, 0]);
+    ewmh::retract(srv, id, atoms::ATOM_NET_FRAME_EXTENTS);
+}
+
+/// WM_STATE (ICCCM 4.1.3.1).
+const WITHDRAWN: u32 = 0;
+const NORMAL: u32 = 1;
+
+/// Say in the properties of a framed window what state it is in.
+fn show_state(srv: &mut Server, id: u32) {
+    let (side, top) = (SIDE as u32, TOP as u32);
+    ewmh::publish(srv, id, atoms::ATOM_WM_STATE, atoms::ATOM_WM_STATE, &[NORMAL, 0]); // no icon window
+    ewmh::publish(srv, id, atoms::ATOM_NET_FRAME_EXTENTS, atoms::ATOM_CARDINAL, &[side, side, top, side]);
 }
 
 /// Destroy a native window.  With frames, another one may have to become active.
@@ -431,12 +446,20 @@ fn raise(srv: &mut Server, h: WindowHandle) {
     if let Some(r) = rect_of(h) { damage(r); }
 }
 
-fn set_active(h: WindowHandle) {
+fn set_active(srv: &mut Server, h: WindowHandle) {
     let before = native::get_active_window();
     if before == Some(h) { return; }
     native::set_active_window(h);
     if let Some(b) = before { damage_decorations(b); }
     damage_decorations(h);
+    show_active(srv);
+}
+
+/// Say on the root which X window is the active one, if one is.
+pub(super) fn show_active(srv: &mut Server) {
+    if !enabled() { return; }
+    let id = native::get_active_window().and_then(contents).unwrap_or(0);
+    ewmh::publish(srv, ROOT, atoms::ATOM_NET_ACTIVE_WINDOW, atoms::ATOM_WINDOW, &[id]);
 }
 
 /// Make a window the active one and raise it.  Everything that does so goes
@@ -450,9 +473,18 @@ pub fn activate(h: WindowHandle) {
     let srv = &mut *SERVER.lock();
     // The window may have gone since the caller found it.
     if native::get_window_rect(h).is_none() { return; }
+    make_active(srv, h, input::server_time());
+}
+
+fn make_active(srv: &mut Server, h: WindowHandle, time: u32) {
     raise(srv, h);
-    set_active(h);
-    input::follow_active(srv, contents(h));
+    set_active(srv, h);
+    input::follow_active(srv, contents(h), time);
+}
+
+/// A client asks for that, because of something at `time`.
+pub(super) fn bring_up(srv: &mut Server, id: u32, time: u32) {
+    if let Some(h) = frame_of(srv, id) { make_active(srv, h, time); }
 }
 
 /// The X server is about to give the focus to a top-level the user or the client
@@ -460,25 +492,26 @@ pub fn activate(h: WindowHandle) {
 pub(super) fn bring_forward(srv: &mut Server, id: u32) -> bool {
     let Some(h) = frame_of(srv, id) else { return false };
     raise(srv, h);
-    set_active(h);
+    set_active(srv, h);
     true
 }
 
 /// A client has moved the focus into the top-level `id`, which does not raise it.
-pub(super) fn focus_moved(srv: &Server, id: u32) {
-    if let Some(h) = frame_of(srv, id) { set_active(h); }
+pub(super) fn focus_moved(srv: &mut Server, id: u32) {
+    if let Some(h) = frame_of(srv, id) { set_active(srv, h); }
 }
 
 /// If the active window has gone, make the next visible one active and say where
 /// the X focus goes: to a framed window, or to none (`Some(None)`).
-pub(super) fn successor(viewable: impl Fn(u32) -> bool) -> Option<Option<u32>> {
+pub(super) fn successor(srv: &mut Server, viewable: impl Fn(u32) -> bool) -> Option<Option<u32>> {
     if !enabled() || native::get_active_window().is_some() { return None; }
     let next = zorder::get_z_order().into_iter().rev().find(|&h| {
         // The taskbar has no title bar.
         native::with_window(h, |w| w.style.visible && w.style.has_title_bar) == Some(true)
             && contents(h).map_or(true, &viewable)
-    })?;
-    set_active(next);
+    });
+    let Some(next) = next else { show_active(srv); return None };
+    set_active(srv, next);
     Some(contents(next))
 }
 
@@ -631,8 +664,12 @@ pub fn request_close(h: WindowHandle) {
     let srv = &mut *SERVER.lock();
     // Looked up only now: the client may just have withdrawn the window, and
     // then there is nothing to close.
-    let Some(id) = contents(h) else { return };
-    let Some(w) = draw::window(srv, id) else { return };
+    if let Some(id) = contents(h) { close(srv, id); }
+}
+
+/// Close a framed window, for the user or for a client that asks for it.
+pub(super) fn close(srv: &mut Server, id: u32) {
+    let Some(w) = draw::window(srv, id).filter(|w| w.frame.is_some()) else { return };
     let asks = w.properties.get(atoms::ATOM_WM_PROTOCOLS).map_or(false, |(_, format, v)| format == 32
         && v.chunks_exact(4).any(|a| r32(a, 0) == atoms::ATOM_WM_DELETE_WINDOW));
     if asks {
@@ -650,10 +687,9 @@ pub fn request_close(h: WindowHandle) {
 
 /// The title of a window: _NET_WM_NAME (EWMH), else WM_NAME.
 fn title(w: &WindowData) -> String {
-    let utf8 = atoms::intern("UTF8_STRING", true);
     let name = |atom: u32| w.properties.get(atom).filter(|(_, format, v)| *format == 8 && !v.is_empty());
-    let text = match name(atoms::intern("_NET_WM_NAME", true)).or_else(|| name(atoms::ATOM_WM_NAME)) {
-        Some((type_, _, v)) if type_ == utf8 =>
+    let text = match name(atoms::ATOM_NET_WM_NAME).or_else(|| name(atoms::ATOM_WM_NAME)) {
+        Some((type_, _, v)) if type_ == atoms::ATOM_UTF8_STRING =>
             printable(String::from_utf8_lossy(&v[..v.len().min(4 * TITLE_CHARS)]).chars()),
         // STRING is Latin-1, whose codes are those of the first 256 characters.
         Some((_, _, v)) => printable(v.iter().map(|&b| b as char)),
@@ -679,7 +715,7 @@ pub(super) fn property_changed(srv: &Server, id: u32, name: u32) {
     let Some(w) = draw::window(srv, id) else { return };
     let Some(link) = &w.frame else { return };
     if name == atoms::ATOM_WM_NORMAL_HINTS { return fit_style(w, link.handle); }
-    if name != atoms::ATOM_WM_NAME && name != atoms::intern("_NET_WM_NAME", true) { return; }
+    if name != atoms::ATOM_WM_NAME && name != atoms::ATOM_NET_WM_NAME { return; }
     let new = title(w);
     if native::with_window(link.handle, |f| f.title == new) != Some(false) { return; }
     native::set_window_title(link.handle, &new);

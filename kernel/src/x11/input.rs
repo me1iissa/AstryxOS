@@ -132,6 +132,15 @@ impl Tree {
                 });
             }
         }
+        if let Some(m) = &srv.manager {
+            // No client owns it, and as it is never mapped nothing is sent for it.
+            let w = &m.window;
+            t.0.push(Node {
+                id: ewmh::WM_WINDOW, parent: ROOT, slot: usize::MAX, stack: w.stack, rel: (0, 0), abs: (0, 0),
+                size: (1, 1), mask: 0, no_propagate: 0, mapped: false, viewable: false, doomed: false,
+                managed: false, popup: true, framed: false,
+            });
+        }
         t.0.sort_unstable_by_key(|n| n.id);
         for i in 1..t.0.len() {
             let (mut x, mut y, mut shown, mut doomed) = (0, 0, true, false);
@@ -327,7 +336,9 @@ pub(super) struct Seat {
     /// Path of the focus window, when `Server::focus_window` is a window.
     focus_path: Vec<u32>,
     revert_to:  u8,
+    /// Requests for the focus with an older time come too late.
     last_focus: u32,
+    last_press: u32,
     dev:        [Device; 2],
     passive:    Vec<PassiveGrab>,
     /// Client and window that got a motion hint and must ask for the next.
@@ -343,7 +354,7 @@ impl Seat {
     pub(super) const fn new() -> Self {
         Seat {
             pointer: ((proto::SCREEN_WIDTH / 2) as i16, (proto::SCREEN_HEIGHT / 2) as i16),
-            path: Vec::new(), focus_path: Vec::new(), revert_to: REVERT_POINTER_ROOT, last_focus: 0,
+            path: Vec::new(), focus_path: Vec::new(), revert_to: REVERT_POINTER_ROOT, last_focus: 0, last_press: 0,
             dev: [Device::new(), Device::new()], passive: Vec::new(), hinted: None,
             held: VecDeque::new(), waiting_since: 0,
         }
@@ -542,7 +553,7 @@ impl Server {
         }
         self.track_pointer(t);
         // With frames, the next window takes over from the active one.
-        if let Some(next) = frame::successor(|id| t.viewable(id)) {
+        if let Some(next) = frame::successor(self, |id| t.viewable(id)) {
             let (steps, mode) = self.move_focus(next.map_or(Vec::new(), |id| vec![ROOT, id]),
                 REVERT_POINTER_ROOT);
             self.send_focus(t, steps, mode);
@@ -587,14 +598,22 @@ impl Server {
     /// window also becomes the desktop's active one, and is raised in any case.
     /// Whether the window selected FocusChange plays no part.  `new` says that it
     /// has just been mapped.
+    ///
+    /// The focus has changed at the time of the last press: the click that did it, or
+    /// what the user did before a program showed the window.  A request of a client
+    /// with that time or a later one still counts, an older one does not.
     fn focus_top_level(&mut self, t: &Tree, top: u32, new: bool) -> Option<(Vec<Step>, u8)> {
         let n = t.get(top).filter(|n| n.managed && n.viewable && n.parent == ROOT)?;
         let framed = frame::bring_forward(self, top);
         if (self.has_window_manager() && !framed) || self.focus_path().get(1) == Some(&top) { return None; }
         if framed {} else if new { self.put_on_top(n); } else { draw::raise(self, top); }
-        // The time of the last focus change stays: a client's own SetInputFocus
-        // with the time of the event that caused this must still count.
+        self.focus_changed(self.seat.last_press);
         Some(self.move_focus(vec![ROOT, top], REVERT_POINTER_ROOT))
+    }
+
+    /// Note when the focus changed, unless that was before the last change.
+    fn focus_changed(&mut self, time: u32) {
+        if later(time, self.seat.last_focus) { self.seat.last_focus = time; }
     }
 
     /// Put a window that has just been mapped above its siblings.  All of it was
@@ -739,6 +758,7 @@ impl Server {
             _           => (proto::EVENT_KEY_RELEASE, proto::EVENT_MASK_KEY_RELEASE),
         };
         let ev = event::Input::device(kind, detail, state, r.time);
+        if down && below.is_none() { self.seat.last_press = r.time; }
         let mut t = Tree::build(self);
         if down && self.seat.dev[d].grab.is_none() {
             if d == PTR {
@@ -850,9 +870,9 @@ impl Server {
     pub(super) fn focus_top(&self) -> Option<u32> { self.focus_path().get(1).copied() }
 }
 
-/// The user, or the desktop, has made the framed window `top` the active one, or a
-/// native window.  The focus stays where it is if it is inside.
-pub(super) fn follow_active(srv: &mut Server, top: Option<u32>) {
+/// The framed window `top` has become the active one, or a native window, because of
+/// something at `time`.  The focus stays where it is if it is inside.
+pub(super) fn follow_active(srv: &mut Server, top: Option<u32>, time: u32) {
     let t = Tree::build(srv);
     let there = if top.is_some() { srv.focus_top() == top } else { srv.focus_window == 0 };
     if !there {
@@ -860,9 +880,8 @@ pub(super) fn follow_active(srv: &mut Server, top: Option<u32>) {
         srv.send_focus(&t, steps, mode);
     }
     // A client may still answer an earlier click: its SetInputFocus with the time
-    // of that must not take the focus from the native window.  For an X window the
-    // time stays, as in `focus_top_level`.
-    if top.is_none() { srv.seat.last_focus = server_time(); }
+    // of that must not take the focus from this window.
+    if !there || top.is_none() { srv.focus_changed(time); }
     srv.settle(&t);
     srv.drain();
 }
@@ -920,7 +939,7 @@ pub(super) fn client_gone(srv: &mut Server, slot: usize) {
     if srv.clients.iter().all(|c| c.is_none()) {
         // The last connection resets the server.
         srv.focus_window = ROOT;
-        srv.seat.last_focus = 0;
+        (srv.seat.last_focus, srv.seat.last_press) = (0, 0);
         for d in [PTR, KBD] { srv.seat.dev[d].last_grab = 0; }
     }
     srv.drain();
@@ -957,6 +976,12 @@ fn effective_time(time: u32, last: u32) -> Option<u32> {
     if time == 0 { return Some(now); }
     if later(last, time) || later(time, now) { None } else { Some(time) }
 }
+
+/// The time of a request to change the focus, or None if it is out of date.
+pub(super) fn focus_time(srv: &Server, time: u32) -> Option<u32> { effective_time(time, srv.seat.last_focus) }
+
+/// When the user last pressed a key or a button that X was told of.
+pub(super) fn user_time(srv: &Server) -> u32 { srv.seat.last_press }
 
 /// GrabPointer (26) and GrabKeyboard (31).
 pub(super) fn op_grab_device(fd: u64, data: &[u8], seq: u16) {
