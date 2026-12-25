@@ -14,10 +14,13 @@
 //!
 //! The rules are those of the Extended Window Manager Hints (EWMH) and of the
 //! ICCCM: sections 2.8 (manager selections), 4.1.3.1 (WM_STATE) and 4.3.
+//! _MOTIF_WM_HINTS, from the Motif toolkit, is how a client that draws its own title
+//! bar asks for a window without one.
 
 use super::*;
 use atoms::*;
 use input::server_time;
+use crate::wm::hittest::HitTestResult;
 use proto::ROOT_WINDOW_ID as ROOT;
 
 /// The window manager's own window: InputOnly, never mapped, and owned by no
@@ -25,11 +28,14 @@ use proto::ROOT_WINDOW_ID as ROOT;
 pub(super) const WM_WINDOW: u32 = 0x100;
 
 /// What the desktop's window manager honours or sets.
-const SUPPORTED: [u32; 10] = [
+const SUPPORTED: [u32; 11] = [
     ATOM_NET_SUPPORTED, ATOM_NET_SUPPORTING_WM_CHECK, ATOM_NET_WM_NAME, ATOM_NET_ACTIVE_WINDOW,
     ATOM_NET_CLOSE_WINDOW, ATOM_NET_FRAME_EXTENTS, ATOM_NET_WM_STATE, ATOM_NET_WM_STATE_MAX_VERT,
-    ATOM_NET_WM_STATE_MAX_HORZ, ATOM_NET_WM_STATE_FULLSCREEN,
+    ATOM_NET_WM_STATE_MAX_HORZ, ATOM_NET_WM_STATE_FULLSCREEN, ATOM_NET_WM_MOVERESIZE,
 ];
+
+/// Whether [`Server::asked`] may hold something: the input pump looks on every pass.
+pub(super) static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Exists while the desktop manages windows.
 pub(super) struct Manager {
@@ -132,6 +138,35 @@ pub(super) fn publish_state(srv: &mut Server, id: u32, (max, full): (bool, bool)
     publish(srv, id, ATOM_NET_WM_STATE, ATOM_ATOM, &list[..n]);
 }
 
+/// Whether a client asks for a window without decorations (_MOTIF_WM_HINTS: flags,
+/// functions, decorations, input mode, status; bit 1 of the flags says that the
+/// decorations count).
+pub(super) fn draws_title_bar(w: &WindowData) -> bool {
+    const DECORATIONS: u32 = 1 << 1;
+    matches!(w.properties.get(ATOM_MOTIF_WM_HINTS),
+        Some((_, 32, v)) if v.len() >= 12 && r32(v, 0) & DECORATIONS != 0 && r32(v, 8) == 0)
+}
+
+/// The message _NET_WM_MOVERESIZE: go on with the press of button 1 as a drag of the
+/// window (8) or of one of its edges (0 to 7), or end that (11).  Where the client
+/// says the press was does not count.  The keyboard cannot move windows yet.
+fn move_resize(srv: &mut Server, id: u32, direction: u32, button: u32) {
+    use HitTestResult::*;
+    const EDGES: [HitTestResult; 8] = [BorderTopLeft, BorderTop, BorderTopRight, BorderRight,
+        BorderBottomRight, BorderBottom, BorderBottomLeft, BorderLeft];
+    match direction {
+        0..=8 if button <= 1 => {
+            srv.asked = Some((id, EDGES.get(direction as usize).copied()));
+            ASKED.store(true, Ordering::Relaxed);
+        }
+        11 => {
+            if srv.asked.map_or(false, |a| a.0 == id) { srv.asked = None; }
+            frame::end_drag(srv, id);
+        }
+        _ => {}
+    }
+}
+
 /// The message _NET_WM_STATE: remove (0), add (1) or toggle (2) one or two states.
 fn change_state(srv: &mut Server, id: u32, action: u32, states: [u32; 2]) {
     let Some(now) = draw::window(srv, id).and_then(frame::shown_state) else { return };
@@ -153,6 +188,7 @@ pub(super) fn request(srv: &mut Server, id: u32, kind: u32, data: [u32; 5]) {
         // SetInputFocus.
         ATOM_NET_ACTIVE_WINDOW => if let Some(time) = input::focus_time(srv, data[1]) { frame::bring_up(srv, id, time); },
         ATOM_NET_CLOSE_WINDOW => frame::close(srv, id),
+        ATOM_NET_WM_MOVERESIZE => move_resize(srv, id, data[2], data[3]),
         ATOM_NET_WM_STATE => change_state(srv, id, data[0], [data[1], data[2]]),
         _ => {}
     }

@@ -223,6 +223,9 @@ struct Server {
     input:           keymap::InputState,
     /// The desktop's window manager, while there is one.
     manager:         Option<ewmh::Manager>,
+    /// The window a client wants to have dragged with the button that is down, and by
+    /// which edge.
+    asked:           Option<(u32, Option<crate::wm::hittest::HitTestResult>)>,
 }
 impl Server {
     const fn new() -> Self {
@@ -236,6 +239,7 @@ impl Server {
             seat:            input::Seat::new(),
             input:           keymap::InputState::new(),
             manager:         None,
+            asked:           None,
         }
     }
 

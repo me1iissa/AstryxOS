@@ -211,6 +211,7 @@ pub fn pump_input() -> bool {
     // window.  The left button belongs to the drag, and a program must not see
     // another button go down or up at a place the pointer only passes.
     let left_down = buttons & 0x01 != 0;
+    if frame::begin_asked(buttons, state.x11_buttons) { state.x11_buttons = 0; }
     if crate::gui::interaction::drive_drag(mx, my, left_down) {
         if !left_down { tell_x11(mx, my, state.x11_buttons, state.x11_buttons); }
     } else if mouse_moved || buttons_changed {
