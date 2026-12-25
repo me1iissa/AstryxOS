@@ -87,9 +87,13 @@ pub fn create_user_thread(
     // A sibling's group exit marks Dead the threads it finds in THREAD_TABLE.
     // The new one is there now: an exit claimed after this check will find it,
     // one claimed before is seen here and the thread must not start.
+    let creator = proc::current_tid();
     let cr3 = {
-        let procs = PROCESS_TABLE.lock();
-        procs.iter().find(|p| p.pid == pid && !p.state.is_terminating()).map(|p| p.cr3)
+        let mut procs = PROCESS_TABLE.lock();
+        procs.iter_mut().find(|p| p.pid == pid && !p.state.is_terminating()).map(|p| {
+            if let Some(ss) = p.signal_state.as_mut() { ss.add_thread(creator, tid); }
+            p.cr3
+        })
     };
     let Some(cr3) = cr3 else {
         proc::kill_unstarted_thread(tid);

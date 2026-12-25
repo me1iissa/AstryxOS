@@ -3874,6 +3874,12 @@ pub fn run() -> ! {
     // ids, and the tests above read per-process tables that end at pid 1023.
     total += 1;
     if test_fatal_signal_race_userspace() { passed += 1; }
+    total += 1;
+    if test_signal_masks_of_threads_userspace() { passed += 1; }
+    total += 1;
+    if test_signals_for_one_thread_userspace() { passed += 1; }
+    total += 1;
+    if test_signal_for_ending_thread() { passed += 1; }
 
     // ── mm system calls: address ranges outside the user half ─────────────
     // mmap/munmap/mprotect/madvise/mremap/msync/mincore/mlock/brk/shmat refuse
@@ -12783,6 +12789,43 @@ fn test_fatal_signal_ends_terminal_read_userspace() -> bool {
 fn test_fatal_signal_ends_sleeping_threads_userspace() -> bool {
     run_case_program("a fatal signal ends a process whose threads all sleep (userspace)",
         &["signal_wake_test", "threads"], "SIGWAKE")
+}
+
+fn test_signal_masks_of_threads_userspace() -> bool {
+    run_case_program("each thread has its own set of blocked signals (userspace)",
+        &["signal_wake_test", "masks"], "SIGWAKE")
+}
+
+fn test_signals_for_one_thread_userspace() -> bool {
+    run_case_program("each thread has its own pending signals (userspace)",
+        &["signal_wake_test", "directed"], "SIGWAKE")
+}
+
+/// A signal that ends the process does so also if the only thread that could take
+/// it ends first; and once execve(2) has replaced the program, no thread but the
+/// one that called it changes the blocked set.
+fn test_signal_for_ending_thread() -> bool {
+    use crate::proc::exit_test_hook as hook;
+    const NAME: &str = "a signal for a thread that is ending, and threads left over from execve";
+    const PID: u64 = u64::MAX;  // has no pending hint
+    let term = crate::signal::sigbit(crate::signal::SIGTERM);
+    let mut ss = crate::signal::SignalState::new();
+    ss.add_thread(1, 2);
+    ss.set_blocked_by(1, term, PID);
+    ss.keep_only_thread(1, PID);
+    ss.set_blocked_by(2, 0, PID);
+    ss.add_thread(2, 3);
+    ss.set_blocked_by(3, 0, PID);
+    ss.send_for_pid(crate::signal::SIGTERM, PID);
+    if (ss.blocked, ss.blocked_by(1), ss.fatal_pending()) != (term, term, None) {
+        test_header!(NAME);
+        test_fail!(NAME, "after execve: blocked {:#x}, by the thread {:#x}", ss.blocked, ss.blocked_by(1));
+        return false;
+    }
+    hook::SIGNAL_AT_EXIT.store(crate::signal::SIGTERM as u64, Ordering::SeqCst);
+    let ok = run_case_program(NAME, &["signal_wake_test", "exit-signal"], "SIGWAKE");
+    hook::SIGNAL_AT_EXIT.store(0, Ordering::SeqCst);
+    ok
 }
 
 fn test_fatal_signal_ends_vfork_parent_userspace() -> bool {
@@ -38806,7 +38849,7 @@ fn test_kill_spares_init() -> bool {
         let ended = claim_from(p, 0, Some(mask));
         let left = p.signal_state.as_mut().map_or(0, |ss| {
             // Its handler runs with the mask of the wait.
-            if ended && posted & usr1 != 0 { ss.block_for_handler(mask, SIGUSR1, 1); }
+            if ended && posted & usr1 != 0 { ss.block_for_handler(0, mask, SIGUSR1, 1); }
             ss.pending
         });
         if (ended, left) != want || p.state != crate::proc::ProcessState::Active {
@@ -38851,11 +38894,15 @@ fn test_kill_permission() -> bool {
         (p.uid, p.euid, p.cap_effective, p.sid) = new;
         old
     };
-    // The signals pending for `pid`, which are cleared.
+    // The signals pending for `pid` or its only thread, which are cleared.
     let take_pending = |pid: u64| {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let ss = procs.iter_mut().find(|p| p.pid == pid).and_then(|p| p.signal_state.as_mut());
-        let set = ss.map_or(0, |ss| core::mem::take(&mut ss.pending));
+        let p = procs.iter_mut().find(|p| p.pid == pid);
+        let set = p.and_then(|p| Some((p.threads[0], p.signal_state.as_mut()?))).map_or(0, |(tid, ss)| {
+            let set = ss.pending_for(tid);
+            while ss.take_from_set(tid, set, pid).is_some() {}
+            set
+        });
         crate::proc::signal_pending_hint_set(pid, 0);
         set
     };
@@ -48306,7 +48353,7 @@ fn test_rt_tgsigqueueinfo_delivers() -> bool {
     let pending = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid)
         .and_then(|p| p.signal_state.as_ref())
-        .map_or(false, |ss| ss.pending & crate::signal::sigbit(SIGUSR1) != 0);
+        .map_or(false, |ss| ss.pending_alone(tid) & crate::signal::sigbit(SIGUSR1) != 0);
     crate::proc::exit_group_pid(pid, 0);
     let _ = crate::proc::waitpid(0, pid as i64);
     if r != 0 || !pending {

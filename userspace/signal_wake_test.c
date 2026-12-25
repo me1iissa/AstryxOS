@@ -17,6 +17,18 @@
  *            end of a pseudo-terminal, and Ctrl-C typed at a sleeping program.
  *   race     kills at a random moment around the start of a sleep, for RACE_MS
  *            or ROUNDS of them.
+ *   masks    the set of blocked signals belongs to a thread (pthread_sigmask(3),
+ *            clone(2)): what one thread blocks, others still take, also while
+ *            threads are created and processes forked at the same time.
+ *   directed signals sent to one thread (tgkill(2), raise(3), pthread_cancel(3)):
+ *            each thread has its own, whatever the others have pending, and takes
+ *            them along when it ends; and the blocked set after execve(2).
+ *   exit-signal  SIGTERM for a thread that is ending already, sent by a hook in
+ *            the kernel of the test runner when the thread's exit status is 0x51.
+ *   loop [N] the eight threads of `threads` and SIGTERM again and again, after N
+ *            to N + 150 ms.  Run by hand, to measure how often it fails; where
+ *            writing the kernel's log takes real time, N has to be about 300 for
+ *            the threads to be there.
  *
  * "Ends" means within LIMIT_MS of kill(2).  A process that has not ended after
  * GIVE_UP_MS counts as one that never does.  The program passes on any system
@@ -60,6 +72,7 @@
 #define ROUNDS     500
 #define RACE_MS    20000
 #define MIN_ROUNDS 50
+#define PATIENCE_MS 10000       /* where only the outcome counts, not the time */
 #define LONG_S     30           /* a sleep that outlasts the test */
 #define FUTEX_WAIT 0            /* futex(2); musl has no <linux/futex.h> */
 #define BIT(sig) (1ULL << ((sig) - 1))
@@ -172,8 +185,13 @@ static void in_eventfd_read(void) {
     read(eventfd(0, 0), &v, sizeof v);
 }
 
+/* For section_loop(): with `meet` set, the last thread is created when this one
+ * is about to fork, which it does after a delay. */
+static volatile int meet, delay;
 static void in_wait4(void) {
     pid_t me = getpid();
+    meet = 0;
+    for (int i = delay; i > 0; i--) meet = 0;
     if (fork() == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != me) _exit(0);  /* it was killed before that */
@@ -202,7 +220,7 @@ static void in_sigsuspend(void) {
 
 static void in_poll(void) {
     struct pollfd p = { eventfd(0, 0), POLLIN, 0 };
-    poll(&p, 1, -1);
+    while (poll(&p, 1, -1) < 0 && errno == EINTR) { }
 }
 
 static void in_select(void) {
@@ -242,6 +260,8 @@ static const struct { const char *name; void (*sleep)(void); } sites[] = {
     { "epoll_wait", in_epoll }, { "accept", in_accept },
     { "local recvmsg", in_local_recvmsg }, { "pipe read by int 0x80", in_int80_pipe_read },
 };
+
+enum { POLL_SITE = 9 };         /* in_poll */
 
 /* Descriptor 0 has to be a terminal, and this process in its foreground group. */
 static void in_terminal_read(void) {
@@ -365,7 +385,10 @@ static void section_terminals(int host) {
 static void eight_threads(void) {
     pthread_t t;
     /* nanosleep, both pipe calls, a large write, eventfd, wait4, futexes. */
-    for (long i = 1; i < 8; i++) pthread_create(&t, NULL, sleep_at_site, (void *)i);
+    for (long i = 1; i < 8; i++) {
+        while (i == 7 && meet) { }
+        pthread_create(&t, NULL, sleep_at_site, (void *)i);
+    }
     in_nanosleep();
 }
 
@@ -610,6 +633,393 @@ static void section_race(void) {
           i, lost, wrong, late, worst, slowest, starting, ending);
 }
 
+/* ── The blocked set of a thread ───────────────────────────────────────────── */
+
+static uint64_t change_mask(int how, uint64_t set) {
+    uint64_t old = ~0ULL;
+    syscall(SYS_rt_sigprocmask, how, &set, &old, 8);
+    return old;
+}
+static uint64_t my_mask(void) { return change_mask(SIG_BLOCK, 0); }
+
+/* What /proc says of the pending and blocked sets of a process that is still there. */
+static void show_sets(pid_t pid) {
+    char path[40], text[2048];
+    snprintf(path, sizeof path, "/proc/%d/status", pid);
+    int fd = open(path, O_RDONLY);
+    long n = fd < 0 ? 0 : read(fd, text, sizeof text - 1);
+    if (fd >= 0) close(fd);
+    text[n > 0 ? n : 0] = 0;
+    for (char *l = strtok(text, "\n"); l; l = strtok(NULL, "\n"))
+        if (!strncmp(l, "Sig", 3) || !strncmp(l, "Shd", 3)) printf("[SIGWAKE]   %d %s\n", pid, l);
+    fflush(stdout);
+}
+
+/* At most `max` rounds of `victim` and SIGTERM, after `least` to `most` ms, for
+ * `ms`; how many ended some other way. */
+static int term_rounds(void (*victim)(void), int max, long ms, int least, int most, int *rounds) {
+    int lost = 0;
+    long took, begin = now_ms();
+    for (*rounds = 0; *rounds < max && now_ms() - begin < ms && lost < 5; ++*rounds) {
+        pid_t pid = start(victim);
+        sleep_ms(least + *rounds * 7 % (most - least + 1));
+        kill(pid, SIGTERM);
+        int st = reap(pid, GIVE_UP_MS, &took);
+        if (st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM) continue;
+        lost++;
+        printf("[SIGWAKE]   round %d: status %#x\n", *rounds, st);
+        if (st == -1) { show_sets(pid); kill(pid, SIGKILL); reap(pid, GIVE_UP_MS, &took); }
+    }
+    return lost;
+}
+
+/* One thread creates threads while another one forks.  A C library blocks all
+ * signals around both, and then sets back the set it found. */
+static void *no_op(void *unused) { return unused; }
+static void *forks(void *unused) {
+    for (int i = 0; i < 10; i++) {
+        pid_t pid = fork();
+        if (pid == 0) _exit(0);
+        waitpid(pid, NULL, 0);
+    }
+    return unused;
+}
+static void create_and_fork(void) {
+    pthread_t f, t;
+    pthread_create(&f, NULL, forks, NULL);
+    for (int i = 0; i < 30; i++)
+        if (pthread_create(&t, NULL, no_op, NULL) == 0) pthread_join(t, NULL);
+    pthread_join(f, NULL);
+    in_nanosleep();
+}
+
+/* A thread that blocks SIGTERM and SIGUSR1 and starts another one. */
+static volatile uint64_t set_seen[2];
+static void *sees_its_set(void *unused) {
+    set_seen[1] = my_mask();
+    return unused;
+}
+static void *blocks_two(void *hold) {
+    pthread_t t;
+    change_mask(SIG_BLOCK, BIT(SIGTERM) | BIT(SIGUSR1));
+    if (syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0) == 0) _exit(my_mask() == (BIT(SIGTERM) | BIT(SIGUSR1)) ? 7 : 8);
+    pthread_create(&t, NULL, sees_its_set, NULL);
+    pthread_join(t, NULL);
+    set_seen[0] = my_mask();
+    if (hold) in_nanosleep();
+    return NULL;
+}
+static void other_thread_blocks_term(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, blocks_two, "");
+    in_nanosleep();
+}
+
+/* A signal that every thread blocks waits for the one that stops blocking it. */
+static void *unblocks_pending_term(void *unused) {
+    uint64_t pending = 0;
+    while (!(pending & BIT(SIGTERM))) {
+        sleep_ms(5);
+        syscall(SYS_rt_sigpending, &pending, 8);
+    }
+    change_mask(SIG_UNBLOCK, BIT(SIGTERM));
+    in_nanosleep();
+    return unused;
+}
+static void all_block_term(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, unblocks_pending_term, NULL);
+    in_nanosleep();
+}
+
+/* `pid` has to end with wait status `want`; when does not matter. */
+static void outcome(pid_t pid, int want, const char *name) {
+    long took;
+    int st = reap(pid, PATIENCE_MS, &took);
+    if (st == -1) { show_sets(pid); kill(pid, SIGKILL); reap(pid, GIVE_UP_MS, &took); }
+    check(st == want, name, "status %#x, want %#x", st, want);
+}
+
+/* The handler runs in the one thread that does not block the signal. */
+static volatile pid_t handled_by;
+static void note_thread(int sig) { (void)sig; handled_by = syscall(SYS_gettid); }
+
+static void section_masks(void) {
+    const uint64_t two = BIT(SIGTERM) | BIT(SIGUSR1);
+    pthread_t t;
+    int st;
+    change_mask(SIG_SETMASK, 0);
+    pthread_create(&t, NULL, blocks_two, NULL);
+    pthread_join(t, NULL);
+    wait(&st);
+    uint64_t mine = my_mask();
+    check(mine == 0 && set_seen[0] == two, "a thread blocks signals for itself only",
+          "it has %#llx, its creator %#llx", (unsigned long long)set_seen[0], (unsigned long long)mine);
+    check(set_seen[1] == two && st == 7 << 8, "a new thread and a new process start with their creator's set",
+          "thread %#llx, process status %#x", (unsigned long long)set_seen[1], st);
+
+    signal(SIGUSR1, note_thread);
+    pthread_create(&t, NULL, blocks_two, "");
+    sleep_ms(SETTLE_MS);
+    kill(getpid(), SIGUSR1);
+    for (int i = 0; i < 20 && !handled_by; i++) sleep_ms(5);
+    check(handled_by == syscall(SYS_gettid) && my_mask() == 0, "the thread that can take it runs the handler",
+          "thread %d of %d", (int)handled_by, (int)getpid());
+    signal(SIGUSR1, SIG_DFL);
+
+    /* raise(3) has run the handler when it returns, whoever else could. */
+    int elsewhere = 0;
+    signal(SIGUSR1, note_thread);
+    pthread_create(&t, NULL, sleep_at_site, (void *)POLL_SITE);
+    sleep_ms(SETTLE_MS);
+    for (int i = 0; i < 20; i++) {
+        handled_by = 0;
+        raise(SIGUSR1);
+        if (handled_by != syscall(SYS_gettid)) elsewhere++;
+        sleep_ms(2);
+    }
+    check(elsewhere == 0, "raise runs the handler in the calling thread", "%d of 20 did not", elsewhere);
+    signal(SIGUSR1, SIG_DFL);
+
+    pid_t pid = start(other_thread_blocks_term);
+    sleep_ms(2 * SETTLE_MS);
+    kill_and_judge(pid, SIGTERM, "blocked by another thread", 0);
+    /* It starts with SIGTERM blocked, and unblocks it once it is pending. */
+    change_mask(SIG_BLOCK, BIT(SIGTERM));
+    pid = start(all_block_term);
+    change_mask(SIG_UNBLOCK, BIT(SIGTERM));
+    kill(pid, SIGTERM);
+    outcome(pid, SIGTERM, "blocked by all, then unblocked by one");
+
+    int rounds, lost = term_rounds(create_and_fork, 20, 8000, 0, 150, &rounds);
+    check(lost == 0 && rounds > 0, "SIGTERM after threads and processes started together",
+          "%d of %d rounds lost it", lost, rounds);
+}
+
+/* ── Signals for one thread ────────────────────────────────────────────────── */
+
+/* Each case is a process of its own that ends with status 0 if all is well. */
+#define THREADS 4
+static volatile pid_t tids[THREADS];
+static volatile int runs[THREADS + 1];          /* of the handler, per thread; last: any other */
+static volatile int release;
+static void count_run(int sig) {
+    int i = 0;
+    pid_t me = syscall(SYS_gettid);
+    (void)sig;
+    while (i < THREADS && tids[i] != me) i++;
+    __sync_fetch_and_add(&runs[i], 1);
+}
+static long usr1_to(pid_t tid) { return syscall(SYS_tgkill, getpid(), tid, SIGUSR1); }
+static uint64_t my_pending(void) {
+    uint64_t set = 0;
+    syscall(SYS_rt_sigpending, &set, 8);
+    return set;
+}
+static int within(volatile int *word, int want) {
+    for (long begin = now_ms(); *word < want; sleep_ms(1))
+        if (now_ms() - begin > GIVE_UP_MS) return 0;
+    return *word == want;
+}
+static void *blocks_usr1(void *n) {
+    change_mask(SIG_BLOCK, BIT(SIGUSR1));
+    tids[(long)n] = syscall(SYS_gettid);
+    while (!release) sleep_ms(1);
+    if (release == 2) syscall(SYS_exit, 0);     /* at once: pthread_exit() would block signals */
+    change_mask(SIG_UNBLOCK, BIT(SIGUSR1));
+    in_nanosleep();
+    return NULL;
+}
+static void *in_futex_with_tid(void *n) { tids[(long)n] = syscall(SYS_gettid); for (;;) in_futex(); return n; }
+static void *in_poll_with_tid(void *n) { tids[(long)n] = syscall(SYS_gettid); for (;;) in_poll(); return n; }
+static void *naps_with_tid(void *n) { tids[(long)n] = syscall(SYS_gettid); for (;;) sleep_ms(20); return n; }
+static void *no_blocked_set(void *n) {
+    change_mask(SIG_SETMASK, 0);
+    return blocks_usr1(n);
+}
+static pthread_t handles[THREADS];
+static void create_threads(int n, void *(*f)(void *)) {
+    signal(SIGUSR1, count_run);
+    for (long i = 0; i < n; i++) pthread_create(&handles[i], NULL, f, (void *)i);
+    for (int i = 0; i < n; i++) while (!tids[i]) sleep_ms(1);
+}
+static int raises_run(void) {
+    for (int i = 1; i <= 10; i++) {
+        raise(SIGUSR1);
+        if (runs[THREADS] != i) return 0;
+    }
+    return 1;
+}
+
+static void raise_beside_blocked(void) {
+    create_threads(1, blocks_usr1);
+    usr1_to(tids[0]);
+    _exit(!raises_run());
+}
+static void raise_beside_futex(void) {
+    create_threads(1, in_futex_with_tid);
+    sleep_ms(SETTLE_MS);
+    usr1_to(tids[0]);
+    _exit(!raises_run());
+}
+static void one_for_each(void) {
+    create_threads(2, blocks_usr1);
+    usr1_to(tids[0]);
+    usr1_to(tids[1]);
+    release = 1;
+    _exit(!(within(&runs[0], 1) && within(&runs[1], 1) && runs[THREADS] == 0));
+}
+static void each_poller_its_own(void) {
+    create_threads(THREADS, in_poll_with_tid);
+    sleep_ms(SETTLE_MS);
+    for (int round = 1; round <= 20; round++) {
+        for (int i = 0; i < THREADS; i++) usr1_to(tids[i]);
+        for (int i = 0; i < THREADS; i++) if (!within(&runs[i], round)) _exit(1);
+    }
+    _exit(runs[THREADS]);
+}
+/* sigpending(2) and signalfd(2) of one thread do not see the signal of another,
+ * and do see its own. */
+static void seen_by_its_thread(void) {
+    uint64_t usr1 = BIT(SIGUSR1);
+    char info[128];
+    create_threads(1, blocks_usr1);
+    change_mask(SIG_BLOCK, usr1);
+    int fd = syscall(SYS_signalfd4, -1L, &usr1, 8, O_NONBLOCK);
+    struct pollfd p = { fd, POLLIN, 0 };
+    usr1_to(tids[0]);
+    if (my_pending() || poll(&p, 1, 0) != 0 || read(fd, info, sizeof info) != -1) _exit(1);
+    raise(SIGUSR1);
+    if (my_pending() != usr1 || poll(&p, 1, 0) != 1 || read(fd, info, sizeof info) != 128) _exit(2);
+    _exit(my_pending() != 0);
+}
+/* A thread ends with signals pending for it: they are gone, the process lives. */
+static void wait_for_end(void) {
+    release = 2;
+    while (syscall(SYS_tgkill, getpid(), tids[0], 0) == 0) sleep_ms(1);
+}
+static void takes_them_along(void) {
+    change_mask(SIG_BLOCK, BIT(SIGTERM));
+    create_threads(1, blocks_usr1);
+    usr1_to(tids[0]);
+    syscall(SYS_tgkill, getpid(), tids[0], SIGTERM);
+    wait_for_end();
+    change_mask(SIG_UNBLOCK, BIT(SIGTERM));
+    sleep_ms(SETTLE_MS);
+    _exit(!(my_pending() == 0 && runs[THREADS] == 0 && raises_run()));
+}
+/* The set of a thread that has ended does not count: all others block SIGTERM. */
+static void set_goes_along(void) {
+    change_mask(SIG_BLOCK, BIT(SIGTERM));
+    create_threads(1, no_blocked_set);
+    wait_for_end();
+    kill(getpid(), SIGTERM);
+    sleep_ms(SETTLE_MS);
+    _exit(my_pending() != BIT(SIGTERM));
+}
+/* The process ends before the call returns, although the calling thread blocks
+ * the signal and the other one, which does not, is not in the kernel to see it. */
+static void *busy(void *unused) {
+    for (;; sched_yield())
+        for (long begin = now_ms(); now_ms() - begin < 4; ) { }
+    return unused;
+}
+static void sent_by_a_blocker(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, busy, NULL);
+    sleep_ms(SETTLE_MS);
+    change_mask(SIG_BLOCK, BIT(SIGTERM));
+    kill(getpid(), SIGTERM);
+    _exit(77);
+}
+static void cancel_all(int n, void *(*f)(void *)) {
+    create_threads(n, f);
+    sleep_ms(SETTLE_MS);
+    for (int i = 0; i < n; i++) pthread_cancel(handles[i]);
+    for (int i = 0; i < n; i++) {
+        void *end = NULL;
+        pthread_join(handles[i], &end);
+        if (end != PTHREAD_CANCELED) _exit(1);
+    }
+    _exit(0);
+}
+static void cancel_nap(void) { cancel_all(1, naps_with_tid); }
+static void cancel_naps(void) { cancel_all(THREADS, naps_with_tid); }
+static void cancel_polls(void) { cancel_all(THREADS, in_poll_with_tid); }
+static void exec_with_sibling(void) {
+    static char *args[] = { "signal_wake_test", "exec-mask", NULL };
+    create_threads(1, in_futex_with_tid);
+    change_mask(SIG_BLOCK, BIT(SIGTERM));
+    execv("/disk/bin/signal_wake_test", args);
+    execv("/proc/self/exe", args);
+    _exit(99);
+}
+static int exec_mask(void) {
+    kill(getpid(), SIGTERM);
+    sleep_ms(SETTLE_MS);
+    return !(my_mask() == BIT(SIGTERM) && my_pending() == BIT(SIGTERM));
+}
+
+static void section_directed(void) {
+    static const struct { const char *name; void (*run)(void); int want; } cases[] = {
+        { "raise while the signal is pending for a thread that blocks it", raise_beside_blocked, 0 },
+        { "raise while the signal is pending for a thread asleep", raise_beside_futex, 0 },
+        { "one signal for each of two threads", one_for_each, 0 },
+        { "signals for each of four polling threads", each_poller_its_own, 0 },
+        { "sigpending and signalfd show a signal to its thread only", seen_by_its_thread, 0 },
+        { "a thread takes its signals along when it ends", takes_them_along, 0 },
+        { "the blocked set of an ended thread does not count", set_goes_along, 0 },
+        { "SIGTERM sent by a thread that blocks it", sent_by_a_blocker, SIGTERM },
+        { "cancel a thread between sleeps", cancel_nap, 0 },
+        { "cancel four threads between sleeps", cancel_naps, 0 },
+        { "cancel four threads in poll", cancel_polls, 0 },
+        { "the blocked set after execve beside another thread", exec_with_sibling, 0 },
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
+        outcome(start(cases[i].run), cases[i].want, cases[i].name);
+}
+
+/* The only thread that can take SIGTERM is ending when it is sent. */
+static void *ends_with_hook(void *unused) {
+    sleep_ms(2 * SETTLE_MS);
+    syscall(SYS_exit, 0x51);
+    return unused;
+}
+static void sent_at_exit(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, ends_with_hook, NULL);
+    suspend_without_term(NULL);
+}
+/* The best of a few, so that a slow machine does not matter: a sleeping thread
+ * that nobody wakes looks for itself after a second. */
+static void section_exit_signal(void) {
+    long took, best = PATIENCE_MS;
+    int wrong = 0;
+    for (int i = 0; i < 4; i++) {
+        pid_t pid = start(sent_at_exit);
+        int st = reap(pid, PATIENCE_MS, &took);
+        if (st != SIGTERM) wrong++;
+        else if (took < best) best = took;
+        if (st == -1) kill(pid, SIGKILL);
+    }
+    check(!wrong && best < 700, "SIGTERM for a thread that is ending",
+          "%d of 4 ended otherwise, the fastest took %ld ms", wrong, best);
+}
+
+/* As they are, and with the creation of the last one next to the fork, which
+ * needs two CPUs. */
+static void eight_threads_meet(void) {
+    meet = 1;
+    delay = getpid() % 64 * 1000;
+    eight_threads();
+}
+static void section_loop(int later) {
+    int rounds, lost = term_rounds(eight_threads, 1000, 12000, later, later + 150, &rounds);
+    check(lost == 0, "loop of eight sleeping threads", "%d of %d rounds lost SIGTERM", lost, rounds);
+    lost = term_rounds(eight_threads_meet, 1000, 6000, later + 80, later + 150, &rounds);
+    check(lost == 0, "the same, a creation next to the fork", "%d of %d rounds lost SIGTERM", lost, rounds);
+}
+
 int main(int argc, char **argv) {
     const char *section = argc > 1 ? argv[1] : "";
     if (!strcmp(section, "sites")) section_sites(argc > 2);
@@ -617,6 +1027,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(section, "threads")) section_threads();
     else if (!strcmp(section, "vfork")) section_vfork();
     else if (!strcmp(section, "race")) section_race();
+    else if (!strcmp(section, "masks")) section_masks();
+    else if (!strcmp(section, "directed")) section_directed();
+    else if (!strcmp(section, "exit-signal")) section_exit_signal();
+    else if (!strcmp(section, "exec-mask")) return exec_mask();
+    else if (!strcmp(section, "loop")) section_loop(argc > 2 ? atoi(argv[2]) : 0);
     else if (!strcmp(section, "orphan-exec") && argc > 2) return write(atoi(argv[2]), "e", 1) != 1;
     else check(0, "usage", "unknown section '%s'", section);
     printf("[SIGWAKE] done failures=%d\n", failures);

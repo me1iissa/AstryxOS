@@ -2350,10 +2350,8 @@ pub fn current_pid() -> Pid {
 ///
 /// Returns 0 if no live thread carries that tid.  Used by the `tkill(2)`
 /// syscall path, which addresses a single thread by its kernel thread id;
-/// AstryxOS delivers signals at process granularity (one `signal_state` per
-/// process), so a thread-directed signal is resolved to its owning process
-/// here (`signal::tgkill_arg`).  A thread that has ended is not found, although
-/// its record remains until it is reaped.
+/// the signal state is found through its process (`signal::tgkill_arg`).  A thread
+/// that has ended is not found, although its record remains until it is reaped.
 pub fn pid_for_tid(tid: Tid) -> Pid {
     #[cfg(feature = "firefox-test-core")]
     let threads = thread_table_try_lock_or_panic(
@@ -2361,6 +2359,12 @@ pub fn pid_for_tid(tid: Tid) -> Pid {
     #[cfg(not(feature = "firefox-test-core"))]
     let threads = THREAD_TABLE.lock();
     threads.iter().find(|t| t.tid == tid && t.state != ThreadState::Dead).map_or(0, |t| t.pid)
+}
+
+/// The number of the first thread of `pid`, or 0.  Takes PROCESS_TABLE.
+pub fn first_thread(pid: Pid) -> Tid {
+    PROCESS_TABLE.lock().iter().find(|p| p.pid == pid)
+        .and_then(|p| p.threads.first().copied()).unwrap_or(0)
 }
 
 /// Resolve the effective credentials (pid, uid, gid) of the currently
@@ -2958,15 +2962,22 @@ pub fn exit_thread(exit_code: i64) -> ! {
     // other code paths (test runner, scheduler) may acquire them in the
     // opposite order, causing an ABBA deadlock on SMP.
 
+    #[cfg(feature = "test-mode")]
+    exit_test_hook::signal_at_exit(pid, tid, exit_code);
+
     // Step 1: Get thread TID list + parent_pid from PROCESS_TABLE only.
-    let (thread_tids, ppid) = {
-        let procs = PROCESS_TABLE.lock();
-        let (tids, pp) = procs.iter().find(|p| p.pid == pid)
-            .map(|p| (p.threads.clone(), p.parent_pid))
-            .unwrap_or_default();
-        (tids, pp)
+    let (thread_tids, ppid, ending) = {
+        let mut procs = PROCESS_TABLE.lock();
+        procs.iter_mut().find(|p| p.pid == pid)
+            .map(|p| {
+                // It returns to user mode no more, so no signal may wait for it.
+                let ending = p.signal_state.as_mut().is_some_and(|ss| ss.remove_thread(tid, pid));
+                (p.threads.clone(), p.parent_pid, ending)
+            })
+            .unwrap_or_default()
     };
     parent_pid = ppid;
+    if ending { crate::signal::announce_posted(&[pid]); }
 
     // Step 2: Check thread states from THREAD_TABLE only.
     // Count us as Dead even though we haven't set the flag yet — we ARE exiting.
@@ -3415,6 +3426,17 @@ pub mod exit_test_hook {
         if let Some(status) = take_armed(point) {
             super::leave_user_address_space();
             super::exit_group_pid(super::current_pid_lockless(), status as i64);
+        }
+    }
+
+    /// The signal that arrives for each thread that has begun to end with status
+    /// 0x51; 0 = none.  The other threads look before the thread is gone.
+    pub static SIGNAL_AT_EXIT: AtomicU64 = AtomicU64::new(0);
+    pub(super) fn signal_at_exit(pid: super::Pid, tid: super::Tid, status: i64) {
+        let sig = SIGNAL_AT_EXIT.load(Ordering::SeqCst);
+        if status == 0x51 && sig != 0 {
+            let _ = crate::signal::tgkill_arg(Some(pid), tid, sig);
+            super::sleep_ticks(HOLD_TICKS);
         }
     }
 
@@ -5649,16 +5671,16 @@ pub fn install_fd(pid: Pid, fd: crate::vfs::FileDescriptor) -> i64 {
     install_fds(pid, [fd]).map_or_else(|errno| errno, |[n]| n as i64)
 }
 
-/// The signal state a new child of `parent_pid` starts with (see
-/// `SignalState::for_child`).  A clean one if the parent has none: a kernel
-/// process, or one that ended meanwhile.  Takes PROCESS_TABLE.
+/// The signal state a new child that thread `creator` of `parent_pid` makes
+/// starts with (see `SignalState::for_child`).  A clean one if the parent has
+/// none: a kernel process, or one that ended meanwhile.  Takes PROCESS_TABLE.
 ///
 /// A function of its own because the state is over 2 KiB: it is copied straight
 /// into the new `Process`, not through another local on the kernel stack.
-fn signal_state_for_child(parent_pid: Pid) -> crate::signal::SignalState {
+fn signal_state_for_child(parent_pid: Pid, creator: Tid) -> crate::signal::SignalState {
     PROCESS_TABLE.lock().iter().find(|p| p.pid == parent_pid)
         .and_then(|p| p.signal_state.as_ref())
-        .map_or_else(crate::signal::SignalState::new, |ss| ss.for_child())
+        .map_or_else(crate::signal::SignalState::new, |ss| ss.for_child(creator))
 }
 
 /// Fork a process: create a child that is a copy of the parent.
@@ -5841,7 +5863,7 @@ pub fn fork_process(parent_pid: Pid, _parent_tid: Tid, parent_regs: &ForkUserReg
         supplementary_groups: parent_groups,
         umask: parent_umask,
         vm_space: child_vm_space,
-        signal_state: Some(signal_state_for_child(parent_pid)),
+        signal_state: Some(signal_state_for_child(parent_pid, _parent_tid)),
         linux_abi: parent_linux_abi,
         handle_table: Some(crate::ob::handle::HandleTable::new()),
         subsystem: parent_subsystem,
@@ -6105,7 +6127,7 @@ pub fn fork_process_share_vm(
         // free_process_memory / free_vm_space short-circuit on None, so
         // child exit never touches the parent's page tables or frames.
         vm_space: None,
-        signal_state: Some(signal_state_for_child(parent_pid)),
+        signal_state: Some(signal_state_for_child(parent_pid, _parent_tid)),
         linux_abi: parent_linux_abi,
         handle_table: Some(crate::ob::handle::HandleTable::new()),
         subsystem: parent_subsystem,
@@ -6891,7 +6913,7 @@ pub fn vfork_process(parent_pid: Pid, parent_tid: Tid, parent_regs: &ForkUserReg
         supplementary_groups: Vec::new(),
         umask: 0o022,
         vm_space: None, // No VmSpace — shares parent's page tables directly
-        signal_state: Some(signal_state_for_child(parent_pid)),
+        signal_state: Some(signal_state_for_child(parent_pid, parent_tid)),
         linux_abi: parent_linux_abi,
         handle_table: Some(crate::ob::handle::HandleTable::new()),
         subsystem: crate::win32::SubsystemType::Native,
