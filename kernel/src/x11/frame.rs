@@ -58,6 +58,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// What an X window knows of its frame.
 pub struct Link {
     handle: WindowHandle,
+    /// Maximized, or to be that again after fullscreen.
+    max:    bool,
     /// The position its client was last told, and when.
     told:   (i16, i16),
     tick:   u64,
@@ -164,25 +166,37 @@ impl Axis {
     }
 }
 
+/// What a frame adds to the contents: to the left, to the right and below, and
+/// above.
+type Border = (i32, i32);
+const DECORATED: Border = (SIDE, TOP);
+const BARE: Border = (0, 0);
+
+/// The border of a window as it is now.
+fn border(w: &WindowData) -> Border {
+    let bare = w.frame.as_ref().and_then(|l| native::with_window(l.handle, |f| !f.style.has_title_bar));
+    if bare == Some(true) { BARE } else { DECORATED }
+}
+
 /// How far a window's reference point lies right of and below the corner of its
 /// frame.  The gravity says which point of the window keeps its place when the
 /// frame goes around it: a corner, the middle of an edge, the centre, or with
 /// StaticGravity the contents themselves.
-fn reference(w: &WindowData) -> (i32, i32) {
+fn reference(w: &WindowData, (side, top): Border) -> (i32, i32) {
     const STATIC: u32 = 10;
     let hints = size_hints(w);
     let gravity = if hints[0] & P_WIN_GRAVITY != 0 { hints[17] } else { 1 };
     match gravity {
-        STATIC => (SIDE, TOP),
-        1..=9 => ((gravity as i32 - 1) % 3 * SIDE, (gravity as i32 - 1) / 3 * (TOP + SIDE) / 2),
+        STATIC => (side, top),
+        1..=9 => ((gravity as i32 - 1) % 3 * side, (gravity as i32 - 1) / 3 * (top + side) / 2),
         _ => (0, 0),
     }
 }
 
 /// Where the contents go when the reference point is to be at `x`, `y`.
 fn contents_at(w: &WindowData, x: i32, y: i32) -> (i16, i16) {
-    let (dx, dy) = reference(w);
-    reachable(w.width, x - dx, y - dy)
+    let (dx, dy) = reference(w, border(w));
+    reachable(border(w), w.width, x - dx, y - dy)
 }
 
 /// A coordinate as the protocol can say it.
@@ -196,36 +210,34 @@ fn rows() -> (i32, i32) {
 
 /// Where the contents go when the corner of the frame is to be at `x`, `y`, but
 /// so that the user can always get hold of the title bar.
-fn reachable(width: u16, x: i32, y: i32) -> (i16, i16) {
-    let ((top, bottom), outer) = (rows(), width as i32 + 2 * SIDE);
+fn reachable((side, above): Border, width: u16, x: i32, y: i32) -> (i16, i16) {
+    let ((top, bottom), outer) = (rows(), width as i32 + 2 * side);
     let x = x.min(desktop::screen_size().0 as i32 - REACH).max((REACH - outer).min(0));
     // Of a very wide window more than that stays on the screen: the protocol has no
     // number for a place further left.
-    (coordinate(x + SIDE), coordinate(y.min(bottom).max(top) + TOP))
+    (coordinate(x + side), coordinate(y.min(bottom).max(top) + above))
 }
 
 /// The size of the contents of a frame of this size.
-fn inner(width: i32, height: i32) -> (i32, i32) { (width - 2 * SIDE, height - TOP - SIDE) }
+fn inner((side, top): Border, width: i32, height: i32) -> (i32, i32) { (width - 2 * side, height - top - side) }
 
 /// The size of the contents when the frame fills the work area.
-fn full_size() -> (i32, i32) {
+fn full_size(border: Border) -> (i32, i32) {
     let (_, _, width, height) = interaction::work_area();
-    inner(width as i32, height as i32)
+    inner(border, width as i32, height as i32)
 }
 
-fn maximized(h: WindowHandle) -> bool {
-    native::with_window(h, |f| f.state == WindowState::Maximized) == Some(true)
-}
+fn state(h: WindowHandle) -> WindowState { native::with_window(h, |f| f.state).unwrap_or(WindowState::Normal) }
 
 /// Let the frame offer what the size hints allow: resizing if there is more than one
 /// size, and maximizing if one of them fills the work area.
 fn fit_style(w: &WindowData, h: WindowHandle) {
-    let ([width, height], full) = (Axis::both(w), full_size());
+    let ([width, height], full) = (Axis::both(w), full_size(DECORATED));
     let resizable = width.min < width.max || height.min < height.max;
     let has = |a: Axis, size: i32| (a.min..=a.max).contains(&size);
     let can_fill = resizable && has(width, full.0) && has(height, full.1);
     let changed = native::with_window_mut(h, |f| {
-        let new = (resizable, can_fill || f.state == WindowState::Maximized);
+        let new = (resizable, can_fill || w.frame.as_ref().map_or(false, |l| l.max));
         core::mem::replace(&mut f.style.resizable, new.0) != new.0
             | (core::mem::replace(&mut f.style.has_maximize_button, new.1) != new.1)
     });
@@ -233,7 +245,8 @@ fn fit_style(w: &WindowData, h: WindowHandle) {
 }
 
 fn outer(w: &WindowData) -> (i32, i32, i32, i32) {
-    (w.x as i32 - SIDE, w.y as i32 - TOP, w.width as i32 + 2 * SIDE, w.height as i32 + TOP + SIDE)
+    let (side, top) = border(w);
+    (w.x as i32 - side, w.y as i32 - top, w.width as i32 + 2 * side, w.height as i32 + top + side)
 }
 
 fn damage(r: (i32, i32, i32, i32)) { damage_rect(r.0, r.1, r.2, r.3); }
@@ -267,16 +280,17 @@ fn fit_frame(srv: &Server, id: u32) {
 
 /// Give a framed window another place and size, those of its frame.  Returns false,
 /// and changes nothing, if there is no memory for that.
-fn place(srv: &mut Server, id: u32, (x, y, width, height): (i32, i32, i32, i32)) -> bool {
-    let at = (coordinate(x + SIDE), coordinate(y + TOP));
-    let (width, height) = inner(width, height);
+fn place(srv: &mut Server, id: u32, (x, y, width, height): (i32, i32, i32, i32), must: bool) -> bool {
     let Some(w) = draw::window_mut(srv, id) else { return false };
+    let (side, top) = border(w);
+    let at = (coordinate(x + side), coordinate(y + top));
+    let (width, height) = inner((side, top), width, height);
     if (w.width as i32, w.height as i32) == (width, height) {
         (w.x, w.y) = at;
         draw::moved(srv);
         tell_position(srv, id);
     } else {
-        if !draw::reshape(srv, id, at, (width as u16, height as u16)) {
+        if !draw::reshape(srv, id, at, (width as u16, height as u16), must) {
             log_refused(id, (width, height));
             return false;
         }
@@ -343,11 +357,18 @@ pub(super) fn manage(srv: &mut Server, id: u32) {
     let (at, (x, y, width, height)) = ((w.x, w.y), outer(w));
     let handle = native::create_frame(&title(w), x, y, width as u32, height as u32, id);
     queue::create_queue(handle);
-    w.frame = Some(Link { handle, told: at, tick: 0, sized: 0, moved: false });
+    w.frame = Some(Link { handle, max: false, told: at, tick: 0, sized: 0, moved: false });
     fit_style(w, handle);
     sync_stack(srv);
-    show_state(srv, id);
     if at != asked && !told { tell_position(srv, id); }
+    // What the client has written there is what it wants at first.
+    let Some(w) = draw::window(srv, id) else { return };
+    let first = ewmh::first_state(w);
+    if first != (false, false) {
+        change_state(srv, id, first);
+        if let Some(w) = draw::window_mut(srv, id) { w.ensure_pixels(); }
+    }
+    show_state(srv, id);
     damage((x, y, width, height));
     log(srv, id);
 }
@@ -357,15 +378,16 @@ pub(super) fn manage(srv: &mut Server, id: u32) {
 /// told together with the position.
 fn shrink(srv: &mut Server, id: u32) -> bool {
     let Some(w) = draw::window_mut(srv, id) else { return false };
-    let ([width, height], full) = (Axis::both(w), full_size());
+    let ((side, top), [width, height]) = (border(w), Axis::both(w));
+    let full = full_size((side, top));
     let fit = |a: Axis, size: i32, full: i32|
         if size > full && a.min < a.max { a.fit(full).min(size) } else { size };
     let old = (w.width as i32, w.height as i32);
     let new = (fit(width, old.0, full.0), fit(height, old.1, full.1));
     if new == old { return false; }
     // Where it was too large it starts at the edge of the work area.
-    let at = (if new.0 == old.0 { w.x } else { SIDE as i16 }, if new.1 == old.1 { w.y } else { TOP as i16 });
-    if !draw::reshape(srv, id, at, (new.0 as u16, new.1 as u16)) { return false; }
+    let at = (if new.0 == old.0 { w.x } else { side as i16 }, if new.1 == old.1 { w.y } else { top as i16 });
+    if !draw::reshape(srv, id, at, (new.0 as u16, new.1 as u16), false) { return false; }
     // It may have been too large to have a surface before it is seen.
     if let Some(w) = draw::window_mut(srv, id) { w.ensure_pixels(); }
     true
@@ -373,21 +395,21 @@ fn shrink(srv: &mut Server, id: u32) -> bool {
 
 /// Take the frame away from a window that is unmapped or destroyed, or that stays on
 /// the screen without one (`stays`).  The window goes back to its reference point, so
-/// that it does not creep when it is mapped again, and from maximized to the size it
-/// had before.  Its client hears of the size: the protocol has a ConfigureNotify for
+/// that it does not creep when it is mapped again, and from maximized or fullscreen to
+/// the size it had before.  Its client hears of the size: the protocol has a ConfigureNotify for
 /// every such change, whether the window is mapped or not.
 ///
 /// The contents of a window that goes are lost anyway, so it needs no memory for the
 /// size.  One that stays needs some, and keeps the size it has if there is none.
 pub(super) fn unmanage(srv: &mut Server, id: u32, stays: bool) {
     let Some(w) = draw::window_mut(srv, id) else { return };
-    let Some(link) = w.frame.take() else { return };
-    let (dx, dy) = reference(w);
     let (x, y, ..) = outer(w);
+    let Some(link) = w.frame.take() else { return };
+    let (dx, dy) = reference(w, DECORATED);
     if let Some(r) = rect_of(link.handle) { damage(r); }
     let to = (coordinate(x + dx), coordinate(y + dy));
     let back = native::with_window(link.handle, |f| f.restore).flatten().map(|(x, y, width, height)| {
-        let (width, height) = inner(width as i32, height as i32);
+        let (width, height) = inner(DECORATED, width as i32, height as i32);
         ((coordinate(x + dx), coordinate(y + dy)), (width as u16, height as u16))
     });
     match back {
@@ -396,13 +418,14 @@ pub(super) fn unmanage(srv: &mut Server, id: u32, stays: bool) {
             ((w.x, w.y), (w.width, w.height)) = (at, size);
             tell_real(srv, id);
         }
-        Some((at, size)) if draw::reshape(srv, id, at, size) => {}
+        Some((at, size)) if draw::reshape(srv, id, at, size, false) => {}
         _ => if let Some(w) = draw::window_mut(srv, id) { (w.x, w.y) = to; },
     }
     native::destroy_window(link.handle);
     queue::destroy_queue(link.handle);
-    ewmh::publish(srv, id, atoms::ATOM_WM_STATE, atoms::ATOM_WM_STATE, &[WITHDRAWN, 0]);
-    ewmh::retract(srv, id, atoms::ATOM_NET_FRAME_EXTENTS);
+    if stays { ewmh::retract(srv, id, atoms::ATOM_WM_STATE); }
+    else { ewmh::publish(srv, id, atoms::ATOM_WM_STATE, atoms::ATOM_WM_STATE, &[WITHDRAWN, 0]); }
+    for name in [atoms::ATOM_NET_FRAME_EXTENTS, atoms::ATOM_NET_WM_STATE] { ewmh::retract(srv, id, name); }
 }
 
 /// WM_STATE (ICCCM 4.1.3.1).
@@ -411,9 +434,12 @@ const NORMAL: u32 = 1;
 
 /// Say in the properties of a framed window what state it is in.
 fn show_state(srv: &mut Server, id: u32) {
-    let (side, top) = (SIDE as u32, TOP as u32);
+    let Some(w) = draw::window(srv, id) else { return };
+    let ((side, top), Some(now)) = (border(w), shown_state(w)) else { return };
+    let (side, top) = (side as u32, top as u32);
     ewmh::publish(srv, id, atoms::ATOM_WM_STATE, atoms::ATOM_WM_STATE, &[NORMAL, 0]); // no icon window
     ewmh::publish(srv, id, atoms::ATOM_NET_FRAME_EXTENTS, atoms::ATOM_CARDINAL, &[side, side, top, side]);
+    ewmh::publish_state(srv, id, now);
 }
 
 /// Destroy a native window.  With frames, another one may have to become active.
@@ -507,8 +533,9 @@ pub(super) fn successor(srv: &mut Server, viewable: impl Fn(u32) -> bool) -> Opt
     if !enabled() || native::get_active_window().is_some() { return None; }
     let next = zorder::get_z_order().into_iter().rev().find(|&h| {
         // The taskbar has no title bar.
-        native::with_window(h, |w| w.style.visible && w.style.has_title_bar) == Some(true)
-            && contents(h).map_or(true, &viewable)
+        let x = contents(h);
+        native::with_window(h, |w| w.style.visible && (w.style.has_title_bar || x.is_some())) == Some(true)
+            && x.map_or(true, &viewable)
     });
     let Some(next) = next else { show_active(srv); return None };
     set_active(srv, next);
@@ -521,13 +548,14 @@ pub(super) fn successor(srv: &mut Server, viewable: impl Fn(u32) -> bool) -> Opt
 /// position: it is that of the reference point, as when the window was mapped.
 /// Returns what it gets, as the position of the contents and the size.  The position
 /// can be another one than now without a request for it, because a window that gets
-/// narrower may end off the screen.  While the window is maximized it keeps both.
+/// narrower may end off the screen.  While the window is maximized or fullscreen it
+/// keeps both.
 pub(super) fn requested(srv: &Server, id: u32, x: Option<i16>, y: Option<i16>, size: (u16, u16))
     -> Option<((i16, i16), (u16, u16))> {
     let w = draw::window(srv, id)?;
-    if maximized(w.frame.as_ref()?.handle) { return Some(((w.x, w.y), (w.width, w.height))); }
-    let ((dx, dy), now) = (reference(w), outer(w));
-    Some((reachable(size.0, x.map_or(now.0, |x| x as i32 - dx), y.map_or(now.1, |y| y as i32 - dy)), size))
+    if state(w.frame.as_ref()?.handle) != WindowState::Normal { return Some(((w.x, w.y), (w.width, w.height))); }
+    let ((dx, dy), now) = (reference(w, border(w)), outer(w));
+    Some((reachable(border(w), size.0, x.map_or(now.0, |x| x as i32 - dx), y.map_or(now.1, |y| y as i32 - dy)), size))
 }
 
 /// ConfigureWindow has changed the place of child `id` of the root among its
@@ -574,8 +602,9 @@ pub fn move_frame(h: WindowHandle, x: i32, y: i32, pointer: (i32, i32), last: bo
     let Some(id) = contents(h) else { return };
     let srv = &mut *SERVER.lock();
     let Some(w) = draw::window_mut(srv, id) else { return };
-    let to = reachable(w.width, x, y);
-    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h) else { return };
+    let to = reachable(border(w), w.width, x, y);
+    // Another CPU may have maximized it since the drag was looked up.
+    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h && state(h) == WindowState::Normal) else { return };
     link.moved |= (w.x, w.y) != to;
     let due = crate::arch::x86_64::irq::get_ticks().wrapping_sub(link.tick) >= TELL_TICKS;
     let tell = link.told != to && (last || due);
@@ -598,8 +627,8 @@ pub fn resize_frame(h: WindowHandle, part: HitTestResult, start: (i32, i32, i32,
     let Some(id) = contents(h) else { return };
     let srv = &mut *SERVER.lock();
     let Some(w) = draw::window_mut(srv, id) else { return };
-    let ([width, height], now) = (Axis::both(w), outer(w));
-    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h) else { return };
+    let ([width, height], now, edge) = (Axis::both(w), outer(w), border(w));
+    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h && state(h) == WindowState::Normal) else { return };
     let ticks = crate::arch::x86_64::irq::get_ticks();
     if last || ticks.wrapping_sub(link.sized) >= RESIZE_TICKS {
         let ((ex, ey), (top, bottom)) = (interaction::edges(part), rows());
@@ -608,26 +637,26 @@ pub fn resize_frame(h: WindowHandle, part: HitTestResult, start: (i32, i32, i32,
             if ex == 0 { now.2 } else { start.2 }, if ey == 0 { now.3 } else { start.3 });
         let (end_x, end_y) = (start.0 + start.2, start.1 + start.3);
         // The size at which the pulled edge would take the title bar out of reach.
-        let least = inner(if ex < 0 { end_x - (desktop::screen_size().0 as i32 - REACH) } else { REACH - start.0 },
+        let least = inner(edge, if ex < 0 { end_x - (desktop::screen_size().0 as i32 - REACH) } else { REACH - start.0 },
             if ey < 0 { end_y - bottom } else { 0 });
-        let most = if ey < 0 { inner(0, end_y - top).1 } else { SIZE_MAX };
+        let most = if ey < 0 { inner(edge, 0, end_y - top).1 } else { SIZE_MAX };
         // Room for the buttons, unless the client has made its window smaller.
-        let (room, was) = (inner(interaction::MIN_WIDTH as i32, interaction::MIN_HEIGHT as i32), inner(start.2, start.3));
+        let (room, was) = (inner(edge, interaction::MIN_WIDTH as i32, interaction::MIN_HEIGHT as i32), inner(edge, start.2, start.3));
         let fit = |a: Axis, want: i32, least: i32, most: i32| {
             let max = a.max.min(most);
             Axis { min: a.min.max(least).min(max), max, ..a }.fit(want)
         };
         let to = interaction::resized(part, start, (dx, dy), |w, h| {
-            let want = inner(w, h);
+            let want = inner(edge, w, h);
             let (w, h) = (fit(width, want.0, least.0.max(room.0.min(was.0)), SIZE_MAX),
                 fit(height, want.1, least.1.max(room.1.min(was.1)), most));
-            (w + 2 * SIDE, h + TOP + SIDE)
+            (w + 2 * edge.0, h + edge.1 + edge.0)
         });
         // A client whose window is larger than its own maximum can still get there.
-        let stays = reachable(inner(to.2, 0).0 as u16, to.0, to.1) == (coordinate(to.0 + SIDE), coordinate(to.1 + TOP));
+        let stays = reachable(edge, inner(edge, to.2, 0).0 as u16, to.0, to.1) == (coordinate(to.0 + edge.0), coordinate(to.1 + edge.1));
         if to != now && stays {
             (link.sized, link.moved) = (ticks, true);
-            place(srv, id, to);
+            place(srv, id, to, false);
         }
     }
     let ended = last && draw::window_mut(srv, id).and_then(|w| w.frame.as_mut())
@@ -636,23 +665,107 @@ pub fn resize_frame(h: WindowHandle, part: HitTestResult, start: (i32, i32, i32,
     if ended { log(srv, id); }
 }
 
+/// The user wants to leave fullscreen (Alt+F11).  Returns false if no window is
+/// fullscreen.  Its client may hang, and hold the keyboard or the pointer.
+pub fn leave_fullscreen() -> bool {
+    let srv = &mut *SERVER.lock();
+    let Some(id) = covering(srv) else { return false };
+    input::end_grabs(srv);
+    if let Some((max, _)) = draw::window(srv, id).and_then(shown_state) { ask_state(srv, id, (max, false)); }
+    true
+}
+
+/// The framed window that covers the screen: the active one if it does, or else the
+/// topmost.  Another window may have become active on its own, and while a client that
+/// hangs holds the pointer, no click makes the one that covers the screen active again.
+fn covering(srv: &Server) -> Option<u32> {
+    let order = zorder::get_z_order().into_iter().rev()
+        .filter(|&h| native::with_window(h, |f| f.style.visible).unwrap_or(false));
+    native::get_active_window().into_iter().chain(order).filter_map(contents)
+        .find(|&id| draw::window(srv, id).map_or(false, covers))
+}
+
+fn covers(w: &WindowData) -> bool { shown_state(w).map_or(false, |(_, full)| full) }
+
 /// Maximize a window, or give it back exactly the place and size it had.
 pub fn toggle_maximize(h: WindowHandle) {
     let Some(id) = contents(h) else { return };
     let srv = &mut *SERVER.lock();
-    let Some(w) = draw::window(srv, id).filter(|w| w.frame.as_ref().map_or(false, |l| l.handle == h)) else { return };
-    let (now, back) = (outer(w), native::with_window(h, |f| f.restore).flatten());
-    let (x, y, width, height) = back.unwrap_or_else(interaction::work_area);
-    if !place(srv, id, (x, y, width as i32, height as i32)) { return; }
-    native::with_window_mut(h, |f| (f.state, f.restore) = match back {
-        Some(_) => (WindowState::Normal, None),
-        None => (WindowState::Maximized, Some((now.0, now.1, now.2 as u32, now.3 as u32))),
+    let Some((max, full)) = draw::window(srv, id).filter(|w| w.frame.as_ref().map_or(false, |l| l.handle == h))
+        .and_then(shown_state) else { return };
+    ask_state(srv, id, (!max, full));
+}
+
+/// Whether a framed window is maximized, or will be after fullscreen, and whether it
+/// is fullscreen.
+pub(super) fn shown_state(w: &WindowData) -> Option<(bool, bool)> {
+    w.frame.as_ref().map(|l| (l.max, state(l.handle) == WindowState::Fullscreen))
+}
+
+/// The user or a client wants a window (maximized, fullscreen) or not.  One that
+/// becomes fullscreen covers all others, the taskbar too, and gets the focus.
+pub(super) fn ask_state(srv: &mut Server, id: u32, want: (bool, bool)) {
+    let Some(was) = draw::window(srv, id).and_then(shown_state) else { return };
+    if !change_state(srv, id, want) { return; }
+    show_state(srv, id);
+    if let Some(h) = frame_of(srv, id).filter(|_| want.1 && !was.1) { make_active(srv, h, input::user_time(srv)); }
+    input::windows_changed_locked(srv);
+    log(srv, id);
+}
+
+/// Give a framed window another state.  From fullscreen it goes back to maximized if
+/// it was that, and from there to the place and size it had at first.  Returns false,
+/// and changes nothing, if it has that state, if its size hints do not let it fill the
+/// work area, or if there is no memory for the new size.  Leaving fullscreen does not
+/// fail for that: such a window has nothing else by which the user could get rid of it.
+fn change_state(srv: &mut Server, id: u32, (max, full): (bool, bool)) -> bool {
+    let Some(w) = draw::window(srv, id) else { return false };
+    let (Some(link), Some(was), now) = (&w.frame, shown_state(w), outer(w)) else { return false };
+    let h = link.handle;
+    let Some((back, can_fill)) = native::with_window(h, |f| (f.restore, f.style.has_maximize_button)) else { return false };
+    let max = max && (was.0 || can_fill);
+    if was == (max, full) { return false; }
+    let normal = back.unwrap_or((now.0, now.1, now.2 as u32, now.3 as u32));
+    let (width, height) = desktop::screen_size();
+    let to = if full { (0, 0, width, height) } else if max { interaction::work_area() } else { normal };
+    end_drag(srv, id);
+    dress(h, !full);
+    if !place(srv, id, (to.0, to.1, to.2 as i32, to.3 as i32), was.1 && !full) {
+        dress(h, !was.1);
+        return false;
+    }
+    native::with_window_mut(h, |f| (f.state, f.restore) = match (max, full) {
+        (_, true) => (WindowState::Fullscreen, Some(normal)),
+        (true, _) => (WindowState::Maximized, Some(normal)),
+        _ => (WindowState::Normal, None),
     });
+    if let Some(l) = draw::window_mut(srv, id).and_then(|w| w.frame.as_mut()) { l.max = max; }
     // The button looks different now; and it may have gone, if the hints changed.
     damage_decorations(h);
     if let Some(w) = draw::window(srv, id) { fit_style(w, h); }
-    input::windows_changed_locked(srv);
-    log(srv, id);
+    true
+}
+
+/// Give a frame its border and title bar, or take them away.
+fn dress(h: WindowHandle, decorated: bool) {
+    let changed = native::with_window_mut(h, |f| {
+        if f.style.has_title_bar == decorated { return false; }
+        (f.style.has_title_bar, f.style.has_border, f.style.has_close_button) = (decorated, decorated, decorated);
+        f.recompute_client_area();
+        true
+    });
+    if let Some(r) = rect_of(h).filter(|_| changed == Some(true)) { damage(r); }
+}
+
+/// A drag of a window ends where it is, because the window gets another state.
+fn end_drag(srv: &mut Server, id: u32) {
+    let Some(h) = frame_of(srv, id) else { return };
+    if !interaction::forget(h) { return; }
+    let Some(w) = draw::window_mut(srv, id) else { return };
+    let at = (w.x, w.y);
+    let Some(link) = &mut w.frame else { return };
+    link.moved = false;
+    if link.told != at { tell_position(srv, id); }
 }
 
 /// The user wants a window closed: ask its client if it can be asked (ICCCM
@@ -788,8 +901,12 @@ pub fn test_check() -> Result<(), String> {
         match &w.frame {
             Some(l) if !w.mapped => return bad(&alloc::format!("frame {} of an unmapped window", l.handle), id),
             Some(l) if rect_of(l.handle) != Some(outer(w)) => return bad("the frame is not around its window", id),
-            Some(l) if native::with_window(l.handle, |f| f.restore.is_some()) != Some(maximized(l.handle)) =>
-                return bad("a frame is maximized and has nothing to go back to, or the reverse", id),
+            Some(l) if native::with_window(l.handle, |f| f.restore.is_some()) != Some(state(l.handle) != WindowState::Normal) =>
+                return bad("a frame is maximized or fullscreen and has nothing to go back to, or the reverse", id),
+            Some(l) if (state(l.handle) == WindowState::Maximized) != (l.max && state(l.handle) != WindowState::Fullscreen) =>
+                return bad("a frame is maximized and does not know it, or the reverse", id),
+            Some(l) if (border(w) == BARE) != (state(l.handle) == WindowState::Fullscreen) =>
+                return bad("a frame has the wrong decorations", id),
             Some(l) if framed.len() < stacked.len() => framed.push((l.handle, id)),
             Some(_) => return bad("a frame is missing in the stacking order", id),
             None if enabled() && w.mapped && framed.len() != stacked.len() => return bad("a pop-up is below a frame", id),

@@ -58,8 +58,8 @@ pub fn hit_test(window: &Window, x: i32, y: i32) -> HitTestResult {
     let grip = decorator::RESIZE_GRIP as i32;
     let corner = (grip * 2) as i32; // corner regions are 8×8
 
-    // --- Resize borders (only if resizable + has_border, and not maximized) ---
-    if window.style.resizable && window.style.has_border && window.state != WindowState::Maximized {
+    // --- Resize borders (only if resizable + has_border, and at its own size) ---
+    if window.style.resizable && window.style.has_border && window.state == WindowState::Normal {
         let on_left   = lx < grip;
         let on_right  = lx >= w - grip;
         let on_top    = ly < grip;
