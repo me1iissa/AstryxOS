@@ -2353,7 +2353,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             #[cfg(feature = "kdb")]
             crate::arch::x86_64::ubreak::maybe_auto_arm_scan(ubreak_load_base, cr3);
 
-            #[cfg(feature = "firefox-test-core")]
+            #[cfg(feature = "firefox-test-trace")]
             {
                 static PF_FILE_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
                 let n = PF_FILE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2769,7 +2769,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 #[cfg(feature = "kdb")]
                 crate::arch::x86_64::ubreak::maybe_auto_arm(
                     cr3, ubreak_load_base, page_addr);
-                #[cfg(feature = "firefox-test-core")]
+                #[cfg(feature = "firefox-test-trace")]
                 {
                     static PF_CACHED_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
                     let n2 = PF_CACHED_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -3476,7 +3476,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             }
 
             // Log progress periodically
-            #[cfg(feature = "firefox-test-core")]
+            #[cfg(feature = "firefox-test-trace")]
             {
                 static PF_VERIFY_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
                 let vn = PF_VERIFY_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

@@ -449,6 +449,27 @@ macro_rules! serial_fast_println {
     )
 }
 
+/// A line about one ordinary event among many (a thread started, a reply sent).
+///
+/// The test suite, the full-trace profile and the small xeyes workload print it
+/// on the serial port like `serial_println!`.  Every other build keeps it in the
+/// RAM ring only, where `qemu-harness.py log-ring drain` reads it, also from a
+/// hung guest: a byte on the port costs a VM exit, and such lines add up to
+/// hundreds of kilobytes.  Not for anything that reports a fault.
+#[macro_export]
+macro_rules! serial_detail_println {
+    ($($arg:tt)*) => {
+        if cfg!(any(
+            feature = "test-mode-trace",
+            feature = "firefox-test-trace",
+            feature = "xeyes-test",
+        )) {
+            $crate::serial_println!($($arg)*)
+        } else {
+            $crate::serial_fast_println!($($arg)*)
+        }
+    }
+}
 
 // IF=0 fresh-frame stack-pivot trampoline (global_asm, like switch_context_asm):
 // load `new_rsp` (rdi) and call `cont` (rsi) on it.  `cont` diverges.  A fresh

@@ -2038,7 +2038,7 @@ pub(crate) fn apply_exec_subsystem(p: &mut crate::proc::Process, elf_data: &[u8]
     } else {
         p.linux_abi = true;
         p.subsystem = crate::win32::SubsystemType::Linux;
-        crate::serial_println!(
+        crate::serial_detail_println!(
             "[SYSCALL] exec: PID {} → Linux personality (linux_abi=true)",
             p.pid
         );
@@ -2083,7 +2083,7 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
     // it, unless that is relative to a descriptor the interpreter knows nothing of.
     let path = if dirfd as i32 == AT_FDCWD as i32 { path_owned.as_str() } else { full_path.as_str() };
 
-    crate::serial_println!("[SYSCALL] exec(\"{}\")", path);
+    crate::serial_detail_println!("[SYSCALL] exec(\"{}\")", path);
 
     // Read the target file from VFS.
     let file_data = match crate::vfs::read_file(&full_path) {
@@ -2724,7 +2724,7 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
     #[cfg(feature = "test-mode")]
     audit.finish(new_cr3);
 
-    crate::serial_println!("[SYSCALL] exec: process image replaced, returning to new entry");
+    crate::serial_detail_println!("[SYSCALL] exec: process image replaced, returning to new entry");
 
     // (vfork wake already happened in step 5b above — see comment there.)
 
@@ -2948,12 +2948,12 @@ pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
         None => return -11, // EAGAIN
     };
 
-    crate::serial_println!("[SYSCALL] fork() from PID {} TID {}", parent_pid, parent_tid);
+    crate::serial_detail_println!("[SYSCALL] fork() from PID {} TID {}", parent_pid, parent_tid);
 
     // Create a new process (child) with a new PID and thread.
     match crate::proc::fork_process(parent_pid, parent_tid, &parent_regs) {
         Some((child_pid, child_tid)) => {
-            crate::serial_println!("[SYSCALL] fork: child PID {} created", child_pid);
+            crate::serial_detail_println!("[SYSCALL] fork: child PID {} created", child_pid);
 
             // CLONE_CHILD_SETTID: write child TID to child_tidptr in child's address space.
             // Since child shares physical pages with parent (CoW, not yet written), writing
@@ -4519,7 +4519,7 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
         if let VmBacking::File { mount_idx: m, inode: ino, .. } = &backing {
             SYS_MMAP_SHARED_WRITE_FILEBACKED
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            crate::serial_println!(
+            crate::serial_detail_println!(
                 "[H3a/mmap] SHARED+WRITE filebacked mount={} inode={:#x} fd={} len={:#x} off={:#x} pid={}",
                 m, ino, fd, length, offset, pid,
             );
@@ -5088,7 +5088,7 @@ pub(crate) fn sys_munmap(addr: u64, length: u64) -> i64 {
             // would sweep an unrelated live mapping placed in one of the holes.
             // Rare by construction, so the serial cost is bounded.
             if length >= (64u64 << 20) {
-                crate::serial_println!(
+                crate::serial_detail_println!(
                     "[UNMAP/HUGE] pid={} tid={} from={}:{} addr={:#x} len={:#x} \
                      n_vmas={} covered={:#x} hole={:#x} extent=[{:#x},{:#x})",
                     pid, crate::proc::current_tid(), from.file(), from.line(),
@@ -5607,7 +5607,7 @@ pub(crate) fn sys_dup2(old_fd: usize, new_fd: usize) -> i64 {
 pub(crate) fn sys_pipe(fds_out: u64) -> i64 {
     match open_pipe(fds_out, 0) {
         Ok((ri, wi, pipe_id)) => {
-            crate::serial_println!("[SYSCALL] pipe() -> [{}, {}] (pipe_id={})", ri, wi, pipe_id);
+            crate::serial_detail_println!("[SYSCALL] pipe() -> [{}, {}] (pipe_id={})", ri, wi, pipe_id);
             0
         }
         Err(errno) => errno,

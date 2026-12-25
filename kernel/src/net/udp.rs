@@ -124,7 +124,7 @@ pub fn handle_udp(src_ip: Ipv4Address, dst_ip: Ipv4Address, data: &[u8]) {
 
     let payload = &datagram[8..];
 
-    crate::serial_println!("[UDP] {}:{} -> port {} ({} bytes)",
+    crate::serial_detail_println!("[UDP] {}:{} -> port {} ({} bytes)",
         src_ip[0], src_ip[1],
         header.dst_port, payload.len());
 

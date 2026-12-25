@@ -1756,10 +1756,16 @@ fn alloc_kernel_stack() -> Option<(u64, u64)> {
     // Record in the emergency-stack ring so the canary-corruption diagnostic in
     // `sched::schedule` retains attribution for the emergency tier.
     record_emergency_kstack(stack_base);
-    crate::serial_println!(
-        "[KSTACK/TIER] base={:#x} size={}K pages={} (PMM fragmented — emergency floor)",
-        stack_base, span_bytes / 1024, pages,
-    );
+    // Once memory is fragmented nearly every new thread gets one, so this says
+    // so at 1, 2, 4, 8, ...; `note_if_emergency_kstack` logs each thread.
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        crate::serial_println!(
+            "[KSTACK/TIER] base={:#x} size={}K pages={} count={} (PMM fragmented — emergency floor)",
+            stack_base, span_bytes / 1024, pages, count,
+        );
+    }
     Some((stack_base, stack_top))
 }
 
@@ -1774,7 +1780,7 @@ fn alloc_kernel_stack() -> Option<(u64, u64)> {
 #[inline]
 fn note_if_emergency_kstack(pid: Pid, tid: Tid, stack_base: u64, span: u64) {
     if span < KERNEL_STACK_SIZE && was_emergency_kstack(stack_base) {
-        crate::serial_println!(
+        crate::serial_detail_println!(
             "[KSTACK/EMERGENCY-THREAD] tid={} pid={} base={:#x} size={}K \
              — kernel paths must keep depth <= {}K",
             tid, pid, stack_base, span / 1024, span / 1024,
@@ -2724,7 +2730,7 @@ pub fn create_thread_blocked(pid: Pid, name: &str, entry_point: u64) -> Option<T
         .find(|p| p.pid == pid)
         .map(|p| p.threads.push(tid));
 
-    crate::serial_println!("[PROC] Created thread (blocked) '{}' TID {} in PID {}", name, tid, pid);
+    crate::serial_detail_println!("[PROC] Created thread (blocked) '{}' TID {} in PID {}", name, tid, pid);
     note_if_emergency_kstack(pid, tid, stack_base, kstack_span);
     note_kstack_alloc(pid, tid, stack_base, kstack_span);
     Some(tid)
@@ -5420,7 +5426,7 @@ pub(crate) fn fire_cleartid_for_group(pid: Pid) {
     //     uaddr.
     for (tid, uaddr) in &writers {
         #[cfg(feature = "firefox-test-core")]
-        crate::serial_println!(
+        crate::serial_detail_println!(
             "[CLEARTID/group] pid={} tid={} clear_addr={:#x} cr3={:#x}",
             pid, tid, uaddr, cr3
         );

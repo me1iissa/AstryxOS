@@ -1061,7 +1061,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
         let (_relr_off, relr_sz, _) =
             parse_dynamic_for_relr(data, header, 0);
         if relr_sz > 0 {
-            crate::serial_println!(
+            crate::serial_detail_println!(
                 "[ELF] DT_RELR: deferring {} bytes to dynamic linker (PT_INTERP present)",
                 relr_sz
             );
@@ -1158,10 +1158,10 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
         // vdso(7)).  See `interp_aslr_base()` for the layout rationale.
         let interp_base = interp_aslr_base();
 
-        crate::serial_println!("[ELF] PT_INTERP: loading interpreter '{}'", disk_path);
+        crate::serial_detail_println!("[ELF] PT_INTERP: loading interpreter '{}'", disk_path);
         match crate::vfs::read_file(&disk_path) {
             Ok(interp_data) => {
-                crate::serial_println!("[ELF] PT_INTERP: {} bytes", interp_data.len());
+                crate::serial_detail_println!("[ELF] PT_INTERP: {} bytes", interp_data.len());
                 match load_elf_dyn(&interp_data, cr3, interp_base, &mut allocated_pages, &mut vmas) {
                     Ok(interp_entry) => {
                         crate::serial_println!(
@@ -1277,7 +1277,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
                 );
             }
 
-            crate::serial_println!(
+            crate::serial_detail_println!(
                 "[ELF] PT_TLS: memsz={} filesz={} tcb_va={:#x}",
                 ti.memsz, ti.filesz, tcb_va
             );

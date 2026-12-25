@@ -140,8 +140,8 @@ pub fn create_user_thread(
     // Per-thread clone-create trace: fires once per pthread_create, so it
     // spikes during Firefox thread-churn phases.  Diagnostic only — gate it
     // behind the full-trace profile so the lean `firefox-test-core` perf/CI
-    // boot stays quiet.  `[USER] Bootstrap` (per thread first-schedule) is
-    // deliberately kept on the lean profile as the harness CR3 fallback.
+    // boot stays quiet.  `[USER] Bootstrap` is deliberately kept on the lean
+    // profile, once per process, as the harness CR3 fallback.
     #[cfg(feature = "firefox-test-trace")]
     crate::serial_println!(
         "[USER] Created clone thread TID {} in PID {}: RIP={:#x} RSP={:#x} TLS={:#x} RDX={:#x} R8={:#x} R9={:#x}",
@@ -396,7 +396,7 @@ pub fn user_mode_bootstrap() {
     // condition could stall.  See `sched::CPU_SWITCH_GEN`.
     crate::sched::note_switch_completed();
 
-    crate::serial_println!("[BOOT] tid={} entering bootstrap", crate::proc::current_tid());
+    crate::serial_detail_println!("[BOOT] tid={} entering bootstrap", crate::proc::current_tid());
 
     // Clear first_run immediately so that if this thread is ever re-scheduled
     // (after returning from user mode via a future syscall exit path), schedule()
@@ -464,10 +464,22 @@ pub fn user_mode_bootstrap() {
         }
     }
 
-    crate::serial_println!(
-        "[USER] Bootstrap tid={}: Ring 3 at RIP={:#x} RSP={:#x} CR3={:#x} RDX={:#x} R8={:#x}",
-        proc::current_tid(), entry_rip, entry_rsp, user_cr3, fork_regs.rdx, fork_regs.r8
-    );
+    // On the serial port for the first thread of a process only: it names the
+    // CR3, which `qemu-harness.py rip-walk` falls back on.
+    let first = {
+        let procs = PROCESS_TABLE.lock();
+        procs.iter().find(|p| p.pid == pid)
+            .is_some_and(|p| p.threads.first() == Some(&proc::current_tid()))
+    };
+    macro_rules! bootstrap_line {
+        ($print:ident) => {
+            crate::$print!(
+                "[USER] Bootstrap tid={}: Ring 3 at RIP={:#x} RSP={:#x} CR3={:#x} RDX={:#x} R8={:#x}",
+                proc::current_tid(), entry_rip, entry_rsp, user_cr3, fork_regs.rdx, fork_regs.r8
+            )
+        };
+    }
+    if first { bootstrap_line!(serial_println) } else { bootstrap_line!(serial_detail_println) }
 
     // Switch to the per-process page table.  From the process record, not from
     // the copy above: the process may have been killed, and its page tables
@@ -528,7 +540,7 @@ pub fn user_mode_bootstrap() {
     // `fork_regs` is `ForkUserRegs::default()` (all zeros) for every code path
     // except fork/vfork/clone children, which start with their creator's
     // registers (see `proc::ForkUserRegs`).
-    crate::serial_println!(
+    crate::serial_detail_println!(
         "[BOOT] jump_to_user_mode: rip={:#x} rsp={:#x} rdx={:#x} r8={:#x} fork_regs=[rbp={:#x} rbx={:#x} r12={:#x}]",
         entry_rip, entry_rsp, fork_regs.rdx, fork_regs.r8,
         fork_regs.rbp, fork_regs.rbx, fork_regs.r12);

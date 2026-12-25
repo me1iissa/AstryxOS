@@ -143,7 +143,7 @@ impl Client {
             // Reply: log fd, seq, reply_length, total_bytes
             let seq = u16::from_le_bytes([data[2], data[3]]);
             let extra = if data.len() >= 8 { u32::from_le_bytes([data[4], data[5], data[6], data[7]]) } else { 0 };
-            crate::serial_println!("[X11REPLY] fd={} seq={} reply_len={} total={}",
+            crate::serial_detail_println!("[X11REPLY] fd={} seq={} reply_len={} total={}",
                 self.fd, seq, extra, data.len());
         }
         #[cfg(feature = "xeyes-test")]
