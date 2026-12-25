@@ -41,6 +41,46 @@ unsafe fn p2v(phys: u64) -> *mut u64 {
     (PHYS_OFF + phys) as *mut u64
 }
 
+/// Where the two parts of an operand of `len` bytes at `va` lie in physical
+/// memory: `(first, second)`, with `second` the start of the next page's frame.
+/// Pages that follow each other in an address space need not do so in physical
+/// memory, so each is looked up with `frame_of(page address)`.  For an operand
+/// within one page, `second` is `first` and is not used.  `len` is at most a page.
+/// `None` if either page has no frame, or the operand wraps around.
+pub fn operand_frames(va: u64, len: usize, frame_of: impl Fn(u64) -> Option<u64>) -> Option<(u64, u64)> {
+    let page = va & !0xFFF;
+    let last_page = va.checked_add((len as u64).checked_sub(1)?)? & !0xFFF;
+    let first = frame_of(page)? + (va & 0xFFF);
+    Some((first, if last_page == page { first } else { frame_of(last_page)? }))
+}
+
+/// Length of the part of an operand of `len` bytes that lies in its first page.
+fn first_part(first: u64, len: usize) -> usize {
+    len.min(0x1000 - (first & 0xFFF) as usize)
+}
+
+/// Store `bytes` to the operand at `frames`, see [`operand_frames`].
+///
+/// # Safety
+/// Both frames are RAM that the caller may write.
+pub unsafe fn write_operand(frames: (u64, u64), bytes: &[u8]) {
+    let (head, tail) = bytes.split_at(first_part(frames.0, bytes.len()));
+    core::ptr::copy_nonoverlapping(head.as_ptr(), (PHYS_OFF + frames.0) as *mut u8, head.len());
+    core::ptr::copy_nonoverlapping(tail.as_ptr(), (PHYS_OFF + frames.1) as *mut u8, tail.len());
+}
+
+/// Load the `N` bytes of the operand at `frames`, see [`operand_frames`].
+///
+/// # Safety
+/// Both frames are RAM.
+pub unsafe fn read_operand<const N: usize>(frames: (u64, u64)) -> [u8; N] {
+    let mut bytes = [0u8; N];
+    let (head, tail) = bytes.split_at_mut(first_part(frames.0, N));
+    core::ptr::copy_nonoverlapping((PHYS_OFF + frames.0) as *const u8, head.as_mut_ptr(), head.len());
+    core::ptr::copy_nonoverlapping((PHYS_OFF + frames.1) as *const u8, tail.as_mut_ptr(), tail.len());
+    bytes
+}
+
 /// VMM lock.
 static VMM_LOCK: Mutex<()> = Mutex::new(());
 

@@ -366,31 +366,25 @@ struct Elf64Dyn {
 /// `load_bias`    — bias added to all virtual addresses for this binary.
 /// `slot_lva`     — link-time virtual address of the relocation target.
 ///
-/// Returns `false` and logs if the page containing `slot_lva` is not found.
+/// Returns `false`, changes nothing and logs if a page of the slot is not found.
 #[inline]
-fn relr_patch_slot(
+pub(crate) fn relr_patch_slot(
     mapped_pages: &[(u64, u64)],
     load_bias: u64,
     slot_lva: u64,
 ) -> bool {
     // The slot's runtime VA is slot_lva + load_bias.
     let slot_rva = slot_lva.wrapping_add(load_bias);
-    let page_rva = slot_rva & !0xFFF;
-    let byte_off = (slot_rva & 0xFFF) as usize;
-
-    for &(page_va, phys) in mapped_pages {
-        if page_va == page_rva {
-            // SAFETY: `phys` is a valid PMM page, mapped into the direct map.
-            // `byte_off + 8 <= PAGE_SIZE` because slot_rva is within this page
-            // and a u64 cannot straddle a 4 KiB boundary (slots are 8-byte aligned
-            // by the DT_RELR spec — the ELF linker guarantees alignment).
-            unsafe {
-                let ptr = phys_to_virt(phys).add(byte_off) as *mut u64;
-                let old = core::ptr::read(ptr);
-                core::ptr::write(ptr, old.wrapping_add(load_bias));
-            }
-            return true;
+    // Linkers align the slots to 8 bytes, but the file says where they are, so
+    // one can span two pages.
+    let frame = |page: u64| mapped_pages.iter().find(|&&(va, _)| va == page).map(|&(_, phys)| phys);
+    if let Some(frames) = vmm::operand_frames(slot_rva, 8, frame) {
+        // SAFETY: the frames are PMM pages of the image being loaded.
+        unsafe {
+            let old = u64::from_le_bytes(vmm::read_operand(frames));
+            vmm::write_operand(frames, &old.wrapping_add(load_bias).to_le_bytes());
         }
+        return true;
     }
     crate::serial_println!(
         "[ELF] DT_RELR: slot_lva={:#x} (rva={:#x}) not in mapped pages",
