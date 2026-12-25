@@ -464,6 +464,8 @@ pub fn run() -> ! {
         // unreachable — bugcheck exits QEMU
     }
 
+    set_aside_aligned_frames();
+
     // Enable interrupts so the timer + network work
     crate::hal::enable_interrupts();
 
@@ -66681,6 +66683,36 @@ fn run_pf_probe_with(
     exit_code
 }
 
+/// A 2 MiB-aligned frame and the one after it, for the tests that aim at kernel
+/// addresses; 0 while one of them has it, and for good once its mapping was damaged.
+///
+/// Finding such a frame takes 513 contiguous ones.  They are there when the suite
+/// starts, but not reliably at its end: programs leave their files in the page
+/// cache, scattered over all of memory.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+static ALIGNED_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Set the two frames aside, before any test runs.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn set_aside_aligned_frames() {
+    let Some(run) = crate::mm::pmm::alloc_pages(513) else { return };
+    let frame = (run + 0x1F_FFFF) & !0x1F_FFFF;
+    for p in (0..513).map(|i| run + i * 0x1000) {
+        if p != frame && p != frame + 0x1000 { crate::mm::pmm::free_page(p); }
+    }
+    give_back_aligned_frames(frame);
+}
+
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn take_aligned_frames() -> Option<u64> {
+    Some(ALIGNED_FRAMES.swap(0, core::sync::atomic::Ordering::AcqRel)).filter(|&f| f != 0)
+}
+
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn give_back_aligned_frames(frame: u64) {
+    ALIGNED_FRAMES.store(frame, core::sync::atomic::Ordering::Release);
+}
+
 /// A ring-3 store to a kernel direct-map address is refused: SIGSEGV, no
 /// memory written, no paging entry changed.
 ///
@@ -66703,22 +66735,10 @@ fn test_pf_user_store_kernel_va_sigsegv() -> bool {
     const PATTERN: u64 = 0x5EC0_DE00_0000_0000;
     const NAME: &str = "pf user store kernel VA";
 
-    // 512 contiguous frames always contain one 2 MiB-aligned frame; keep it,
-    // free the rest.
-    let run = match crate::mm::pmm::alloc_pages(512) {
-        Some(p) => p,
-        None => {
-            test_fail!(NAME, "could not allocate 512 contiguous frames");
-            return false;
-        }
+    let Some(frame) = take_aligned_frames() else {
+        test_fail!(NAME, "no 2 MiB-aligned frame was set aside");
+        return false;
     };
-    let frame = (run + 0x1F_FFFF) & !0x1F_FFFF;
-    for i in 0..512u64 {
-        let p = run + i * 0x1000;
-        if p != frame {
-            crate::mm::pmm::free_page(p);
-        }
-    }
     let frame_va = PHYS_OFF + frame;
     let words = frame_va as *mut u64;
     for i in 0..512usize {
@@ -66743,10 +66763,10 @@ fn test_pf_user_store_kernel_va_sigsegv() -> bool {
         }
     }
     let leaf_ok = leaf_before == leaf_after;
-    // Release the frame only if its mapping is intact; a corrupted one is
-    // leaked deliberately rather than handed back to the allocator.
+    // Give the frame back only if its mapping is intact; a corrupted one is
+    // leaked deliberately rather than used again.
     if leaf_ok {
-        crate::mm::pmm::free_page(frame);
+        give_back_aligned_frames(frame);
     }
 
     test_println!("  exit_code={:?} leaf_after={:?} first_changed_word={:?}",
@@ -67525,22 +67545,10 @@ impl OwnedKernelVaFrames {
     const RC: u16 = 2;
 
     fn new(name: &str) -> Option<Self> {
-        // 513 contiguous frames always hold a 2 MiB-aligned frame and the one
-        // after it; keep those two, free the rest.
-        let run = match crate::mm::pmm::alloc_pages(513) {
-            Some(p) => p,
-            None => {
-                test_fail!(name, "could not allocate 513 contiguous frames");
-                return None;
-            }
+        let Some(frame) = take_aligned_frames() else {
+            test_fail!(name, "no 2 MiB-aligned frame was set aside");
+            return None;
         };
-        let frame = (run + 0x1F_FFFF) & !0x1F_FFFF;
-        for i in 0..513u64 {
-            let p = run + i * 0x1000;
-            if p != frame && p != frame + 0x1000 {
-                crate::mm::pmm::free_page(p);
-            }
-        }
         let kcr3 = crate::mm::vmm::get_kernel_cr3();
         let va = Self::PHYS_OFF + frame;
         let me = OwnedKernelVaFrames {
@@ -67599,8 +67607,9 @@ impl OwnedKernelVaFrames {
         None
     }
 
-    /// Free both frames, but only while the mappings are intact; a changed
-    /// leaf is leaked rather than handed back to the allocator.
+    /// Give both frames back for the next test that needs them, but only while
+    /// the mappings are intact; with a changed leaf they are leaked rather than
+    /// used again.
     fn release(self) {
         let kcr3 = crate::mm::vmm::get_kernel_cr3();
         if crate::mm::vmm::read_leaf(kcr3, self.va(0)) != self.leaf[0]
@@ -67610,8 +67619,8 @@ impl OwnedKernelVaFrames {
         }
         for p in 0..2u64 {
             crate::mm::refcount::page_ref_set(self.frame + p * 0x1000, 0);
-            crate::mm::pmm::free_page(self.frame + p * 0x1000);
         }
+        give_back_aligned_frames(self.frame);
     }
 }
 
