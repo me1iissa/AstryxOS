@@ -5,7 +5,6 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
 use spin::Mutex;
 
 use crate::wm::desktop;
@@ -17,9 +16,9 @@ use crate::wm::window::{self, WindowHandle, WindowState};
 // ---------------------------------------------------------------------------
 
 /// Minimum window width during interactive resize.
-const MIN_WIDTH: u32 = 150;
+pub const MIN_WIDTH: u32 = 150;
 /// Minimum window height during interactive resize.
-const MIN_HEIGHT: u32 = 80;
+pub const MIN_HEIGHT: u32 = 80;
 
 // ---------------------------------------------------------------------------
 // Drag state
@@ -63,11 +62,6 @@ impl DragOperation {
 /// manager, and never around a call into X.
 static DRAG_STATE: Mutex<DragOperation> = Mutex::new(DragOperation::None);
 
-/// Saved rectangles for maximize-then-restore.  Maps window handle →
-/// (x, y, width, height) of the window before it was maximized.
-static SAVED_RECTS: Mutex<BTreeMap<WindowHandle, (i32, i32, u32, u32)>> =
-    Mutex::new(BTreeMap::new());
-
 // ---------------------------------------------------------------------------
 // Public helpers
 // ---------------------------------------------------------------------------
@@ -109,7 +103,7 @@ pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mou
 }
 
 /// Start an operation on a window that has this rectangle, and capture the mouse
-/// for it.
+/// for it.  A maximized window keeps its place and size.
 ///
 /// The frame of an X window can be destroyed by any CPU.  So the drag state stays
 /// locked from looking the window up until all is set: a destruction either came
@@ -117,7 +111,8 @@ pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mou
 /// comes afterwards and finds both the operation and the capture.
 fn begin(handle: WindowHandle, operation: impl FnOnce((i32, i32, u32, u32)) -> DragOperation) {
     let mut state = DRAG_STATE.lock();
-    let Some(rect) = window::get_window_rect(handle) else { return };
+    let rect = window::with_window(handle, |w| (w.state != WindowState::Maximized).then(|| w.window_rect()));
+    let Some(rect) = rect.flatten() else { return };
     #[cfg(feature = "test-mode")]
     test_meanwhile(handle);
     *state = operation(rect);
@@ -157,6 +152,34 @@ fn place(handle: WindowHandle, x: i32, y: i32, size: Option<(u32, u32)>) {
     crate::gui::compositor::damage_rect(x, y, w as i32, h as i32);
 }
 
+/// Which edges a part of the border moves: -1 for the left or top one, 1 for the
+/// right or bottom one, 0 for none in that direction.
+pub fn edges(part: HitTestResult) -> (i32, i32) {
+    use HitTestResult::*;
+    let x = match part {
+        BorderLeft | BorderTopLeft | BorderBottomLeft => -1,
+        BorderRight | BorderTopRight | BorderBottomRight => 1,
+        _ => 0,
+    };
+    let y = match part {
+        BorderTop | BorderTopLeft | BorderTopRight => -1,
+        BorderBottom | BorderBottomLeft | BorderBottomRight => 1,
+        _ => 0,
+    };
+    (x, y)
+}
+
+/// The rectangle (x, y, width, height) a window gets when a part of its border is
+/// pulled by `dx`, `dy`.  `fit` turns the size that asks for into one the window can
+/// have; the opposite edges stay where they are.
+pub fn resized(part: HitTestResult, (x, y, w, h): (i32, i32, i32, i32), (dx, dy): (i32, i32),
+               fit: impl FnOnce(i32, i32) -> (i32, i32)) -> (i32, i32, i32, i32) {
+    let (ex, ey) = edges(part);
+    let (fit_w, fit_h) = fit(w + ex * dx, h + ey * dy);
+    let (new_w, new_h) = (if ex == 0 { w } else { fit_w }, if ey == 0 { h } else { fit_h });
+    (if ex < 0 { x + w - new_w } else { x }, if ey < 0 { y + h - new_h } else { y }, new_w, new_h)
+}
+
 /// Update the current drag/resize operation based on new mouse position; `last`
 /// when it is about to end.
 fn update_drag(mouse_x: i32, mouse_y: i32, last: bool) {
@@ -193,57 +216,10 @@ fn update_drag(mouse_x: i32, mouse_y: i32, last: bool) {
         } => {
             // Drop lock early.
             drop(state);
-
-            let dx = mouse_x - start_x;
-            let dy = mouse_y - start_y;
-
-            let (mut new_x, mut new_y, mut new_w, mut new_h) = (orig_x, orig_y, orig_w, orig_h);
-
-            // Horizontal component
-            match edge {
-                HitTestResult::BorderRight
-                | HitTestResult::BorderTopRight
-                | HitTestResult::BorderBottomRight => {
-                    new_w = clamp_u32(orig_w as i32 + dx, MIN_WIDTH);
-                }
-                HitTestResult::BorderLeft
-                | HitTestResult::BorderTopLeft
-                | HitTestResult::BorderBottomLeft => {
-                    let proposed_w = orig_w as i32 - dx;
-                    if proposed_w >= MIN_WIDTH as i32 {
-                        new_w = proposed_w as u32;
-                        new_x = orig_x + dx;
-                    } else {
-                        new_w = MIN_WIDTH;
-                        new_x = orig_x + (orig_w as i32 - MIN_WIDTH as i32);
-                    }
-                }
-                _ => {}
-            }
-
-            // Vertical component
-            match edge {
-                HitTestResult::BorderBottom
-                | HitTestResult::BorderBottomLeft
-                | HitTestResult::BorderBottomRight => {
-                    new_h = clamp_u32(orig_h as i32 + dy, MIN_HEIGHT);
-                }
-                HitTestResult::BorderTop
-                | HitTestResult::BorderTopLeft
-                | HitTestResult::BorderTopRight => {
-                    let proposed_h = orig_h as i32 - dy;
-                    if proposed_h >= MIN_HEIGHT as i32 {
-                        new_h = proposed_h as u32;
-                        new_y = orig_y + dy;
-                    } else {
-                        new_h = MIN_HEIGHT;
-                        new_y = orig_y + (orig_h as i32 - MIN_HEIGHT as i32);
-                    }
-                }
-                _ => {}
-            }
-
-            place(handle, new_x, new_y, Some((new_w, new_h)));
+            let start = (orig_x, orig_y, orig_w as i32, orig_h as i32);
+            let by = (mouse_x - start_x, mouse_y - start_y);
+            let (x, y, w, h) = resized(edge, start, by, |w, h| (w.max(MIN_WIDTH as i32), h.max(MIN_HEIGHT as i32)));
+            place(handle, x, y, Some((w as u32, h as u32)));
         }
     }
 }
@@ -322,67 +298,27 @@ pub fn close_window(handle: WindowHandle) {
 // Maximize / restore
 // ---------------------------------------------------------------------------
 
-/// Toggle between maximized and normal states.
-fn toggle_maximize(handle: WindowHandle) {
-    let current_state = window::with_window(handle, |w| w.state);
-
-    match current_state {
-        Some(WindowState::Maximized) => {
-            // Restore to the saved rectangle.
-            let saved = {
-                let mut rects = SAVED_RECTS.lock();
-                rects.remove(&handle)
-            };
-
-            if let Some((sx, sy, sw, sh)) = saved {
-                window::move_window(handle, sx, sy);
-                window::resize_window(handle, sw, sh);
-            }
-
-            window::with_window_mut(handle, |w| {
-                w.state = WindowState::Normal;
-            });
-        }
-
-        Some(WindowState::Normal) | Some(WindowState::Minimized) | None => {
-            // Save the current rect, then maximize.
-            if let Some((x, y, w, h)) =
-                window::with_window(handle, |w| (w.x, w.y, w.width, w.height))
-            {
-                SAVED_RECTS.lock().insert(handle, (x, y, w, h));
-            }
-
-            let (screen_w, screen_h) = desktop::screen_size();
-
-            // Maximized windows fill the screen minus the taskbar area.
-            let taskbar_h = crate::gui::desktop::TASKBAR_HEIGHT;
-            let max_h = screen_h.saturating_sub(taskbar_h);
-
-            window::move_window(handle, 0, 0);
-            window::resize_window(handle, screen_w, max_h);
-
-            window::with_window_mut(handle, |w| {
-                w.state = WindowState::Maximized;
-            });
-
-            // Make sure the window is visible (covers restore-from-minimized).
-            window::show_window(handle, true);
-        }
-    }
+/// The part of the screen that a maximized window fills: all but the taskbar.
+pub fn work_area() -> (i32, i32, u32, u32) {
+    let (width, height) = desktop::screen_size();
+    (0, 0, width, height.saturating_sub(crate::gui::desktop::TASKBAR_HEIGHT))
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Clamp a signed value to at least `min`, returning as `u32`.
-#[inline]
-fn clamp_u32(value: i32, min: u32) -> u32 {
-    if value < min as i32 {
-        min
-    } else {
-        value as u32
-    }
+/// Toggle between maximized and normal states.
+fn toggle_maximize(handle: WindowHandle) {
+    let full = work_area();
+    let rect = window::with_window_mut(handle, |w| {
+        if w.state == WindowState::Maximized {
+            w.state = WindowState::Normal;
+            return w.restore.take().unwrap_or(w.window_rect());
+        }
+        w.restore = Some(w.window_rect());
+        w.state = WindowState::Maximized;
+        // Covers restore-from-minimized.
+        w.style.visible = true;
+        full
+    });
+    if let Some((x, y, width, height)) = rect { place(handle, x, y, Some((width, height))); }
 }
 
 // ---------------------------------------------------------------------------

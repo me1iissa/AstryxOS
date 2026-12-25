@@ -4,7 +4,7 @@
 //! screen-space point into one of the `HitTestResult` variants.
 
 use super::decorator;
-use super::window::Window;
+use super::window::{Window, WindowState};
 
 // ---------------------------------------------------------------------------
 // Result enum
@@ -42,7 +42,8 @@ pub enum HitTestResult {
 
 /// Test a screen-space point `(x, y)` against `window` and return the region.
 ///
-/// Returns `HitTestResult::Nowhere` if the point is outside the window rect.
+/// Returns `HitTestResult::Nowhere` if the point is outside the window rect, or on
+/// a border that does nothing.
 pub fn hit_test(window: &Window, x: i32, y: i32) -> HitTestResult {
     if !window.contains_point(x, y) {
         return HitTestResult::Nowhere;
@@ -57,8 +58,8 @@ pub fn hit_test(window: &Window, x: i32, y: i32) -> HitTestResult {
     let grip = decorator::RESIZE_GRIP as i32;
     let corner = (grip * 2) as i32; // corner regions are 8×8
 
-    // --- Resize borders (only if resizable + has_border) ---
-    if window.style.resizable && window.style.has_border {
+    // --- Resize borders (only if resizable + has_border, and not maximized) ---
+    if window.style.resizable && window.style.has_border && window.state != WindowState::Maximized {
         let on_left   = lx < grip;
         let on_right  = lx >= w - grip;
         let on_top    = ly < grip;
@@ -130,6 +131,11 @@ pub fn hit_test(window: &Window, x: i32, y: i32) -> HitTestResult {
         }
     }
 
-    // --- Client area (everything else inside the window) ---
-    HitTestResult::Client
+    // --- Client area; what is left is a border that is no grip ---
+    let (cx, cy) = window.screen_to_client(x, y);
+    if (0..window.client_width as i32).contains(&cx) && (0..window.client_height as i32).contains(&cy) {
+        HitTestResult::Client
+    } else {
+        HitTestResult::Nowhere
+    }
 }
