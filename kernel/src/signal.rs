@@ -356,25 +356,49 @@ struct ClaimedSignal {
     tid: u64,
     sig: u8,
     /// The blocked set the thread waited with.  Its handler starts with this
-    /// set; the return from the handler goes back to the process's own.
+    /// set; the return from the handler goes back to the thread's own.
     wait_mask: u64,
     /// It ends the process.  Decided when it was claimed, because the thread left
     /// its wait on that ground (a vfork parent must not run on beside its child):
     /// an action set by another thread since then comes too late for it.
     fatal: bool,
+    /// It was pending for this thread alone.
+    alone: bool,
+}
+
+/// What is a thread's own in the signal state of its process.
+struct ThreadSignals {
+    tid: u64,
+    /// Its blocked set: pthread_sigmask(3), clone(2).
+    blocked: u64,
+    /// The signals pending for this thread alone (tgkill(2)).  Each thread and the
+    /// process as a whole can have an instance of the same signal (signal(7)).
+    pending: u64,
 }
 
 /// Per-process signal state.
 pub struct SignalState {
-    /// Set of pending signals (see [`sigbit`]).  Never holds a signal that is
-    /// both unblocked and ignored, so `pending & !blocked` means "something is
-    /// going to happen to this process" and a blocking call may return EINTR
+    /// Set of the signals pending for the process as a whole (see [`sigbit`]); those
+    /// for one thread are in `threads`.  Neither holds a signal that is ignored and
+    /// that a thread could take, so what is pending and not blocked means "something
+    /// is going to happen to this process" and a blocking call may return EINTR
     /// for it.  `send`, `set_blocked` and `set_action_for_pid` keep that true;
     /// change `pending`, `blocked` or `actions` through them.
     pub pending: u64,
-    /// Set of blocked signals (see [`sigbit`]).  Assign it through
-    /// [`SignalState::set_blocked`], which keeps SIGKILL and SIGSTOP out.
+    /// Set of the signals that every thread blocks: the blocked set of the only
+    /// thread, or what those of all `threads` have in common.  A signal outside it
+    /// acts on the process, whichever thread notices it.  Change it through
+    /// [`SignalState::set_blocked_by`] or [`SignalState::set_blocked`], which keep
+    /// SIGKILL and SIGSTOP out.
     pub blocked: u64,
+    /// One entry per thread, from the creation of the second one or the first signal
+    /// for one thread on.  While it is empty the only thread's blocked set is
+    /// `blocked`.  A thread that is not in it while others are has ended, or is left
+    /// over from before execve(2): it takes no signal and changes no set.
+    threads: alloc::vec::Vec<ThreadSignals>,
+    /// A signal that will end the process although no thread is left that could
+    /// take it, see [`SignalState::remove_thread`].
+    ending: Option<u8>,
     /// Action table indexed by signal number (0..MAX_SIGNAL).
     pub actions: [SigAction; MAX_SIGNAL as usize],
     /// `sa_flags` value most recently installed for each signal via
@@ -404,6 +428,8 @@ impl SignalState {
         Self {
             pending: 0,
             blocked: 0,
+            threads: alloc::vec::Vec::new(),
+            ending: None,
             actions: [SigAction::Default; MAX_SIGNAL as usize],
             action_flags: [0u64; MAX_SIGNAL as usize],
             action_mask:  [0u64; MAX_SIGNAL as usize],
@@ -412,18 +438,99 @@ impl SignalState {
         }
     }
 
-    /// The state a new process starts with: its creator's actions and blocked
-    /// set, no pending signal and no stop or continue to report
-    /// (POSIX.1-2017 fork(), clone(2)).
-    pub fn for_child(&self) -> Self {
+    /// The state a new process starts with: its creator's actions, the blocked
+    /// set of the thread `creator`, no pending signal and no stop or continue to
+    /// report (POSIX.1-2017 fork(), clone(2)).
+    pub fn for_child(&self, creator: u64) -> Self {
         Self {
             pending: 0,
-            blocked: self.blocked,
+            blocked: self.blocked_by(creator),
+            threads: alloc::vec::Vec::new(),
+            ending: None,
             actions: self.actions,
             action_flags: self.action_flags,
             action_mask: self.action_mask,
             child_event: None,
             claimed: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// The blocked set of thread `tid`.
+    pub fn blocked_by(&self, tid: u64) -> u64 {
+        self.threads.iter().find(|t| t.tid == tid).map_or(self.blocked, |t| t.blocked)
+    }
+
+    /// The signals pending for thread `tid` alone.
+    pub fn pending_alone(&self, tid: u64) -> u64 {
+        self.threads.iter().find(|t| t.tid == tid).map_or(0, |t| t.pending)
+    }
+
+    /// Those, and the ones that are pending for any thread.
+    pub fn pending_for(&self, tid: u64) -> u64 {
+        self.pending | self.pending_alone(tid)
+    }
+
+    /// The signals that thread `tid` can take.
+    fn deliverable(&self, tid: u64) -> u64 {
+        if !self.threads.is_empty() && self.threads.iter().all(|t| t.tid != tid) {
+            return 0;
+        }
+        self.pending_for(tid) & !self.blocked_by(tid)
+    }
+
+    /// Bring `blocked` up to date with `threads`.
+    fn threads_changed(&mut self, pid: u64) {
+        if let Some(set) = self.threads.iter().map(|t| t.blocked).reduce(|a, b| a & b) {
+            self.set_blocked_for_pid(set, pid);
+        }
+    }
+
+    /// Thread `creator` creates thread `tid`, which starts with its blocked set
+    /// (clone(2)).  Call before the new one can run.
+    pub fn add_thread(&mut self, creator: u64, tid: u64) {
+        let blocked = self.blocked;
+        if self.threads.is_empty() {
+            self.threads.push(ThreadSignals { tid: creator, blocked, pending: 0 });
+        }
+        if let Some(blocked) = self.threads.iter().find(|t| t.tid == creator).map(|t| t.blocked) {
+            self.threads.push(ThreadSignals { tid, blocked, pending: 0 });
+        }
+    }
+
+    /// Thread `tid` ends while others go on.  The signals pending for it alone go
+    /// with it; those for the process wait for a thread that can take them.
+    ///
+    /// But a signal that ends the process and could be taken does so from the moment
+    /// it is sent, also if this was the only thread that could and it had not looked
+    /// yet.  Returns true in that case: the caller wakes the others for it
+    /// ([`announce_posted`]), which may have looked before.
+    pub fn remove_thread(&mut self, tid: u64, pid: u64) -> bool {
+        let Some(i) = self.threads.iter().position(|t| t.tid == tid) else { return false };
+        let fatal = self.fatal_pending();
+        self.threads.swap_remove(i);
+        self.threads_changed(pid);
+        if self.fatal_pending().is_some() || fatal.is_none() {
+            return false;
+        }
+        self.ending = fatal;
+        self.publish_hint(pid);
+        true
+    }
+
+    /// Thread `tid` goes on alone, in a new program image (execve(2)).  Its own set
+    /// and signals are what counts from now on.
+    pub fn keep_only_thread(&mut self, tid: u64, pid: u64) {
+        self.threads.retain(|t| t.tid == tid);
+        self.threads_changed(pid);
+    }
+
+    /// Replace the blocked set of thread `tid`, as [`SignalState::set_blocked`].
+    pub fn set_blocked_by(&mut self, tid: u64, set: u64, pid: u64) {
+        if self.threads.is_empty() {
+            self.set_blocked_for_pid(set, pid);
+        } else if let Some(t) = self.threads.iter_mut().find(|t| t.tid == tid) {
+            t.blocked = set & !UNBLOCKABLE_SIGNALS;
+            self.threads_changed(pid);
         }
     }
 
@@ -476,12 +583,15 @@ impl SignalState {
         self.pending |= sigbit(sig);
     }
 
-    /// Publish the fast-path hint for `pid`: non-zero while a signal is pending
-    /// or claimed, so that a return to user mode looks for it.  Bit 63 stands
-    /// for a claimed one; no signal is ever pending there (see `send`).
+    /// Publish the fast-path hint for `pid`: non-zero while a signal is pending for
+    /// the process or any thread, or claimed, so that a return to user mode looks
+    /// for it.  Bit 63 stands for a claimed one; no signal is ever pending there
+    /// (see `send`).
     pub fn publish_hint(&self, pid: u64) {
         let claimed = if self.claimed.is_empty() { 0 } else { 1 << 63 };
-        crate::proc::signal_pending_hint_set(pid, self.pending | claimed);
+        let ending = self.ending.map_or(0, sigbit);
+        let pending = self.threads.iter().fold(self.pending, |set, t| set | t.pending);
+        crate::proc::signal_pending_hint_set(pid, pending | claimed | ending);
     }
 
     /// Generate a signal and update the fast-path hint for `pid`.
@@ -491,6 +601,35 @@ impl SignalState {
         self.publish_hint(pid);
     }
 
+    /// Generate a signal for thread `tid` alone, as [`SignalState::send`].  Nothing
+    /// happens if the thread has ended.
+    fn send_to_thread(&mut self, sig: u8, tid: u64, pid: u64) {
+        if self.threads.is_empty() {
+            self.threads.push(ThreadSignals { tid, blocked: self.blocked, pending: 0 });
+        }
+        let ignored = self.is_ignored(sig);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.tid == tid) {
+            if !ignored || t.blocked & sigbit(sig) != 0 {
+                t.pending |= sigbit(sig);
+            }
+        }
+        self.spare_init(pid);
+        self.publish_hint(pid);
+    }
+
+    /// Discard every pending signal that a thread could take and for which `inert`
+    /// holds.
+    fn discard(&mut self, inert: impl Fn(&Self, u8) -> bool) {
+        let any = self.threads.iter().fold(self.pending, |set, t| set | t.pending);
+        if any == 0 {
+            return;
+        }
+        let gone = (1..MAX_SIGNAL).filter(|&sig| any & sigbit(sig) != 0 && inert(self, sig))
+            .fold(0, |set, sig| set | sigbit(sig));
+        self.pending &= self.blocked | !gone;
+        self.threads.iter_mut().for_each(|t| t.pending &= t.blocked | !gone);
+    }
+
     /// Discard what would end or stop process 1 by default action: it only gets
     /// the signals it has a handler for (kill(2)).  A blocked one stays pending,
     /// as in `send`.  SIGKILL is pending only if the kernel sent it, and acts.
@@ -498,13 +637,7 @@ impl SignalState {
         if pid != INIT_PID {
             return;
         }
-        let mut deliverable = self.pending & !self.blocked & !sigbit(SIGKILL);
-        while let Some(sig) = lowest_signal(deliverable) {
-            deliverable &= !sigbit(sig);
-            if matches!(self.actions[sig as usize], SigAction::Default) {
-                self.pending &= !sigbit(sig);
-            }
-        }
+        self.discard(|ss, sig| sig != SIGKILL && matches!(ss.actions[sig as usize], SigAction::Default));
     }
 
     /// Install the action for `sig` and update the fast-path hint for `pid`.
@@ -514,6 +647,7 @@ impl SignalState {
         self.actions[sig as usize] = action;
         if self.is_ignored(sig) {
             self.pending &= !sigbit(sig);
+            self.threads.iter_mut().for_each(|t| t.pending &= !sigbit(sig));
         }
         self.spare_init(pid);
         self.publish_hint(pid);
@@ -535,14 +669,27 @@ impl SignalState {
         Some(sig)
     }
 
+    /// Dequeue the lowest signal that thread `tid` can take.
+    fn dequeue_by(&mut self, tid: u64, pid: u64) -> Option<u8> {
+        self.take_from_set(tid, self.deliverable(tid), pid)
+    }
+
     /// Dequeue the lowest pending signal that ends the process: SIGKILL, or one
-    /// that is not blocked and whose default action, to terminate, is in effect.
-    /// Others stay pending, for a return to user mode that can deliver them.
+    /// that a thread could take and whose default action, to terminate, is in
+    /// effect.  Others stay pending, for a return to user mode that can deliver
+    /// them.
     fn dequeue_fatal_for_pid(&mut self, pid: u64) -> Option<u8> {
         let sig = self.fatal_pending()?;
-        self.pending &= !sigbit(sig);
-        self.publish_hint(pid);
+        self.forget(sig, pid);
         Some(sig)
+    }
+
+    /// Remove every instance of `sig`, which now ends the process.
+    fn forget(&mut self, sig: u8, pid: u64) {
+        self.ending = None;
+        self.pending &= !sigbit(sig);
+        self.threads.iter_mut().for_each(|t| t.pending &= !sigbit(sig));
+        self.publish_hint(pid);
     }
 
     /// Replace the blocked set.  SIGKILL and SIGSTOP are silently left out
@@ -551,13 +698,7 @@ impl SignalState {
     /// until then it would make a blocking call return EINTR.
     pub fn set_blocked(&mut self, set: u64) {
         self.blocked = set & !UNBLOCKABLE_SIGNALS;
-        let mut deliverable = self.pending & !self.blocked;
-        while let Some(sig) = lowest_signal(deliverable) {
-            deliverable &= !sigbit(sig);
-            if self.is_ignored(sig) {
-                self.pending &= !sigbit(sig);
-            }
-        }
+        self.discard(Self::is_ignored);
     }
 
     /// [`SignalState::set_blocked`], updating the fast-path hint for `pid`.
@@ -572,8 +713,8 @@ impl SignalState {
     /// it was installed with (sigaction(2)).  The caller has already saved the
     /// set to go back to in the signal frame, from which sigreturn restores
     /// it.  SA_NODEFER is not honoured yet: `sig` is always blocked.
-    pub(crate) fn block_for_handler(&mut self, mask: u64, sig: u8, pid: u64) {
-        self.set_blocked_for_pid(mask | self.action_mask[sig as usize] | sigbit(sig), pid);
+    pub(crate) fn block_for_handler(&mut self, tid: u64, mask: u64, sig: u8, pid: u64) {
+        self.set_blocked_by(tid, mask | self.action_mask[sig as usize] | sigbit(sig), pid);
     }
 
     /// Take the signal thread `tid` claimed.
@@ -584,11 +725,15 @@ impl SignalState {
         Some(c)
     }
 
-    /// Take the lowest pending signal in `set`, blocked or not, without
-    /// running its action (sigwaitinfo(2), signalfd(2)).
-    pub fn take_from_set(&mut self, set: u64, pid: u64) -> Option<u8> {
-        let sig = lowest_signal(self.pending & set)?;
-        self.pending &= !sigbit(sig);
+    /// Take the lowest signal in `set` that is pending for thread `tid` or for any
+    /// thread, blocked or not, without running its action (sigwaitinfo(2),
+    /// signalfd(2)).  Of two instances the thread's own goes first.
+    pub fn take_from_set(&mut self, tid: u64, set: u64, pid: u64) -> Option<u8> {
+        let sig = lowest_signal(self.pending_for(tid) & set)?;
+        match self.threads.iter_mut().find(|t| t.tid == tid && t.pending & sigbit(sig) != 0) {
+            Some(t) => t.pending &= !sigbit(sig),
+            None => self.pending &= !sigbit(sig),
+        }
         self.publish_hint(pid);
         Some(sig)
     }
@@ -606,29 +751,30 @@ impl SignalState {
                 && matches!(Self::default_action(sig), SigDefault::Terminate | SigDefault::CoreDump)
     }
 
-    /// The lowest deliverable signal that will end the process.
+    /// The lowest signal that some thread can take and that will end the process.
     pub fn fatal_pending(&self) -> Option<u8> {
-        let mut deliverable = self.pending & !self.blocked;
-        while let Some(sig) = lowest_signal(deliverable) {
-            if self.ends_process(sig) {
-                return Some(sig);
-            }
-            deliverable &= !sigbit(sig);
+        if self.ending.is_some() {
+            return self.ending;
         }
-        None
+        let deliverable = self.threads.iter()
+            .fold(self.pending & !self.blocked, |set, t| set | t.pending & !t.blocked);
+        (1..MAX_SIGNAL).find(|&sig| deliverable & sigbit(sig) != 0 && self.ends_process(sig))
     }
 
-    /// Would a deliverable signal run a handler?
-    fn handler_pending(&self) -> bool {
-        (1..MAX_SIGNAL).any(|sig| self.pending & !self.blocked & sigbit(sig) != 0
+    /// Would a signal that thread `tid` can take run a handler?
+    fn handler_pending(&self, tid: u64) -> bool {
+        let deliverable = self.deliverable(tid);
+        (1..MAX_SIGNAL).any(|sig| deliverable & sigbit(sig) != 0
             && matches!(self.actions[sig as usize], SigAction::Handler { .. }))
     }
 
     /// Move the pending signal `sig` to thread `tid`, see [`ClaimedSignal`].
     fn claim(&mut self, tid: u64, sig: u8, wait_mask: u64, pid: u64) {
-        self.pending &= !sigbit(sig);
+        let alone = self.pending_alone(tid) & sigbit(sig) != 0;
+        let fatal = self.ending == Some(sig) || self.ends_process(sig);
+        if fatal { self.forget(sig, pid) } else { self.take_from_set(tid, sigbit(sig), pid); }
         self.claimed.retain(|c| c.tid != tid);
-        self.claimed.push(ClaimedSignal { tid, sig, wait_mask, fatal: self.ends_process(sig) });
+        self.claimed.push(ClaimedSignal { tid, sig, wait_mask, fatal, alone });
         self.publish_hint(pid);
     }
 
@@ -732,6 +878,8 @@ const EINVAL: i64 = -22;
 #[derive(Clone, Copy)]
 pub(crate) enum Addressee {
     Process(u64),
+    /// One thread of a process: its process ID and its number.
+    Thread(u64, u64),
     Group(u32),
     /// The sender's own process group.
     OwnGroup,
@@ -783,13 +931,16 @@ fn is_kernel_process(p: &crate::proc::Process) -> bool {
 }
 
 /// Make `sig` pending for `p`, or take its default action if `p` has no signal
-/// state.  A zombie is past both.
-fn post(p: &mut crate::proc::Process, sig: u8) -> Option<EndDue> {
+/// state.  A zombie is past both.  `thread`: for this one only.
+fn post(p: &mut crate::proc::Process, sig: u8, thread: Option<u64>) -> Option<EndDue> {
     if p.state == crate::proc::ProcessState::Zombie {
         return None;
     }
     if let Some(ss) = p.signal_state.as_mut() {
-        ss.send_for_pid(sig, p.pid);
+        match thread {
+            Some(tid) => ss.send_to_thread(sig, tid, p.pid),
+            None => ss.send_for_pid(sig, p.pid),
+        }
         return ss.fatal_pending().map(|_| EndDue::WakeThread);
     }
     let ends = matches!(SignalState::default_action(sig), SigDefault::Terminate | SigDefault::CoreDump);
@@ -828,7 +979,7 @@ pub(crate) fn post_signal(
     let mut result = Err(ESRCH);
     for p in procs.iter_mut() {
         let addressed = match to {
-            Addressee::Process(pid) => p.pid == pid,
+            Addressee::Process(pid) | Addressee::Thread(pid, _) => p.pid == pid,
             Addressee::Group(pgid) => p.pgid == pgid,
             Addressee::OwnGroup => sender.is_some_and(|s| s.pgid == p.pgid),
             Addressee::Everyone => p.pid > INIT_PID && from != Some(p.pid) && !is_kernel_process(p),
@@ -849,7 +1000,8 @@ pub(crate) fn post_signal(
         if sig == 0 || (sender.is_some() && immune) {
             continue;
         }
-        if let Some(end) = post(p, sig) {
+        let thread = if let Addressee::Thread(_, tid) = to { Some(tid) } else { None };
+        if let Some(end) = post(p, sig, thread) {
             due.push((p.pid, end));
         }
     }
@@ -906,8 +1058,14 @@ pub fn kill_arg(target: u64, sig: u64) -> i64 {
 
 /// tgkill(2), or tkill(2) if `tgid` is `None`, with the arguments as the system
 /// call got them.  The thread must exist, and belong to the process if one is
-/// given.  The signal then goes to the process as a whole: pending signals and
-/// the blocked set are not kept per thread.
+/// given.  The signal is pending for that thread alone: only there does it run a
+/// handler, interrupt a call, or show in sigpending(2), and it is gone when the
+/// thread ends.  One that ends the process does so whichever thread notices it.
+///
+/// A handled signal is not brought to a thread that stays where it is: asleep in
+/// futex(2), nanosleep(2), wait4(2) or a read(2) of a pipe or an eventfd, or
+/// running in user mode.  The handler runs at that thread's next return from a
+/// system call that looks for signals; no other thread runs it instead.
 ///
 /// tkill(2) knows a thread by the number gettid(2) returns, and by no other.
 /// For a first thread that should be the process ID, but here it can differ,
@@ -922,14 +1080,14 @@ pub fn tgkill_arg(tgid: Option<u64>, tid: u64, sig: u64) -> i64 {
     }
     // The process ID names the first thread (gettid(2)), whatever number that
     // thread was given here.
-    let pid = match tgid {
-        Some(tgid) if tgid == tid => tgid as u64,
-        _ => crate::proc::pid_for_tid(tid as u64),
+    let (pid, tid) = match tgid {
+        Some(tgid) if tgid == tid => (tgid as u64, crate::proc::first_thread(tgid as u64)),
+        _ => (crate::proc::pid_for_tid(tid as u64), tid as u64),
     };
     if pid == 0 || tgid.is_some_and(|t| t as u64 != pid) {
         return ESRCH;
     }
-    send_signal(Addressee::Process(pid), sig, Some(crate::proc::current_pid_lockless()))
+    send_signal(Addressee::Thread(pid, tid), sig, Some(crate::proc::current_pid_lockless()))
 }
 
 /// Send a signal of the kernel's own to a process.  Returns 0 or a negative
@@ -980,30 +1138,28 @@ pub fn announce_posted(ending: &[u64]) {
 //
 // pause(), sigsuspend() and pselect() end when a signal is delivered that runs
 // a handler or ends the process (POSIX.1-2017), and the last two wait with a
-// signal mask of their own.  That mask belongs to one thread, while
-// `SignalState::blocked` is shared by the process, so it is not installed while
+// signal mask of their own.  It is not installed as the thread's blocked set while
 // the thread waits: the thread tests `pending` against it and, under the same
 // lock hold, claims the signal that ends its wait.  Nothing sent between the
 // test and the sleep is lost, because posting a signal rings the poll bell and
 // the test is repeated under the bell's lock (`waitlist::wait_poll_event`).
 //
-// The handler does run under that mask, and there the shared set shows: from its
-// start until sigreturn the mask, with `sa_mask` and the signal itself, is the
-// blocked set of every thread.  If the handlers of two waiting threads overlap,
-// the second frame saves the first one's temporary set, and the process may be
-// left with it.  Only a blocked set per thread can cure that.
+// The handler does run under that mask: from its start until sigreturn the mask,
+// with `sa_mask` and the signal itself, is the blocked set of its thread.
 
-/// The lowest signal pending in `proc` and not in `mask` whose delivery runs a
-/// handler or ends the process.  A lower one that does neither (a stop signal)
-/// has its action applied here, as on the way back to user mode.  Process 1 gets
+/// The lowest signal pending for thread `tid` of `proc` and not in `mask` whose
+/// delivery runs a handler or ends the process.  A lower one that does neither (a
+/// stop signal) has its action applied here, as on the way back to user mode.
+/// Process 1 gets
 /// only the signals it has a handler for: one that `mask` lets through and that
 /// would take its default action is discarded.  [`SignalState::spare_init`] goes
-/// by the process's own blocked set and has let it stay.
-fn next_interrupting_signal(proc: &mut crate::proc::Process, mask: u64) -> Option<u8> {
+/// by the threads' own blocked sets and has let it stay.
+fn next_interrupting_signal(proc: &mut crate::proc::Process, tid: u64, mask: u64) -> Option<u8> {
     let pid = proc.pid;
     loop {
         let ss = proc.signal_state.as_mut()?;
-        let sig = lowest_signal(ss.pending & !mask)?;
+        if ss.ending.is_some() { return ss.ending; }
+        let sig = lowest_signal(ss.pending_for(tid) & !mask)?;
         let default = SignalState::default_action(sig);
         let inert = match ss.actions[sig as usize] {
             _ if sig == SIGKILL => false,
@@ -1015,7 +1171,7 @@ fn next_interrupting_signal(proc: &mut crate::proc::Process, mask: u64) -> Optio
         if !inert { return Some(sig); }
         let stops = matches!(ss.actions[sig as usize], SigAction::Default)
             && default == SigDefault::Stop && pid != INIT_PID;
-        ss.take_from_set(sigbit(sig), pid);
+        ss.take_from_set(tid, sigbit(sig), pid);
         if stops && !proc.state.is_terminating() {
             proc.state = crate::proc::ProcessState::Waiting;
         }
@@ -1025,7 +1181,7 @@ fn next_interrupting_signal(proc: &mut crate::proc::Process, mask: u64) -> Optio
 /// If a signal would end a wait of the calling thread, take it, to be delivered
 /// when the current system call returns, and return true; the call must then
 /// return EINTR.  `wait_mask` is the blocked set of the wait, or `None` for the
-/// process's own.
+/// thread's own.
 pub fn claim_signal(pid: u64, wait_mask: Option<u64>) -> bool {
     let mut procs = crate::proc::PROCESS_TABLE.lock();
     let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) else { return false };
@@ -1035,9 +1191,9 @@ pub fn claim_signal(pid: u64, wait_mask: Option<u64>) -> bool {
 /// [`claim_signal`] for thread `tid` of `proc`.
 pub(crate) fn claim_from(proc: &mut crate::proc::Process, tid: u64, wait_mask: Option<u64>) -> bool {
     let pid = proc.pid;
-    let Some(blocked) = proc.signal_state.as_ref().map(|ss| ss.blocked) else { return false };
+    let Some(blocked) = proc.signal_state.as_ref().map(|ss| ss.blocked_by(tid)) else { return false };
     let wait_mask = wait_mask.map_or(blocked, |m| m & !UNBLOCKABLE_SIGNALS);
-    let Some(sig) = next_interrupting_signal(proc, wait_mask) else { return false };
+    let Some(sig) = next_interrupting_signal(proc, tid, wait_mask) else { return false };
     if let Some(ss) = proc.signal_state.as_mut() {
         ss.claim(tid, sig, wait_mask, pid);
     }
@@ -1057,7 +1213,7 @@ pub fn ends_wait(pid: u64, class: WaitClass) -> bool {
         .and_then(|p| p.signal_state.as_ref())
         .is_some_and(|ss| ss.claimed.iter().any(|c| c.tid == tid)
             || ss.fatal_pending().is_some()
-            || (class == WaitClass::Interruptible && ss.handler_pending()))
+            || (class == WaitClass::Interruptible && ss.handler_pending(tid)))
 }
 
 /// Does a signal end the calling thread's wait of class `class`?  If so the
@@ -1081,7 +1237,7 @@ pub fn interrupted(class: WaitClass) -> bool {
         }
         // One that ends the process goes before one that only runs a handler.
         if let Some(sig) = ss.fatal_pending() {
-            ss.claim(tid, sig, ss.blocked, pid);
+            ss.claim(tid, sig, ss.blocked_by(tid), pid);
             return true;
         }
     }
@@ -1102,10 +1258,11 @@ pub fn finish_wait_without_frame() {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         let Some(ss) = procs.iter_mut().find(|p| p.pid == pid)
             .and_then(|p| p.signal_state.as_mut()) else { return };
-        match ss.take_claimed(crate::proc::current_tid(), pid) {
+        let tid = crate::proc::current_tid();
+        match ss.take_claimed(tid, pid) {
             Some(c) if c.fatal => (Some(c.sig), false),
             Some(c) => {
-                ss.send_for_pid(c.sig, pid);
+                if c.alone { ss.send_to_thread(c.sig, tid, pid) } else { ss.send_for_pid(c.sig, pid) }
                 (ss.fatal_pending(), true)
             }
             None => (ss.fatal_pending(), false),
@@ -1127,11 +1284,12 @@ pub fn take_or_interrupted(pid: u64, set: u64) -> Result<u8, bool> {
     let mut procs = crate::proc::PROCESS_TABLE.lock();
     let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) else { return Err(true) };
     let Some(ss) = proc.signal_state.as_mut() else { return Err(false) };
-    if let Some(sig) = ss.take_from_set(set & !UNBLOCKABLE_SIGNALS, pid) {
+    let tid = crate::proc::current_tid();
+    if let Some(sig) = ss.take_from_set(tid, set & !UNBLOCKABLE_SIGNALS, pid) {
         return Ok(sig);
     }
-    let blocked = ss.blocked;
-    Err(next_interrupting_signal(proc, blocked).is_some())
+    let blocked = ss.blocked_by(tid);
+    Err(next_interrupting_signal(proc, tid, blocked).is_some())
 }
 
 /// Check and deliver pending signals for the current process.
@@ -1428,12 +1586,18 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
 
     // A signal this thread's own wait ended with comes first, and is delivered
     // under the set it waited with.
-    let blocked = sig_state.blocked;
-    let (sig, mask, fatal) = match sig_state.take_claimed(crate::proc::current_tid(), pid) {
+    let tid = crate::proc::current_tid();
+    let blocked = sig_state.blocked_by(tid);
+    let (sig, mask, fatal) = match sig_state.take_claimed(tid, pid) {
         Some(c) => (c.sig, c.wait_mask, c.fatal),
-        None => match sig_state.dequeue_for_pid(pid) {
+        None => match sig_state.dequeue_by(tid, pid) {
             Some(s) => (s, blocked, s == SIGKILL),
-            None => return 0,
+            // One that this thread blocks and another does not ends the process
+            // all the same, and this may be the thread that was woken for it.
+            None => match sig_state.dequeue_fatal_for_pid(pid) {
+                Some(s) => (s, blocked, true),
+                None => return 0,
+            },
         },
     };
 
@@ -1514,7 +1678,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             let saved_rsp = unsafe { *frame.add(15) }; // user RSP
             let saved_rip = unsafe { *frame.add(16) }; // interrupted RIP
             let saved_rflags = unsafe { *frame.add(17) }; // interrupted RFLAGS
-            let saved_mask = sig_state.blocked;
+            let saved_mask = blocked;
 
             let action_flags = sig_state.action_flags[sig as usize];
             let want_siginfo = (action_flags & SA_SIGINFO) != 0;
@@ -1531,7 +1695,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             // The choice is made: `sig` is taken and blocked together with what
             // its handler asked for, in this hold, so no other thread sees the
             // one without the other.  The frame is written without the lock.
-            sig_state.block_for_handler(mask, sig, pid);
+            sig_state.block_for_handler(tid, mask, sig, pid);
             drop(procs);
 
             // ── User stack layout (growing downward) ─────────────────────
@@ -1828,7 +1992,8 @@ pub unsafe fn deliver_trap_signal_from_isr(
 
     let user_rsp = (*frame).rsp;
     let user_rflags = (*frame).rflags;
-    let saved_mask = sig_state.blocked;
+    let tid = crate::proc::current_tid();
+    let saved_mask = sig_state.blocked_by(tid);
 
     let restorer_addr = if restorer != 0 {
         restorer
@@ -1843,7 +2008,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
 
     // As on the system-call path: block for the handler in the hold that chose
     // it, then let the lock go before the frame is written.
-    sig_state.block_for_handler(saved_mask, signo, pid);
+    sig_state.block_for_handler(tid, saved_mask, signo, pid);
     drop(procs);
 
     // ── User stack layout (growing downward) ─────────────────────────────────

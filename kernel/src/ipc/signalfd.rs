@@ -2,7 +2,7 @@
 //!
 //! `signalfd4(fd, mask, sizemask, flags)` creates (or updates) a signalfd.
 //! The fd becomes readable (POLLIN) whenever a signal matching the sigmask
-//! is pending for the calling process.  `read()` returns one or more
+//! is pending for the calling process or thread.  `read()` returns one or more
 //! `signalfd_siginfo` records (128 bytes each), dequeuing each signal.
 
 extern crate alloc;
@@ -92,7 +92,8 @@ pub fn update_mask(id: u64, sigmask: u64) {
     }
 }
 
-/// Return true if any signal matching the mask is pending for the process.
+/// Return true if any signal matching the mask is pending for the process, or for
+/// the calling thread if it belongs to that process.
 pub fn is_readable(id: u64) -> bool {
     let entry = {
         let table = TABLE.lock();
@@ -101,10 +102,11 @@ pub fn is_readable(id: u64) -> bool {
             _ => return false,
         }
     };
+    let tid = crate::proc::current_tid();
     let procs = crate::proc::PROCESS_TABLE.lock();
     procs.iter()
         .find(|p| p.pid == entry.pid)
-        .map(|p| p.signal_state.as_ref().map_or(false, |ss| ss.pending & entry.sigmask != 0))
+        .map(|p| p.signal_state.as_ref().map_or(false, |ss| ss.pending_for(tid) & entry.sigmask != 0))
         .unwrap_or(false)
 }
 
@@ -138,7 +140,7 @@ pub fn read(id: u64, buf: *mut u8, count: usize) -> Result<usize, i64> {
                     let ss = match p.signal_state.as_mut() {
                         Some(s) => s, None => break,
                     };
-                    match ss.take_from_set(entry.sigmask, p.pid) {
+                    match ss.take_from_set(crate::proc::current_tid(), entry.sigmask, p.pid) {
                         Some(sig) => sig as u32, None => break,
                     }
                 }

@@ -270,7 +270,7 @@ struct Facts {
     faults: u64,
     memory: Memory,
     rss_limit: u64,
-    pending: u64,
+    pending: [u64; 2], // for the thread alone, for the process
     blocked: u64,
     ignored: u64,
     caught: u64,
@@ -321,6 +321,7 @@ fn facts(pid: Pid, tid: Option<Tid>) -> Option<Facts> {
         let p = procs.iter().find(|p| p.pid == pid)?;
         let signals = p.signal_state.as_ref();
         let (ignored, caught) = signals.map_or((0, 0), dispositions);
+        let shown = tid.or(p.threads.first().copied()).unwrap_or(0);
         let groups = p.supplementary_groups.iter().map(|g| format!("{} ", g)).collect();
         (Facts {
             pid,
@@ -341,8 +342,8 @@ fn facts(pid: Pid, tid: Option<Tid>) -> Option<Facts> {
             faults: 0,
             memory: memory_of(&procs, pid),
             rss_limit: p.rlimits_soft[5],
-            pending: signals.map_or(0, |s| s.pending),
-            blocked: signals.map_or(0, |s| s.blocked),
+            pending: signals.map_or([0; 2], |s| [s.pending_alone(shown), s.pending]),
+            blocked: signals.map_or(0, |s| s.blocked_by(shown)),
             ignored,
             caught,
             pending_limit: p.rlimits_soft[11],
@@ -405,7 +406,7 @@ fn stat_line(f: &Facts) -> Vec<u8> {
          {} {} {} {} 0 0 0 {} {} 0 0 0 0 0 0 0 0 0 0 0 0 {}\n",
         f.state, f.ppid, f.pgid, f.sid, f.faults, f.time[0], f.time[1],
         f.threads, f.start, f.memory.size, f.memory.resident / 4096, f.rss_limit,
-        low(f.pending), low(f.blocked), low(f.ignored), low(f.caught),
+        low(f.pending[0] | f.pending[1]), low(f.blocked), low(f.ignored), low(f.caught),
         crate::signal::SIGCHLD, f.last_cpu, f.wait_status,
     );
     [format!("{} (", f.id).as_bytes(), &f.comm, after_name.as_bytes()].concat()
@@ -464,7 +465,7 @@ fn status_text(f: &Facts) -> Vec<u8> {
          NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nSpeculation_Store_Bypass:\tunknown\n\
          Cpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-        f.threads, f.pending_limit, f.pending, f.pending, f.blocked, f.ignored, f.caught,
+        f.threads, f.pending_limit, f.pending[0], f.pending[1], f.blocked, f.ignored, f.caught,
         0, f.capabilities[0], f.capabilities[1], f.capabilities[0], 0,
         f.no_new_privs as u8, u64::MAX >> (64 - cpus), cpu_list,
     );

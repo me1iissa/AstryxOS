@@ -2421,6 +2421,7 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
             // as the swap, so no signal finds the new image with old handlers,
             // and a call that fails has changed nothing.
             if let Some(ss) = p.signal_state.as_mut() {
+                ss.keep_only_thread(crate::proc::current_tid(), pid);
                 ss.reset_caught_for_pid(pid);
             }
             p.info.cmdline = crate::proc::join_strings(&argv_owned);
@@ -6229,12 +6230,13 @@ pub(crate) fn sys_sigprocmask(how: u32, new_mask: u64) -> i64 {
         None => return -1,
     };
 
-    let old_mask = sig_state.blocked;
+    let tid = crate::proc::current_tid();
+    let old_mask = sig_state.blocked_by(tid);
 
     match how {
-        SIG_BLOCK => sig_state.set_blocked_for_pid(old_mask | new_mask, pid),
-        SIG_UNBLOCK => sig_state.set_blocked_for_pid(old_mask & !new_mask, pid),
-        SIG_SETMASK => sig_state.set_blocked_for_pid(new_mask, pid),
+        SIG_BLOCK => sig_state.set_blocked_by(tid, old_mask | new_mask, pid),
+        SIG_UNBLOCK => sig_state.set_blocked_by(tid, old_mask & !new_mask, pid),
+        SIG_SETMASK => sig_state.set_blocked_by(tid, new_mask, pid),
         _ => return -22,
     }
 
@@ -6368,7 +6370,7 @@ pub(crate) fn sys_sigreturn() -> i64 {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
         if let Some(proc_entry) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(ref mut ss) = proc_entry.signal_state {
-                ss.set_blocked_for_pid(saved_mask, pid);
+                ss.set_blocked_by(crate::proc::current_tid(), saved_mask, pid);
             }
         }
     }

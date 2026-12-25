@@ -8741,12 +8741,13 @@ fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -
             Some(s) => s,
             None => return -1,
         };
-        let prior = sig_state.blocked;
+        let tid = crate::proc::current_tid();
+        let prior = sig_state.blocked_by(tid);
         if let Some(nm) = new_mask {
             match how {
-                SIG_BLOCK => sig_state.set_blocked_for_pid(prior | nm, pid),
-                SIG_UNBLOCK => sig_state.set_blocked_for_pid(prior & !nm, pid),
-                SIG_SETMASK => sig_state.set_blocked_for_pid(nm, pid),
+                SIG_BLOCK => sig_state.set_blocked_by(tid, prior | nm, pid),
+                SIG_UNBLOCK => sig_state.set_blocked_by(tid, prior & !nm, pid),
+                SIG_SETMASK => sig_state.set_blocked_by(tid, nm, pid),
                 _ => unreachable!(), // already validated above
             }
         }
@@ -8768,18 +8769,19 @@ fn sys_rt_sigprocmask_linux(how: u64, set: u64, oldset: u64, _sigsetsize: u64) -
 
 /// rt_sigpending for Linux ABI.
 ///
-/// Per `sigpending(2)`: stores the signals that are both pending and blocked
-/// from delivery.  As in `sys_rt_sigprocmask_linux`, user memory is written
+/// Per `sigpending(2)`: stores the signals that are pending for the process or the
+/// calling thread and blocked by this thread.  As in `sys_rt_sigprocmask_linux`, user memory is written
 /// only after `PROCESS_TABLE` is released.
 fn sys_rt_sigpending_linux(set: u64, sigsetsize: u64) -> i64 {
     if sigsetsize != 8 {
         return -22; // EINVAL — the x86-64 kernel sigset_t is 8 bytes
     }
     let pid = crate::proc::current_pid_lockless();
+    let tid = crate::proc::current_tid();
     let waiting = crate::proc::PROCESS_TABLE.lock().iter()
         .find(|p| p.pid == pid)
         .and_then(|p| p.signal_state.as_ref())
-        .map_or(0, |s| s.pending & s.blocked);
+        .map_or(0, |s| s.pending_for(tid) & s.blocked_by(tid));
     if crate::syscall::copy_to_user(set, &waiting.to_le_bytes()) { 0 } else { -14 }
 }
 
