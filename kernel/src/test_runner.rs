@@ -2053,6 +2053,9 @@ pub fn run() -> ! {
     total += 1;
     if test_threads_give_up_same_pages() { passed += 1; }
 
+    total += 1;
+    if test_fault_counts_frame_before_installing() { passed += 1; }
+
     // ── Test 79: syscall completeness — fcntl FD_CLOEXEC, fsync, fd table ────
 
     total += 1;
@@ -37618,6 +37621,56 @@ fn test_shmat_refuses_range_being_unmapped() -> bool {
     }
     test_pass!(NAME);
     true
+}
+
+/// What a fork would find at the moment the entry for `GU_PAGE[0]` appears.
+fn fc_look_at_install(va: u64, frame: u64) {
+    use crate::syscall::map_fixed_test_hook as hook;
+    use core::sync::atomic::Ordering::SeqCst;
+    if va != GU_PAGE[0].load(SeqCst) { return hook::arm(&hook::IN_INSTALL, fc_look_at_install); }
+    GU_SEEN.store(crate::mm::refcount::page_ref_count(frame) as u64, SeqCst);
+}
+
+/// A fault that gives a page a frame of its own counts the entry's reference before
+/// the entry appears, because another thread's fork() may share the frame from then
+/// on (POSIX.1-2017 fork()).
+fn test_fault_counts_frame_before_installing() -> bool {
+    use crate::syscall::{dispatch_linux_kernel as call, map_fixed_test_hook as hook};
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "a fault counts its frame before it installs it";
+    const PATH: &str = "/tmp/fault_count";
+    const NONE: u64 = u64::MAX;
+    test_header!(NAME);
+    let text = [0x5Au8; 0x1000];
+    let fd = crate::syscall::sys_open_test(PATH, 0x242); // O_RDWR|O_CREAT|O_TRUNC
+    let wrote = crate::syscall::sys_write_test(fd as usize, text.as_ptr(), text.len());
+    let mut ok = wrote == 0x1000;
+    // MAP_PRIVATE, and writable: the page gets a copy at the first access.
+    for (what, flags, fd, byte) in [("file page, read in", 0x02, fd as u64, 0x5A),
+        ("file page, cached", 0x02, fd as u64, 0x5A), ("anonymous page", 0x22, NONE, 0)]
+    {
+        let va = call(9, 0, 0x1000, 3, flags, fd, 0);
+        if va <= 0 { test_fail!(NAME, "{}: mmap returned {}", what, va); ok = false; continue; }
+        GU_PAGE[0].store(va as u64, SeqCst);
+        GU_SEEN.store(NONE, SeqCst);
+        hook::arm(&hook::IN_INSTALL, fc_look_at_install);
+        let mut got = [!byte; 1];
+        let read = crate::mm::uaccess::copy_in_user(&mut got, va as u64);
+        hook::IN_INSTALL.store(0, SeqCst);
+        let (cr3, _) = mf_look(va as u64);
+        let after = crate::mm::vmm::virt_to_phys_in(cr3, va as u64)
+            .map_or(0, crate::mm::refcount::page_ref_count);
+        let seen = GU_SEEN.load(SeqCst);
+        let good = read.is_ok() && got == [byte] && seen == 1 && after == 1;
+        test_println!("  {}: read {:?} {:#x}, count at the install {}, after the fault {} {}",
+            what, read, got[0], seen as i64, after, if good { "✓" } else { "✗" });
+        ok &= good;
+        call(11, va as u64, 0x1000, 0, 0, 0, 0);
+    }
+    crate::syscall::sys_close_test(fd as usize);
+    let _ = crate::vfs::remove(PATH);
+    if ok { test_pass!(NAME); } else { test_fail!(NAME, "see the lines above"); }
+    ok
 }
 
 // ── Test 79: fcntl FD_CLOEXEC + fsync + getsockopt ───────────────────────────
