@@ -914,8 +914,20 @@ pub(super) fn take_button(srv: &mut Server, top: u32) -> Option<(i32, i32)> {
     Some((x as i32, y as i32))
 }
 
-/// The user takes the keyboard and the pointer back: active grabs end, whichever
-/// client has them, and no input stays held back.  A grab that ends with the release of
+/// Whether each client whose active grab [`end_grabs`] would interfere with owns one of
+/// these windows.  A grab that ends with the release of a button or key, and freezes
+/// nothing, is not interfered with.
+pub(super) fn grabs_belong_to(srv: &Server, windows: &[u32]) -> bool {
+    [PTR, KBD].into_iter().all(|d| {
+        let Some(g) = &srv.seat.dev[d].grab else { return true };
+        let harmless = g.until != Until::Request && srv.seat.dev.iter().all(|dev| !dev.frozen_by[d]);
+        harmless || srv.clients[g.slot].as_ref().map_or(true, |c| windows.iter().any(|&w| c.owns_id(w)))
+    })
+}
+
+/// The user takes the keyboard and the pointer back: active grabs end, and no input
+/// stays held back.  The caller has seen to it that they are of clients from which it
+/// may be taken ([`grabs_belong_to`]).  A grab that ends with the release of
 /// a button or key goes on until then, so that its client hears of that.
 pub(super) fn end_grabs(srv: &mut Server) {
     let t = Tree::build(srv);

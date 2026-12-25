@@ -1778,6 +1778,9 @@ pub fn run() -> ! {
     if test_xwm_leave_fullscreen() { passed += 1; }
 
     total += 1;
+    if test_xwm_grabs_of_others() { passed += 1; }
+
+    total += 1;
     if test_xwm_own_title_bar() { passed += 1; }
 
     total += 1;
@@ -32426,6 +32429,118 @@ fn test_xwm_leave_fullscreen() -> bool {
             c.sync_clean()?;
             crate::gui::input::test_feed_scancodes(ALT_F11);
             x11_want!(xwm_frame(win) != whole && xwm_frame(above) == whole, "active: {:?}, on top: {:?}", xwm_frame(win), xwm_frame(above));
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Alt+F11 while another client than that of the fullscreen window has the input, as a
+/// screen locker does.
+fn test_xwm_grabs_of_others() -> bool {
+    const NAME: &str = "X11 frames: Alt+F11 leaves the grabs of other clients alone";
+    test_header!(NAME);
+    const A: &[u8] = &[0x1E, 0x9E];
+    const ALT_F11: &[u8] = &[0x38, 0x57, 0xD7, 0xB8];
+    /// The key and button events a client got.
+    fn input_of(c: &mut X11TestClient) -> Result<alloc::vec::Vec<(u8, u8)>, alloc::string::String> {
+        c.sync_clean()?;
+        Ok(c.events.drain(..).filter(|e| matches!(e[0], 2..=5)).map(|e| (e[0], e[1])).collect())
+    }
+    fn run() -> X11Check {
+        let desk = XwmTest::start();
+        let (sw, sh) = crate::wm::desktop::screen_size();
+        let full = x11_atom("_NET_WM_STATE_FULLSCREEN");
+        const MASK: u32 = X11_STRUCTURE | X11_KEYS | X11_BUTTONS;
+        for kind in ["fullscreen", "borderless"] { for active in ["it", "another program", "a native window"] {
+            // How the locker holds the input: grabs with its window over the screen, with an
+            // InputOnly one, or with a small one, and the window alone, its grabs not made yet.
+            for hold in ["window", "input only", "small", "frozen", "no grab"] {
+                let what = alloc::format!("{}, active: {}, locker: {}", kind, active, hold);
+                let native = NativeWindow::new("Native", (700, 300), (200, 100), 0);
+                let (mut l, mut a, mut o) = (x11_open()?, x11_open()?, x11_open()?);
+                let win = a.create(1, 1, (0, 0), if kind == "borderless" { (sw, sh) } else { (400, 300) }, MASK);
+                if kind == "borderless" { a.req32(18, 0, &[win, x11_atom("_MOTIF_WM_HINTS"), x11_atom("_MOTIF_WM_HINTS"), 32, 5, 2, 0, 0, 0, 0]); }
+                a.req32(8, 0, &[win]);
+                if kind == "fullscreen" { xwm_ask(&mut a, win, "_NET_WM_STATE", [1, full, 0, 1, 0]); }
+                x11_want!(xwm_frame(win) == Some((0, 0, sw, sh)), "{}: {:?}", what, xwm_frame(win));
+                let small = o.show(1, 1, (500, 300), (200, 100), MASK);
+                match active {
+                    "it" => crate::x11::frame::activate(crate::x11::frame::test_frame(win).ok_or("no frame")?),
+                    "another program" => crate::x11::frame::activate(crate::x11::frame::test_frame(small).ok_or("no frame")?),
+                    _ => crate::x11::frame::activate(native.0),
+                }
+                let lock = l.base + 1;
+                let (size, class) = match hold { "small" => (50 | 50 << 16, 1), "input only" => (sw | sh << 16, 2), _ => (sw | sh << 16, 1) };
+                // Override-redirect, and the event mask.
+                l.req32(1, 0, &[lock, 1, 0, size, class << 16, 0, 0x0A00, 1, X11_KEYS | X11_BUTTONS]);
+                l.req32(8, 0, &[lock]);
+                if hold != "no grab" {
+                    let sync = hold == "frozen";
+                    let status = l.grab(lock, false, Some(12), false, 0)? + l.grab(lock, false, None, sync, 0)?;
+                    x11_want!(status == 0, "{}: no grab", what);
+                }
+                for c in [&mut l, &mut a, &mut o] { input_of(c)?; }
+                native.posted(0);
+                let before = crate::wm::window::get_active_window();
+
+                crate::gui::input::test_feed_scancodes(ALT_F11);
+                x11_want!(xwm_frame(win) == Some((0, 0, sw, sh)), "{}: changed to {:?}", what, xwm_frame(win));
+                if hold == "no grab" {
+                    // The key is that of whoever has the focus, as any other.
+                    let n = input_of(&mut a)?.len() + input_of(&mut o)?.len();
+                    x11_want!(n == if active == "a native window" { 0 } else { 4 }, "{}: {} events", what, n);
+                    continue;
+                }
+                if hold == "frozen" {
+                    x11_want!(input_of(&mut l)?.is_empty(), "{}: thawed", what);
+                    l.req32(35, 3, &[0]); // AllowEvents: AsyncKeyboard
+                }
+                let got = input_of(&mut l)?;
+                x11_want!(got == [(2, 64), (2, 95), (3, 95), (3, 64)], "{}: the locker got {:?}", what, got);
+                // What comes next is the locker's, too.
+                for mask in [None, Some(4)] {
+                    let status = o.grab(X11_ROOT, false, mask, false, 0)?;
+                    x11_want!(status == 1, "{}: the locker lost a grab ({})", what, status);
+                }
+                crate::gui::input::test_feed_scancodes(A);
+                xwm_click(600, 350);
+                let got = input_of(&mut l)?;
+                x11_want!(got == [(2, 38), (3, 38), (4, 1), (5, 1)], "{}: then the locker got {:?}", what, got);
+                x11_want!(input_of(&mut a)?.is_empty() && input_of(&mut o)?.is_empty(), "{}: another client got input", what);
+                let keys = core::iter::from_fn(|| crate::msg::queue::get_message(native.0))
+                    .filter(|m| matches!(m.msg, crate::msg::message::WM_KEYDOWN | crate::msg::message::WM_KEYUP | crate::msg::message::WM_LBUTTONDOWN)).count();
+                x11_want!(keys == 0, "{}: the native window got {} messages", what, keys);
+                x11_want!(hold == "small" || hold == "input only" || crate::wm::window::get_active_window() == before, "{}: another window is active", what);
+                // Without the locker the key works again.
+                drop(l);
+                crate::x11::poll();
+                crate::gui::input::test_feed_scancodes(ALT_F11);
+                x11_want!(xwm_frame(win) != Some((0, 0, sw, sh)), "{}: the key does nothing afterwards", what);
+            }
+        } }
+        crate::x11::poll();
+        {
+            // One that hangs with grabs, above another fullscreen one that is active: it is
+            // the one to be taken out, and not the other.
+            let (mut c, mut other) = (x11_open()?, x11_open()?);
+            let under = other.show(1, 1, (100, 100), (200, 100), 0);
+            let top = c.show(1, 1, (300, 200), (200, 100), 0);
+            for (c, w) in [(&mut other, under), (&mut c, top)] { xwm_ask(c, w, "_NET_WM_STATE", [1, full, 0, 1, 0]); }
+            other.req32(42, 1, &[under, 0]);
+            other.sync_clean()?;
+            x11_want!(crate::wm::window::get_active_window() == crate::x11::frame::test_frame(under), "the lower one is not active");
+            let status = c.grab(top, false, None, true, 0)?;
+            x11_want!(status == 0, "no grab");
+            crate::gui::input::test_feed_scancodes(ALT_F11);
+            x11_want!(xwm_frame(top) == Some((300, 200, 202, 134)) && xwm_frame(under) == Some((0, 0, sw, sh)), "on top {:?}, active {:?}", xwm_frame(top), xwm_frame(under));
+            // A button held down in another client's window is no such grab.
+            let small = c.show(2, 1, (500, 300), (200, 100), X11_BUTTONS);
+            for b in [0, 1] { xwm_pointer(600, 380, b); }
+            crate::gui::input::test_feed_scancodes(ALT_F11);
+            xwm_pointer(600, 380, 0);
+            x11_want!(xwm_frame(under) == Some((100, 100, 202, 134)), "with a button down: {:?}", xwm_frame(under));
+            x11_want!(input_of(&mut c)? == [(4, 1), (5, 1)], "the press and the release in {:#x}", small);
         }
         desk.clean()
     }
