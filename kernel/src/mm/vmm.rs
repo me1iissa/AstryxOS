@@ -747,7 +747,16 @@ pub fn map_page_in_fault_path(pml4_phys: u64, virt_addr: u64, phys_addr: u64, fl
 /// after the `mm_sem` acquisition, which the two wrappers perform differently.
 /// Takes `VMM_LOCK` itself, preserving the `mm_sem` (outer) → `VMM_LOCK`
 /// (inner) ordering documented on `VmSpace::mm_sem`.
+///
+/// A user mapping above the user half is refused, whatever the caller checked:
+/// its page tables would be the kernel's, which every address space shares, or,
+/// for a non-canonical address, the entry of some other address (the walk only
+/// looks at bits 47:12; Intel SDM Vol. 3A §4.5).
 fn map_page_in_impl(pml4_phys: u64, virt_addr: u64, phys_addr: u64, flags: u64) -> bool {
+    if flags & PAGE_USER != 0 && virt_addr >> 47 != 0 {
+        crate::serial_println!("[VMM] refused a user mapping at {:#x}", virt_addr);
+        return false;
+    }
     let _lock = VMM_LOCK.lock();
 
     let pml4_idx = ((virt_addr >> 39) & 0x1FF) as usize;

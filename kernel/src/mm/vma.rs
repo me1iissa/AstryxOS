@@ -1583,10 +1583,10 @@ impl VmSpace {
 
     /// Insert the VMAs an ELF load produced.  One the list rejects (it overlaps
     /// an earlier one) is dropped, which is harmless when the earlier VMAs
-    /// already cover its pages (the TLS block inside the stack-growth area),
-    /// but otherwise leaves loader-mapped pages that no mapping describes:
-    /// mprotect(2) then reports them unmapped (ENOMEM), which a dynamic loader
-    /// treats as fatal.  That case is logged so it cannot pass silently.
+    /// already cover its pages, but otherwise leaves loader-mapped pages that no
+    /// mapping describes: mprotect(2) then reports them unmapped (ENOMEM), which a
+    /// dynamic loader treats as fatal.  That case is logged so it cannot pass
+    /// silently.
     pub fn insert_loader_vmas(&mut self, vmas: alloc::vec::Vec<VmArea>) {
         for vma in vmas {
             let (base, end, name) = (vma.base, vma.end(), vma.name);

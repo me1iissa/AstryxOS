@@ -472,8 +472,13 @@ pub fn load_pe(data: &[u8], cr3: u64, stub_page_va: u64) -> Result<PeLoadResult,
     let preferred_base = oh.image_base;
     let image_size = oh.size_of_image as u64;
 
-    // Validate address space constraints (must be in user lower half)
-    if preferred_base >= 0xFFFF_8000_0000_0000 || preferred_base + image_size >= 0xFFFF_8000_0000_0000 {
+    // The image, and below each section, must lie in the user half.
+    let outside_user = |va: u64, len: u64| crate::syscall::user_page_range(va, len).is_err();
+    if outside_user(preferred_base, image_size.max(oh.size_of_headers as u64)) {
+        return Err(PeError::BadImageBase);
+    }
+    // The entry point is an address in the image (0: a DLL without one).
+    if oh.address_of_entry_point >= oh.size_of_image {
         return Err(PeError::BadImageBase);
     }
 
@@ -487,9 +492,7 @@ pub fn load_pe(data: &[u8], cr3: u64, stub_page_va: u64) -> Result<PeLoadResult,
         let offset = crate::security::rand::aslr_page_offset(28);
         let candidate = preferred_base.saturating_add(offset);
         // Stay within user lower-half.
-        if candidate >= 0xFFFF_8000_0000_0000
-            || candidate.saturating_add(image_size) >= 0xFFFF_8000_0000_0000
-        {
+        if outside_user(candidate, image_size.max(oh.size_of_headers as u64)) {
             preferred_base
         } else {
             candidate
@@ -537,6 +540,9 @@ pub fn load_pe(data: &[u8], cr3: u64, stub_page_va: u64) -> Result<PeLoadResult,
             sh.virtual_size.max(sh.size_of_raw_data) as u64,
             pmm::PAGE_SIZE as u64,
         );
+        if outside_user(sect_va, sect_vsz) {
+            return Err(PeError::BadImageBase);
+        }
         let n_pages   = (sect_vsz / pmm::PAGE_SIZE as u64) as usize;
 
         // Page protection from section characteristics.
@@ -639,7 +645,7 @@ fn rva_to_file_offset(rva: u32, data: &[u8], oh: &ImageOptionalHeader64) -> Opti
     for i in 0..n {
         let sh: ImageSectionHeader = read_struct(data, sh_off + i * sh_size)?;
         if rva >= sh.virtual_address
-            && rva < sh.virtual_address + sh.size_of_raw_data.max(sh.virtual_size)
+            && rva - sh.virtual_address < sh.size_of_raw_data.max(sh.virtual_size)
         {
             let off = (rva - sh.virtual_address) as usize + sh.pointer_to_raw_data as usize;
             return Some(off);
@@ -678,6 +684,13 @@ unsafe fn read_u32_virt(cr3: u64, va: u64) -> u32 {
     frames(cr3, va, 4).map_or(0, |f| u32::from_le_bytes(vmm::read_operand(f)))
 }
 
+/// Whether the `len` bytes at `va` are in the image loaded at `load_base`.  The
+/// file names the places to patch; anywhere else is not its to change, and
+/// beyond the user half the lookup would find the kernel's own pages.
+fn in_image(oh: &ImageOptionalHeader64, load_base: u64, va: u64, len: u64) -> bool {
+    va.checked_sub(load_base).is_some_and(|rva| rva + len <= oh.size_of_image as u64)
+}
+
 /// Apply base relocations after loading at `load_base` instead of `preferred_base`.
 fn apply_relocations(
     data:      &[u8],
@@ -709,6 +722,14 @@ fn apply_relocations(
             let rel_type = (entry >> 12) as u8;
             let rel_off  = (entry & 0x0FFF) as u64;
             let target_va = page_va + rel_off;
+            let width = match rel_type {
+                IMAGE_REL_BASED_DIR64 => 8,
+                IMAGE_REL_BASED_HIGHLOW => 4,
+                _ => 0,
+            };
+            if width != 0 && !in_image(oh, load_base, target_va, width) {
+                return Err(PeError::BadRelocation);
+            }
             match rel_type {
                 IMAGE_REL_BASED_ABSOLUTE => {
                     // No-op padding
@@ -819,6 +840,9 @@ fn resolve_imports(
                 }
             };
 
+            if !in_image(oh, load_base, iat_va, 8) {
+                return Err(PeError::BadSymbolName);
+            }
             // Write stub address into loaded IAT via PHYS_OFF (no CR3 switch)
             if stub_addr != 0 {
                 unsafe { write_u64_virt(cr3, iat_va, stub_addr); }
