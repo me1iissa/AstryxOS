@@ -1763,6 +1763,15 @@ pub fn run() -> ! {
     if test_xwm_title() { passed += 1; }
 
     total += 1;
+    if test_xwm_resize() { passed += 1; }
+
+    total += 1;
+    if test_xwm_maximize() { passed += 1; }
+
+    total += 1;
+    if test_xwm_first_size() { passed += 1; }
+
+    total += 1;
     if test_x11_resource_ids() { passed += 1; }
 
     total += 1;
@@ -30947,6 +30956,30 @@ fn test_xwm_frame_geometry() -> bool {
             c.req32(12, 0, &[win, 3, 300, 250]);
             let got = xwm_events(&mut c, win)?;
             x11_want!(got == [(SYNTHETIC, 301, 283)], "events when nothing changes: {:?}", got);
+            // A restack is told like a move (ICCCM 4.1.5), a request for the place it
+            // has already like no change.  Another border width is told like a size.
+            let other = c.show(7, 1, (300, 250), (60, 60), 0);
+            xwm_events(&mut c, win)?;
+            for (mask, value, want) in [
+                (0x40, 1, &[][..]),                          // below, where it is
+                (0x40, 0, &[(REAL, 301, 283)]),              // above all
+                (0x40, 0, &[]),                              // the same again
+                (0x40, 1, &[(REAL, 301, 283)]),
+                (0x10, 0, &[]),
+            ] {
+                c.req32(12, 0, &[win, mask, value]);
+                let mut want = want.to_vec();
+                want.push((SYNTHETIC, 301, 283));
+                let got = xwm_events(&mut c, win)?;
+                x11_want!(got.iter().filter(|e| e.0 != 12).eq(want.iter()), "events for {:#x} = {}: {:?}, want {:?}", mask, value, got, want);
+                crate::x11::frame::test_check()?;
+            }
+            for width in [3, 0] {
+                c.req32(12, 0, &[win, 0x10, width]);
+                let got = xwm_events(&mut c, win)?;
+                x11_want!(got.iter().filter(|e| e.0 != 12).eq([(REAL, 301, 283)].iter()), "events for border width {}: {:?}", width, got);
+            }
+            c.req32(4, 0, &[other]);
             c.req32(12, 0, &[win, 0xC, 200, 100]);
             x11_want!(xwm_frame(win) == Some((300, 250, 202, 134)), "resized by its client: {:?}", xwm_frame(win));
             let got = xwm_events(&mut c, win)?;
@@ -31438,6 +31471,415 @@ fn test_xwm_title() -> bool {
             set(&mut c, win, net, utf8, &[0xFF; 5000]);
             x11_want!(title(win).map(|t| t.len()) == Some(128), "a long title: {:?}", title(win));
             c.sync_clean()?;
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Set WM_NORMAL_HINTS; `hints` gives words of the property by their place in it.
+fn xwm_hints(c: &mut X11TestClient, win: u32, flags: u32, hints: &[(usize, i32)]) {
+    let mut words = [0u32; 18];
+    words[0] = flags;
+    for &(i, v) in hints { words[i] = v as u32; }
+    let mut body = alloc::vec![win, 40, 41, 32, 18];
+    body.extend_from_slice(&words);
+    c.req32(18, 0, &body);
+}
+
+/// The grip of a frame at an edge or a corner: -1 is left or top, 1 right or
+/// bottom.  It is the third pixel from the edge, which is part of the contents
+/// except at the top.
+fn xwm_grip((x, y, w, h): (i32, i32, u32, u32), (ex, ey): (i32, i32)) -> (i32, i32) {
+    let on = |edge: i32, at: i32, len: u32| match edge { -1 => at + 2, 1 => at + len as i32 - 3, _ => at + len as i32 / 2 };
+    (on(ex, x, w), on(ey, y, h))
+}
+
+/// Pull an edge or a corner of a frame by `dx`, `dy` and let go.
+fn xwm_pull(id: u32, edge: (i32, i32), (dx, dy): (i32, i32)) -> Result<(i32, i32, u32, u32), alloc::string::String> {
+    let (x, y) = xwm_grip(xwm_frame(id).ok_or("no frame")?, edge);
+    for (x, y, button) in [(x, y, 0), (x, y, 1), (x + dx, y + dy, 1), (x + dx, y + dy, 0)] {
+        xwm_pointer(x, y, button);
+        crate::x11::frame::test_check()?;
+    }
+    x11_want!(!crate::gui::interaction::is_dragging(), "the release did not end the resizing");
+    xwm_frame(id).ok_or_else(|| "the frame has gone".into())
+}
+
+/// The border of a frame resizes the window within the limits its client sets.
+fn test_xwm_resize() -> bool {
+    const NAME: &str = "X11 frames: resizing by the border, size hints, number of steps";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const REAL: u8 = 22;
+        const GREEN: u32 = 0x22AA33;
+        const PARTS: [(i32, i32); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
+        let desk = XwmTest::start();
+        {
+            let mut below = x11_open()?;
+            let low = below.show(1, 1, (250, 150), (500, 400), X11_EXPOSURE);
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (300, 200), (214, 134), X11_STRUCTURE | X11_EXPOSURE | X11_BUTTONS);
+            c.req32(2, 0, &[win, 2, GREEN]);
+            let right = crate::wm::desktop::screen_size().0 as i32;
+            // Like a terminal: 4 pixels and cells of 7 by 13, here 30 by 10 of them,
+            // at least 25 by 5 and at most 60 by 22.  Neither limit is hit exactly.
+            let terminal = [(5, 4 + 7 * 24 + 1), (6, 4 + 13 * 4 + 1), (7, 4 + 7 * 60 + 6), (8, 4 + 13 * 22 + 12),
+                (9, 7), (10, 13), (15, 4), (16, 4)];
+            xwm_hints(&mut c, win, 0x170, &terminal);
+            c.req32(8, 0, &[win]);
+            let start = (300, 200, 216, 168);
+            x11_want!(xwm_frame(win) == Some(start), "at first: {:?}", xwm_frame(win));
+            xwm_events(&mut below, low)?;
+
+            for (ex, ey) in PARTS {
+                // Larger, smaller, beyond the maximum and below the minimum.  An edge
+                // that is not pulled does not move, whatever the pointer does.
+                for (by, cols, rows) in [((24, 30), 33, 12), ((-20, -14), 27, 8), ((600, 500), 60, 22), ((-190, -110), 25, 5)] {
+                    let by = (if ex < 0 { -by.0 } else { by.0 }, if ey < 0 { -by.1 } else { by.1 });
+                    // The place leaves room on all sides.
+                    c.req32(12, 0, &[win, 15, 400, 250, 214, 134]);
+                    let old = xwm_frame(win).ok_or("no frame")?;
+                    xwm_events(&mut c, win)?;
+                    let new = xwm_pull(win, (ex, ey), by)?;
+                    let size = (if ex == 0 { 216 } else { 2 + 4 + 7 * cols }, if ey == 0 { 168 } else { 34 + 4 + 13 * rows });
+                    let want = (if ex < 0 { old.0 + 216 - size.0 } else { old.0 }, if ey < 0 { old.1 + 168 - size.1 } else { old.1 },
+                        size.0 as u32, size.1 as u32);
+                    x11_want!(new == want, "edge {:?} pulled by {:?}: frame {:?}, want {:?}", (ex, ey), by, new, want);
+                    x11_want!(xwm_geometry(&mut c, win)? == [want.0 as i16 + 1, want.1 as i16 + 33, size.0 as i16 - 2, size.1 as i16 - 34],
+                        "edge {:?} pulled by {:?}: contents {:?}", (ex, ey), by, xwm_geometry(&mut c, win)?);
+                    let got = xwm_events(&mut c, win)?;
+                    let last = got.iter().rev().find(|e| e.0 != 12);
+                    x11_want!(last == Some(&(REAL, want.0 as i16 + 1, want.1 as i16 + 33)) && got.iter().all(|e| e.0 & 0x80 == 0),
+                        "edge {:?} pulled by {:?}: events {:?}", (ex, ey), by, got);
+                    x11_want!(got.last().map(|e| e.0) == Some(12), "edge {:?} pulled by {:?}: no Expose at the end", (ex, ey), by);
+                }
+            }
+            // The new part shows the background, and the window beneath was not told.
+            c.req32(12, 0, &[win, 15, 300, 200, 214, 134]);
+            xwm_events(&mut below, low)?;
+            xwm_pull(win, (1, 1), (140, 130))?;
+            xwm_pointer(1900, 5, 0);
+            x11_want!(xwm_screen(&[(310, 240), (630, 460)]) == [GREEN, GREEN], "the resized window on the screen");
+            xwm_pull(win, (1, 1), (-140, -130))?;
+            let got = xwm_events(&mut below, low)?;
+            x11_want!(got.is_empty(), "the window beneath was told: {:?}", got);
+            // A pull that gives no other size, and a click on the border, say nothing.
+            xwm_events(&mut c, win)?;
+            xwm_pull(win, (1, 1), (5, 9))?;
+            xwm_pull(win, (-1, 0), (0, 0))?;
+            let got = xwm_events(&mut c, win)?;
+            x11_want!(got.is_empty() && xwm_frame(win) == Some(start), "less than a step: {:?}, {:?}", got, xwm_frame(win));
+
+            // A slow drag, with a pointer that moves on every pass.
+            let (x, y) = xwm_grip(start, (1, 0));
+            xwm_pointer(x, y, 0);
+            xwm_pointer(x, y, 1);
+            let begin = crate::arch::x86_64::irq::get_ticks();
+            let mut asked = 0;
+            while crate::arch::x86_64::irq::get_ticks() < begin + 60 || asked < 50 {
+                asked += 1;
+                xwm_pointer(x + 7 * (asked % 30), y, 1);
+            }
+            xwm_pointer(x + 7 * 17, y, 0);
+            let lasted = (crate::arch::x86_64::irq::get_ticks() - begin) as usize;
+            let told = xwm_events(&mut c, win)?.iter().filter(|e| e.0 == REAL).count();
+            x11_want!(told <= lasted / 10 + 2, "{} sizes in {} ticks, for {} moves of the pointer", told, lasted, asked);
+            x11_want!(told >= 3, "only {} sizes in {} ticks", told, lasted);
+            x11_want!(xwm_frame(win) == Some((300, 200, 216 + 7 * 17, 168)), "the last size: {:?}", xwm_frame(win));
+
+            // The title bar stays within reach.
+            c.req32(12, 0, &[win, 15, 400, 20, 214, 134]);
+            let new = xwm_pull(win, (0, -1), (0, -22))?;
+            x11_want!(new.1 >= 0 && new.1 as u32 + new.3 == 188, "pulled above the screen: {:?}", new);
+            // The next size would leave 59 pixels of it.
+            c.req32(12, 0, &[win, 15, right as u32 - 220, 300, 424, 134]);
+            let new = xwm_pull(win, (-1, 0), (215, 0))?;
+            x11_want!(new == (right - 66, 300, 6 + 7 * 38, 168), "pulled to the right: {:?}", new);
+
+            // The base size counts as the minimum if that is missing, and the reverse.
+            for (flags, hints, want) in [
+                (0x140, &[(15, 200), (16, 100), (9, 50), (10, 40)][..], (200, 100)),
+                (0x050, &[(5, 190), (6, 90), (9, 50), (10, 40)], (190, 90)),
+                // Steps are counted from the base size up, so nothing is below it.
+                (0x150, &[(5, 150), (6, 50), (9, 7), (10, 13), (15, 200), (16, 100)], (200, 100)),
+                // Values that make no sense.
+                (0x170, &[(5, -7), (6, i32::MIN), (7, -1), (8, 0), (9, 0), (10, i32::MIN), (15, i32::MIN), (16, -3)], (148, 46)),
+                (0x170, &[(5, 200), (6, 100), (7, 100), (8, 50), (9, i32::MAX), (10, i32::MAX), (15, i32::MAX), (16, i32::MAX)], (300, 200)),
+            ] {
+                xwm_hints(&mut c, win, 0, &[]);
+                c.req32(12, 0, &[win, 15, 500, 300, 300, 200]);
+                xwm_hints(&mut c, win, flags, hints);
+                let grip = xwm_grip((500, 300, 302, 234), (1, 1));
+                for (x, y, button) in [(grip.0, grip.1, 0), (grip.0, grip.1, 1), (510, 310, 1), (510, 310, 0)] { xwm_pointer(x, y, button); }
+                let got = xwm_geometry(&mut c, win)?;
+                x11_want!((got[2], got[3]) == want, "hints {:#x} {:?}: smallest size {:?}", flags, hints, got);
+                crate::x11::frame::test_check()?;
+            }
+
+            // A window that its client made larger than its maximum would jump out of
+            // reach at the first pull: it stays as it is.
+            xwm_hints(&mut c, win, 0, &[]);
+            c.req32(12, 0, &[win, 15, right as u32 - 60, 300, 500, 200]);
+            let wide = xwm_frame(win);
+            x11_want!(wide == Some((right - 60, 300, 502, 234)), "at the right: {:?}", wide);
+            xwm_hints(&mut c, win, 0x20, &[(7, 200), (8, 5000)]);
+            let new = xwm_pull(win, (-1, 0), (-10, 0))?;
+            x11_want!(Some(new) == wide, "pulled out of reach: {:?}", new);
+
+            // Resized by its left edge and then moved back: the client hears of that,
+            // although it was once told the same position.
+            xwm_hints(&mut c, win, 0, &[]);
+            c.req32(12, 0, &[win, 15, 300, 200, 214, 134]);
+            x11_want!(xwm_pull(win, (-1, 0), (-40, 0))? == (260, 200, 256, 168), "pulled to the left: {:?}", xwm_frame(win));
+            xwm_events(&mut c, win)?;
+            for (x, button) in [(350, 0), (350, 1), (390, 1), (390, 0)] { xwm_pointer(x, 216, button); }
+            let got = xwm_events(&mut c, win)?;
+            x11_want!(xwm_frame(win) == Some((300, 200, 256, 168)) && got.last() == Some(&(REAL | 0x80, 301, 233)),
+                "moved back: {:?}, events {:?}", xwm_frame(win), got);
+
+            // The client makes it higher while its right edge is pulled.
+            c.req32(12, 0, &[win, 15, 300, 200, 214, 134]);
+            let (x, y) = xwm_grip(start, (1, 0));
+            xwm_pointer(x, y, 0);
+            xwm_pointer(x, y, 1);
+            c.req32(12, 0, &[win, 8, 234]);
+            xwm_pointer(x + 50, y, 1);
+            xwm_pointer(x + 50, y, 0);
+            x11_want!(xwm_frame(win) == Some((300, 200, 266, 268)), "made higher in a drag: {:?}", xwm_frame(win));
+
+            // The form of the hints from before the ICCCM: 15 words, without a base
+            // size and a gravity, whatever the flags say.
+            c.req32(12, 0, &[win, 15, 300, 200, 214, 134]);
+            let mut old = [0u32; 20];
+            old[..6].copy_from_slice(&[win, 40, 41, 32, 15, 0x370]);
+            for (i, v) in [(5, 200), (6, 120), (7, 230), (8, 150), (9, 10), (10, 10)] { old[5 + i] = v; }
+            c.req32(18, 0, &old);
+            let new = xwm_pull(win, (1, 1), (-100, -100))?;
+            x11_want!(new == (300, 200, 202, 154), "smallest size in 15 words: {:?}", new);
+            let new = xwm_pull(win, (1, 1), (100, 100))?;
+            x11_want!(new == (300, 200, 232, 184), "largest size in 15 words: {:?}", new);
+
+            // One size only: the border is no grip, and all of the contents belong to
+            // the client.  The hints count as they are at the moment.
+            c.req32(12, 0, &[win, 15, 300, 200, 214, 134]);
+            xwm_hints(&mut c, win, 0x30, &[(5, 214), (6, 134), (7, 214), (8, 134)]);
+            c.log()?;
+            xwm_pull(win, (-1, 0), (-40, 0))?;
+            x11_want!(xwm_frame(win) == Some(start), "a window of fixed size: {:?}", xwm_frame(win));
+            c.expect("the edge of the contents of that window", "press 1 w1>- 1,51; release 1 w1>- -39,51")?;
+            xwm_hints(&mut c, win, 0, &[]);
+            c.log()?;
+            let new = xwm_pull(win, (-1, 0), (-40, 0))?;
+            x11_want!(new == (260, 200, 256, 168), "resizable again: {:?}", new);
+            c.expect("a grip", "")?;
+
+            // The window goes away while it is resized.
+            let (x, y) = xwm_grip(new, (1, 1));
+            xwm_pointer(x, y, 0);
+            xwm_pointer(x, y, 1);
+            c.req32(4, 0, &[win]);
+            x11_want!(!crate::gui::interaction::is_dragging(), "a drag of a window that is gone");
+            xwm_pointer(x + 50, y + 50, 1);
+            xwm_pointer(x + 50, y + 50, 0);
+            crate::x11::frame::test_check()?;
+
+            // Native windows keep the opposite edge, too.
+            let native = NativeWindow::new("Resized", (600, 300), (300, 200), 0);
+            for (at, to, want) in [((601, 301), (561, 251), (560, 250, 340, 250)), ((561, 400), (950, 400), (750, 250, 150, 250))] {
+                for (p, button) in [(at, 0), (at, 1), (to, 1), (to, 0)] { xwm_pointer(p.0, p.1, button); }
+                let rect = crate::wm::get_window_rect(native.0);
+                x11_want!(rect == Some(want), "a native window pulled from {:?} to {:?}: {:?}", at, to, rect);
+            }
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// The maximize button fills the work area and gives back what was there before.
+fn test_xwm_maximize() -> bool {
+    const NAME: &str = "X11 frames: maximize and restore, and requests in between";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const REAL: u8 = 22;
+        const SYNTHETIC: u8 = 22 | 0x80;
+        /// Click on the maximize button, left of the close button.
+        fn button(frame: Option<(i32, i32, u32, u32)>) -> X11Check {
+            let (x, y, w, _) = frame.ok_or("no frame")?;
+            xwm_click(x + w as i32 - 1 - 46 - 23, y + 16);
+            crate::x11::frame::test_check()
+        }
+        let desk = XwmTest::start();
+        {
+            let screen = crate::wm::desktop::screen_size();
+            let (right, bottom) = (screen.0 as i32, screen.1 as i32 - 40); // the taskbar
+            let full = (0, 0, screen.0, screen.1 - 40);
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (300, 200), (215, 137), X11_STRUCTURE | X11_BUTTONS);
+            // The size is none of the preferred ones; neither is that of the work area.
+            xwm_hints(&mut c, win, 0x150, &[(5, 11), (6, 17), (9, 7), (10, 13), (15, 4), (16, 4)]);
+            c.req32(8, 0, &[win]);
+            for at in [(300, 200), (-150, bottom - 60)] {
+                c.req32(12, 0, &[win, 3, at.0 as u32, at.1 as u32]);
+                let before = xwm_frame(win);
+                x11_want!(before == Some((at.0, at.1, 217, 171)), "at first: {:?}", before);
+                xwm_events(&mut c, win)?;
+                button(before)?;
+                x11_want!(xwm_frame(win) == Some(full), "maximized: {:?}", xwm_frame(win));
+                x11_want!(xwm_geometry(&mut c, win)? == [1, 33, right as i16 - 2, bottom as i16 - 34], "contents: {:?}", xwm_geometry(&mut c, win)?);
+                let got = xwm_events(&mut c, win)?;
+                x11_want!(got == [(REAL, 1, 33)], "events when maximized: {:?}", got);
+
+                // Neither the border nor the title bar moves it now, and the client
+                // gets the outermost pixels of its window.
+                c.log()?;
+                for (grip, to) in [((2, 500), (300, 500)), ((right - 3, bottom - 4), (700, 600)), ((800, 2), (800, 300)), ((800, 16), (900, 400))] {
+                    for (p, button) in [(grip, 0), (grip, 1), (to, 1), (to, 0)] { xwm_pointer(p.0, p.1, button); }
+                    x11_want!(xwm_frame(win) == Some(full), "maximized and pulled at {:?}: {:?}", grip, xwm_frame(win));
+                }
+                c.expect("clicks at the edges", &alloc::format!("press 1 w1>- 1,467; release 1 w1>- 299,467; \
+                    press 1 w1>- {},{}; release 1 w1>- 699,567", right - 4, bottom - 37))?;
+
+                // The client asks for another place and size: it is told what it has.
+                for body in [&[win, 12, 500, 400][..], &[win, 3, 50, 60], &[win, 15, 9, 9, 100, 100]] {
+                    c.req32(12, 0, body);
+                    let got = xwm_events(&mut c, win)?;
+                    x11_want!(got == [(SYNTHETIC, 1, 33)] && xwm_frame(win) == Some(full),
+                        "ConfigureWindow {:?} while maximized: {:?}, frame {:?}", &body[1..], got, xwm_frame(win));
+                }
+                c.req32(12, 0, &[win, 4, 0]);
+                c.sync_error(2, 12, 0)?;
+
+                button(xwm_frame(win))?;
+                x11_want!(xwm_frame(win) == before, "restored: {:?}, want {:?}", xwm_frame(win), before);
+                let got = xwm_events(&mut c, win)?;
+                x11_want!(got == [(REAL, at.0 as i16 + 1, at.1 as i16 + 33)], "events when restored: {:?}", got);
+            }
+
+            // Unmapped while maximized, it goes back to the size it had.
+            c.req32(12, 0, &[win, 3, 300, 200]);
+            button(xwm_frame(win))?;
+            c.req32(10, 0, &[win]);
+            x11_want!(xwm_geometry(&mut c, win)? == [300, 200, 215, 137], "unmapped: {:?}", xwm_geometry(&mut c, win)?);
+            c.req32(8, 0, &[win]);
+            x11_want!(xwm_frame(win) == Some((300, 200, 217, 171)), "mapped again: {:?}", xwm_frame(win));
+            button(xwm_frame(win))?;
+            x11_want!(xwm_frame(win) == Some(full), "maximized after that: {:?}", xwm_frame(win));
+            crate::x11::frame::test_check()?;
+            // The same without memory for the pixels of either size: what is there
+            // belongs to another client.  It is told its size before UnmapNotify.
+            {
+                let mut hog = x11_open()?;
+                let mut n = 1;
+                for side in [2048, 1024, 256, 64] {
+                    loop {
+                        n += 1;
+                        let id = hog.base + n;
+                        hog.req32(53, 24, &[id, 1, side | side << 16]);
+                        if !hog.sync()?.is_empty() { break; }
+                        x11_want!(n < 200, "the memory for clients does not end");
+                    }
+                }
+                xwm_events(&mut c, win)?;
+                c.req32(10, 0, &[win]);
+                c.sync_clean()?;
+                let got: alloc::vec::Vec<_> = c.events.drain(..).filter(|e| matches!(e[0], 12 | 18 | 22))
+                    .map(|e| (e[0], [16, 18, 20, 22].map(|o| if e[0] == 22 { X11TestClient::u16_at(&e, o) } else { 0 }))).collect();
+                x11_want!(got == [(REAL, [300, 200, 215, 137]), (18, [0; 4])], "events of the unmapping without memory: {:?}", got);
+                x11_want!(xwm_geometry(&mut c, win)? == [300, 200, 215, 137], "unmapped without memory: {:?}", xwm_geometry(&mut c, win)?);
+                c.req32(8, 0, &[win]);
+                x11_want!(xwm_frame(win) == Some((300, 200, 217, 171)), "mapped again without memory: {:?}", xwm_frame(win));
+                // Larger is refused, and nothing has changed then.
+                hog.req32(53, 24, &[hog.base + 200, 1, 768 | 768 << 16]);
+                hog.sync()?;
+                hog.req32(53, 24, &[hog.base + 201, 1, 512 | 512 << 16]);
+                hog.sync()?;
+                xwm_events(&mut c, win)?;
+                button(xwm_frame(win))?;
+                x11_want!(xwm_frame(win) == Some((300, 200, 217, 171)) && xwm_events(&mut c, win)?.is_empty(),
+                    "maximized without memory: {:?}", xwm_frame(win));
+            }
+            crate::x11::poll();
+            button(xwm_frame(win))?;
+            x11_want!(xwm_frame(win) == Some(full), "maximized with memory again: {:?}", xwm_frame(win));
+            // Hints that rule it out do not take the way back.
+            xwm_hints(&mut c, win, 0x20, &[(7, 500), (8, 5000)]);
+            button(xwm_frame(win))?;
+            x11_want!(xwm_frame(win) == Some((300, 200, 217, 171)), "restored after new hints: {:?}", xwm_frame(win));
+            // There is no button now: it is a part of the title bar.
+            button(xwm_frame(win))?;
+            x11_want!(xwm_frame(win) == Some((300, 200, 217, 171)), "too large for the hints: {:?}", xwm_frame(win));
+            c.req32(4, 0, &[win]);
+            c.sync_clean()?;
+
+            // A native window: restored exactly, and no grips while maximized.
+            let native = NativeWindow::new("Maximized", (333, 77), (301, 203), 0);
+            let rect = || crate::wm::get_window_rect(native.0);
+            button(rect())?;
+            x11_want!(rect() == Some(full), "native, maximized: {:?}", rect());
+            for (grip, to) in [((1, 500), (300, 500)), ((800, 16), (900, 400))] {
+                for (p, button) in [(grip, 0), (grip, 1), (to, 1), (to, 0)] { xwm_pointer(p.0, p.1, button); }
+                x11_want!(rect() == Some(full), "native, maximized and pulled at {:?}: {:?}", grip, rect());
+            }
+            button(rect())?;
+            x11_want!(rect() == Some((333, 77, 301, 203)), "native, restored: {:?}", rect());
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// A window that is too large at first is made to fit, if it can be resized.
+fn test_xwm_first_size() -> bool {
+    const NAME: &str = "X11 frames: a window larger than the work area is mapped smaller";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const GREEN: u32 = 0x22AA33;
+        let desk = XwmTest::start();
+        {
+            let mut c = x11_open()?;
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let (all, inner) = ((0, 0, sw, sh - 40), (sw - 2, sh - 40 - 34));
+            // Flags and words of the hints, the size asked for, and the frame.  The
+            // last one is too large to be kept whole when it is created.
+            for (n, flags, hints, size, want) in [
+                (1, 0, &[][..], (3000, 2000), all),
+                (2, 0, &[], (3000, 200), (0, 50, sw, 234)),
+                (3, 0, &[], (400, sh), (100, 0, 402, sh - 40)),
+                (4, 0x140, &[(9, 100), (10, 100), (15, 4), (16, 4)], (2004, 1204),
+                    (0, 0, 6 + (inner.0 - 4) / 100 * 100, 38 + (inner.1 - 4) / 100 * 100)),
+                (5, 0x30, &[(5, 3000), (6, 200), (7, 3000), (8, 200)], (3000, 200), (100, 50, 3002, 234)),
+                (6, 0, &[], inner, (100, 50, sw, sh - 40)),
+                (7, 0, &[], (5000, 4000), all),
+            ] {
+                let win = c.create(n, 1, (100, 50), size, X11_STRUCTURE);
+                c.req32(2, 0, &[win, 2, GREEN]);
+                xwm_hints(&mut c, win, flags, hints);
+                xwm_events(&mut c, win)?;
+                c.req32(8, 0, &[win]);
+                x11_want!(xwm_frame(win) == Some(want), "window {} of size {:?}: frame {:?}, want {:?}", n, size, xwm_frame(win), want);
+                let got = xwm_events(&mut c, win)?;
+                let at = (want.0 as i16 + 1, want.1 as i16 + 33);
+                let events: &[(u8, i16, i16)] = if size.0 + 2 == want.2 && size.1 + 34 == want.3 {
+                    &[(22, at.0, at.1), (22 | 0x80, at.0, at.1), (19, 0, 0)]
+                } else { &[(22, at.0, at.1), (19, 0, 0)] };
+                x11_want!(got == events, "window {}: events {:?}, want {:?}", n, got, events);
+                x11_want!(xwm_screen(&[(want.0 + 300, want.1 + 150)]) == [GREEN], "window {} is not painted", n);
+                crate::x11::frame::test_check()?;
+                c.req32(4, 0, &[win]);
+            }
+
+            // The positions of the protocol end at -32768.  The contents of a very
+            // wide window cannot be further left, and must not appear on the right.
+            let win = c.create(8, 1, (100, 50), (200, 20), X11_STRUCTURE);
+            xwm_hints(&mut c, win, 0x200, &[(17, 9)]); // SouthEast: 2 left of what is asked
+            c.req32(8, 0, &[win]);
+            c.req32(12, 0, &[win, 5, i16::MIN as u16 as u32, 40000]);
+            x11_want!(xwm_geometry(&mut c, win)?[0] == i16::MIN, "far to the left: {:?}", xwm_geometry(&mut c, win)?);
+            let (x, _, w, _) = xwm_frame(win).ok_or("no frame")?;
+            x11_want!(x < 0 && x + w as i32 >= 60, "it is out of reach: {:?}", xwm_frame(win));
+            crate::x11::frame::test_check()?;
         }
         desk.clean()
     }

@@ -1137,7 +1137,7 @@ fn add_piece(list: &mut Vec<(usize, Rect)>, place: usize, r: Rect) {
 
 /// Unmap a window.  Its contents and those of its inferiors are lost.
 fn unmap(srv: &mut Server, tree: &Tree, id: u32) {
-    frame::unmanage(srv, id);
+    frame::unmanage(srv, id, false);
     let Some(w) = window_mut(srv, id) else { return };
     if !core::mem::replace(&mut w.mapped, false) { return; }
     let notify = w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0;
@@ -1279,14 +1279,16 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
     let mut v = [w.x as u32, w.y as u32, w.width as u32, w.height as u32, w.border_width as u32, 0, 0];
     let (old, mask) = (v, r16(data, 8));
     for (n, i) in (0..7).filter(|i| mask >> i & 1 != 0).enumerate() { v[i] = r32(data, 12 + n * 4); }
-    // The client of a framed window gives the position of its reference point,
-    // and the title bar has to stay within reach.
-    let axis = |i: usize| (mask >> i & 1 != 0).then_some(v[i] as i16);
-    let framed = frame::requested(srv, id, axis(0), axis(1), v[2] as u16);
-    if let Some((x, y)) = framed { (v[0], v[1]) = (x as u32, y as u32); }
-    let size = (v[2] as u16, v[3] as u16);
+    let mut size = (v[2] as u16, v[3] as u16);
     if size.0 == 0 || size.1 == 0 || v[6] > 4 { return error(srv, fd, op, ERR_VALUE, if v[6] > 4 { v[6] } else { 0 }); }
     if mask & 0x60 == 0x20 { return error(srv, fd, op, ERR_MATCH, id); } // sibling without stack-mode
+    // The client of a framed window gives the position of its reference point, the
+    // title bar has to stay within reach, and a maximized window keeps its size.
+    let axis = |i: usize| (mask >> i & 1 != 0).then_some(v[i] as i16);
+    if let Some((at, allowed)) = frame::requested(srv, id, axis(0), axis(1), size) {
+        size = allowed;
+        (v[0], v[1], v[2], v[3]) = (at.0 as u32, at.1 as u32, size.0 as u32, size.1 as u32);
+    }
     let before = shown(srv);
     let mut lost = Vec::new();
     let mut restacked = None;
@@ -1322,19 +1324,36 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
     if restacked.is_none() && (0..5).all(same) {
         // Nothing changed: no event, but the ICCCM (4.1.5) promises a synthetic
         // one to a client whose window is managed.
-        return frame::configured(srv, id, false, false);
+        return frame::configured(srv, id, false);
     }
     if window(srv, id).map_or(false, |w| w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0) {
         notify_owner(srv, id, event::encode_configure_notify(0, id, v[0] as i16, v[1] as i16,
             size.0, size.1, v[4] as u16));
     }
-    frame::configured(srv, id, true, !(same(2) && same(3)));
+    frame::configured(srv, id, !(2..5).all(same));
     uncover(srv, &before, restacked, &mut work);
     if let Some(s) = shown(srv).iter().find(|s| s.id == id) {
         damage(s.clip);
         expose(srv, id, &lost);
     }
     input::windows_changed_locked(srv);
+}
+
+/// The desktop's window manager gives a top-level another place and size.  Its
+/// client gets a ConfigureNotify and has to draw what was lost; the windows beneath
+/// are not told, as when one is moved (see [`moved`]).  Returns false, and changes
+/// nothing, if there is no memory for the new size.
+pub(super) fn reshape(srv: &mut Server, id: u32, (x, y): (i16, i16), size: (u16, u16)) -> bool {
+    let Some(w) = window(srv, id) else { return false };
+    let moved_by = (x as i32 - w.x as i32, y as i32 - w.y as i32);
+    let Ok(lost) = resize(srv, id, size, moved_by, &mut { REQUEST_WORK }) else { return false };
+    let Some(w) = window_mut(srv, id) else { return false };
+    (w.x, w.y) = (x, y);
+    let ev = event::encode_configure_notify(0, id, x, y, size.0, size.1, w.border_width);
+    if w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0 { notify_owner(srv, id, ev); }
+    if shown(srv).iter().any(|s| s.id == id) { expose(srv, id, &lost); }
+    moved(srv);
+    true
 }
 
 /// Put a window above its siblings, as ConfigureWindow with stack-mode Above does.
