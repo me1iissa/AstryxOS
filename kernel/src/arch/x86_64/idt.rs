@@ -1842,6 +1842,33 @@ pub(crate) mod fault_entry_test_hook {
     }
 }
 
+/// Test-only seam in a fault on a page of a file that is not cached: `f(at, inode)` is
+/// called with no lock held.
+#[cfg(feature = "test-mode")]
+pub(crate) mod file_fault_test_hook {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum At {
+        /// The size of the file was read, for a readahead.
+        Size,
+        /// The bytes were read.
+        Bytes,
+    }
+
+    pub fn set(f: Option<fn(At, u64)>) {
+        HOOK.store(f.map_or(0, |f| f as usize), Ordering::SeqCst);
+    }
+    pub(super) fn fire(at: At, inode: u64) {
+        let f = HOOK.load(Ordering::SeqCst);
+        if f != 0 {
+            let f: fn(At, u64) = unsafe { core::mem::transmute(f) };
+            f(at, inode);
+        }
+    }
+}
+
 /// Attempt to handle a page fault.
 ///
 /// Returns `true` if the fault was successfully resolved (demand-paging, CoW),
@@ -1863,6 +1890,22 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             crate::proc::proc_metrics::bump_page_fault(_pf_pid);
         }
     }
+    let mut changed = None;
+    let resolved = resolve_page_fault(faulting_addr, error_code, frame, &mut changed);
+    let Some((mount_idx, inode)) = changed else { return resolved };
+    // Somebody writes to these bytes of the file all the time.  Read them once more
+    // while nobody can.  `write_turn` tells why this wait cannot be for each other.
+    let _turn = crate::vfs::open_file::write_turn(mount_idx, inode);
+    resolve_page_fault(faulting_addr, error_code, frame, &mut None)
+}
+
+/// [`handle_page_fault`] once.  `changed` gets the file of the page if that was read
+/// twice in vain, because it had changed before it could enter the page cache.  The
+/// result is `true` then, so that the access is repeated if the caller does no more.
+fn resolve_page_fault(
+    faulting_addr: u64, error_code: u64, frame: &mut InterruptFrame,
+    changed: &mut Option<(usize, u64)>,
+) -> bool {
     let is_present = error_code & 1 != 0;
     let is_write = error_code & 2 != 0;
     let is_user = error_code & 4 != 0;
@@ -2520,7 +2563,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     // Release the guard ref — cache's own ref keeps the frame
                     // alive, or frees it if the cache evicted the entry between
                     // our lookup and now.
-                    let _ = crate::mm::refcount::page_ref_dec(cached_phys);
+                    crate::mm::cache::release(cached_phys);
                     #[cfg(feature = "firefox-test-core")]
                     crate::serial_println!(
                         "[PF/revalidate] CACHE-HIT VMA stale addr={:#x} \
@@ -2602,7 +2645,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                 }
                             }
                             crate::mm::pmm::free_page(private_phys);
-                            let _ = crate::mm::refcount::page_ref_dec(cached_phys);
+                            crate::mm::cache::release(cached_phys);
                             return false;
                         }
                         // Anti-aliasing install (POSIX mmap(2) MAP_PRIVATE;
@@ -2628,7 +2671,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                             // `private_phys`, not `cached_phys`; the cache still
                             // holds its own independent reference to
                             // `cached_phys`, so this dec will not free the frame.
-                            let _ = crate::mm::refcount::page_ref_dec(cached_phys);
+                            crate::mm::cache::release(cached_phys);
                             // Debug-only: auto-arm a userspace breakpoint if this
                             // freshly-installed libxul code page is the requested
                             // target (no-op when auto-arm is disabled).
@@ -2654,7 +2697,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                     n, page_addr, private_phys);
                             }
                         }
-                        let _ = crate::mm::refcount::page_ref_dec(cached_phys);
+                        crate::mm::cache::release(cached_phys);
                         return true;
                     } else {
                         // PMM exhausted: cannot allocate a private copy.
@@ -2677,7 +2720,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // reference remains the sole holder.  If the cache entry
                         // was evicted between our lookup and now this dec may
                         // be the last ref; the frame is freed correctly.
-                        let _ = crate::mm::refcount::page_ref_dec(cached_phys);
+                        crate::mm::cache::release(cached_phys);
                         return false;
                     }
                 } else {
@@ -2715,7 +2758,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                     n, page_addr, ch_gen_at_revalidate);
                             }
                         }
-                        let _ = crate::mm::refcount::page_ref_dec(cached_phys);
+                        crate::mm::cache::release(cached_phys);
                         return false;
                     }
                     // W215 H3a diagnostic: check whether cached_phys is held
@@ -2790,7 +2833,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                     n, page_addr, cached_phys);
                             }
                         }
-                        let _ = crate::mm::refcount::page_ref_dec(cached_phys);
+                        crate::mm::cache::release(cached_phys);
                         crate::mm::vmm::invlpg(page_addr);
                         #[cfg(feature = "kdb")]
                         crate::arch::x86_64::ubreak::maybe_auto_arm(
@@ -2907,7 +2950,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             // W215 source-content reference snapshot — first 64 bytes of
             // each readahead page's file contents captured immediately
             // after `fs.read` returns Ok.  Passed through to
-            // `cache::insert_with_expected` so the post-install guard can
+            // `cache::insert_read` so the post-install guard can
             // detect a sibling-CPU writer that mutated the frame between
             // the FS read and the cache install.  Diagnostic-only.
             #[cfg(feature = "w215-diag")]
@@ -2944,8 +2987,14 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     None
                 }
             };
+            // A write(2) or ftruncate(2) from here on makes `insert_read` refuse
+            // the pages.
+            let reading = crate::mm::cache::FileRead::begin(
+                mount_idx, inode, file_page_offset, READAHEAD_PAGES * 0x1000);
             if let Some(fs) = fs_opt {
                 let file_size = fs.stat(inode).map(|s| s.size).unwrap_or(0);
+                #[cfg(feature = "test-mode")]
+                file_fault_test_hook::fire(file_fault_test_hook::At::Size, inode);
 
                 // BULK READAHEAD READ
                 // --------------------
@@ -2993,6 +3042,9 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         Err(_) => { /* fall back to per-page reads */ }
                     }
                 }
+
+                #[cfg(feature = "test-mode")]
+                if span_bytes > 0 { file_fault_test_hook::fire(file_fault_test_hook::At::Bytes, inode); }
 
                 for pg_idx in 0..READAHEAD_PAGES {
                     let vaddr = page_addr + pg_idx * 0x1000;
@@ -3078,7 +3130,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // sibling readahead iterations).  This is the moment
                         // the kernel KNOWS the frame holds the file bytes;
                         // any later divergence at cache::insert time is the
-                        // W215 writer.  See cache::insert_with_expected.
+                        // W215 writer.  See cache::insert_read.
                         #[cfg(feature = "w215-diag")]
                         unsafe {
                             let src = (PHYS_OFF_FILE + phys) as *const u8;
@@ -3195,7 +3247,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             const PHYS_COW: u64 = 0xFFFF_8000_0000_0000;
             let is_writable_vma = page_flags & crate::mm::vmm::PAGE_WRITABLE != 0;
             let needs_private_copy_vma = is_writable_vma && !is_shared;
-            let mapped_faulting = n_pages > 0;
+            let mut mapped_faulting = n_pages > 0;
 
             for i in 0..n_pages {
                 let (vaddr, phys, foff) = pages_to_map[i];
@@ -3277,39 +3329,25 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     }
                 }
 
-                // ---- Bug-B fix: guard reference ----------------------------
-                // Acquire a guard reference on `phys` BEFORE inserting it into
-                // the page cache.  Without this, the following race is possible
-                // on SMP systems:
+                // The cache's frame for the page, with a guard reference: without
+                // one another CPU could take the page out of the cache and free the
+                // frame before the PTE is there.  The guard reference is released
+                // once the PTE is installed or the page is given up.
                 //
-                //  CPU-A: cache::insert(foff, phys_A)  → cache ref = 1
-                //  CPU-B: cache::insert(foff, phys_B)  → evicts phys_A
-                //                                        cache ref(phys_A) → 0
-                //                                        PMM frees phys_A
-                //  CPU-A: page_ref_inc(phys_A)         → refcount resurrected
-                //  CPU-A: map_page_in(vaddr, phys_A)   → PTE → kernel frame
-                //
-                // Holding a guard ref keeps phys alive even if the cache
-                // evicts our entry before we finish installing the PTE.
-                // The guard ref is released after the PTE install is complete
-                // (or after we decide to discard the frame), restoring the
-                // steady-state of cache-ref(1) + PTE-ref(1) = 2 for aliased
-                // pages, or cache-ref(1) for private-copy paths.
-                crate::mm::refcount::page_ref_inc(phys);
-
-                // Always insert the clean page into the shared cache.
-                // Pass the reference snapshot captured immediately after
-                // fs.read so cache::insert can detect a sibling-CPU
-                // writer that mutated the frame in the window between
-                // the FS read and this cache install (W215 wrong-content
-                // guard).  On non-diag builds the snapshot array does
-                // not exist and we fall through to the plain insert.
+                // On `w215-diag` builds the snapshot taken after fs.read lets the
+                // insertion detect a writer that changed the frame since.
                 #[cfg(feature = "w215-diag")]
-                crate::mm::cache::insert_with_expected(
-                    mount_idx, inode, foff, phys, Some(&pages_snapshot[i]),
-                );
+                let snapshot = Some(&pages_snapshot[i]);
                 #[cfg(not(feature = "w215-diag"))]
-                crate::mm::cache::insert(mount_idx, inode, foff, phys);
+                let snapshot = None;
+                let Some(phys) = crate::mm::cache::insert_read(
+                    &reading, foff, phys, snapshot)
+                else {
+                    // The file changed after the read.  Another access reads the
+                    // page again; the one that faulted is read again below.
+                    if i == 0 { mapped_faulting = false; }
+                    continue;
+                };
 
                 // W215 diagnostic: MAP_SHARED + PROT_WRITE pages are expected
                 // to mutate in-place (POSIX mmap(2) MAP_SHARED contract).  Mark
@@ -3330,26 +3368,11 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     phys, mount_idx, inode, foff,
                 );
 
-                // If another CPU already installed a PTE for this address,
-                // discard our redundant frame: remove our cache entry (only if
-                // it still names our phys — a concurrent insert may have
-                // already replaced it with a different frame) and drop the
-                // guard ref.  With the guard still held, phys cannot have been
-                // handed to the PMM yet, so the dec-to-zero here is safe.
+                // If another CPU already installed a PTE for this address, only
+                // the guard reference is left to drop.  The page stays cached.
                 let existing_pte = crate::mm::vmm::read_pte(cr3, vaddr);
                 if existing_pte & crate::mm::vmm::PAGE_PRESENT != 0 {
-                    // Another CPU won the race for this vaddr.  Our frame is
-                    // redundant.  Conditionally evict from cache (only if our
-                    // phys is still the cached value) then release the guard.
-                    crate::mm::cache::evict_if_phys(mount_idx, inode, foff, phys);
-                    // Guard ref + the ref we'd have used for the PTE both drop;
-                    // cache::evict_if_phys already released the cache ref if it
-                    // matched, so we only need to release the guard ref here.
-                    // page_ref_dec returns the new count; if zero, the frame has
-                    // no remaining holders and must be returned to the PMM.
-                    if crate::mm::refcount::page_ref_dec(phys) == 0 {
-                        crate::mm::pmm::free_page(phys);
-                    }
+                    crate::mm::cache::release(phys);
                     crate::mm::vmm::invlpg(vaddr);
                     continue;
                 }
@@ -3385,7 +3408,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         if install_private_frame(cr3, vaddr, page_flags, private_phys) {
                             // Cache keeps its ref to phys (the clean shared copy).
                             // Drop guard ref — steady state: cache ref(phys) = 1.
-                            let _ = crate::mm::refcount::page_ref_dec(phys);
+                            crate::mm::cache::release(phys);
                         } else {
                             // Lost the race: a sibling already published this VA,
                             // and `private_phys` is freed.  Release the guard ref on
@@ -3403,7 +3426,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                         n, vaddr, private_phys);
                                 }
                             }
-                            let _ = crate::mm::refcount::page_ref_dec(phys);
+                            crate::mm::cache::release(phys);
                             continue;
                         }
                     } else {
@@ -3424,7 +3447,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // Refcount accounting: guard ref acquired at the top of
                         // this iteration must be released; cache::insert already
                         // holds the cache ref (rc → 1 steady state after drop).
-                        let _ = crate::mm::refcount::page_ref_dec(phys);
+                        crate::mm::cache::release(phys);
                         return false;
                     }
                 } else {
@@ -3465,22 +3488,17 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     // readahead frame; an unconditional `map_page_in` would
                     // overwrite the sibling's already-published PTE (which may
                     // reference a DIFFERENT frame) with ours — a two-frame alias.
-                    // Install with a present-recheck atomic under VMM_LOCK; the
-                    // PTE ref is taken (inc) only on a successful install.
+                    // Install with a present-recheck atomic under VMM_LOCK.
                     if crate::mm::vmm::map_page_in_if_absent(
                         cr3, vaddr, phys, page_flags)
                     {
                         crate::mm::refcount::page_ref_inc(phys); // PTE reference
-                        // Drop guard ref — steady state: cache(1) + PTE(1) = 2.
-                        let _ = crate::mm::refcount::page_ref_dec(phys);
+                        crate::mm::cache::release(phys); // the guard reference
                         crate::mm::vmm::invlpg(vaddr);
                     } else {
                         // Lost the race: a sibling already published this VA.
-                        // Our `phys` is the redundant frame — mirror the loop-top
-                        // back-out: conditionally evict our cache entry (only if
-                        // it still names our phys), drop the guard ref, free the
-                        // frame if it reached zero, refresh THIS CPU's TLB, and
-                        // move to the next readahead page.  No PTE ref is taken.
+                        // Mirror the loop-top back-out: drop the guard ref,
+                        // refresh THIS CPU's TLB, and move to the next page.
                         #[cfg(feature = "firefox-test-core")]
                         {
                             static RACE: core::sync::atomic::AtomicU64 =
@@ -3489,14 +3507,11 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                             if n < 10 || n % 500 == 0 {
                                 crate::serial_println!(
                                     "[PF/ra-alias-race] #{} vaddr={:#x} phys={:#x} \
-                                     sibling already mapped — discarding our frame",
+                                     sibling already mapped",
                                     n, vaddr, phys);
                             }
                         }
-                        crate::mm::cache::evict_if_phys(mount_idx, inode, foff, phys);
-                        if crate::mm::refcount::page_ref_dec(phys) == 0 {
-                            crate::mm::pmm::free_page(phys);
-                        }
+                        crate::mm::cache::release(phys);
                         crate::mm::vmm::invlpg(vaddr);
                         continue;
                     }
@@ -3577,10 +3592,12 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 };
                 // W215 single-page reference snapshot — populated right
                 // after fs.read returns Ok, consumed by the
-                // cache::insert_with_expected call below.  See readahead-
+                // cache::insert_read call below.  See readahead-
                 // path snapshot for rationale.  Diagnostic-only.
                 #[cfg(feature = "w215-diag")]
                 let mut sp_snapshot: [u8; 64] = [0u8; 64];
+                let reading = crate::mm::cache::FileRead::begin(
+                    mount_idx, inode, file_page_offset, 0x1000);
                 if let Some(fs) = fs_opt {
                     let buf = unsafe {
                         core::slice::from_raw_parts_mut(
@@ -3643,6 +3660,8 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                             inode, file_page_offset, page_addr, PFH_READ_ATTEMPTS);
                         return false;
                     }
+                    #[cfg(feature = "test-mode")]
+                    file_fault_test_hook::fire(file_fault_test_hook::At::Bytes, inode);
                     // Snapshot the first 64 bytes immediately.  Any later
                     // divergence at cache::insert is a sibling-CPU writer.
                     #[cfg(feature = "w215-diag")]
@@ -3735,23 +3754,18 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         }
                     }
                 }
-                // Bug-B fix (single-page fallback): hold a guard reference
-                // before inserting into the cache, mirroring the readahead-
-                // path fix above.  Without the guard, a concurrent cache::insert
-                // for the same (mount,inode,offset) can evict our entry and
-                // drop phys's refcount to zero — handing the frame to the PMM
-                // for reuse — in the window between cache::insert returning and
-                // the PTE installation below.
-                crate::mm::refcount::page_ref_inc(phys);
-                // Pass the post-fs.read snapshot so the cache insert can
-                // detect a sibling-CPU writer that mutated the frame in
-                // the window between the FS read and this install.
+                // As in the readahead path: the cache's frame, with a guard reference.
                 #[cfg(feature = "w215-diag")]
-                crate::mm::cache::insert_with_expected(
-                    mount_idx, inode, file_page_offset, phys, Some(&sp_snapshot),
-                );
+                let snapshot = Some(&sp_snapshot);
                 #[cfg(not(feature = "w215-diag"))]
-                crate::mm::cache::insert(mount_idx, inode, file_page_offset, phys);
+                let snapshot = None;
+                let Some(phys) = crate::mm::cache::insert_read(
+                    &reading, file_page_offset, phys, snapshot)
+                else {
+                    // The file changed again after the second read.
+                    *changed = Some((mount_idx, inode));
+                    return true;
+                };
 
                 // W215 diagnostic: mark MAP_SHARED + PROT_WRITE pages as
                 // legitimate aliased writers so the CRC walker suppresses
@@ -3811,7 +3825,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         if install_private_frame(cr3, page_addr, page_flags, private_phys) {
                             // Cache keeps its own ref to phys (clean shared copy).
                             // Release guard — steady state: cache ref(phys) = 1.
-                            let _ = crate::mm::refcount::page_ref_dec(phys);
+                            crate::mm::cache::release(phys);
                             return true;
                         }
                         // Lost the race: a sibling already published this VA, and
@@ -3830,7 +3844,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                     n, page_addr, private_phys);
                             }
                         }
-                        let _ = crate::mm::refcount::page_ref_dec(phys);
+                        crate::mm::cache::release(phys);
                         return true;
                     } else {
                         // PMM exhausted: cannot allocate a private copy.
@@ -3847,7 +3861,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // Refcount accounting: cache::insert holds the cache ref
                         // (rc → 1 steady state after guard drop); release only
                         // the guard ref acquired above.
-                        let _ = crate::mm::refcount::page_ref_dec(phys);
+                        crate::mm::cache::release(phys);
                         return false;
                     }
                 } else {
@@ -3894,22 +3908,18 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                     // DIFFERENT frame) between this CPU's fault and this install;
                     // an unconditional `map_page_in` would overwrite it with our
                     // frame — a two-frame alias.  Install with a present-recheck
-                    // atomic under VMM_LOCK; the PTE ref is taken only on a
-                    // successful install.
+                    // atomic under VMM_LOCK.
                     if crate::mm::vmm::map_page_in_if_absent(
                         cr3, page_addr, phys, page_flags)
                     {
                         crate::mm::refcount::page_ref_inc(phys); // PTE reference
+                        crate::mm::cache::release(phys); // the guard reference
                         crate::mm::vmm::invlpg(page_addr);
-                        // Release guard — steady state: cache(1) + PTE(1) = 2.
-                        let _ = crate::mm::refcount::page_ref_dec(phys);
                         return true;
                     }
-                    // Lost the race: a sibling already published this VA.  Our
-                    // `phys` is the redundant frame — conditionally evict our
-                    // cache entry (only if it still names our phys), release the
-                    // guard ref, free the frame if it reached zero, refresh THIS
-                    // CPU's TLB, and report success.  No PTE ref is taken.
+                    // Lost the race: a sibling already published this VA.
+                    // Release the guard ref, refresh THIS CPU's TLB, and report
+                    // success.
                     #[cfg(feature = "firefox-test-core")]
                     {
                         static RACE: core::sync::atomic::AtomicU64 =
@@ -3918,14 +3928,11 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         if n < 10 || n % 500 == 0 {
                             crate::serial_println!(
                                 "[PF/spf-alias-race] #{} addr={:#x} phys={:#x} \
-                                 sibling already mapped — discarding our frame",
+                                 sibling already mapped",
                                 n, page_addr, phys);
                         }
                     }
-                    crate::mm::cache::evict_if_phys(mount_idx, inode, file_page_offset, phys);
-                    if crate::mm::refcount::page_ref_dec(phys) == 0 {
-                        crate::mm::pmm::free_page(phys);
-                    }
+                    crate::mm::cache::release(phys);
                     crate::mm::vmm::invlpg(page_addr);
                     return true;
                 }

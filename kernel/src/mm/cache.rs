@@ -8,7 +8,8 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 #[cfg(feature = "w215-diag")]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 /// True while `prepopulate_file` is actively bulk-loading pages.  The
@@ -33,6 +34,83 @@ struct PageCacheEntry {
 
 /// Global page cache.
 static PAGE_CACHE: Mutex<BTreeMap<CacheKey, PageCacheEntry>> = Mutex::new(BTreeMap::new());
+
+/// A read of a part of a file whose pages shall enter the cache.
+///
+/// Whoever changes a file changes the disk first and the cached pages then
+/// ([`update_range`], [`truncate_range`]).  A page that is not cached yet is not
+/// brought up to date there, though it may have been read before the change.  So the
+/// reader registers before it looks at the file's size and contents
+/// ([`FileRead::begin`]), the writer marks the reads of what it changed in the hold
+/// of the cache lock that updates the pages, and [`insert_read`] looks for the mark
+/// in the hold that inserts.  If the insertion comes first, the writer finds the
+/// page; if it comes second, the read is marked, unless it began after the change
+/// was on the disk.
+///
+/// Only a change of the same bytes marks a read.  One of other files, or of another
+/// part of the file, costs the reader nothing.
+pub struct FileRead {
+    id: u64,
+    mount_idx: usize,
+    inode: u64,
+}
+
+/// A [`FileRead`] that goes on.
+struct Reading {
+    id: u64,
+    tid: crate::proc::Tid,
+    file: (usize, u64),
+    /// The pages, by offset: from the first byte to the last.
+    from: u64,
+    to: u64,
+    changed: bool,
+}
+
+/// Taken alone, or in a hold of [`PAGE_CACHE`].
+static READING: Mutex<alloc::vec::Vec<Reading>> = Mutex::new(alloc::vec::Vec::new());
+
+impl FileRead {
+    /// Call it before the file's size and contents are read.
+    pub fn begin(mount_idx: usize, inode: u64, offset: u64, len: u64) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        // A thread that is killed in the disk driver never ends its read.
+        let full = {
+            let reading = READING.lock();
+            reading.len() >= 16 && reading.len() == reading.capacity()
+        };
+        if full {
+            let readers: alloc::vec::Vec<_> = READING.lock().iter().map(|r| r.tid).collect();
+            for tid in readers.into_iter().filter(|&tid| crate::proc::never_runs_again(tid)) {
+                READING.lock().retain(|r| r.tid != tid);
+            }
+        }
+        READING.lock().push(Reading {
+            id, tid: crate::proc::current_tid(), file: (mount_idx, inode),
+            from: offset, to: offset.saturating_add(len - 1), changed: false,
+        });
+        Self { id, mount_idx, inode }
+    }
+
+    fn is_changed(&self) -> bool {
+        READING.lock().iter().any(|r| r.id == self.id && r.changed)
+    }
+}
+
+impl Drop for FileRead {
+    fn drop(&mut self) {
+        let mut reading = READING.lock();
+        if let Some(i) = reading.iter().position(|r| r.id == self.id) { reading.swap_remove(i); }
+    }
+}
+
+/// The bytes `from..=to` of the file have changed on the disk.  Call it in the hold
+/// of [`PAGE_CACHE`] that brings the cached pages up to date.
+fn mark_reads(mount_idx: usize, inode: u64, from: u64, to: u64) {
+    for r in READING.lock().iter_mut() {
+        r.changed |= r.file == (mount_idx, inode) && r.from <= to && from <= r.to;
+    }
+}
 
 /// W215 pre-arm policy: the `(mount, inode)` tuples that identify the
 /// libxul-cluster cache keys in the Firefox demo run.  Any cache::insert
@@ -244,25 +322,43 @@ pub fn lookup_and_acquire(mount_idx: usize, inode: u64, page_offset: u64) -> Opt
     Some(phys)
 }
 
-/// Insert a page into the cache.
-///
-/// Convenience wrapper for [`insert_with_expected`] that supplies no
-/// reference bytes for the post-install source-content diagnostic.
-/// Callers that have just read the source bytes from the filesystem
-/// SHOULD prefer `insert_with_expected` so the W215 wrong-content guard
-/// can fire on a concurrent writer.  Paths that have no source bytes to
-/// hand (eviction-then-reinsert, future writeback paths) keep using
-/// this entry point.
+/// Insert a page, whatever the cache has for the key and whatever the file holds.
 pub fn insert(mount_idx: usize, inode: u64, page_offset: u64, phys: u64) {
-    insert_with_expected(mount_idx, inode, page_offset, phys, None)
+    let _ = insert_checked(mount_idx, inode, page_offset, phys, None, None);
+}
+
+/// Insert a page of `read`, whose bytes are in `phys`, a frame that only the caller
+/// knows.
+///
+/// Returns the frame that the cache has for the page now, with a reference for the
+/// caller as from [`lookup_and_acquire`].  It is another one if somebody else has
+/// inserted the page: all mappings must show one frame, or a later write(2) reaches
+/// only some of them.  `None` if there is none and the file has changed since the
+/// read began: read it again.  In both cases `phys` is freed.
+///
+/// `expected`: see [`insert_checked`].
+pub fn insert_read(
+    read: &FileRead,
+    page_offset: u64,
+    phys: u64,
+    expected: Option<&[u8; 64]>,
+) -> Option<u64> {
+    insert_checked(read.mount_idx, read.inode, page_offset, phys, Some(read), expected)
+}
+
+/// Drop a reference from [`lookup_and_acquire`] or [`insert_read`].  It may be the
+/// last one, if the page has left the cache meanwhile.
+pub fn release(phys: u64) {
+    if crate::mm::refcount::page_ref_put(phys) { crate::mm::tlb::quarantine_free(phys); }
 }
 
 /// Insert a page into the cache, optionally verifying that the frame's
 /// contents match the source-file bytes the caller just read.
 ///
 /// Increments the page's reference count to represent the cache's own
-/// reference.  If the key already exists the old entry is replaced and
-/// its cache reference is released.
+/// reference.  With `read` it does what [`insert_read`] says; without, if the
+/// key already exists, the old entry is replaced and its cache reference is
+/// released.
 ///
 /// When the evicted entry's reference count reaches zero, the physical
 /// frame is routed through [`crate::mm::tlb::quarantine_free`] rather
@@ -299,13 +395,14 @@ pub fn insert(mount_idx: usize, inode: u64, page_offset: u64, phys: u64) {
 /// supplied reference is entirely zero AND the page bytes are entirely
 /// zero, the check is skipped to avoid false fires on legitimate
 /// zero-content pages.
-pub fn insert_with_expected(
+fn insert_checked(
     mount_idx: usize,
     inode: u64,
     page_offset: u64,
     phys: u64,
+    read: Option<&FileRead>,
     expected: Option<&[u8; 64]>,
-) {
+) -> Option<u64> {
     // Reference parameter is read only inside the `w215-diag` block; mark
     // it used on non-diag builds so the cfg-out does not provoke a warn.
     #[cfg(not(feature = "w215-diag"))]
@@ -338,7 +435,7 @@ pub fn insert_with_expected(
             );
             // Bail out — do NOT insert.  The page cache must not own a
             // kernel-static phys.
-            return;
+            return None;
         }
     }
 
@@ -349,6 +446,18 @@ pub fn insert_with_expected(
 
     {
         let mut cache = PAGE_CACHE.lock();
+        if let Some(read) = read {
+            let there = cache.get(&(mount_idx, inode, page_offset)).map(|e| e.phys);
+            if there.is_some() || read.is_changed() {
+                if let Some(frame) = there { crate::mm::refcount::page_ref_inc(frame); }
+                drop(cache);
+                #[cfg(feature = "firefox-test-core")]
+                let _ = crate::mm::w215_diag::preins_clear_on_insert(phys);
+                crate::mm::pmm::free_page(phys);
+                return there;
+            }
+            crate::mm::refcount::page_ref_inc(phys); // the caller's
+        }
         let old = cache.insert(
             (mount_idx, inode, page_offset),
             PageCacheEntry { phys, dirty: false },
@@ -586,6 +695,7 @@ pub fn insert_with_expected(
         // guarantee.
         crate::mm::tlb::quarantine_free(old_phys);
     }
+    Some(phys)
 }
 
 /// Mark a cached page as dirty (written to).
@@ -650,6 +760,7 @@ pub fn update_range(mount_idx: usize, inode: u64, offset: u64, data: &[u8]) {
     let last_page_exclusive = (end + PAGE - 1) & !(PAGE - 1);
 
     let mut cache = PAGE_CACHE.lock();
+    mark_reads(mount_idx, inode, start, end - 1);
     let mut page = first_page;
     while page < last_page_exclusive {
         if let Some(entry) = cache.get_mut(&(mount_idx, inode, page)) {
@@ -748,6 +859,7 @@ pub fn truncate_range(mount_idx: usize, inode: u64, old_size: u64, new_size: u64
 
     {
         let mut cache = PAGE_CACHE.lock();
+        mark_reads(mount_idx, inode, boundary, u64::MAX);
 
         // (1) Partial boundary page: zero its tail [boundary_in_page, PAGE)
         // in place.  Only meaningful when the boundary is not page-aligned
@@ -1033,6 +1145,7 @@ pub fn prepopulate_file(path: &str) -> usize {
         // as zero in-band (the FS returns Ok with the hole zero-filled), so a
         // legitimate short read is an `Ok(n)` we honour below.
         let read_buf = &mut chunk_buf[..this_chunk];
+        let reading = FileRead::begin(mount_idx, inode, chunk_start, this_chunk as u64);
         acc.n_read += 1;
         let bytes_read = match prof!(acc.read, fs.read(inode, chunk_start, read_buf)) {
             Ok(n) => n,
@@ -1119,7 +1232,9 @@ pub fn prepopulate_file(path: &str) -> usize {
                     );
                 });
                 acc.n_insert += 1;
-                prof!(acc.insert, insert(mount_idx, inode, page_off, phys));
+                if let Some(frame) = prof!(acc.insert, insert_read(&reading, page_off, phys, None)) {
+                    release(frame);
+                }
                 cached += 1;
             } else {
                 // OOM — bail out of the inner loop; outer loop will hit the
@@ -1158,56 +1273,6 @@ pub fn prepopulate_file(path: &str) -> usize {
         );
     }
     cached
-}
-
-/// Conditionally evict a cache entry, but only if the stored physical address
-/// matches `expected_phys`.
-///
-/// This is used by the demand-paging path to reclaim a redundant frame when a
-/// concurrent `cache::insert` on the same (mount, inode, offset) key has
-/// already replaced the entry with a different physical address.  A plain
-/// `evict` would incorrectly discard the winner's entry and leak a reference.
-///
-/// Returns `true` if the entry was found, matched, and removed.
-pub fn evict_if_phys(
-    mount_idx: usize,
-    inode: u64,
-    page_offset: u64,
-    expected_phys: u64,
-) -> bool {
-    let key = (mount_idx, inode, page_offset);
-    // W215 diagnostic Arm-2: an evict_if_phys call against a phys with an
-    // in-flight pre-insert witness is a race candidate.
-    #[cfg(feature = "firefox-test-core")]
-    crate::mm::w215_diag::preins_check_op(
-        expected_phys,
-        crate::mm::w215_diag::OP_EVICT_IF_PHYS,
-        ((page_offset >> 12) & 0xFFFF_FFFF) as u32,
-    );
-    let mut cache = PAGE_CACHE.lock();
-    // Peek before removing so we don't evict a different winner's entry.
-    let matches = cache
-        .get(&key)
-        .map(|e| e.phys == expected_phys)
-        .unwrap_or(false);
-    if matches {
-        cache.remove(&key);
-        // Release the cache's reference to the evicted frame.
-        let _ = crate::mm::refcount::page_ref_dec(expected_phys);
-        #[cfg(feature = "firefox-test-core")]
-        {
-            crate::mm::w215_diag::prov_record(
-                expected_phys,
-                crate::mm::w215_diag::KIND_EVICT,
-                crate::mm::w215_diag::pack_cache_key(inode, page_offset),
-            );
-            #[cfg(feature = "w215-diag")]
-            crate::mm::w215_crc::record_evict(expected_phys);
-        }
-        true
-    } else {
-        false
-    }
 }
 
 /// Return cache statistics: (total_entries, dirty_entries).

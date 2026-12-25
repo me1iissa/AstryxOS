@@ -3619,6 +3619,10 @@ pub fn run() -> ! {
     if test_mapping_keeps_file_program() { passed += 1; }
     total += 1;
     if test_unlink_of_files_in_use() { passed += 1; }
+    total += 1;
+    if test_file_changes_during_fault() { passed += 1; }
+    total += 1;
+    if test_file_read_beside_writers() { passed += 1; }
 
     // ── Test 747: vfork range teardown removes records before clearing PTEs ──
     // The two vfork cleanups ran the phases in the inverse order, leaving a
@@ -86798,5 +86802,151 @@ fn test_unlink_of_files_in_use() -> bool {
         if left != 1 || umount != 0 { return Err("the queue was taken out as a whole".into()); }
         if used != Some(VfsError::Busy) || free.is_err() { return Err("not EBUSY, or not removed later".into()); }
         Ok(())
+    })
+}
+
+/// What the page-fault hook of the next tests does, and to which inode.
+static FM_INODE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FM_WAY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// How many more reads the file changes in, and how many there were.
+static FM_CHANGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FM_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The frame that another process has put into the cache.
+static FM_FIRST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Change the file, as another process would, when a fault has read it.
+fn fm_change(at: crate::arch::x86_64::idt::file_fault_test_hook::At, inode: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::arch::x86_64::idt::file_fault_test_hook::At;
+    let way = FM_WAY.load(SeqCst);
+    if inode != FM_INODE.load(SeqCst) { return; }
+    if at == At::Bytes { FM_READS.fetch_add(1, SeqCst); }
+    // Way 3 has its first change when the size was read.
+    let nth = FM_READS.load(SeqCst);
+    if at != At::Bytes && (way != 3 || nth != 0) || at == At::Bytes && way == 3 && nth == 1 { return; }
+    if nth > FM_CHANGES.load(SeqCst) { return; }
+    let Ok((mount, _)) = crate::vfs::resolve_path(FM_FILE) else { return };
+    let bytes = [0xA0 + nth as u8; 4096];
+    match way {
+        // The first page, which the fault is for, and the next one.
+        0 => for at in [100, 4096] {
+            if let Some((fs, _)) = crate::vfs::fs_at(mount) { let _ = fs.write(inode, at, &bytes); }
+            crate::mm::cache::update_range(mount, inode, at, &bytes);
+        },
+        1 => for size in [1000, 8 * 4096] { let _ = crate::vfs::truncate_path(FM_FILE, size); },
+        2 | 3 => { let _ = crate::vfs::append_file(FM_FILE, &bytes); }
+        // Another process has read the page too, and is faster.
+        _ => if let Some(frame) = crate::mm::pmm::alloc_page() {
+            let page = unsafe { core::slice::from_raw_parts_mut((0xFFFF_8000_0000_0000 + frame) as *mut u8, 4096) };
+            let read = crate::mm::cache::FileRead::begin(mount, inode, 0, 4096);
+            if let Some((fs, _)) = crate::vfs::fs_at(mount) { let _ = fs.read(inode, 0, page); }
+            if let Some(frame) = crate::mm::cache::insert_read(&read, 0, frame, None) {
+                FM_FIRST.store(frame, SeqCst);
+                crate::mm::cache::release(frame);
+            }
+        }
+    }
+}
+
+/// Bytes that a fault read before write(2) or ftruncate(2) changed the file, and
+/// that are not in the page cache yet, must not enter it.  The file changes in the
+/// first read, then also in the second, which is for one page, and in the third.
+/// A page that is in the cache by then stays there, for others have mapped it.
+fn test_file_changes_during_fault() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::arch::x86_64::idt::file_fault_test_hook as hook;
+    fm_test("a file that changes while a fault reads it is read again", || {
+        let mut bad = false;
+        for (way, what, size, most) in [(0, "write", 32768, 3), (1, "truncate", 32768, 3), (2, "append", 1000, 3),
+            (3, "append after the look at the size", 1000, 2), (4, "insertion", 32768, 1)]
+        {
+            for changes in 1..=most {
+                let (pid, (mount, inode)) = fm_start(size, &["same"])?;
+                FM_INODE.store(inode, SeqCst);
+                FM_WAY.store(way, SeqCst);
+                FM_CHANGES.store(changes, SeqCst);
+                FM_READS.store(0, SeqCst);
+                FM_FIRST.store(0, SeqCst);
+                hook::set(Some(fm_change));
+                let mut replaced = false;
+                let end = fm_finish_and(pid, || {
+                    let (first, now) = (FM_FIRST.load(SeqCst), crate::mm::cache::lookup(mount, inode, 0));
+                    replaced |= first != 0 && now.is_some_and(|frame| frame != first);
+                });
+                hook::set(None);
+                let reads = FM_READS.load(SeqCst);
+                test_println!("  {} during {} reads: {} reads, (exit status, signal) {:?}{}", what, changes, reads, end,
+                    if replaced { ", the cached page was replaced" } else { "" });
+                bad |= end != Some((0, 0)) || replaced
+                    || if way == 4 { FM_FIRST.load(SeqCst) == 0 } else { reads <= changes };
+            }
+        }
+        if bad { Err("old bytes stayed, the file was not read again, or a page was replaced".into()) } else { Ok(()) }
+    })
+}
+
+/// Where the thread of the next test writes, all the time: mount, inode and offset.
+static FM_WRITE_TO: spin::Mutex<Option<(usize, u64, u64)>> = spin::Mutex::new(None);
+static FM_WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn fm_writer() {
+    crate::hal::enable_interrupts();
+    loop {
+        let Some((mount, inode, offset)) = *FM_WRITE_TO.lock() else { break };
+        if let Some((fs, _)) = crate::vfs::fs_at(mount) {
+            let _turn = crate::vfs::open_file::write_turn(mount, inode);
+            if fs.write(inode, offset, b"w").is_ok() {
+                crate::mm::cache::update_range(mount, inode, offset, b"w");
+                FM_WRITES.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        crate::sched::yield_cpu();
+    }
+    crate::proc::exit_thread(0);
+}
+
+/// Let the writer write once between a read and the insertion, if it can.
+fn fm_let_write(at: crate::arch::x86_64::idt::file_fault_test_hook::At, inode: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    if inode != FM_INODE.load(SeqCst) || at != crate::arch::x86_64::idt::file_fault_test_hook::At::Bytes { return; }
+    if FM_READS.fetch_add(1, SeqCst) > 20 { return; }
+    // Two: the first may have changed the disk before the read began.
+    let enough = FM_WRITES.load(SeqCst) + 2;
+    let _ = yield_until_ticks(20, || FM_WRITES.load(SeqCst) >= enough);
+}
+
+/// However often others write, a fault reads a page at most three times, the last
+/// time while nobody can write to the file.  Writes to another file, or to another
+/// part of this one, do not matter to it at all.
+fn test_file_read_beside_writers() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::arch::x86_64::idt::file_fault_test_hook as hook;
+    const OTHER: &str = "/tmp/file_map_other";
+    fm_test("a fault on a file page does not wait for ever for writers", || {
+        let _ = crate::vfs::create_file(OTHER);
+        let other = crate::vfs::resolve_path(OTHER).map_err(|e| alloc::format!("{}: {:?}", OTHER, e))?;
+        let mut bad = false;
+        for (what, want) in [("this page", 3), ("a later page", 1), ("another file", 1)] {
+            let (pid, file) = fm_start(64 * 4096, &["same"])?;
+            FM_INODE.store(file.1, SeqCst);
+            FM_READS.store(0, SeqCst);
+            let to = match what { "this page" => (file.0, file.1, 9), "a later page" => (file.0, file.1, 40 * 4096), _ => (other.0, other.1, 9) };
+            *FM_WRITE_TO.lock() = Some(to);
+            let writer = crate::proc::create_kernel_process("fm_writer", fm_writer as u64);
+            hook::set(Some(fm_let_write));
+            let before = FM_WRITES.load(SeqCst);
+            let mut first = None;
+            let end = fm_finish_and(pid, || if first.is_none() && crate::mm::cache::lookup(file.0, file.1, 0).is_some() {
+                first = Some(FM_READS.load(SeqCst));
+            });
+            hook::set(None);
+            *FM_WRITE_TO.lock() = None;
+            let _ = yield_until_ticks(300, || crate::proc::waitpid(0, writer as i64).is_some());
+            let writes = FM_WRITES.load(SeqCst) - before;
+            test_println!("  writes to {} beside: {} reads until the page was cached, {} writes, {:?}", what, first.unwrap_or(0), writes, end);
+            bad |= first != Some(want) || end.is_none() || writes < 2;
+        }
+        let _ = crate::vfs::remove(OTHER);
+        if bad { Err("read too often, or never".into()) } else { Ok(()) }
     })
 }

@@ -240,6 +240,17 @@ impl Drop for TurnGuard<'_> {
 /// an O_APPEND write finds the end of the file and writes there in one step, and
 /// truncate(2), ftruncate(2) and O_TRUNC come before or after it:
 /// "no intervening file modification operation shall occur" (POSIX write()).
+///
+/// Who changes the contents of a file that can be mapped has its turn, until the
+/// page cache knows of the change.
+///
+/// A page fault waits for the turn too, after a file changed twice under it
+/// (`handle_page_fault`), and its thread may have the turn of another file already:
+/// write(2) from a mapping.  Such threads never wait for each other in a circle.
+/// Each waits because it saw a change within its fault.  Whoever has the turn it
+/// waits for and is in a fault himself made or let pass that change before that
+/// fault, for he has the turn all through it.  So his fault began later than that of
+/// the thread that waits for him, and so on; round a circle that is impossible.
 pub fn write_turn(mount_idx: usize, inode: u64) -> TurnGuard<'static> {
     // Two files may share an entry: they then wait for each other, no more.
     const N: usize = 256;
