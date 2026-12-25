@@ -125,10 +125,10 @@ pub struct VmArea {
 
 impl VmArea {
     /// This VMA joins the list of an address space: it holds the object behind it,
-    /// a MAP_SHARED file's inode or a shared-memory segment, until [`Self::closed`].
+    /// a file's inode or a shared-memory segment, until [`Self::closed`].
     /// Called once for each VMA in a list, also for each part of a split one.
     pub fn opened(&self) {
-        crate::vfs::vma_pin_if_shared_file(self.flags, &self.backing);
+        crate::vfs::vma_pin_file(&self.backing);
         if let VmBacking::Shm { shmid, .. } = self.backing { crate::ipc::sysv_shm::attached(shmid); }
     }
 
@@ -136,7 +136,7 @@ impl VmArea {
     /// hold; it drains `vfs::reap_pending_inodes` once it does not.  The pages may
     /// still be mapped: their entries have references of their own.
     pub fn closed(&self) {
-        crate::vfs::vma_unpin_if_shared_file(self.flags, &self.backing);
+        crate::vfs::vma_unpin_file(&self.backing);
         if let VmBacking::Shm { shmid, .. } = self.backing { crate::ipc::sysv_shm::detached(shmid); }
     }
 
@@ -1449,12 +1449,12 @@ impl VmSpace {
         let mut child_areas = Vec::with_capacity(self.areas.len());
         for vma in &self.areas {
             // The child independently maps every VMA the parent had, so a
-            // MAP_SHARED file-backed mapping inherited by the child holds its
+            // file-backed mapping inherited by the child holds its
             // OWN inode pin.  This balances the unpin the child's teardown
             // (free_process_memory / free_vm_space) will perform over its
             // areas; without it the child's exit would underflow the parent's
             // pin and free a still-mapped shm inode.  This direct push bypasses
-            // insert_vma, so pin here.  See vfs::vma_pin_if_shared_file.  In the
+            // insert_vma, so pin here.  See vfs::vma_pin_file.  In the
             // same way the child is attached to the parent's shared-memory
             // segments (fork(2), shmat(2)).
             vma.opened();
@@ -1572,11 +1572,11 @@ impl VmSpace {
         // Find insertion point (sorted by base)
         let pos = self.areas.iter().position(|v| v.base > vma.base)
             .unwrap_or(self.areas.len());
-        // A MAP_SHARED file-backed VMA entering the address space holds one
+        // A file-backed VMA entering the address space holds one
         // kernel pin on its inode for the duration of its membership in this
         // list (POSIX mmap(2)'s independent open-file reference).  Pin before
         // moving `vma` into the Vec so we can read its flags/backing.  See
-        // vfs::vma_pin_if_shared_file.  Balanced in remove_range / on whole-
+        // vfs::vma_pin_file.  Balanced in remove_range / on whole-
         // VmSpace teardown (proc::free_process_memory).
         vma.opened();
         self.areas.insert(pos, vma);
@@ -1635,7 +1635,7 @@ impl VmSpace {
 
             if vma.base >= base && vma.end() <= end {
                 // Completely contained — remove.  This VMA leaves the address
-                // space entirely, so drop the MAP_SHARED-file pin it held (if
+                // space entirely, so drop the pin on its file that it held (if
                 // any).  This is the munmap / MAP_FIXED-replacement path that
                 // tears down a shm mapping; when it is the last reference the
                 // pinned, deferred-deleted inode is freed here.
