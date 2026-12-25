@@ -290,13 +290,27 @@ pub fn init() {
                 in(reg) TSS_SELECTOR as u64,
                 options(nostack, preserves_flags)
             );
+            load_null_ldt();
         }
     });
 
     crate::serial_println!("[GDT] Initialized: per-CPU TSSes for BSP + {} APs", MAX_AP);
 }
 
-/// Called once per AP (from `ap_rust_entry`) to load its own TSS into TR.
+/// Leave this CPU without a local descriptor table, which this kernel never uses.
+///
+/// After a reset LDTR is not empty (Intel SDM Vol. 3A, "Processor State After
+/// Reset").  With a null selector in it, using a selector that names the LDT raises
+/// #GP; LAR, LSL, VERR and VERW clear ZF instead (SDM Vol. 2A, LLDT).
+///
+/// # Safety
+/// Ring 0, before this CPU runs any user code.
+unsafe fn load_null_ldt() {
+    asm!("lldt {0:x}", in(reg) 0u64, options(nostack, preserves_flags));
+}
+
+/// Called once per AP (from `ap_rust_entry`) to load its own TSS into TR and
+/// empty its LDTR.
 ///
 /// Each AP has a dedicated TSS descriptor at offset `0x28 + apic_id * 0x10`
 /// in the shared GDT.  The descriptor was written during BSP `init()`.
@@ -311,6 +325,7 @@ pub unsafe fn init_ap_tss() {
         in(reg) sel as u64,
         options(nostack, preserves_flags)
     );
+    load_null_ldt();
     crate::serial_println!("[GDT] AP {} loaded TR={:#x} (per-AP TSS)", apic_id, sel);
 }
 

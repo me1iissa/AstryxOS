@@ -1479,6 +1479,9 @@ pub fn run() -> ! {
     total += 1;
     if test_entry_direction_flag_userspace() { passed += 1; }
 
+    total += 1;
+    if test_no_local_descriptor_table() { passed += 1; }
+
     // ── Test 49b: task#4 identity-range write-protect guard ───────────────
 
     total += 1;
@@ -21858,6 +21861,17 @@ fn test_entry_direction_flag_userspace() -> bool {
     }
     test_pass!(NAME);
     true
+}
+
+// ── Test 49f: no local descriptor table (userspace) ───────────────────────
+//
+// Runs /disk/bin/segment_test: on every CPU, a selector that names the LDT must
+// raise #GP in the program (Intel SDM Vol. 2A, LLDT).
+
+fn test_no_local_descriptor_table() -> bool {
+    let cpus = alloc::format!("{}", crate::arch::x86_64::apic::cpu_count());
+    run_case_program("a selector that names the LDT is refused on every CPU (userspace)",
+        &["segment_test", &cpus], "SEGMENT")
 }
 
 // ── Test 49d: mprotect page-table effects (in-kernel) ─────────────────────
