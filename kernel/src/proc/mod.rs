@@ -4697,9 +4697,17 @@ fn exit_group_with(exit_code: i64, term_signal: u8) -> ! {
     {
         if pid >= 1 {
             if exit_code != 0 {
-                let (user_rsp, user_rbp) = crate::syscall::get_user_rsp_rbp();
-                let cr3 = crate::mm::vmm::get_cr3();
-                crate::syscall::ring::dump_exit_stack(pid, cr3, user_rsp, user_rbp);
+                // SIGKILL is another process's decision (Firefox ends its spare
+                // content processes with it, the OOM killer its victim): where
+                // this one happened to be explains nothing.
+                if term_signal != crate::signal::SIGKILL
+                    || cfg!(feature = "firefox-test-trace")
+                {
+                    let (user_rsp, user_rbp) = crate::syscall::get_user_rsp_rbp();
+                    let cr3 = crate::mm::vmm::get_cr3();
+                    crate::syscall::so_map::print_process(pid);
+                    crate::syscall::ring::dump_exit_stack(pid, cr3, user_rsp, user_rbp);
+                }
                 crate::syscall::ring::dump_for_exit(pid, exit_code);
             } else {
                 crate::syscall::ring::drop_ring(pid);
