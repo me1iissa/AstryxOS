@@ -3510,6 +3510,12 @@ pub fn run() -> ! {
     total += 1;
     if test_744_teardown_reservation_blocks_placement() { passed += 1; }
 
+    // ── A reservation being retired never seems to cover other addresses ──
+    total += 1;
+    if test_teardown_retire_keeps_bounds_whole() { passed += 1; }
+    total += 1;
+    if test_teardown_retire_races_reader() { passed += 1; }
+
     // ── Test 746: MAP_FIXED does not commit over an in-flight teardown ──
     // A MAP_FIXED replacement has the same removal→clear gap munmap has, and its
     // caller names the address, so it can neither be re-picked nor covered by
@@ -81915,10 +81921,9 @@ fn test_744_teardown_reservation_blocks_placement() -> bool {
         return false;
     }
 
-    // Retiring must clear the bounds too, not just the owner, so the slot
-    // cannot present the previous occupant's extent to a later reader.
+    // The slot keeps the old bounds, but without an owner they reserve nothing.
     if teardown_conflict(FAKE_CR3, 0, u64::MAX).is_some() {
-        test_fail!(NAME, "retired slot still carries its old bounds");
+        test_fail!(NAME, "a retired slot still reserves its old range");
         return false;
     }
 
@@ -81984,6 +81989,132 @@ fn test_744_teardown_reservation_blocks_placement() -> bool {
         }
     }
 
+    test_pass!(NAME);
+    true
+}
+
+// ── A reservation being retired never seems to cover other addresses ─────────
+//
+// A reader on another CPU that finds a retiring slot half cleared takes it for a
+// range that starts at address 0.  Placement then has nowhere below it to go and
+// mmap() fails with ENOMEM, which POSIX.1-2017 allows only without room.
+
+const TR_CR3: u64 = 0xDEAD_1000;
+const TR_LO: u64 = 0x0000_7000_0000_0000;
+const TR_HI: u64 = TR_LO + 0x10_0000;
+static TR_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TR_BELOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TR_INSIDE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// What another CPU sees at this point of the retire: `u64::MAX` for no conflict.
+fn tr_look_in_retire(slot: u64, _: u64) {
+    use crate::mm::vma::{teardown_conflict, IN_RETIRE};
+    use core::sync::atomic::Ordering::SeqCst;
+    if slot != TR_SLOT.load(SeqCst) as u64 {
+        return crate::syscall::map_fixed_test_hook::arm(&IN_RETIRE, tr_look_in_retire);
+    }
+    TR_BELOW.store(teardown_conflict(TR_CR3, 0x1000, TR_LO).unwrap_or(u64::MAX), SeqCst);
+    TR_INSIDE.store(teardown_conflict(TR_CR3, TR_LO, TR_HI).unwrap_or(u64::MAX), SeqCst);
+}
+
+/// Another CPU retires the slot and reserves low addresses of another address
+/// space with it, after the reader has matched the owner.
+fn tr_reuse_in_read(slot: u64, _: u64) {
+    use crate::mm::vma::{teardown_publish, teardown_retire};
+    teardown_retire(slot as usize);
+    TR_SLOT.store(teardown_publish(TR_CR3 + 0x1000, 0x1000, TR_LO), core::sync::atomic::Ordering::SeqCst);
+}
+
+fn test_teardown_retire_keeps_bounds_whole() -> bool {
+    use crate::mm::vma::{teardown_conflict, teardown_publish, teardown_retire, IN_READ, IN_RETIRE};
+    use crate::syscall::map_fixed_test_hook::arm;
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "[MM/VMA] a reservation keeps its bounds until it is gone";
+    test_header!(NAME);
+    TR_BELOW.store(0, SeqCst);
+    TR_INSIDE.store(0, SeqCst);
+    let slot = teardown_publish(TR_CR3, TR_LO, TR_HI);
+    TR_SLOT.store(slot, SeqCst);
+    arm(&IN_RETIRE, tr_look_in_retire);
+    teardown_retire(slot);
+    IN_RETIRE.store(0, SeqCst);
+    let (below, inside) = (TR_BELOW.load(SeqCst), TR_INSIDE.load(SeqCst));
+
+    let slot = teardown_publish(TR_CR3, TR_LO, TR_HI);
+    TR_SLOT.store(usize::MAX, SeqCst);
+    arm(&IN_READ, tr_reuse_in_read);
+    let reused = teardown_conflict(TR_CR3, 0x1000, TR_LO);
+    IN_READ.store(0, SeqCst);
+    let same = TR_SLOT.load(SeqCst);
+    teardown_retire(if same == usize::MAX { slot } else { same });
+    test_println!("  in retire: below {:#x}, inside {:#x}; slot {} reused as {}: {:?}",
+        below, inside, slot, same, reused);
+    if below != u64::MAX || inside != TR_LO || same != slot || reused.is_some() {
+        test_fail!(NAME, "want no conflict below, {:#x} inside, the same slot and no conflict", TR_LO);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// Rounds the other CPU has made; `u64::MAX` tells it to stop, 0 that it has.
+static TR_ROUNDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Publishes without the record lock, which is sound here only because the slot
+/// gets the same bounds every time.
+fn tr_publisher() {
+    use crate::mm::vma::{teardown_publish, teardown_retire};
+    use core::sync::atomic::Ordering::SeqCst;
+    crate::hal::enable_interrupts();
+    let mut n = 1;
+    while TR_ROUNDS.compare_exchange(n, n + 1, SeqCst, SeqCst).is_ok() {
+        n += 1;
+        teardown_retire(teardown_publish(TR_CR3, TR_LO, TR_HI));
+    }
+    TR_ROUNDS.store(0, SeqCst);
+    crate::proc::exit_thread(0);
+}
+
+fn test_teardown_retire_races_reader() -> bool {
+    use crate::mm::vma::{teardown_conflict, teardown_publish, teardown_retire};
+    use crate::{arch::x86_64::apic, proc};
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "[MM/VMA] retiring on one CPU, placing on another";
+    const READS: u64 = 2_000_000;
+    test_header!(NAME);
+    if apic::cpu_count() < 2 {
+        test_skip!(NAME, "needs two CPUs");
+        return true;
+    }
+    let (stay_lo, stay_hi) = (TR_HI, TR_HI + 0x1000);
+    let stays = teardown_publish(TR_CR3, stay_lo, stay_hi);
+    TR_ROUNDS.store(1, SeqCst);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let pid = proc::create_kernel_process_suspended("teardown_publisher", tr_publisher as *const () as u64);
+    let other = if apic::cpu_index() == 0 { 1 } else { 0 };
+    for t in proc::THREAD_TABLE.lock().iter_mut().filter(|t| t.pid == pid) { t.cpu_affinity = Some(other); }
+    proc::unblock_process(pid);
+    let started = yield_until_ticks(500, || TR_ROUNDS.load(SeqCst) > 1);
+
+    let (first, until) = (TR_ROUNDS.load(SeqCst), crate::sched::total_ticks() + 300);
+    let (mut reads, mut wrong, mut missed) = (0u64, 0u64, 0u64);
+    while started && reads < READS && (reads % 1024 != 0 || crate::sched::total_ticks() < until) {
+        reads += 1;
+        wrong += teardown_conflict(TR_CR3, 0x1000, TR_LO).is_some() as u64;
+        missed += (teardown_conflict(TR_CR3, stay_lo, stay_hi) != Some(stay_lo)) as u64;
+    }
+    let rounds = TR_ROUNDS.swap(u64::MAX, SeqCst) - first;
+    let stopped = yield_until_ticks(500, || TR_ROUNDS.load(SeqCst) == 0);
+    let _ = yield_until_ticks(500, || proc::waitpid(0, pid as i64).is_some());
+    if !was_active { crate::sched::disable(); }
+    teardown_retire(stays);
+    test_println!("  {} reads against {} retires: {} false conflicts, {} missed", reads, rounds, wrong, missed);
+    if !started || !stopped || rounds < 1_000 || wrong != 0 || missed != 0 {
+        test_fail!(NAME, "started {}, stopped {}; want 1000 retires or more, no false conflict, none missed",
+            started, stopped);
+        return false;
+    }
     test_pass!(NAME);
     true
 }
