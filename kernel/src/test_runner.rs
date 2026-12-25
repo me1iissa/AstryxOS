@@ -1763,6 +1763,9 @@ pub fn run() -> ! {
     if test_xwm_title() { passed += 1; }
 
     total += 1;
+    if test_xwm_requests() { passed += 1; }
+
+    total += 1;
     if test_xwm_resize() { passed += 1; }
 
     total += 1;
@@ -2249,10 +2252,10 @@ pub fn run() -> ! {
     total += 1;
     if test_x11_selection() { passed += 1; }
 
-    // ── Test 96: EWMH _NET_SUPPORTED on root window ───────────────────────
+    // ── Test 96: the window manager as X programs see it ───────────────────────
 
     total += 1;
-    if test_ewmh_net_supported() { passed += 1; }
+    if test_xwm_manager() { passed += 1; }
 
     // ── Test 97: procfs cpuinfo — dynamic VFS read ───────────────────────
 
@@ -31713,6 +31716,293 @@ fn test_xwm_resize() -> bool {
     x11_report(NAME, run())
 }
 
+/// The values of a property as 32-bit words, or none if there is no such property.  It
+/// must have the type and the format the specifications give it.
+fn xwm_property(c: &mut X11TestClient, win: u32, name: &str) -> Result<Option<alloc::vec::Vec<u32>>, alloc::string::String> {
+    let (type_, format) = match name {
+        "WM_STATE" => ("WM_STATE", 32),
+        "_NET_SUPPORTED" | "_NET_WM_STATE" | "TARGETS" => ("ATOM", 32),
+        "_NET_SUPPORTING_WM_CHECK" | "_NET_ACTIVE_WINDOW" => ("WINDOW", 32),
+        "_NET_FRAME_EXTENTS" => ("CARDINAL", 32),
+        "VERSION" | "TIMESTAMP" => ("INTEGER", 32),
+        "_NET_WM_NAME" => ("UTF8_STRING", 8),
+        _ => return Err(alloc::format!("which type has {}?", name)),
+    };
+    c.req32(20, 0, &[win, x11_atom(name), 0, 0, 1000]);
+    let r = c.answer().filter(|r| r[0] == 1).ok_or("no GetProperty reply")?;
+    let got = (X11TestClient::u32_at(&r, 8), r[1]);
+    x11_want!(got == (0, 0) || got == (x11_atom(type_), format), "{} has type and format {:?}", name, got);
+    Ok((got.0 != 0).then(|| r[32..].chunks_exact(4).map(|v| X11TestClient::u32_at(v, 0)).collect()))
+}
+
+/// Ask the window manager for something as EWMH says: a ClientMessage about `win`,
+/// sent to the root for those who select one of the Substructure events.
+fn xwm_ask(c: &mut X11TestClient, win: u32, name: &str, data: [u32; 5]) {
+    let mut words = alloc::vec![X11_ROOT, 0x18_0000, 33 | 32 << 8, win, x11_atom(name)];
+    words.extend_from_slice(&data);
+    c.req32(25, 0, &words);
+}
+
+/// What a program sees of the desktop's window manager, and that another one is
+/// refused while the desktop manages the windows.
+fn test_xwm_manager() -> bool {
+    const NAME: &str = "X11 frames: the window that stands for the window manager, WM_S0, and a second manager";
+    test_header!(NAME);
+    const REDIRECT: u32 = 0x10_0000;
+    fn owner(c: &mut X11TestClient) -> Result<u32, alloc::string::String> {
+        c.req32(23, 0, &[x11_atom("WM_S0")]);
+        Ok(X11TestClient::u32_at(&c.answer().ok_or("no GetSelectionOwner reply")?, 8))
+    }
+    fn run() -> X11Check {
+        crate::x11::poll();
+        let (mut c, mut old, mut other) = (x11_open()?, x11_open()?, x11_open()?);
+        for name in ["_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_ACTIVE_WINDOW"] {
+            x11_want!(xwm_property(&mut c, X11_ROOT, name)?.is_none(), "{} without a window manager", name);
+        }
+        // Without the desktop a client can manage the windows, but not two.
+        old.window(old.base + 1, 0);
+        old.req32(2, 0, &[X11_ROOT, 0x0800, REDIRECT | X11_PROPERTY_CHANGE]);
+        old.req32(22, 0, &[old.base + 1, x11_atom("WM_S0"), 0]);
+        x11_want!(owner(&mut old)? == old.base + 1, "a client did not become the owner of WM_S0");
+        other.req32(2, 0, &[X11_ROOT, 0x0800, REDIRECT]);
+        other.sync_error(10, 2, 0)?;
+        c.req32(2, 0, &[X11_ROOT, 0x0800, X11_STRUCTURE]);
+        c.sync_clean()?;
+        let desk = XwmTest::start();
+
+        // The new manager says so, and the old one hears that it is none any more.
+        let wm = owner(&mut c)?;
+        x11_want!(wm != 0 && wm != old.base + 1, "WM_S0 is owned by {:#x}", wm);
+        c.sync_clean()?;
+        let since = c.events.drain(..).find(|e| e[0] == 33 | 0x80 && [4, 8, 16, 20].map(|o| X11TestClient::u32_at(e, o))
+            == [X11_ROOT, x11_atom("MANAGER"), x11_atom("WM_S0"), wm]).map(|e| X11TestClient::u32_at(&e, 12));
+        let since = since.filter(|&t| t != 0).ok_or("no MANAGER message with a time")?;
+        old.sync_clean()?;
+        x11_want!(old.events.drain(..).any(|e| e[0] == 29), "the old manager keeps WM_S0");
+
+        let names = ["_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_WM_NAME", "_NET_ACTIVE_WINDOW",
+            "_NET_CLOSE_WINDOW", "_NET_FRAME_EXTENTS"];
+        let got = xwm_property(&mut c, X11_ROOT, "_NET_SUPPORTED")?;
+        x11_want!(got.as_deref() == Some(&names.map(x11_atom)[..]), "_NET_SUPPORTED: {:?}", got);
+        // Requests about the manager's window: what they are answered with.
+        let words = |w: &[u32]| w.to_vec();
+        let (atom, gc) = (x11_atom("_NET_WM_NAME"), c.base + 9);
+        for (op, detail, body, error) in [
+            (8, 0, words(&[wm]), None), (10, 0, words(&[wm]), None), (4, 0, words(&[wm]), None),
+            (5, 0, words(&[wm]), None), (9, 0, words(&[wm]), None), (11, 0, words(&[wm]), None),
+            (7, 0, words(&[wm, X11_ROOT, 0]), None), (12, 0, words(&[wm, 15, 5, 5, 50, 50]), None),
+            (2, 0, words(&[wm, 0x0A00, 0, X11_STRUCTURE | 0x7F]), None),
+            (18, 0, words(&[wm, atom, 31, 8, 1, 65]), Some(10)), (19, 0, words(&[wm, atom]), Some(10)),
+            (114, 0, words(&[wm, 1 | 1 << 16, atom]), Some(10)), (20, 1, words(&[wm, atom, 0, 0, 9]), Some(10)),
+            (1, 0, words(&[c.base + 8, wm, 0, 9 | 9 << 16, 1 << 16, 0, 0]), Some(8)),
+            (42, 0, words(&[wm, 0]), Some(8)), (55, 0, words(&[gc, X11_ROOT, 0]), None),
+            (70, 0, words(&[wm, gc, 0, 9 | 9 << 16]), Some(8)),
+            (61, 0, words(&[wm, 0, 0]), Some(8)),
+        ] {
+            c.req32(op, detail, &body);
+            match error {
+                None => c.sync_clean(),
+                Some(code) => match &c.sync()?[..] {
+                    [e] if (e[1], e[10]) == (code, op) => Ok(()),
+                    e => Err(alloc::format!("want error {}, got {:x?}", code, e)),
+                },
+            }.map_err(|e| alloc::format!("opcode {} for the manager's window: {}", op, e))?;
+        }
+        c.req32(26, 0, &[wm, 0x0101_0004, 0, 0, 0]);
+        x11_want!(c.answer().map(|r| r[1]) == Some(3), "a grab for a window that is not viewable");
+        for w in [X11_ROOT, wm] {
+            let got = xwm_property(&mut c, w, "_NET_SUPPORTING_WM_CHECK")?;
+            x11_want!(got.as_deref() == Some(&[wm][..]), "_NET_SUPPORTING_WM_CHECK of {:#x}: {:?}", w, got);
+        }
+        let got = xwm_property(&mut c, wm, "_NET_WM_NAME")?;
+        x11_want!(got.as_deref() == Some(&[u32::from_le_bytes(*b"Astr"), u32::from_le_bytes(*b"yxOS")][..]), "its name: {:x?}", got);
+        x11_want!(xwm_geometry(&mut c, wm)? == [0, 0, 1, 1], "its geometry: {:?}", xwm_geometry(&mut c, wm)?);
+        c.req32(3, 0, &[wm]);
+        let a = c.answer().ok_or("no reply")?;
+        x11_want!((a[12], a[26], a[27]) == (2, 0, 1), "its class, map-state, override-redirect: {:?}", (a[12], a[26], a[27]));
+        for (w, parent) in [(wm, X11_ROOT), (X11_ROOT, 0)] {
+            c.req32(15, 0, &[w]);
+            let t = c.answer().ok_or("no reply")?;
+            x11_want!(X11TestClient::u32_at(&t, 12) == parent && !t[32..].chunks_exact(4).any(|v| X11TestClient::u32_at(v, 0) == wm),
+                "QueryTree of {:#x}: {:x?}", w, t);
+        }
+        c.events.clear();
+
+        // The selection stays, and can be converted.
+        let mine = other.base + 1;
+        other.window(mine, 0);
+        other.req32(22, 0, &[mine, x11_atom("WM_S0"), 0]);
+        x11_want!(owner(&mut other)? == wm, "a client took WM_S0");
+        let targets = ["TARGETS", "TIMESTAMP", "VERSION"].map(x11_atom);
+        // Into a property with the name of the target.
+        let convert = |c: &mut X11TestClient, target: &str, works: bool| {
+            c.req32(24, 0, &[mine, x11_atom("WM_S0"), x11_atom(target), x11_atom(target), 77]);
+            c.sync_clean()?;
+            let told: alloc::vec::Vec<[u32; 5]> = c.events.drain(..).filter(|e| e[0] & 0x7F == 31)
+                .map(|e| [4, 8, 12, 16, 20].map(|o| X11TestClient::u32_at(&e, o))).collect();
+            let property = if works { x11_atom(target) } else { 0 };
+            x11_want!(told == [[77, mine, x11_atom("WM_S0"), x11_atom(target), property]], "the answer for {}: {:?}", target, told);
+            Ok(())
+        };
+        for (target, want) in [("VERSION", &[2, 0][..]), ("TIMESTAMP", &[since]), ("TARGETS", &targets)] {
+            convert(&mut other, target, true)?;
+            let got = xwm_property(&mut other, mine, target)?;
+            x11_want!(got.as_deref() == Some(want), "WM_S0 as {}: {:?}", target, got);
+            other.req32(19, 0, &[mine, x11_atom(target)]);
+        }
+        convert(&mut other, "MULTIPLE", false)?;
+        // Refused if the window can hold no more properties.
+        for i in 0..1024 { other.req32(18, 0, &[mine, x11_atom(&alloc::format!("_ASTRYX_FULL_{}", i)), 6, 32, 0]); }
+        convert(&mut other, "VERSION", false)?;
+        x11_want!(xwm_property(&mut other, mine, "VERSION")?.is_none(), "stored in a full window");
+        other.req32(4, 0, &[mine]);
+
+        // Another manager is refused, and what it had selected stays as it was.
+        for client in [&mut old, &mut other] {
+            client.req32(2, 0, &[X11_ROOT, 0x0800, REDIRECT | X11_STRUCTURE]);
+            client.sync_error(10, 2, 0)?;
+        }
+        old.req32(3, 0, &[X11_ROOT]);
+        let mask = X11TestClient::u32_at(&old.answer().ok_or("no reply")?, 36);
+        x11_want!(mask == X11_PROPERTY_CHANGE, "the old manager's events on the root: {:#x}", mask);
+        let win = c.show(1, 1, (300, 200), (200, 100), 0);
+        x11_want!(xwm_frame(win).is_some(), "no frames after that");
+
+        // When the desktop stops, its window goes, and a client may manage.
+        crate::x11::frame::set_enabled(false);
+        c.sync_clean()?;
+        x11_want!(c.events.drain(..).any(|e| e[0] == 17 && X11TestClient::u32_at(&e, 4) == wm), "no DestroyNotify");
+        x11_want!(owner(&mut c)? == 0 && xwm_property(&mut c, X11_ROOT, "_NET_SUPPORTING_WM_CHECK")?.is_none(), "something is left");
+        c.req32(14, 0, &[wm]);
+        x11_want!(c.answer().map(|e| (e[0], e[1])) == Some((0, 9)), "the manager's window is still there");
+        old.req32(2, 0, &[X11_ROOT, 0x0800, REDIRECT]);
+        old.sync_clean()?;
+        drop(desk);
+        Ok(())
+    }
+    x11_report(NAME, run())
+}
+
+/// What the window manager says of each window and of the active one, and what any
+/// client can ask of it.
+fn test_xwm_requests() -> bool {
+    const NAME: &str = "X11 frames: WM_STATE, frame extents, and requests to activate and to close";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let desk = XwmTest::start();
+        {
+            let (mut c, mut d, mut pager) = (x11_open()?, x11_open()?, x11_open()?);
+            let active = |c: &mut X11TestClient| Ok::<u32, alloc::string::String>(
+                xwm_property(c, X11_ROOT, "_NET_ACTIVE_WINDOW")?.and_then(|v| v.first().copied()).unwrap_or(1));
+            let (a, b) = (c.create(1, 1, (300, 200), (200, 100), 0), d.create(1, 1, (350, 250), (200, 100), 0));
+            x11_want!(active(&mut pager)? == 0, "no window is active, but {:#x}", active(&mut pager)?);
+            for _ in 0..2 {
+                c.req32(8, 0, &[a]);
+                let got = (xwm_property(&mut pager, a, "WM_STATE")?, xwm_property(&mut pager, a, "_NET_FRAME_EXTENTS")?);
+                x11_want!(got == (Some(alloc::vec![1, 0]), Some(alloc::vec![1, 1, 33, 1])), "a mapped window: {:?}", got);
+                c.req32(10, 0, &[a]);
+                let got = (xwm_property(&mut pager, a, "WM_STATE")?, xwm_property(&mut pager, a, "_NET_FRAME_EXTENTS")?);
+                x11_want!(got == (Some(alloc::vec![0, 0]), None), "a withdrawn window: {:?}", got);
+            }
+            c.req32(8, 0, &[a]);
+            d.req32(8, 0, &[b]);
+            x11_want!(active(&mut pager)? == b, "after mapping: {:#x}", active(&mut pager)?);
+
+            // Raised and active, for a client that owns neither window.
+            let top = |id| crate::wm::zorder::get_z_order().last().copied() == crate::x11::frame::test_frame(id);
+            pager.req32(2, 0, &[X11_ROOT, 0x0800, X11_PROPERTY_CHANGE]);
+            pager.events.clear();
+            xwm_ask(&mut pager, a, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]);
+            x11_want!(active(&mut pager)? == a && top(a) && c.focus()?.1 == a, "asked to activate: {:#x}", active(&mut pager)?);
+            let told = pager.property_events()?;
+            x11_want!(told == [(X11_ROOT, x11_atom("_NET_ACTIVE_WINDOW"), false)], "told of it: {:?}", told);
+            let native = NativeWindow::new("Native", (700, 300), (200, 100), 0);
+            xwm_click(750, 316);
+            x11_want!(active(&mut pager)? == 0, "a native window is active, and {:#x}", active(&mut pager)?);
+
+            // Too old, and about things that cannot be made active.
+            xwm_ask(&mut pager, a, "_NET_ACTIVE_WINDOW", [1, 1, 0, 0, 0]);
+            let own = pager.create(1, 1, (0, 0), (50, 50), 0);
+            for id in [0, X11_ROOT, 0x100, own, a + 7, 0x7FFF_FFFF, u32::MAX] {
+                for name in ["_NET_ACTIVE_WINDOW", "_NET_CLOSE_WINDOW", "WM_STATE"] {
+                    xwm_ask(&mut pager, id, name, [2, 0, u32::MAX, u32::MAX, u32::MAX]);
+                }
+            }
+            // The wrong format, the wrong place, and another event.
+            for (to, mask, kind) in [(X11_ROOT, 0x18_0000, 33 | 8 << 8), (a, 0x18_0000, 33 | 32 << 8),
+                (X11_ROOT, X11_STRUCTURE, 33 | 32 << 8), (X11_ROOT, 0x18_0000, 28 | 32 << 8)] {
+                pager.req32(25, 0, &[to, mask, kind, a, x11_atom("_NET_ACTIVE_WINDOW"), 2, 0, 0, 0, 0]);
+            }
+            pager.sync_clean()?;
+            x11_want!(active(&mut pager)? == 0 && c.sync().is_ok(), "nonsense made {:#x} active", active(&mut pager)?);
+            crate::x11::frame::test_check()?;
+            xwm_ask(&mut pager, b, "_NET_ACTIVE_WINDOW", [1, 0, 0, 0, 0]);
+            x11_want!(active(&mut pager)? == b && top(b), "after a native window: {:#x}", active(&mut pager)?);
+            drop(native);
+
+            // Older than the last change of the focus, by a click in a window, a new
+            // window or a click on a title bar.  A program may still answer what the
+            // user did before it opened the window.
+            let (p, q) = (c.show(5, 1, (100, 450), (200, 60), X11_BUTTONS | X11_KEYS), d.show(5, 1, (400, 450), (200, 60), X11_BUTTONS));
+            let press = |c: &mut X11TestClient| -> Result<u32, alloc::string::String> {
+                c.sync_clean()?;
+                x11_ticks(3);
+                c.events.drain(..).filter(|e| matches!(e[0], 2 | 4)).last().map(|e| X11TestClient::u32_at(&e, 4)).ok_or_else(|| "no press".into())
+            };
+            xwm_click(150, 500);
+            let first = press(&mut c)?;
+            xwm_click(450, 500);
+            let second = press(&mut d)?;
+            for (time, want) in [(first, q), (second, p), (first, p)] {
+                xwm_ask(&mut pager, p, "_NET_ACTIVE_WINDOW", [1, time, 0, 0, 0]);
+                x11_want!(active(&mut pager)? == want, "clicks at {} and {}, asked with {}: {:#x}", first, second, time, active(&mut pager)?);
+            }
+            crate::gui::input::test_feed_scancodes(&[0x1E, 0x9E]);
+            let key = press(&mut c)?;
+            d.show(6, 1, (700, 450), (200, 60), 0);
+            for (time, want) in [(second, d.base + 6), (key, p)] {
+                xwm_ask(&mut pager, p, "_NET_ACTIVE_WINDOW", [1, time, 0, 0, 0]);
+                x11_want!(active(&mut pager)? == want, "after a new window, asked with {} of {}: {:#x}", time, key, active(&mut pager)?);
+            }
+            xwm_click(450, 466);
+            xwm_ask(&mut pager, p, "_NET_ACTIVE_WINDOW", [1, key, 0, 0, 0]);
+            c.req32(42, 0, &[p, key]);
+            x11_want!(active(&mut pager)? == q && d.focus()?.1 == q, "after a click on a title bar: {:#x}", active(&mut pager)?);
+            c.req32(4, 0, &[p]);
+            for id in [q, d.base + 6] { d.req32(4, 0, &[id]); }
+
+            // Close: a client that can be asked is asked, another one is disconnected.
+            let (protocols, delete) = (x11_atom("WM_PROTOCOLS"), x11_atom("WM_DELETE_WINDOW"));
+            d.req32(18, 0, &[b, protocols, 4, 32, 1, delete]);
+            d.events.clear();
+            xwm_ask(&mut pager, b, "_NET_CLOSE_WINDOW", [0, 2, 0, 0, 0]);
+            d.sync_clean()?;
+            x11_want!(d.events.drain(..).any(|e| e[0] == 33 | 0x80 && X11TestClient::u32_at(&e, 12) == delete), "not asked to close");
+            xwm_ask(&mut pager, a, "_NET_CLOSE_WINDOW", [0, 2, 0, 0, 0]);
+            for _ in 0..3 { crate::x11::poll(); }
+            x11_want!(xwm_frame(a).is_none() && xwm_frame(b).is_some(), "closed: {:?}, {:?}", xwm_frame(a), xwm_frame(b));
+            d.req32(4, 0, &[b]);
+            x11_want!(active(&mut pager)? == 0, "all are gone, and {:#x} is active", active(&mut pager)?);
+
+            // The same without a native window to take over.
+            let show = |on: bool, of: &[u64]| -> alloc::vec::Vec<u64> {
+                of.iter().copied().filter(|&h| crate::wm::window::with_window_mut(h, |w|
+                    core::mem::replace(&mut w.style.visible, on) != on) == Some(true)).collect()
+            };
+            let hidden = show(false, &crate::wm::zorder::get_z_order());
+            let last = d.create(2, 1, (350, 250), (200, 100), 0);
+            d.req32(8, 0, &[last]);
+            let before = active(&mut pager);
+            d.req32(4, 0, &[last]);
+            let after = active(&mut pager);
+            show(true, &hidden);
+            x11_want!((before.clone()?, after.clone()?) == (last, 0), "the only window, and none: {:x?} {:x?}", before, after);
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
 /// The maximize button fills the work area and gives back what was there before.
 fn test_xwm_maximize() -> bool {
     const NAME: &str = "X11 frames: maximize and restore, and requests in between";
@@ -40541,86 +40831,6 @@ fn test_x11_selection() -> bool {
     unix::close(cfd_a);
     unix::close(cfd_b);
     test_pass!("X11 selection clipboard — ICCCM");
-    true
-}
-
-// ── Test 96: EWMH _NET_SUPPORTED on root window ───────────────────────────────
-
-fn test_ewmh_net_supported() -> bool {
-    test_header!("EWMH _NET_SUPPORTED on root window");
-
-    use crate::x11::proto;
-    use crate::net::unix;
-
-    let cfd = unix::create(unix::SockKind::Stream, unix::PeerCreds { pid: 0, uid: 0, gid: 0 });
-    if cfd == u64::MAX { test_fail!("ewmh", "unix::create() failed"); return false; }
-    if unix::connect(cfd, b"/tmp/.X11-unix/X0\0", unix::PeerCreds { pid: 0, uid: 0, gid: 0 }) < 0 {
-        test_fail!("ewmh", "connect failed"); unix::close(cfd); return false;
-    }
-    let hello: [u8; 12] = [0x6C, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    unix::write(cfd, &hello);
-    crate::x11::poll();
-    let mut drain = [0u8; 512];
-    unix::read(cfd, &mut drain);
-    test_println!("  connected fd={} ✓", cfd);
-
-    // InternAtom "_NET_SUPPORTED".
-    let name = b"_NET_SUPPORTED";
-    let pad = (4 - name.len() % 4) % 4;
-    let req_len = (8 + name.len() + pad) / 4;
-    let mut intern_req = alloc::vec![0u8; 8 + name.len() + pad];
-    intern_req[0] = proto::OP_INTERN_ATOM;
-    intern_req[2] = req_len as u8;
-    proto::write_u16le(&mut intern_req, 4, name.len() as u16);
-    intern_req[8..8+name.len()].copy_from_slice(name);
-    unix::write(cfd, &intern_req);
-    crate::x11::poll();
-    let mut rep = [0u8; 32];
-    unix::read(cfd, &mut rep);
-    let net_supported_atom = u32::from_le_bytes([rep[8], rep[9], rep[10], rep[11]]);
-    if net_supported_atom == 0 {
-        test_fail!("ewmh", "InternAtom _NET_SUPPORTED returned 0");
-        unix::close(cfd);
-        return false;
-    }
-    test_println!("  _NET_SUPPORTED atom={} ✓", net_supported_atom);
-
-    // GetProperty(_NET_SUPPORTED) on root window.
-    {
-        let mut req = [0u8; 24];
-        req[0] = proto::OP_GET_PROPERTY;
-        req[1] = 0; // delete=false
-        req[2] = 6; // 24 bytes = 6 words
-        proto::write_u32le(&mut req, 4, proto::ROOT_WINDOW_ID);
-        proto::write_u32le(&mut req, 8, net_supported_atom);
-        proto::write_u32le(&mut req, 12, 0); // AnyPropertyType
-        proto::write_u32le(&mut req, 16, 0); // offset=0
-        proto::write_u32le(&mut req, 20, 32);// request 32 atoms
-        unix::write(cfd, &req);
-        crate::x11::poll();
-        let mut buf = [0u8; 256];
-        let n = unix::read(cfd, &mut buf) as usize;
-        if n < 32 || buf[0] != 1 {
-            test_fail!("ewmh", "GetProperty _NET_SUPPORTED: no reply (n={})", n);
-            unix::close(cfd);
-            return false;
-        }
-        let fmt    = buf[1];
-        let nitems = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-        let type_  = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        test_println!("  GetProperty reply: fmt={} type={} nitems={} ✓", fmt, type_, nitems);
-        if fmt != 32 || nitems == 0 {
-            test_fail!("ewmh", "_NET_SUPPORTED property empty or wrong format (fmt={} nitems={})", fmt, nitems);
-            unix::close(cfd);
-            return false;
-        }
-        // The reply data starts at byte 32; each atom is 4 bytes LE.
-        let n_atoms = nitems as usize;
-        test_println!("  _NET_SUPPORTED contains {} EWMH atoms ✓", n_atoms);
-    }
-
-    unix::close(cfd);
-    test_pass!("EWMH _NET_SUPPORTED on root window");
     true
 }
 

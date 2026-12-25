@@ -2,7 +2,7 @@
 //!
 //! X11 predefined atoms 1..68 are hardcoded here (matching the standard Xlib
 //! list). Clients that call `InternAtom` for a name from this list get back
-//! the standard ID. New (dynamic) atoms start at 72 and are stored in a table
+//! the standard ID. New (dynamic) atoms follow and are stored in a table
 //! that grows as clients create them.
 
 extern crate alloc;
@@ -95,7 +95,29 @@ pub const ATOM_WM_DELETE_WINDOW:    u32 = 70;
 /// WM_TAKE_FOCUS — ICCCM §4.1.7: WM requests client set its own focus.
 pub const ATOM_WM_TAKE_FOCUS:       u32 = 71;
 
-const BUILTIN_NAMES: [(&str, u32); 71] = [
+// ── Atoms the desktop's window manager uses (EWMH, ICCCM, Motif) ─────────────
+
+pub const ATOM_NET_SUPPORTED:         u32 = 72;
+pub const ATOM_NET_SUPPORTING_WM_CHECK:u32 = 73;
+pub const ATOM_NET_ACTIVE_WINDOW:     u32 = 74;
+pub const ATOM_NET_CLOSE_WINDOW:      u32 = 75;
+pub const ATOM_NET_WM_MOVERESIZE:     u32 = 76;
+pub const ATOM_NET_WM_NAME:           u32 = 77;
+pub const ATOM_NET_WM_STATE:          u32 = 78;
+pub const ATOM_NET_WM_STATE_MAX_VERT: u32 = 79;
+pub const ATOM_NET_WM_STATE_MAX_HORZ: u32 = 80;
+pub const ATOM_NET_WM_STATE_FULLSCREEN:u32 = 81;
+pub const ATOM_NET_FRAME_EXTENTS:     u32 = 82;
+pub const ATOM_MOTIF_WM_HINTS:        u32 = 83;
+pub const ATOM_WM_STATE:              u32 = 84;
+pub const ATOM_WM_S0:                 u32 = 85;
+pub const ATOM_MANAGER:               u32 = 86;
+pub const ATOM_TARGETS:               u32 = 87;
+pub const ATOM_TIMESTAMP:             u32 = 88;
+pub const ATOM_VERSION:               u32 = 89;
+pub const ATOM_UTF8_STRING:           u32 = 90;
+
+const BUILTIN_NAMES: [(&str, u32); 90] = [
     ("PRIMARY",             1), ("SECONDARY",            2),
     ("ARC",                 3), ("ATOM",                 4),
     ("BITMAP",              5), ("CARDINAL",             6),
@@ -132,11 +154,30 @@ const BUILTIN_NAMES: [(&str, u32); 71] = [
     ("WM_CLASS",           67), ("WM_TRANSIENT_FOR",    68),
     ("WM_PROTOCOLS",       69), ("WM_DELETE_WINDOW",    70),
     ("WM_TAKE_FOCUS",      71),
+    ("_NET_SUPPORTED", ATOM_NET_SUPPORTED),
+    ("_NET_SUPPORTING_WM_CHECK", ATOM_NET_SUPPORTING_WM_CHECK),
+    ("_NET_ACTIVE_WINDOW", ATOM_NET_ACTIVE_WINDOW),
+    ("_NET_CLOSE_WINDOW", ATOM_NET_CLOSE_WINDOW),
+    ("_NET_WM_MOVERESIZE", ATOM_NET_WM_MOVERESIZE),
+    ("_NET_WM_NAME", ATOM_NET_WM_NAME),
+    ("_NET_WM_STATE", ATOM_NET_WM_STATE),
+    ("_NET_WM_STATE_MAXIMIZED_VERT", ATOM_NET_WM_STATE_MAX_VERT),
+    ("_NET_WM_STATE_MAXIMIZED_HORZ", ATOM_NET_WM_STATE_MAX_HORZ),
+    ("_NET_WM_STATE_FULLSCREEN", ATOM_NET_WM_STATE_FULLSCREEN),
+    ("_NET_FRAME_EXTENTS", ATOM_NET_FRAME_EXTENTS),
+    ("_MOTIF_WM_HINTS", ATOM_MOTIF_WM_HINTS),
+    ("WM_STATE", ATOM_WM_STATE),
+    ("WM_S0", ATOM_WM_S0),
+    ("MANAGER", ATOM_MANAGER),
+    ("TARGETS", ATOM_TARGETS),
+    ("TIMESTAMP", ATOM_TIMESTAMP),
+    ("VERSION", ATOM_VERSION),
+    ("UTF8_STRING", ATOM_UTF8_STRING),
 ];
 
 // ── Dynamic atom storage ──────────────────────────────────────────────────────
 
-const FIRST_DYNAMIC_ATOM: u32 = 72;
+const FIRST_DYNAMIC_ATOM: u32 = 91;
 
 /// Limits on what clients can make the table hold.  Atoms are never freed (X
 /// protocol: they live until the last connection closes) and any client can

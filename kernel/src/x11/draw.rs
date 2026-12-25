@@ -604,6 +604,7 @@ pub(super) fn drawable(srv: &Server, id: u32) -> Result<Drawable, u8> {
             let screen = whole(SCREEN_WIDTH, SCREEN_HEIGHT);
             (ROOT_DEPTH, screen, Some(screen))
         }
+        _ if srv.is_wm_window(id) => return Err(ERR_MATCH),
         Some(ResourceBody::Window(w)) if w.class == INPUT_ONLY => return Err(ERR_MATCH),
         Some(ResourceBody::Window(w)) => (w.depth, whole(w.width, w.height), Some(w.area)),
         Some(ResourceBody::Pixmap(p)) => (p.depth, whole(p.width, p.height), None),
@@ -1185,12 +1186,12 @@ pub(super) fn remove_windows(fd: u64, data: &[u8]) {
     compositor::note_damage();
     let srv = &mut *SERVER.lock();
     let id = r32(data, 4);
-    if id != ROOT_WINDOW_ID && window(srv, id).is_none() {
+    if !srv.is_fixed(id) && window(srv, id).is_none() {
         return error(srv, fd, (data[0], 0), ERR_WINDOW, id);
     }
     let subwindows = matches!(data[0], OP_UNMAP_SUBWINDOWS | OP_DESTROY_SUBWINDOWS);
     // The root can be neither unmapped nor destroyed: that has no effect.
-    if id == ROOT_WINDOW_ID && !subwindows { return; }
+    if srv.is_fixed(id) && !subwindows { return; }
     let (before, tree) = (shown(srv), Tree::new(srv));
     let targets: Vec<u32> = if subwindows { tree.children(id).collect() } else { vec![id] };
     let destroys = matches!(data[0], OP_DESTROY_WINDOW | OP_DESTROY_SUBWINDOWS);
@@ -1273,7 +1274,7 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
     compositor::note_damage();
     let srv = &mut *SERVER.lock();
     let id = r32(data, 4);
-    if id == ROOT_WINDOW_ID { return; }
+    if srv.is_fixed(id) { return; }
     let Some(w) = window(srv, id) else { return error(srv, fd, op, ERR_WINDOW, id) };
     // x, y, width, height, border-width, sibling, stack-mode
     let mut v = [w.x as u32, w.y as u32, w.width as u32, w.height as u32, w.border_width as u32, 0, 0];
@@ -1371,7 +1372,7 @@ pub(super) fn new_window_class(fd: u64, data: &[u8]) -> Option<u16> {
     let srv = SERVER.lock();
     // The parent exists before its child, and only `destroy` removes a window, with
     // all its inferiors.  So the tree has no cycles.
-    let above = if parent == ROOT_WINDOW_ID { Some(1) } else { window(&srv, parent).map(|w| w.class) };
+    let above = if parent == ROOT_WINDOW_ID { Some(1) } else if srv.is_wm_window(parent) { Some(INPUT_ONLY) } else { window(&srv, parent).map(|w| w.class) };
     let class = if class == 0 { above.unwrap_or(1) } else { class };
     let (code, value) = match above {
         None => (ERR_WINDOW, parent),

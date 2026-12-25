@@ -24,7 +24,7 @@ const MAX_FOREIGN_SELECTIONS: usize = 512;
 
 /// The value the list of a ChangeWindowAttributes request holds for `bit`.  The
 /// list has one 4-byte value per bit set in the mask, lowest bit first.
-fn attribute(data: &[u8], bit: u32) -> Option<u32> {
+pub(super) fn attribute(data: &[u8], bit: u32) -> Option<u32> {
     let mask = r32(data, 8);
     (mask & bit != 0).then(|| r32(data, 12 + 4 * (mask & (bit - 1)).count_ones() as usize))
 }
@@ -51,9 +51,11 @@ impl Server {
         if let Some(c) = self.clients.iter().flatten().find(|c| c.fd == fd) { c.send(data); }
     }
 
-    /// A window by id, with the client that created it.  `None` for the root.
-    fn window(&self, id: u32) -> Option<(&Client, &WindowData)> {
-        self.clients.iter().flatten().find_map(|c| c.window(id).map(|w| (c, w)))
+    /// A window by id, with the client that created it: none did the window
+    /// manager's.  `None` for the root.
+    fn window(&self, id: u32) -> Option<(Option<&Client>, &WindowData)> {
+        if self.is_wm_window(id) { return self.manager.as_ref().map(|m| (None, &m.window)); }
+        self.clients.iter().flatten().find_map(|c| c.window(id).map(|w| (Some(c), w)))
     }
 
     fn check_window(&self, id: u32) -> Result<(), Refusal> {
@@ -109,8 +111,9 @@ impl Server {
         for i in 0..self.selections.len() {
             let s = &self.selections[i];
             if s.owner == 0 { continue; }
-            let live = self.window(s.owner).is_some() || s.owner == proto::ROOT_WINDOW_ID;
-            if !live || !self.clients.iter().flatten().any(|c| c.fd == s.owner_fd) {
+            // The server itself is the owner of WM_S0.
+            let live = s.owner_fd == u64::MAX || self.clients.iter().flatten().any(|c| c.fd == s.owner_fd);
+            if !live || self.check_window(s.owner).is_err() {
                 self.selections[i].owner = 0;
                 self.selections[i].owner_fd = u64::MAX;
             }
@@ -141,7 +144,11 @@ pub(super) fn handle(fd: u64, data: &[u8], seq: u16) -> bool {
     }
     let mut guard = SERVER.lock();
     let srv = &mut *guard;
+    // The properties of the window manager's window are its own.
+    let writes = matches!(data[0], OP_CHANGE_PROPERTY | OP_DELETE_PROPERTY | OP_ROTATE_PROPERTIES)
+        || data[0] == OP_GET_PROPERTY && data[1] != 0;
     let result = match data[0] {
+        _ if writes && srv.is_wm_window(r32(data, 4)) => Err((ERR_ACCESS, 0)),
         OP_GET_WINDOW_ATTRS    => get_window_attributes(srv, fd, data, seq),
         OP_GET_GEOMETRY        => get_geometry(srv, fd, data, seq),
         OP_QUERY_TREE          => query_tree(srv, fd, data, seq),
@@ -197,7 +204,7 @@ fn get_window_attributes(srv: &Server, fd: u64, data: &[u8], seq: u16) -> Result
 fn get_geometry(srv: &Server, fd: u64, data: &[u8], seq: u16) -> Result<(), Refusal> {
     let id = r32(data, 4);
     let root = (proto::ROOT_DEPTH, 0, 0, proto::SCREEN_WIDTH, proto::SCREEN_HEIGHT, 0);
-    let found = if id == proto::ROOT_WINDOW_ID { Some(root) } else {
+    let found = if id == proto::ROOT_WINDOW_ID { Some(root) } else if srv.is_wm_window(id) { Some((0, 0, 0, 1, 1, 0)) } else {
         srv.clients.iter().flatten().flat_map(|c| c.resources.iter_all())
             .find_map(|(i, body)| match body {
                 ResourceBody::Window(w) if i == id =>
@@ -286,6 +293,16 @@ fn set_selection_owner(srv: &mut Server, fd: u64, data: &[u8]) -> Result<(), Ref
     let time = if time == 0 { now } else { time };
     let earlier = |a: u32, b: u32| (a.wrapping_sub(b) as i32) < 0;
     if earlier(now, time) { return Ok(()); }
+    // The desktop goes on managing windows, so it keeps this one.  A client learns
+    // with GetSelectionOwner whether it became the owner (ICCCM 2.1).
+    if selection == atoms::ATOM_WM_S0 && srv.manager.is_some() { return Ok(()); }
+    if srv.selections.iter().any(|s| s.selection == selection && earlier(time, s.timestamp)) { return Ok(()); }
+    own_selection(srv, selection, owner, if owner == 0 { u64::MAX } else { fd }, time)
+}
+
+/// Make the client with this `fd`, or with `u64::MAX` the server itself, the owner
+/// of a selection, and tell the one that was.
+pub(super) fn own_selection(srv: &mut Server, selection: u32, owner: u32, owner_fd: u64, time: u32) -> Result<(), Refusal> {
     let i = match srv.selections.iter().position(|s| s.selection == selection) {
         Some(i) => i,
         // One entry per atom at most, so the atom table bounds this one.
@@ -296,8 +313,6 @@ fn set_selection_owner(srv: &mut Server, fd: u64, data: &[u8]) -> Result<(), Ref
         }
     };
     let old = srv.selections[i];
-    if earlier(time, old.timestamp) { return Ok(()); }
-    let owner_fd = if owner == 0 { u64::MAX } else { fd };
     srv.selections[i] = SelectionOwner { selection, owner, owner_fd, timestamp: time };
     if old.owner != 0 && old.owner_fd != owner_fd {
         let mut ev = [0u8; 32];
@@ -318,16 +333,22 @@ fn get_selection_owner(srv: &Server, fd: u64, data: &[u8], seq: u16) -> Result<(
     Ok(())
 }
 
-fn convert_selection(srv: &Server, fd: u64, data: &[u8]) -> Result<(), Refusal> {
+fn convert_selection(srv: &mut Server, fd: u64, data: &[u8]) -> Result<(), Refusal> {
     let [requestor, selection, target, property, time] = [4, 8, 12, 16, 20].map(|o| r32(data, o));
     srv.check_window(requestor)?;
     check_atom(selection)?;
     check_atom(target)?;
     if property != 0 { check_atom(property)?; }
-    let owner = srv.selections.iter().find(|s| s.selection == selection && s.owner != 0);
+    let owner = srv.selections.iter().find(|s| s.selection == selection && s.owner != 0).copied();
     let mut ev = [0u8; 32];
     w32(&mut ev, 4, time);
     let (to, words) = match owner {
+        Some(s) if s.owner_fd == u64::MAX => {
+            // Clients from before the ICCCM name no property (section 2.2).
+            let into = if property == 0 { target } else { property };
+            ev[0] = proto::EVENT_SELECTION_NOTIFY | 0x80;
+            (fd, [requestor, selection, target, if ewmh::convert(srv, requestor, target, into) { into } else { 0 }, 0])
+        }
         Some(s) => {
             ev[0] = proto::EVENT_SELECTION_REQUEST;
             (s.owner_fd, [s.owner, requestor, selection, target, property])
@@ -344,7 +365,7 @@ fn convert_selection(srv: &Server, fd: u64, data: &[u8]) -> Result<(), Refusal> 
 
 // ── SendEvent ────────────────────────────────────────────────────────────────
 
-fn send_event(srv: &Server, data: &[u8]) -> Result<(), Refusal> {
+fn send_event(srv: &mut Server, data: &[u8]) -> Result<(), Refusal> {
     let (propagate, destination, mut mask) = (data[1], r32(data, 4), r32(data, 8));
     let mut ev = [0u8; 32];
     ev.copy_from_slice(&data[12..44]);
@@ -374,9 +395,15 @@ fn send_event(srv: &Server, data: &[u8]) -> Result<(), Refusal> {
     if window == 0 { return Ok(()); } // focus None
     if !to_focus { srv.check_window(window)?; }
 
+    // EWMH: what is meant for the window manager goes to the root, for those who
+    // select one of these.
+    const TO_MANAGER: u32 = proto::EVENT_MASK_SUBSTRUCTURE_NOTIFY | proto::EVENT_MASK_SUBSTRUCTURE_REDIRECT;
+    let asks = destination == proto::ROOT_WINDOW_ID && mask & TO_MANAGER != 0 && srv.manager.is_some()
+        && code == proto::EVENT_CLIENT_MESSAGE && ev[1] == 32;
+
     if mask == 0 {
         // To the client that created the window; nobody created the root.
-        if let Some((c, _)) = srv.window(window) { c.send_event(ev); }
+        if let Some((Some(c), _)) = srv.window(window) { c.send_event(ev); }
         return Ok(());
     }
     for w in srv.ancestry(window) {
@@ -385,5 +412,6 @@ fn send_event(srv: &Server, data: &[u8]) -> Result<(), Refusal> {
         mask &= !srv.window(w).map_or(0, |(_, d)| d.do_not_propagate & DEVICE_EVENTS);
         if mask == 0 { break; }
     }
+    if asks { ewmh::request(srv, r32(&ev, 4), r32(&ev, 8), [12, 16, 20, 24, 28].map(|o| r32(&ev, o))); }
     Ok(())
 }

@@ -31,6 +31,7 @@
 
 pub mod atoms;
 mod colors;
+mod ewmh;
 mod extreq;
 mod font;
 pub mod frame;
@@ -220,6 +221,8 @@ struct Server {
     /// Held keys, modifiers and pointer buttons.  One keyboard and one pointer
     /// serve every client.
     input:           keymap::InputState,
+    /// The desktop's window manager, while there is one.
+    manager:         Option<ewmh::Manager>,
 }
 impl Server {
     const fn new() -> Self {
@@ -232,6 +235,7 @@ impl Server {
             focus_window:    proto::ROOT_WINDOW_ID,
             seat:            input::Seat::new(),
             input:           keymap::InputState::new(),
+            manager:         None,
         }
     }
 
@@ -344,34 +348,6 @@ pub fn init() {
         let mut srv = SERVER.lock();
         srv.listen_fd    = fd;
         srv.initialized  = true;
-
-        // ── EWMH: pre-populate _NET_SUPPORTED on the root window ─────────
-        // Per EWMH §3.1: the _NET_SUPPORTED property lists all EWMH atoms
-        // the window manager honours.  Clients (including GTK, Qt, xterm) read
-        // this on startup to decide which EWMH features to use.
-        let net_supported            = atoms::intern("_NET_SUPPORTED",                false);
-        let net_wm_state             = atoms::intern("_NET_WM_STATE",                 false);
-        let net_wm_state_fullscreen  = atoms::intern("_NET_WM_STATE_FULLSCREEN",      false);
-        let net_wm_state_max_vert    = atoms::intern("_NET_WM_STATE_MAXIMIZED_VERT",  false);
-        let net_wm_state_max_horiz   = atoms::intern("_NET_WM_STATE_MAXIMIZED_HORIZ", false);
-        let net_wm_state_hidden      = atoms::intern("_NET_WM_STATE_HIDDEN",          false);
-        let net_active_window        = atoms::intern("_NET_ACTIVE_WINDOW",            false);
-        let net_wm_name              = atoms::intern("_NET_WM_NAME",                  false);
-        let net_wm_window_type       = atoms::intern("_NET_WM_WINDOW_TYPE",           false);
-        let net_wm_window_type_normal= atoms::intern("_NET_WM_WINDOW_TYPE_NORMAL",    false);
-        let net_wm_ping              = atoms::intern("_NET_WM_PING",                  false);
-        // Pack the supported-atom list as 32-bit LE values.
-        let supported = [
-            net_wm_state, net_wm_state_fullscreen, net_wm_state_max_vert,
-            net_wm_state_max_horiz, net_wm_state_hidden, net_active_window,
-            net_wm_name, net_wm_window_type, net_wm_window_type_normal, net_wm_ping,
-        ];
-        let mut buf = [0u8; 80];
-        for (i, &a) in supported.iter().enumerate() {
-            proto::write_u32le(&mut buf, i * 4, a);
-        }
-        let _ = srv.root_properties.change(net_supported, atoms::ATOM_ATOM, 32,
-            &buf[..supported.len() * 4], 0);
     }
     X11_INITIALIZED.store(true, Ordering::Release);
     crate::serial_println!("[X11] Xastryx ready on /tmp/.X11-unix/X0 (fd={})", fd);
@@ -1261,29 +1237,22 @@ fn op_change_win_attrs(fd: u64, data: &[u8]) {
     if data.len() < 12 { return; }
     let wid   = r32(data, 4);
     let vmask = r32(data, 8);
+    if wid == proto::ROOT_WINDOW_ID {
+        // The root has no entry in a client's resources, only the events the client
+        // has selected on it.
+        let Some(events) = interclient::attribute(data, proto::CW_EVENT_MASK) else { return };
+        return with_server(fd, |srv, slot| {
+            // One client at a time can have the requests for top-level windows
+            // redirected to it.  While the desktop manages them that is none.
+            const REDIRECT: u32 = proto::EVENT_MASK_SUBSTRUCTURE_REDIRECT;
+            let taken = srv.manager.is_some() || srv.clients.iter().enumerate()
+                .any(|(i, c)| i != slot && c.as_ref().map_or(false, |c| c.root_event_mask & REDIRECT != 0));
+            let Some(c) = &mut srv.clients[slot] else { return };
+            if events & REDIRECT != 0 && taken { return c.send_error(proto::ERR_ACCESS, 0, data[0]); }
+            c.root_event_mask = events;
+        });
+    }
     with_client(fd, |c| {
-        if wid == proto::ROOT_WINDOW_ID {
-            // Root window has no per-client resource entry.  Track CWEventMask
-            // changes in Client::root_event_mask so that events sent to
-            // the root (see `interclient` and `input`) respect the per-client
-            // root event mask.
-            // Per X11 protocol §ChangeWindowAttributes, setting CWEventMask on
-            // root registers the client's interest in root-window events.
-            let mut vi = 12usize;
-            if vmask & proto::CW_BACK_PIXMAP       != 0 { vi += 4; }
-            if vmask & proto::CW_BACK_PIXEL        != 0 { vi += 4; }
-            if vmask & proto::CW_BORDER_PIXMAP     != 0 { vi += 4; }
-            if vmask & proto::CW_BORDER_PIXEL      != 0 { vi += 4; }
-            if vmask & proto::CW_BIT_GRAVITY       != 0 { vi += 4; }
-            if vmask & proto::CW_WIN_GRAVITY       != 0 { vi += 4; }
-            if vmask & proto::CW_BACKING_STORE     != 0 { vi += 4; }
-            if vmask & proto::CW_BACKING_PLANES    != 0 { vi += 4; }
-            if vmask & proto::CW_BACKING_PIXEL     != 0 { vi += 4; }
-            if vmask & proto::CW_OVERRIDE_REDIRECT != 0 { vi += 4; }
-            if vmask & proto::CW_SAVE_UNDER        != 0 { vi += 4; }
-            if vmask & proto::CW_EVENT_MASK        != 0 { c.root_event_mask = r32(data, vi); }
-            return;
-        }
         if let Some(w) = c.resources.get_window_mut(wid) {
             let mut vi = 12usize;
             // X core protocol: a new background takes effect on the next expose
@@ -1440,6 +1409,7 @@ fn op_map_window(fd: u64, data: &[u8], seq: u16) {
     let mut to_paint: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     let mut newly_mapped = false;
     with_server(fd, |srv, slot| {
+        if srv.is_fixed(wid) { return; }
         let Some(c) = srv.clients[slot].as_mut() else { return };
         match c.resources.get_window_mut(wid) {
             Some(w) if w.mapped => return, // no effect

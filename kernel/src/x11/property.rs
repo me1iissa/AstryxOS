@@ -92,15 +92,19 @@ impl PropertyList {
         Ok(())
     }
 
-    fn delete(&mut self, name: u32) -> bool {
+    pub(super) fn delete(&mut self, name: u32) -> bool {
         match self.find(name) { Some(i) => { self.0.remove(i); true } None => false }
     }
 }
 
 impl Server {
-    /// The properties of any window of any client, or of the root.
-    fn properties(&mut self, window: u32) -> Result<&mut PropertyList, Refusal> {
+    /// The properties of any window of any client, of the root or of the window
+    /// manager's window.
+    pub(super) fn properties(&mut self, window: u32) -> Result<&mut PropertyList, Refusal> {
         if window == proto::ROOT_WINDOW_ID { return Ok(&mut self.root_properties); }
+        if self.is_wm_window(window) {
+            return self.manager.as_mut().map(|m| &mut m.window.properties).ok_or((proto::ERR_WINDOW, window));
+        }
         self.clients.iter_mut().flatten().find_map(|c| c.resources.get_window_mut(window))
             .map(|w| &mut w.properties).ok_or((proto::ERR_WINDOW, window))
     }
@@ -110,7 +114,7 @@ impl Server {
         self.properties(window).ok().and_then(|l| l.find(name).map(|i| l.0[i].data.len())).unwrap_or(0)
     }
 
-    fn property_notify(&self, window: u32, atom: u32, deleted: bool) {
+    pub(super) fn property_notify(&mut self, window: u32, atom: u32, deleted: bool) {
         let ev = event::encode_property_notify(0, window, atom, server_time(), deleted);
         deliver(self, window, proto::EVENT_MASK_PROPERTY_CHANGE, ev);
         frame::property_changed(self, window, atom);
