@@ -2030,9 +2030,15 @@ pub fn run() -> ! {
     total += 1;
     if test_shm_phys_map_invariant() { passed += 1; }
 
-    // ── SHM attach survives fork() — disjoint-refcount + shared-write ───────
+    // ── SHM attach survives fork() — shared-write, one reference per entry ─
     total += 1;
-    if test_shm_fork_disjoint_refcount() { passed += 1; }
+    if test_shm_fork_shares_segment() { passed += 1; }
+
+    // ── SHM frames belong to the segment, however an attachment ends ────────
+    total += 1;
+    if test_shm_frames_outlast_attachments() { passed += 1; }
+    total += 1;
+    if test_page_given_up_once_and_after_flush() { passed += 1; }
 
     // ── Test 79: syscall completeness — fcntl FD_CLOEXEC, fsync, fd table ────
 
@@ -27904,28 +27910,18 @@ fn test_kuser_shared_survives_win32_exit() -> bool {
     true
 }
 
-/// UNCONDITIONAL (no feature gate) regression test for the free-chokepoint
-/// guard in `pmm::free_page`.
+/// UNCONDITIONAL (no feature gate) regression test for the two rules that keep a
+/// frame of the kernel image out of the allocator.
 ///
 /// `test_kuser_shared_survives_win32_exit` above needs `win32-pe-test`
 /// (not enabled by any CI leg) to spawn a real Win32 process, so it gives
-/// no CI signal. This test reproduces the exact same class of hazard
-/// without that machinery: `sys_munmap`'s Phase 2
-/// (`vmm::unmap_and_free_range_in`) walks raw PTEs AFTER the owning VMA
-/// record has already been dropped by Phase 1 (`VmSpace::remove_range`), so
-/// it has no `VmBacking::Device` tag left to consult — the
-/// `clone_for_fork`/`free_process_memory` Device-skip elsewhere in this PR
-/// does not reach this path at all. `VirtualFree(0x7FFE_0000, MEM_RELEASE)`
-/// on a real Win32 process would take exactly this route.
-///
-/// Maps the real, kernel-BSS-resident `KUSER_SHARED_DATA` physical frame at
-/// a throwaway VA (tagged `Device`, matching this PR's install-site fix —
-/// the point being that `munmap` ignores that tag anyway), drives it
-/// through the REAL `sys_munmap` syscall, and asserts:
-///   (a) the frame is still marked used in the PMM bitmap afterward,
-///   (b) `pmm_free_kernel_static_refused_count()` increased by exactly
-///       one — the new `free_page` guard actually fired, not a
-///       coincidental survival,
+/// no CI signal.  This test maps the real `KUSER_SHARED_DATA` frame at a
+/// throwaway VA and drives it through the REAL `sys_munmap`, as
+/// `VirtualFree(0x7FFE_0000, MEM_RELEASE)` in a Win32 process would.  Asserts:
+///   (a) the frame is still marked used in the PMM bitmap afterward, and munmap
+///       did not even try to free it: its mappings are not counted
+///       (`refcount::page_ref_put`),
+///   (b) `pmm::free_page` itself refuses the frame, exactly once per attempt,
 ///   (c) the kernel's own live view of the page (read via the direct map —
 ///       a "second context" independent of the just-removed user mapping)
 ///       still reads back correct, uncorrupted content.
@@ -27947,7 +27943,7 @@ fn test_kernel_static_frame_survives_munmap() -> bool {
     }
 
     // Force a VmSpace into existence — same throwaway-mmap technique as
-    // `test_shm_fork_disjoint_refcount`, so this test doesn't depend on
+    // `test_shm_fork_shares_segment`, so this test doesn't depend on
     // incidental prior-test ordering.
     let probe = crate::syscall::dispatch_linux_kernel(
         9, 0, 0x1000, 3 /*PROT_READ|WRITE*/, 0x22 /*MAP_PRIVATE|ANON*/, u64::MAX, 0);
@@ -28009,11 +28005,15 @@ fn test_kernel_static_frame_survives_munmap() -> bool {
         ok = false;
     }
 
+    let refused_munmap = crate::mm::pmm::pmm_free_kernel_static_refused_count();
+    crate::mm::pmm::free_page(kernel_phys);
     let refused_after = crate::mm::pmm::pmm_free_kernel_static_refused_count();
-    if refused_after != refused_before + 1 {
+    if (refused_munmap, refused_after) != (refused_before, refused_before + 1)
+        || !crate::mm::pmm::is_page_used_for_test(page_idx)
+    {
         test_fail!("kernel_static_munmap",
-            "PMM_FREE_KERNEL_STATIC_REFUSED {} → {} (expected exactly +1 — guard should have fired once)",
-            refused_before, refused_after);
+            "PMM_FREE_KERNEL_STATIC_REFUSED {} → {} after munmap → {} after free_page (expected +0, +1)",
+            refused_before, refused_munmap, refused_after);
         ok = false;
     }
 
@@ -37257,32 +37257,17 @@ fn test_shm_phys_map_invariant() -> bool {
     ok
 }
 
-/// SysV SHM attach must survive `fork()` as true POSIX sharing.
-///
-/// `VmSpace::clone_for_fork`'s raw PTE walk write-protects every present,
-/// non-identity leaf into a private CoW page and takes a `page_ref_inc` on
-/// it — with no notion of VMA backing type. Before the `Device`-VMA
-/// fork-alias fix, an `shmat()`-installed leaf got that exact treatment:
-/// forking a process with a live SHM attachment would write-protect the
-/// mapping in BOTH the parent and the child (silently downgrading the
-/// POSIX-mandated shared mapping into a private CoW page on the next write
-/// from either side — see `shmat(2)`/`fork(2)`), and would leave a
-/// `page_ref_inc` that no teardown path ever balances, because
-/// `free_process_memory`/`free_vm_space` deliberately skip every `Device`
-/// VMA (see the disjoint-refcount contract documented on `sysv_shm`).
-///
-/// This drives a real `clone_for_fork` over a `Device`-backed leaf the same
-/// way `test_task4_identity_wp_guard` drives one over an identity leaf, and
-/// asserts both properties hold: the leaf stays present+writable in parent
-/// AND child, and `page_ref_count` for the segment's frame is unchanged
-/// across both the fork and the child's teardown.
-fn test_shm_fork_disjoint_refcount() -> bool {
+/// SysV SHM attach must survive `fork()` as true POSIX sharing (shmat(2),
+/// fork(2)): the entry stays writable in parent and child, not copy-on-write, and
+/// the child's entry has a reference of its own on the frame, which goes with the
+/// child.
+fn test_shm_fork_shares_segment() -> bool {
     use crate::ipc::sysv_shm;
     use crate::mm::vma::{VmSpace, VmArea, VmBacking, PROT_READ, PROT_WRITE, MAP_SHARED, mm_sem_for_cr3};
     use crate::mm::vmm::{get_kernel_cr3, read_pte, PAGE_WRITABLE, PAGE_PRESENT};
     use crate::mm::refcount::page_ref_count;
 
-    test_header!("SysV SHM attach survives fork() — disjoint-refcount + shared-write invariant");
+    test_header!("SysV SHM attach survives fork() — shared-write invariant, one reference per entry");
 
     // `shmat` requires the calling process to already have a `VmSpace`
     // (`sysv_shm::pick_vaddr` returns 0 — ENOMEM — otherwise). Every prior
@@ -37298,14 +37283,14 @@ fn test_shm_fork_disjoint_refcount() -> bool {
 
     let shmid = sysv_shm::shmget(sysv_shm::IPC_PRIVATE, 4096, sysv_shm::IPC_CREAT | 0o600);
     if shmid < 0 {
-        test_fail!("shm_fork_disjoint_refcount", "shmget failed: {}", shmid);
+        test_fail!("shm_fork_shares_segment", "shmget failed: {}", shmid);
         return false;
     }
     let shmid = shmid as u32;
 
     let va = sysv_shm::shmat(shmid, 0, 0);
     if va <= 0 {
-        test_fail!("shm_fork_disjoint_refcount", "shmat failed: {}", va);
+        test_fail!("shm_fork_shares_segment", "shmat failed: {}", va);
         sysv_shm::shmctl(shmid, sysv_shm::IPC_RMID, 0);
         return false;
     }
@@ -37314,7 +37299,7 @@ fn test_shm_fork_disjoint_refcount() -> bool {
     let (phys_base, size) = match sysv_shm::segment_phys(shmid) {
         Some(v) => v,
         None => {
-            test_fail!("shm_fork_disjoint_refcount", "segment_phys lookup failed after shmat");
+            test_fail!("shm_fork_shares_segment", "segment_phys lookup failed after shmat");
             sysv_shm::shmdt(va);
             sysv_shm::shmctl(shmid, sysv_shm::IPC_RMID, 0);
             return false;
@@ -37325,7 +37310,7 @@ fn test_shm_fork_disjoint_refcount() -> bool {
     let before_rc = page_ref_count(phys_base);
     let pte_before = read_pte(kcr3, va);
     if pte_before & PAGE_PRESENT == 0 || pte_before & PAGE_WRITABLE == 0 {
-        test_fail!("shm_fork_disjoint_refcount",
+        test_fail!("shm_fork_shares_segment",
             "shmat mapping at {:#x} not present+writable pre-fork (pte={:#x})", va, pte_before);
         sysv_shm::shmdt(va);
         sysv_shm::shmctl(shmid, sysv_shm::IPC_RMID, 0);
@@ -37335,34 +37320,34 @@ fn test_shm_fork_disjoint_refcount() -> bool {
     let sem = match mm_sem_for_cr3(kcr3) {
         Some(s) => s,
         None => {
-            test_fail!("shm_fork_disjoint_refcount", "no mm_sem registered for kernel_cr3");
+            test_fail!("shm_fork_shares_segment", "no mm_sem registered for kernel_cr3");
             sysv_shm::shmdt(va);
             sysv_shm::shmctl(shmid, sysv_shm::IPC_RMID, 0);
             return false;
         }
     };
 
-    // Drive a real clone_for_fork over exactly this Device VMA — mirroring
-    // how a real fork(2) sees it via the forking process's own vm_space.areas.
+    // Drive a real clone_for_fork over exactly this VMA — mirroring how a
+    // real fork(2) sees it via the forking process's own vm_space.areas.
     let mut vs = VmSpace::from_existing_cr3(kcr3, sem);
-    vs.areas.push(VmArea {
+    let _ = vs.insert_vma(VmArea {
         base: va,
         length: size,
         prot: PROT_READ | PROT_WRITE,
         flags: MAP_SHARED,
-        backing: VmBacking::Device { phys_base },
+        backing: VmBacking::Shm { shmid, offset: 0 },
         name: "[shm]",
     });
 
     let child = match vs.clone_for_fork(kcr3) {
         Some(c) => c,
         None => {
-            drop(vs);
+            let _ = vs.remove_range(va, size);
             sysv_shm::shmdt(va);
             sysv_shm::shmctl(shmid, sysv_shm::IPC_RMID, 0);
             // OOM is orthogonal to the invariant under test, but nothing
             // was checked.
-            test_skip!("shm_fork_disjoint_refcount", "clone_for_fork(kernel_cr3) returned None (out of memory)");
+            test_skip!("shm_fork_shares_segment", "clone_for_fork(kernel_cr3) returned None (out of memory)");
             return true;
         }
     };
@@ -37373,29 +37358,29 @@ fn test_shm_fork_disjoint_refcount() -> bool {
 
     crate::proc::free_vm_space(child);
     let rc_after_teardown = page_ref_count(phys_base);
-    drop(vs);
+    let _ = vs.remove_range(va, size);
 
     let mut ok = true;
     if pte_parent_after & PAGE_WRITABLE == 0 {
-        test_fail!("shm_fork_disjoint_refcount",
+        test_fail!("shm_fork_shares_segment",
             "parent SHM PTE lost PAGE_WRITABLE across fork (pte={:#x}) — MAP_SHARED broken",
             pte_parent_after);
         ok = false;
     }
     if pte_child_after & PAGE_PRESENT == 0 || pte_child_after & PAGE_WRITABLE == 0 {
-        test_fail!("shm_fork_disjoint_refcount",
+        test_fail!("shm_fork_shares_segment",
             "child SHM PTE not present+writable (pte={:#x}) — MAP_SHARED broken",
             pte_child_after);
         ok = false;
     }
-    if rc_after_fork != before_rc {
-        test_fail!("shm_fork_disjoint_refcount",
-            "page_ref_count {} → {} across fork (expected unchanged — disjoint-refcount)",
+    if (before_rc, rc_after_fork) != (2, 3) {
+        test_fail!("shm_fork_shares_segment",
+            "page_ref_count {} → {} across fork (expected 2 → 3: segment, parent, child)",
             before_rc, rc_after_fork);
         ok = false;
     }
     if rc_after_teardown != before_rc {
-        test_fail!("shm_fork_disjoint_refcount",
+        test_fail!("shm_fork_shares_segment",
             "page_ref_count {} → {} after child teardown (expected unchanged)",
             before_rc, rc_after_teardown);
         ok = false;
@@ -37406,8 +37391,154 @@ fn test_shm_fork_disjoint_refcount() -> bool {
 
     if !ok { return false; }
 
-    test_println!("  fork: parent+child PTE stay present+writable, page_ref_count unchanged ({}) ✓", before_rc);
+    test_println!("  fork: parent+child PTE stay present+writable, page_ref_count {} → {} → {} ✓",
+        before_rc, rc_after_fork, rc_after_teardown);
     test_pass!("SysV SHM attach survives fork()");
+    true
+}
+
+/// Whatever ends an attachment, the frames stay allocated until the segment is
+/// removed and nothing maps it any more, and are then free (shmctl(2) IPC_RMID;
+/// POSIX.1-2017 munmap()).  A frame that is mapped without being counted, as
+/// device memory is, is not freed by any of these calls.
+fn test_shm_frames_outlast_attachments() -> bool {
+    use crate::ipc::sysv_shm as shm;
+    use crate::mm::{pmm, refcount::page_ref_count, vma, vmm};
+    const NAME: &str = "a segment's frames outlast its attachments";
+    const PAGES: u64 = 4;
+    const LEN: u64 = PAGES * 0x1000;
+    test_header!(NAME);
+    let sys = |nr, a, b, c, d| crate::syscall::dispatch_linux_kernel(nr, a, b, c, d, u64::MAX, 0);
+    let used = |base: u64, n: u64| (0..n)
+        .filter(|i| pmm::is_page_used_for_test((base / 0x1000 + i) as usize)).count() as u64;
+    // The runner gets an address space with its first mapping.
+    let probe = sys(9, 0, LEN, 3, 0x22);
+    if probe > 0 { sys(11, probe as u64, LEN, 0, 0); }
+
+    // The calls that take pages away: (what, does it end the attachment, call).
+    let cases: [(&str, bool, &dyn Fn(u64) -> i64); 7] = [
+        ("shmdt", true, &|va| sys(67, va, 0, 0, 0)),
+        ("munmap", true, &|va| sys(11, va, LEN, 0, 0)),
+        ("munmap in two parts", true, &|va| sys(11, va + 0x1000, 0x1000, 0, 0) | sys(11, va, LEN, 0, 0)),
+        ("mmap(MAP_FIXED)", true, &|va| (sys(9, va, LEN, 3, 0x32) != va as i64) as i64 | sys(11, va, LEN, 0, 0)),
+        ("mremap to another address", true, &|va| {
+            const TO: u64 = 0x5555_1000_0000;
+            let moved = crate::syscall::dispatch_linux_kernel(25, va, LEN, 2 * LEN, 3, TO, 0);
+            (moved != TO as i64) as i64 | sys(11, TO, 2 * LEN, 0, 0)
+        }),
+        ("madvise(MADV_DONTNEED)", false, &|va| sys(28, va, LEN, 4, 0)),
+        ("madvise(MADV_FREE)", false, &|va| sys(28, va, LEN, 8, 0)),
+    ];
+    let mut bad = 0;
+    for (what, ends, call) in cases {
+        let id = shm::shmget(shm::IPC_PRIVATE, LEN, 0o600) as u32;
+        let Some((phys, _)) = shm::segment_phys(id) else { test_fail!(NAME, "shmget"); return false; };
+        let (a, b) = (shm::shmat(id, 0, 0) as u64, shm::shmat(id, 0, 0) as u64);
+        let mapped = page_ref_count(phys); // the segment and two entries
+        let r = call(b);
+        let one = used(phys, PAGES);
+        let r = r | call(a);
+        let none = used(phys, PAGES);
+        let rm = shm::shmctl(id, shm::IPC_RMID, 0);
+        let removed = used(phys, PAGES);
+        // What still is attached holds the frames after IPC_RMID.
+        let dt = if ends { 0 } else { shm::shmdt(a) | shm::shmdt(b) };
+        let (last, count) = (used(phys, PAGES), page_ref_count(phys));
+        let want = if ends { 0 } else { PAGES };
+        let ok = (mapped, r | rm | dt, one, none, removed, last, count) == (3, 0, PAGES, PAGES, want, 0, 0);
+        test_println!("  {}: count {}, result {}, frames in use after one {}, both {}, IPC_RMID {}, the last {} (count {}) {}",
+            what, mapped, r | rm | dt, one, none, removed, last, count, if ok { "✓" } else { "✗" });
+        bad += !ok as u32;
+    }
+
+    // An uncounted frame, mapped as device memory is.
+    let Some(frame) = pmm::alloc_page() else { test_fail!(NAME, "out of memory"); return false; };
+    const VA: u64 = 0x5555_0000_0000;
+    for (what, nr, arg) in [("madvise", 28, 4), ("munmap", 11, 0)] {
+        let cr3 = {
+            let mut procs = crate::proc::PROCESS_TABLE.lock();
+            let Some(vs) = crate::proc::address_space_mut(&mut procs, crate::proc::current_pid_lockless())
+                else { test_fail!(NAME, "no address space"); return false; };
+            let _ = vs.insert_vma(vma::VmArea {
+                base: VA, length: 0x1000, prot: vma::PROT_READ, flags: vma::MAP_SHARED,
+                backing: vma::VmBacking::Device { phys_base: frame }, name: "[device-test]",
+            });
+            vs.cr3
+        };
+        vmm::map_page_in(cr3, VA, frame, vmm::PAGE_PRESENT | vmm::PAGE_USER | vmm::PAGE_NO_EXECUTE);
+        let r = sys(nr, VA, 0x1000, arg, 0);
+        let ok = r == 0 && used(frame, 1) == 1 && vmm::virt_to_phys_in(cr3, VA).is_none();
+        test_println!("  device frame, {}: result {}, in use: {} {}", what, r, used(frame, 1), if ok { "✓" } else { "✗" });
+        bad += !ok as u32;
+    }
+    pmm::free_page(frame);
+
+    if bad != 0 { test_fail!(NAME, "{} case(s); see the lines above", bad); return false; }
+    test_pass!(NAME);
+    true
+}
+
+/// The page that is given up, its frame, the system call that does it and its
+/// third argument; and what [`gu_look_in_flush`] saw.
+static GU_PAGE: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+static GU_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Another thread gives up the same page, from start to end.
+fn gu_other_gives_up(va: u64, _len: u64) {
+    use crate::syscall::map_fixed_test_hook as hook;
+    let [page, _, nr, arg] = GU_PAGE.each_ref().map(|v| v.load(core::sync::atomic::Ordering::SeqCst));
+    if va != page { return hook::arm(&hook::IN_CLEAR, gu_other_gives_up); }
+    crate::syscall::dispatch_linux_kernel(nr, va, 0x1000, arg, 0, 0, 0);
+}
+
+/// How many references the frame has while other CPUs may still reach it.
+fn gu_look_in_flush(lo: u64, len: u64) {
+    use crate::syscall::map_fixed_test_hook as hook;
+    let [page, frame, ..] = GU_PAGE.each_ref().map(|v| v.load(core::sync::atomic::Ordering::SeqCst));
+    if !(lo..lo + len).contains(&page) { return hook::arm(&hook::IN_FLUSH, gu_look_in_flush); }
+    GU_SEEN.store(crate::mm::refcount::page_ref_count(frame) as u64, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// An entry gives up its reference once, also when two threads give up the same page
+/// (POSIX.1-2017 munmap(), madvise(2)), and only after the other CPUs have been told
+/// (Intel SDM Vol. 3A §4.10.5).  The other owners here are a segment and a second
+/// attachment.
+fn test_page_given_up_once_and_after_flush() -> bool {
+    use crate::{ipc::sysv_shm as shm, mm::refcount::page_ref_count};
+    use crate::syscall::map_fixed_test_hook as hook;
+    use core::sync::atomic::Ordering::SeqCst;
+    const NAME: &str = "a page is given up once, and after the TLB shootdown";
+    test_header!(NAME);
+    let id = shm::shmget(shm::IPC_PRIVATE, 0x1000, 0o600) as u32;
+    let kept = shm::shmat(id, 0, 0);
+    let Some((frame, _)) = shm::segment_phys(id).filter(|_| kept > 0)
+        else { test_fail!(NAME, "no segment"); return false; };
+    let mut bad = 0;
+    for (what, nr, arg) in [("munmap", 11, 0), ("madvise(MADV_DONTNEED)", 28, 4)] {
+        for twice in [false, true] {
+            let va = shm::shmat(id, 0, 0) as u64;
+            for (v, now) in GU_PAGE.iter().zip([va, frame, nr, arg]) { v.store(now, SeqCst); }
+            GU_SEEN.store(0, SeqCst);
+            let before = page_ref_count(frame); // the segment, `kept` and this one
+            if twice { hook::arm(&hook::IN_CLEAR, gu_other_gives_up); }
+            else { hook::arm(&hook::IN_FLUSH, gu_look_in_flush); }
+            let r = crate::syscall::dispatch_linux_kernel(nr, va, 0x1000, arg, 0, 0, 0);
+            let reached = hook::IN_CLEAR.swap(0, SeqCst) == 0 && hook::IN_FLUSH.swap(0, SeqCst) == 0;
+            let (seen, after) = (GU_SEEN.load(SeqCst), page_ref_count(frame));
+            let ok = (r, reached, before, after) == (0, true, 3, 2) && (twice || seen == 3);
+            test_println!("  {}{}: result {}, references {}, during the shootdown {}, after {} {}", what,
+                if twice { " by two threads" } else { "" }, r, before, seen, after, if ok { "✓" } else { "✗" });
+            bad += !ok as u32;
+            // Attached still after madvise; a count that is wrong now would spoil the rest.
+            crate::mm::refcount::page_ref_set(frame, 2);
+            shm::shmdt(va);
+        }
+    }
+    shm::shmdt(kept as u64);
+    shm::shmctl(id, shm::IPC_RMID, 0);
+    if bad != 0 { test_fail!(NAME, "{} case(s); see the lines above", bad); return false; }
+    test_pass!(NAME);
     true
 }
 
@@ -55120,7 +55251,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
 //      (the frame is quarantined for the rest of the boot).
 //
 // Negative control: freeing a frame whose refcount is 0 (the normal
-// case for every kernel-internal page table, sysv_shm Device frame, and
+// case for every kernel-internal page table, device frame, and
 // any user frame whose last PTE has been properly dec'd) must succeed —
 // `free_page_count()` increases by 1 and `PMM_FREE_RESIDUAL_REFS` is
 // unchanged.
@@ -64835,7 +64966,7 @@ fn exec_vector_rows(p: &mut RangeProbe) {
             Some(pte) => {
                 vmm::map_page_in(p.cr3, top, pte & vmm::ADDR_MASK, pte & !vmm::ADDR_MASK);
             }
-            None => vmm::unmap_page_in(p.cr3, top),
+            None => { vmm::unmap_page_in(p.cr3, top); }
         }
         vmm::invlpg(top);
     }

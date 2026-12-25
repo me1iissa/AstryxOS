@@ -166,8 +166,9 @@ fn await_teardown(cr3: u64, lo: u64, hi: u64, own: usize, deadline: &mut Option<
     true
 }
 
-/// Lets a test act at the two moments of a `MAP_FIXED` replacement that another
-/// thread can otherwise reach only on a second CPU.  No lock is held at either.
+/// Lets a test act at moments that another thread can otherwise reach only on a
+/// second CPU.  No lock is held at the two of a `MAP_FIXED` replacement; at the two
+/// of giving up pages the caller may hold `mm_sem` for reading.
 #[cfg(feature = "test-mode")]
 pub mod map_fixed_test_hook {
     use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -175,6 +176,10 @@ pub mod map_fixed_test_hook {
     pub static IN_GAP: AtomicUsize = AtomicUsize::new(0);
     /// A placement is about to wait for a reservation; its budget is running.
     pub static IN_WAIT: AtomicUsize = AtomicUsize::new(0);
+    /// An entry is about to be cleared (`vmm::unmap_page_in`).
+    pub static IN_CLEAR: AtomicUsize = AtomicUsize::new(0);
+    /// Other CPUs may still reach the pages (`tlb::shootdown_range`).
+    pub static IN_FLUSH: AtomicUsize = AtomicUsize::new(0);
 
     /// Call `f(base, length)` the next time `point` is reached, once.
     pub fn arm(point: &AtomicUsize, f: fn(u64, u64)) {

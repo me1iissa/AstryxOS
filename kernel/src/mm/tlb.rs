@@ -610,6 +610,10 @@ fn local_invlpg_range(va_lo: u64, va_hi: u64) {
 /// PTE does *not* require shootdown — there is no stale entry to evict —
 /// and is left as a plain local `invlpg`.
 pub fn shootdown_range(cr3: u64, va_lo: u64, va_hi: u64) -> bool {
+    #[cfg(feature = "test-mode")]
+    crate::syscall::map_fixed_test_hook::run(
+        &crate::syscall::map_fixed_test_hook::IN_FLUSH, va_lo, va_hi - va_lo);
+
     // Always do the local invalidation first.  This handles the common
     // single-CPU case at the cost of one extra invlpg on a 2+ CPU system,
     // which is negligible compared to the IPI cost.

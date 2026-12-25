@@ -80,9 +80,30 @@ pub enum VmBacking {
         elf_load_delta: u64,
     },
     /// Device memory (framebuffer, MMIO) — never swapped, identity-mapped.
+    /// Its frames are not reference-counted, so no mapping ever frees them.
     Device {
         phys_base: u64,
     },
+    /// An attached System V shared-memory segment (`ipc::sysv_shm`), from byte
+    /// `offset` on.
+    Shm {
+        shmid: u32,
+        offset: u64,
+    },
+}
+
+impl VmBacking {
+    /// What backs the part of a mapping that starts `delta` bytes into it.
+    pub fn advanced(&self, delta: u64) -> VmBacking {
+        let mut part = self.clone();
+        match &mut part {
+            VmBacking::Anonymous => {}
+            // elf_load_delta is a segment-level constant.
+            VmBacking::File { offset, .. } | VmBacking::Shm { offset, .. } => *offset += delta,
+            VmBacking::Device { phys_base } => *phys_base += delta,
+        }
+        part
+    }
 }
 
 /// A Virtual Memory Area — one contiguous region in a process's address space.
@@ -103,6 +124,22 @@ pub struct VmArea {
 }
 
 impl VmArea {
+    /// This VMA joins the list of an address space: it holds the object behind it,
+    /// a MAP_SHARED file's inode or a shared-memory segment, until [`Self::closed`].
+    /// Called once for each VMA in a list, also for each part of a split one.
+    pub fn opened(&self) {
+        crate::vfs::vma_pin_if_shared_file(self.flags, &self.backing);
+        if let VmBacking::Shm { shmid, .. } = self.backing { crate::ipc::sysv_shm::attached(shmid); }
+    }
+
+    /// This VMA leaves the list.  Never takes PROCESS_TABLE, which the caller may
+    /// hold; it drains `vfs::reap_pending_inodes` once it does not.  The pages may
+    /// still be mapped: their entries have references of their own.
+    pub fn closed(&self) {
+        crate::vfs::vma_unpin_if_shared_file(self.flags, &self.backing);
+        if let VmBacking::Shm { shmid, .. } = self.backing { crate::ipc::sysv_shm::detached(shmid); }
+    }
+
     /// End address (exclusive).
     pub fn end(&self) -> u64 {
         self.base + self.length
@@ -1197,29 +1234,17 @@ impl VmSpace {
             }
         }
 
-        // Precompute the parent's Device-backed VA ranges (SysV shared-memory
-        // attachments — see `VmBacking::Device`) before the raw PTE walk below.
-        // A `shmat`-installed mapping is deliberately outside the page-refcount
-        // accounting: the segment's backing frames are owned and freed via the
-        // segment's own attach count (`shmdt` / `shmctl(IPC_RMID)`), not
-        // `page_ref_dec`, and `free_process_memory` / `free_vm_space` already
-        // skip `Device` VMAs for exactly that reason. The walk below otherwise
-        // treats every present leaf as a private CoW candidate — write-protect
-        // plus `page_ref_inc` — with no notion of VMA backing type. Left
-        // unchecked, an SHM-attached fork would (a) silently split the POSIX
-        // "shared with every attacher" segment into independent read-only
-        // parent/child copies on the first post-fork write, since the leaf is
-        // write-protected exactly like an anonymous COW page, and (b) leave a
-        // `page_ref_inc` that no teardown path ever pairs with a dec, because
-        // both processes' `Device` VMAs are skipped by the teardown walk —
-        // an unrecoverable, ever-growing refcount leak on the segment's frames.
-        // Matching the identity-leaf treatment below (keep the entry as-is,
-        // take no reference) restores true POSIX sharing across fork and keeps
-        // the inc/dec pair absent-on-both-sides, same as the identity case.
-        let device_ranges: Vec<(u64, u64)> = self.areas.iter()
-            .filter(|v| matches!(v.backing, VmBacking::Device { .. }))
-            .map(|v| (v.base, v.base + v.length))
+        // The parent's mappings of device memory and of shared-memory segments.
+        // Every process that has them sees every store (shmat(2), fork(2)), so
+        // the walk below leaves their entries writable instead of making them
+        // copy-on-write.  A segment's frame gets a reference for the child's
+        // entry like any other; device memory is not counted.
+        let shared_ranges: Vec<(u64, u64, bool)> = self.areas.iter()
+            .filter(|v| matches!(v.backing, VmBacking::Device { .. } | VmBacking::Shm { .. }))
+            .map(|v| (v.base, v.end(), matches!(v.backing, VmBacking::Shm { .. })))
             .collect();
+
+        let trampoline = crate::signal::trampoline_phys();
 
         // Walk parent's user page tables (PML4[0..256]).
         // At each level allocate a fresh table for the child so the child's
@@ -1359,20 +1384,15 @@ impl VmSpace {
 
                             // Kernel identity leaf under kernel_cr3: keep the
                             // parent (and child) PTE writable — never CoW the
-                            // kernel's own 1:1 map.  A SysV SHM attachment
-                            // (`Device`-backed VMA) gets the same treatment for
-                            // a different reason: it is a POSIX MAP_SHARED
-                            // mapping that every attacher must observe writes
-                            // to identically, and its refcount is disjointly
-                            // owned by the segment's own attach count (see the
-                            // precomputed `device_ranges` above). Otherwise
-                            // write-protect in place as usual.
+                            // kernel's own 1:1 map — and take no reference, as
+                            // no VMA covers it and no teardown drops one.  The
+                            // same for the signal trampoline and for device
+                            // memory, whose frames are never a mapping's to free.
                             let identity =
                                 fork_on_kernel_cr3 && is_identity_map_phys(va, phys);
-                            let in_device_range = device_ranges.iter()
-                                .any(|&(lo, hi)| va >= lo && va < hi);
-                            let skip_refcount = identity || in_device_range;
-                            let entry = if skip_refcount {
+                            let shared = shared_ranges.iter()
+                                .find(|&&(lo, hi, _)| va >= lo && va < hi);
+                            let entry = if identity || shared.is_some() {
                                 pte
                             } else {
                                 phys | ((pte & !ADDR_MASK) & !PAGE_WRITABLE)
@@ -1380,25 +1400,22 @@ impl VmSpace {
 
                             // Parent PTE in place; child PTE: same physical page.
                             *parent_pt.add(pt_idx) = entry;
-                            *child_pt.add(pt_idx)  = entry;
-
-                            // Take a reference to keep the page alive until both
-                            // mappings are gone — EXCEPT for a kernel identity
-                            // leaf (never covered by a VMA) or an SHM `Device`
-                            // leaf (deliberately excluded from page_ref_count by
-                            // both `shmat` and the `Device`-skip in
-                            // `free_process_memory`/`free_vm_space`). Skipping
-                            // the inc for either keeps inc and dec both absent
-                            // = balanced (mirrors the write-protect skip).
-                            if !skip_refcount {
-                                page_ref_inc(phys);
+                            match shared {
+                                // No room in the count: the child's first
+                                // access asks again.
+                                Some(&(_, _, true)) =>
+                                    if !crate::mm::refcount::page_ref_share(phys) { continue; },
+                                // Keep the page until both mappings are gone.
+                                None if !identity && phys != trampoline => page_ref_inc(phys),
+                                _ => {}
                             }
+                            *child_pt.add(pt_idx)  = entry;
                             total_pages_cow += 1;
                             // Exclude the kernel identity leaf from the OOM
                             // score for the same reason its refcount is
                             // skipped: it is aliased into the child, owned by
-                            // nobody there, and freed by no teardown.  An SHM
-                            // `Device` leaf IS counted — it is genuinely
+                            // nobody there, and freed by no teardown.  A
+                            // shared-memory leaf IS counted — it is genuinely
                             // resident in this address space, and RSS counts a
                             // shared frame once per space that maps it.
                             if !identity {
@@ -1437,8 +1454,10 @@ impl VmSpace {
             // (free_process_memory / free_vm_space) will perform over its
             // areas; without it the child's exit would underflow the parent's
             // pin and free a still-mapped shm inode.  This direct push bypasses
-            // insert_vma, so pin here.  See vfs::vma_pin_if_shared_file.
-            crate::vfs::vma_pin_if_shared_file(vma.flags, &vma.backing);
+            // insert_vma, so pin here.  See vfs::vma_pin_if_shared_file.  In the
+            // same way the child is attached to the parent's shared-memory
+            // segments (fork(2), shmat(2)).
+            vma.opened();
             child_areas.push(vma.clone());
         }
 
@@ -1555,7 +1574,7 @@ impl VmSpace {
         // moving `vma` into the Vec so we can read its flags/backing.  See
         // vfs::vma_pin_if_shared_file.  Balanced in remove_range / on whole-
         // VmSpace teardown (proc::free_process_memory).
-        crate::vfs::vma_pin_if_shared_file(vma.flags, &vma.backing);
+        vma.opened();
         self.areas.insert(pos, vma);
         // W216 H_5j-B: notify the PFH install loop that the VMA list changed.
         self.generation.fetch_add(1, Ordering::Release);
@@ -1617,7 +1636,7 @@ impl VmSpace {
                 // tears down a shm mapping; when it is the last reference the
                 // pinned, deferred-deleted inode is freed here.
                 let removed = self.areas.remove(i);
-                crate::vfs::vma_unpin_if_shared_file(removed.flags, &removed.backing);
+                removed.closed();
                 continue;
             }
 
@@ -1637,32 +1656,22 @@ impl VmSpace {
                     backing: vma.backing.clone(),   // left piece: offset unchanged
                     name: vma.name,
                 };
-                let right_backing = match &vma.backing {
-                    VmBacking::File { mount_idx, inode, offset, elf_load_delta } => VmBacking::File {
-                        mount_idx: *mount_idx,
-                        inode: *inode,
-                        offset: offset + right_delta,
-                        // delta is a segment-level constant; unchanged by split
-                        elf_load_delta: *elf_load_delta,
-                    },
-                    other => other.clone(),
-                };
                 let right = VmArea {
                     base: end,
                     length: vma.end() - end,
                     prot: vma.prot,
                     flags: vma.flags,
-                    backing: right_backing,
+                    backing: vma.backing.advanced(right_delta),
                     name: vma.name,
                 };
-                // One MAP_SHARED-file VMA becomes two: drop the original's pin
-                // and place one pin per surviving piece so the inode stays
-                // pinned exactly once per live mapping.  The inserts below
-                // bypass insert_vma, so pin them directly here.
+                // One VMA becomes two, and each holds its object (see
+                // `VmArea::opened`).  The original lets go last, so that the
+                // object is held throughout.  The inserts below bypass
+                // insert_vma, so this is done here.
                 let removed = self.areas.remove(i);
-                crate::vfs::vma_unpin_if_shared_file(removed.flags, &removed.backing);
-                crate::vfs::vma_pin_if_shared_file(right.flags, &right.backing);
-                crate::vfs::vma_pin_if_shared_file(left.flags, &left.backing);
+                right.opened();
+                left.opened();
+                removed.closed();
                 self.areas.insert(i, right);
                 self.areas.insert(i, left);
                 i += 2;
@@ -1685,9 +1694,7 @@ impl VmSpace {
             let mut vma = self.areas.remove(i);
             let old_base = vma.base;
             let left_delta = end - old_base;
-            if let VmBacking::File { offset, .. } = &mut vma.backing {
-                *offset += left_delta;
-            }
+            vma.backing = vma.backing.advanced(left_delta);
             vma.base = end;
             vma.length -= left_delta;
             self.areas.insert(i, vma);
@@ -2109,7 +2116,7 @@ pub enum PresentWrite {
 /// system-wide special frame is refused.
 ///
 /// One class falls outside (b): a frame with a count of 0 under a writable VMA
-/// (device memory, a shared-memory segment) is not reference-accounted, so its
+/// (device memory) is not reference-accounted, so its
 /// exclusivity cannot be proven.  It resolves to [`PresentWrite::Unaccounted`]:
 /// the write fault keeps the long-standing rule and upgrades it in place
 /// (matching the device demand-fault path, which installs it writable), while
@@ -2148,9 +2155,8 @@ pub fn resolve_present_write(action: WriteFaultAction, phys: u64, vma_less: bool
 /// trampoline, the vDSO and vvar pages, and anything inside the kernel image
 /// (KUSER_SHARED_DATA lives in kernel `.bss`).  None of them may ever be
 /// written through a user mapping, and their page-reference counts do not
-/// track their mappers — the trampoline is mapped with no reference at all
-/// while every fork(2) adds one — so they must be recognised by identity, not
-/// by count.
+/// track their mappers — the trampoline is mapped with no reference at all —
+/// so they must be recognised by identity, not by count.
 pub fn is_global_shared_user_frame(phys: u64) -> bool {
     let tramp = crate::signal::trampoline_phys();
     (tramp != 0 && phys == tramp)

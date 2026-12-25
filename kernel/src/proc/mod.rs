@@ -4413,7 +4413,7 @@ pub fn free_process_memory(pid: Pid) {
     // vfs::vma_pin_if_shared_file.  The unpin queues the orphan-check/free; the
     // reap below runs it (PROCESS_TABLE is not held on this path).
     for vma in &vm_space.areas {
-        crate::vfs::vma_unpin_if_shared_file(vma.flags, &vma.backing);
+        vma.closed();
     }
     crate::vfs::reap_pending_inodes();
 
@@ -4439,9 +4439,7 @@ pub fn free_process_memory(pid: Pid) {
             // frame (those always mask to >= 1 MiB managed RAM).
             if pte & PAGE_PRESENT != 0 {
                 let phys = pte & ADDR_MASK;
-                if refcount::is_refcountable_frame(phys)
-                    && refcount::page_ref_dec(phys) == 0
-                {
+                if refcount::is_refcountable_frame(phys) && refcount::page_ref_put(phys) {
                     // If the shootdown did not receive all ACKs, defer the
                     // PMM release until every CPU has passed through a
                     // quiescent state (timer ISR tick), guaranteeing TLB
@@ -4531,7 +4529,7 @@ pub fn free_vm_space(vm_space: crate::mm::vma::VmSpace) {
     // contract (sys_exec), invoked with PROCESS_TABLE released, so the reap
     // (which takes PROCESS_TABLE) is safe here.
     for vma in &vm_space.areas {
-        crate::vfs::vma_unpin_if_shared_file(vma.flags, &vma.backing);
+        vma.closed();
     }
     crate::vfs::reap_pending_inodes();
 
@@ -4547,9 +4545,7 @@ pub fn free_vm_space(vm_space: crate::mm::vma::VmSpace) {
             // frames always mask to >= 1 MiB managed RAM and dec exactly once.
             if pte & PAGE_PRESENT != 0 {
                 let phys = pte & ADDR_MASK;
-                if refcount::is_refcountable_frame(phys)
-                    && refcount::page_ref_dec(phys) == 0
-                {
+                if refcount::is_refcountable_frame(phys) && refcount::page_ref_put(phys) {
                     if shootdown_clean {
                         pmm::free_page(phys);
                     } else {

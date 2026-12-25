@@ -5789,12 +5789,13 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
     // the sibling thread reads kernel data through the stale mapping.
     //
     // Three-pass approach:
-    //   Pass 1 — clear PTEs, drop refs, collect physical addresses to free.
+    //   Pass 1 — clear PTEs, collect the frames they mapped.
     //   Pass 2 — synchronous shootdown (IPI + ack) across all CPUs.
-    //   Pass 3 — return frames to the PMM (safe after pass 2 completes).
+    //   Pass 3 — drop the references, and return the frames that had no other
+    //            owner to the PMM (safe after pass 2 completes).
     //
     // The batch buffer mirrors the BATCH constant in unmap_and_free_range_in
-    // (mm/vmm.rs, PR #397).  At BATCH = 128, `to_free = [0u64; BATCH]`
+    // (mm/vmm.rs, PR #397).  At BATCH = 128, `cleared = [0u64; BATCH]`
     // consumes 1024 bytes of kernel stack.  The previous value of 1024 (8192
     // bytes) could overflow the 4 KiB emergency-fallback kstack when layered
     // on top of the madvise(2) entry path plus PTE walk, refcount decrement,
@@ -5809,15 +5810,14 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
     let mut any_unmap = false;
 
     while page < end {
-        // --- Pass 1: zero backing storage, clear PTEs, collect to_free. ---
+        // --- Pass 1: clear PTEs, collect the frames they mapped. ---
         let batch_start = page;
-        let mut to_free = [0u64; BATCH];
+        let mut cleared = [0u64; BATCH];
         let mut n = 0usize;
 
         while page < end && n < BATCH {
-            let pte = crate::mm::vmm::read_pte(cr3, page);
-            if pte & 1 != 0 {
-                let phys = pte & 0x000F_FFFF_FFFF_F000;
+            // Clears the entry.  The frame is not freed yet.
+            if let Some(phys) = crate::mm::vmm::unmap_page_in(cr3, page) {
                 // Do NOT write into the frame here.  Both MADV_DONTNEED and
                 // MADV_FREE are served by clearing the PTE and dropping this
                 // mapping's page reference; the frame returns to the PMM only
@@ -5854,40 +5854,11 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
                 // Cite: madvise(2) man page (man7.org) MADV_DONTNEED /
                 // MADV_FREE; Intel SDM Vol. 3A §4.10.5 (propagate
                 // paging-structure changes before a frame is reused).
-                //
-                // Clear the PTE.  Do NOT free the frame yet.  The reference
-                // is dropped only for an entry actually cleared: write_pte
-                // refuses an address outside the user half.
-                if !crate::mm::vmm::write_pte(cr3, page, 0) {
-                    page += crate::mm::pmm::PAGE_SIZE as u64;
-                    continue;
-                }
                 any_unmap = true;
 
-                // Atomic decrement (W198 / W190-H_G fix).  Pre-fix code
-                // performed a non-atomic `page_ref_count` followed by
-                // `page_ref_set(phys, 0)`, which silently wiped any
-                // concurrent `page_ref_inc` from the readahead path or
-                // a sibling `clone_for_fork` — driving the new count to
-                // zero, freeing the frame, and creating an aliasing path
-                // for the sibling whose still-installed PTE pointed at
-                // the recycled frame.
-                //
-                // `page_ref_dec` returns the new count atomically
-                // (fetch_sub).  Collect for deferred free iff it reaches
-                // zero; otherwise the frame is still referenced (CoW
-                // sibling, page cache) and the dec already accounts for
-                // this PTE's released reference.
-                //
-                // Cite: Intel SDM Vol. 3A §4.10.5 (TLB consistency);
-                // madvise(2) (man page) MADV_DONTNEED — the kernel may free
-                // the pages but must do so without violating concurrent
-                // mapping invariants.
-                let new_rc = crate::mm::refcount::page_ref_dec(phys);
-                if new_rc == 0 {
-                    to_free[n] = phys;
-                    n += 1;
-                }
+                // The reference goes after the shootdown (pass 3).
+                cleared[n] = phys;
+                n += 1;
             }
             page += crate::mm::pmm::PAGE_SIZE as u64;
         }
@@ -5899,14 +5870,16 @@ fn sys_madvise(addr: u64, len: u64, advice: u64) -> i64 {
             let shootdown_clean =
                 crate::mm::tlb::shootdown_range(cr3, batch_start, batch_end);
 
-            // --- Pass 3: free frames now that no stale TLB entries remain. ---
+            // --- Pass 3: drop the references now that no stale TLB entries
+            // remain (`refcount::page_ref_put`). ---
             // Route through quarantine if the shootdown did not complete
             // cleanly (see unmap_and_free_range_in for the full rationale).
-            for i in 0..n {
+            for &phys in &cleared[..n] {
+                if !crate::mm::refcount::page_ref_put(phys) { continue; }
                 if shootdown_clean {
-                    crate::mm::pmm::free_page(to_free[i]);
+                    crate::mm::pmm::free_page(phys);
                 } else {
-                    crate::mm::tlb::quarantine_free(to_free[i]);
+                    crate::mm::tlb::quarantine_free(phys);
                 }
             }
         }
@@ -7705,67 +7678,38 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         // file offset adjusted by (piece.base - original_vma_base) so that
         // demand-paging reads from the correct file position.
         //
-        // INODE-PIN BALANCE: one MAP_SHARED file-backed VMA is being replaced
-        // by 2-3 surviving pieces, each a new VMA-list membership carrying the
-        // same backing inode.  The invariant is exactly one kernel inode pin
-        // per MAP_SHARED file VMA-list membership (see vfs::vma_pin_if_shared_file
-        // / vma_unpin_if_shared_file).  So drop the removed original's pin and
-        // place one pin per surviving piece.  Without this the pin count stays 1
-        // while 2-3 pieces map the inode, and the first piece's teardown would
-        // free the inode out from under the others (a demand-fault on a dead
-        // inode).  The inserts below bypass insert_vma, so the pins are placed
-        // directly here, mirroring VmSpace::remove_range's hole-punch split.
-        //
-        // The unpin uses vma_unpin_if_shared_file, which never takes
-        // PROCESS_TABLE (we hold it here) — it queues the orphan free to the
-        // reaper drained after the lock is released (see reap_pending_inodes
-        // below).  vma_pin_if_shared_file only touches PINNED_INODES, so it is
-        // safe under the lock.
+        // Each piece holds the object behind the mapping, as the original did
+        // (`VmArea::opened`), or the end of the first piece would let go of an
+        // object that the others still map.  The inserts below bypass insert_vma,
+        // so this is done here, and the original lets go last.  Safe under
+        // PROCESS_TABLE; see reap_pending_inodes below.
         let removed = space.areas.remove(i);
-        crate::vfs::vma_unpin_if_shared_file(removed.flags, &removed.backing);
         let overlap_start = vma_base.max(base);
         let overlap_end   = vma_end.min(end);
-
-        // Helper: adjust file offset in backing for a split piece
-        let adjust_backing = |b: &crate::mm::vma::VmBacking, piece_base: u64| -> crate::mm::vma::VmBacking {
-            match b {
-                crate::mm::vma::VmBacking::File { mount_idx, inode, offset, elf_load_delta } => {
-                    crate::mm::vma::VmBacking::File {
-                        mount_idx: *mount_idx,
-                        inode: *inode,
-                        offset: offset + (piece_base - vma_base),
-                        // delta is segment-level constant; unchanged by mprotect split
-                        elf_load_delta: *elf_load_delta,
-                    }
-                }
-                other => other.clone(),
-            }
-        };
 
         let mut pieces: alloc::vec::Vec<crate::mm::vma::VmArea> = alloc::vec::Vec::new();
         if vma_base < base {
             pieces.push(crate::mm::vma::VmArea {
                 base: vma_base, length: base - vma_base,
-                prot: old_prot, flags, backing: adjust_backing(&backing, vma_base), name,
+                prot: old_prot, flags, backing: backing.clone(), name,
             });
         }
         pieces.push(crate::mm::vma::VmArea {
             base: overlap_start, length: overlap_end - overlap_start,
-            prot: new_prot, flags, backing: adjust_backing(&backing, overlap_start), name,
+            prot: new_prot, flags, backing: backing.advanced(overlap_start - vma_base), name,
         });
         if vma_end > end {
             pieces.push(crate::mm::vma::VmArea {
                 base: end, length: vma_end - end,
-                prot: old_prot, flags, backing: adjust_backing(&backing, end), name,
+                prot: old_prot, flags, backing: backing.advanced(end - vma_base), name,
             });
         }
         let n = pieces.len();
         for piece in pieces.into_iter().rev() {
-            // One pin per surviving MAP_SHARED-file piece (balances the
-            // removed original's unpin above; no-op for non-shared/anon/device).
-            crate::vfs::vma_pin_if_shared_file(piece.flags, &piece.backing);
+            piece.opened();
             space.areas.insert(i, piece);
         }
+        removed.closed();
         i += n;
     }
 
@@ -7784,9 +7728,8 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     // costs no extra fault.
     //
     // Known exception: a frame outside page-reference accounting (count 0)
-    // under a writable VMA — device memory such as a /dev/fb0 mapping, or a
-    // shared-memory segment's frames — is left read-only here, but the write
-    // fault upgrades it in place, as the device demand-fault path already
+    // under a writable VMA — device memory such as a /dev/fb0 mapping — is
+    // left read-only here, but the write fault upgrades it in place, as the device demand-fault path already
     // installs it writable from the start.  Exclusivity is not tracked for
     // these frames at all, so neither path can prove (b) for them.
     //

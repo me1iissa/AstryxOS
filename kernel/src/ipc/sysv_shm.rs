@@ -2,41 +2,33 @@
 //!
 //! Implements kernel-side shared memory segments.  Each segment has a key,
 //! a size (rounded up to page granularity), and a physically contiguous
-//! backing region.  `shmat` maps the physical pages into the calling
-//! process's VmSpace as a Device-backed VMA; `shmdt` removes that VMA.
+//! backing region.  `shmat` records a `VmBacking::Shm` VMA and maps the pages;
+//! `shmdt` removes both, and so do munmap(2), mmap(2) with MAP_FIXED, exec and
+//! exit, each in whole or in part.
 //!
 //! Maximum 64 concurrent segments (sufficient for Firefox/compositor use).
 //!
-//! ## Disjoint-refcount contract
+//! ## Who owns the frames
 //!
-//! Segment frames are **deliberately never tracked** in the PMM's
-//! `mm::refcount::page_ref_count` table (the CoW-fork reference counter).
-//! Ownership of a segment's backing frames is instead tracked entirely by
-//! this module's own [`ShmSegment::refcount`] (attach count, bumped by
-//! `shmat`, dropped by `shmdt`) and released by `shmctl(IPC_RMID)` via
-//! `pmm::free_page` directly — never through `refcount::page_ref_dec`.
+//! The frames are reference-counted like any others (`mm::refcount`): the
+//! segment holds one reference on each while it exists, and every page-table
+//! entry that maps a frame holds another.  The paths that take pages away from
+//! an address space therefore need not know about segments: they drop the
+//! entry's reference, and the frame is freed by whoever drops the last one.
 //!
-//! This is intentional and load-bearing, not an oversight: a segment's
-//! `PROT_WRITE` mapping must stay identically shared with every attacher for
-//! the lifetime of the attachment (POSIX `shmat()` / `shmget()`), so it must
-//! never be silently write-protected and copy-on-write split the way an
-//! ordinary anonymous or file-backed page is. Three call sites cooperate to
-//! keep the "never touched" side of the contract consistent:
+//! The segment itself is counted in VMAs ([`ShmSegment::nattch`]), through
+//! `VmArea::opened` and `VmArea::closed`, wherever a VMA joins or leaves an
+//! address space.  An attachment of which munmap(2) or mprotect(2) made several
+//! parts counts once for each.  A segment removed with IPC_RMID exists until
+//! nothing is attached and no [`SegmentPin`] is left (shmctl(2)); then its
+//! references go.  Entries that are still being cleared at that moment keep their
+//! frames until they are done.
 //!
-//!   - `proc::free_process_memory` / `proc::free_vm_space` skip every
-//!     `VmBacking::Device` VMA in their teardown walk (no dec on exit/exec).
-//!   - `mm::vma::VmSpace::clone_for_fork` recognises a `Device`-backed VA
-//!     range and keeps the leaf PTE writable and unreferenced across `fork`,
-//!     instead of write-protecting it and taking a `page_ref_inc` like a
-//!     normal CoW leaf (which would both break the POSIX sharing semantics
-//!     and leak an un-decrementable reference, since the teardown walk above
-//!     never visits `Device` VMAs to pair it with a dec).
-//!   - This module never calls `page_ref_inc`/`page_ref_dec` itself.
+//! The entries of a segment are never made copy-on-write: every process that is
+//! attached sees every store (POSIX `shmat()`, `fork()`).
 //!
-//! If any of the three ever starts touching `page_ref_count` for these
-//! frames without the other two following suit, the invariant breaks in one
-//! direction or the other (a leak, or a false-zero double-free); change them
-//! together.
+//! Lock order: PROCESS_TABLE, then SEGMENTS.  Nothing is locked under SEGMENTS but
+//! the frame allocator.
 
 extern crate alloc;
 
@@ -65,20 +57,80 @@ pub struct ShmSegment {
     pub size:       u64,   // in bytes (page-aligned)
     pub segsz:      u64,   // in bytes, as the creating shmget asked for
     pub phys_base:  u64,   // physical base of backing pages
-    pub refcount:   u32,   // number of active shmat mappings
+    pub nattch:     u32,   // number of VMAs that map it
     pub pins:       u32,   // number of live SegmentPins
-    pub removed:    bool,  // IPC_RMID came while pinned; the last pin frees it
+    pub removed:    bool,  // IPC_RMID came; the last VMA or pin takes it along
     pub in_use:     bool,
 }
 
 impl ShmSegment {
     const fn empty() -> Self {
-        Self { id: 0, key: 0, size: 0, segsz: 0, phys_base: 0, refcount: 0, pins: 0, removed: false, in_use: false }
+        Self { id: 0, key: 0, size: 0, segsz: 0, phys_base: 0, nattch: 0, pins: 0, removed: false, in_use: false }
     }
 }
 
 static SEGMENTS: Mutex<[ShmSegment; MAX_SEGMENTS]> =
     Mutex::new([const { ShmSegment::empty() }; MAX_SEGMENTS]);
+
+/// The segment `shmid`.  One that was removed can still be used through its
+/// identifier while something is attached to it, but has no key any more.
+fn find(segs: &mut [ShmSegment], shmid: u32) -> Option<&mut ShmSegment> {
+    segs.iter_mut().find(|s| s.in_use && s.id == shmid && !(s.removed && s.nattch == 0))
+}
+
+/// Change the segment `shmid`, and free it if that was the last use of a removed
+/// one.  `None` if there is no such segment.
+fn update(shmid: u32, change: impl FnOnce(&mut ShmSegment)) -> Option<()> {
+    let ended = {
+        let mut segs = SEGMENTS.lock();
+        let seg = segs.iter_mut().find(|s| s.in_use && s.id == shmid)?;
+        change(seg);
+        if !seg.removed || seg.nattch != 0 || seg.pins != 0 { return Some(()); }
+        core::mem::replace(seg, ShmSegment::empty())
+    };
+    put_frames(ended.phys_base, ended.size);
+    Some(())
+}
+
+/// Drop the segment's reference on each of its frames.
+fn put_frames(phys_base: u64, size: u64) {
+    for phys in (phys_base..phys_base + size).step_by(PAGE_SIZE as usize) {
+        if crate::mm::refcount::page_ref_put(phys) { crate::mm::pmm::free_page(phys); }
+    }
+}
+
+/// A VMA that maps `shmid` was added to an address space.
+pub fn attached(shmid: u32) {
+    let _ = update(shmid, |seg| seg.nattch += 1);
+}
+
+/// A VMA that maps `shmid` left an address space.
+pub fn detached(shmid: u32) {
+    let _ = update(shmid, |seg| {
+        debug_assert!(seg.nattch > 0, "[SHM] id {} detached more often than attached", seg.id);
+        seg.nattch = seg.nattch.saturating_sub(1);
+    });
+}
+
+/// Map the page at `offset` of the segment `shmid` at `va` with `install`, which
+/// says what becomes of an entry that is there already.  The caller holds
+/// PROCESS_TABLE, marked as held, and has seen a VMA of the segment that covers
+/// `va`, so neither can go away meanwhile.  `false`: not a page of the segment, or
+/// no memory for the page table.
+pub fn map_page(
+    cr3: u64, va: u64, shmid: u32, offset: u64, flags: u64,
+    install: fn(u64, u64, u64, u64) -> bool,
+) -> bool {
+    let phys = match find(&mut *SEGMENTS.lock(), shmid) {
+        Some(seg) if offset < seg.size => seg.phys_base + offset,
+        _ => return false,
+    };
+    if !crate::mm::refcount::page_ref_share(phys) { return false; }
+    if install(cr3, va, phys, flags) { return true; }
+    let last = crate::mm::refcount::page_ref_put(phys);
+    debug_assert!(!last, "[SHM] frame {:#x} of an attached segment had no owner", phys);
+    crate::mm::vmm::virt_to_phys_in(cr3, va).is_some()
+}
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -93,29 +145,29 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
         return -22; // EINVAL
     }
     let size_aligned = pages_for(size) * PAGE_SIZE;
-    let mut segs = SEGMENTS.lock();
-
-    if key != IPC_PRIVATE {
-        // Look for existing segment with this key
-        if let Some(seg) = segs.iter().find(|s| s.in_use && !s.removed && s.key == key) {
-            if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
-                return -17; // EEXIST
+    // The answer that needs no new segment, if there is one.
+    let answer = |segs: &[ShmSegment]| -> Option<i64> {
+        if key != IPC_PRIVATE {
+            // Look for existing segment with this key
+            if let Some(seg) = segs.iter().find(|s| s.in_use && !s.removed && s.key == key) {
+                if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
+                    return Some(-17); // EEXIST
+                }
+                return Some(seg.id as i64);
             }
-            return seg.id as i64;
+            // Not found — require IPC_CREAT
+            if flags & IPC_CREAT == 0 {
+                return Some(-2); // ENOENT
+            }
         }
-        // Not found — require IPC_CREAT
-        if flags & IPC_CREAT == 0 {
-            return -2; // ENOENT
-        }
+        if segs.iter().all(|s| s.in_use) { Some(-28) } else { None } // ENOSPC
+    };
+    if let Some(answer) = answer(&*SEGMENTS.lock()) {
+        return answer;
     }
 
-    // Allocate a new segment
-    let slot = match segs.iter().position(|s| !s.in_use) {
-        Some(i) => i,
-        None => return -28, // ENOSPC
-    };
-
-    // Allocate physical pages
+    // Allocate physical pages.  Without the lock, which page faults take: clearing
+    // a large segment is slow.
     let n_pages = pages_for(size_aligned);
     let phys_base = match crate::mm::pmm::alloc_pages(n_pages as usize) {
         Some(p) => p,
@@ -137,7 +189,20 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
     unsafe {
         core::ptr::write_bytes(phys_to_kvirt(phys_base), 0, size_aligned as usize);
     }
+    // The segment's own references.
+    for i in 0..n_pages {
+        crate::mm::refcount::page_ref_set(phys_base + i * PAGE_SIZE, 1);
+    }
 
+    // Another thread may have created the segment or taken the last slot meanwhile.
+    let mut segs = SEGMENTS.lock();
+    let slot = segs.iter().position(|s| !s.in_use);
+    let (None, Some(slot)) = (answer(&*segs), slot) else {
+        let answer = answer(&*segs).unwrap_or(-28); // ENOSPC
+        drop(segs);
+        put_frames(phys_base, size_aligned);
+        return answer;
+    };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     segs[slot] = ShmSegment {
         id,
@@ -145,11 +210,12 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
         size: size_aligned,
         segsz: size,
         phys_base,
-        refcount: 0,
+        nattch: 0,
         pins: 0,
         removed: false,
         in_use: true,
     };
+    drop(segs);
 
     crate::serial_println!(
         "[SHM] shmget key={} size={} → id={} phys={:#x}",
@@ -162,165 +228,75 @@ pub fn shmget(key: i32, size: u64, flags: i32) -> i64 {
 /// `shmat(shmid, shmaddr, shmflg)` — attach a shared memory segment.
 /// Returns the virtual address where the segment was mapped, or -errno.
 pub fn shmat(shmid: u32, shmaddr: u64, _shmflg: i32) -> i64 {
+    use crate::mm::vma::{VmArea, VmBacking, MAP_SHARED, PROT_READ, PROT_WRITE};
     let pid = crate::proc::current_pid();
-    let (size, phys_base) = {
-        let mut segs = SEGMENTS.lock();
-        let seg = match segs.iter_mut().find(|s| s.in_use && !s.removed && s.id == shmid) {
-            Some(s) => s,
-            None => return -22, // EINVAL (bad shmid)
+    let Some(segment) = SegmentPin::new(shmid) else { return -22 }; // EINVAL (bad shmid)
+    let size = segment.size as u64;
+    let named = shmaddr & !(PAGE_SIZE - 1);
+    // POSIX shmat: EINVAL when shmaddr "is an illegal address for attaching
+    // shared memory": the whole segment must lie in the user half.
+    if shmaddr != 0 && crate::syscall::user_page_range(named, size).is_err() {
+        return -22; // EINVAL
+    }
+    // One hold of the lock from the choice of the address to the last page, so
+    // that no other thread is given the address and none can take it away half
+    // mapped.
+    let base = {
+        let _held = crate::proc::mark_process_table_held();
+        let mut procs = crate::proc::PROCESS_TABLE.lock();
+        let vs = match crate::proc::address_space_or_kernel(&mut procs, pid) {
+            Ok(vs) => vs,
+            Err(e) => return e,
         };
-        // POSIX shmat: EINVAL when shmaddr "is an illegal address for
-        // attaching shared memory".  An explicit address must place the whole
-        // segment in the user half; checked before any page table is touched
-        // (the attach below installs entries without consulting a VMA).
-        if shmaddr != 0
-            && crate::syscall::user_page_range(shmaddr & !(PAGE_SIZE - 1), seg.size).is_err()
-        {
+        let base = if shmaddr != 0 { named } else { pick_vaddr(vs, size) };
+        if base == 0 {
+            return if shmaddr != 0 { -22 } else { -12 }; // EINVAL, ENOMEM
+        }
+        let vma = VmArea {
+            base,
+            length: size,
+            prot: PROT_READ | PROT_WRITE,
+            flags: MAP_SHARED,
+            backing: VmBacking::Shm { shmid, offset: 0 },
+            name: "[shm]",
+        };
+        let flags = vma.to_page_flags();
+        // shmat(2), EINVAL: the range at shmaddr is in use.
+        if vs.insert_vma(vma).is_err() {
             return -22; // EINVAL
         }
-        seg.refcount += 1;
-        (seg.size, seg.phys_base)
-    };
-
-    // Pick a virtual address for the mapping.  If shmaddr == 0, let the VMM
-    // choose a free region; otherwise honour the hint (page-aligned).
-    let map_vaddr = if shmaddr != 0 {
-        shmaddr & !(PAGE_SIZE - 1)
-    } else {
-        // Find a free region in user space above 0x6000_0000
-        pick_vaddr(pid, size)
-    };
-
-    if map_vaddr == 0 {
-        // Decrement refcount on failure
-        let mut segs = SEGMENTS.lock();
-        if let Some(seg) = segs.iter_mut().find(|s| s.in_use && s.id == shmid) {
-            if seg.refcount > 0 { seg.refcount -= 1; }
+        // An entry that is there already belongs to no mapping (the kernel's own
+        // page tables, which a kernel thread runs on, have some) and is replaced.
+        // A page left out here is mapped when it is first used.
+        for offset in (0..size).step_by(PAGE_SIZE as usize) {
+            if !map_page(vs.cr3, base + offset, shmid, offset, flags, crate::mm::vmm::map_page_in) { break; }
         }
-        return -12; // ENOMEM
-    }
-
-    // Map pages into the process's page tables.
-    let n_pages = size / PAGE_SIZE;
-    use crate::mm::vmm::{PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
-    let flags = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE;
-    for i in 0..n_pages {
-        let vaddr = map_vaddr + i * PAGE_SIZE;
-        let phys  = phys_base + i * PAGE_SIZE;
-        // Disjoint-refcount invariant (see module doc comment): an SHM frame
-        // must never accumulate a tracked `page_ref_count`.  A nonzero count
-        // here means some other path started refcounting this frame despite
-        // the `Device`-VMA skips in teardown and `clone_for_fork` — those
-        // three sites must be revisited together, not just this assert.
-        debug_assert_eq!(
-            crate::mm::refcount::page_ref_count(phys), 0,
-            "[SHM] shmat: frame {:#x} has a tracked page_ref_count (disjoint-refcount invariant violated)",
-            phys
-        );
-        crate::mm::vmm::map_page_in(
-            get_cr3(pid),
-            vaddr,
-            phys,
-            flags,
-        );
-    }
-
-    // Register a Device-backed VMA so munmap/shmdt can find it.
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        if let Some(vs) = crate::proc::address_space_mut(&mut procs, pid) {
-            let shm_vma = crate::mm::vma::VmArea {
-                base:    map_vaddr,
-                length:  size,
-                prot:    crate::mm::vma::PROT_READ | crate::mm::vma::PROT_WRITE,
-                flags:   crate::mm::vma::MAP_SHARED,
-                backing: crate::mm::vma::VmBacking::Device { phys_base },
-                name:    "[shm]",
-            };
-            // Insert at the sorted position rather than a raw push.  The
-            // areas list is maintained strictly ascending by base, and
-            // VmSpace::find_free_range performs a single DESCENDING pass
-            // (areas.iter().rev()) that relies on that ordering.  shmat
-            // typically attaches low in the address space (pick_vaddr ~
-            // 0x6000_0000) while the list already holds much higher VMAs
-            // (libraries, thread stacks near the top of the mmap window);
-            // a raw push left that low-base VMA at the END of the Vec, so
-            // the descending pass visited it FIRST, computed a phantom
-            // free gap spanning the whole window, and returned a base that
-            // was actually occupied — making later kernel-chosen mmap()s
-            // fail spuriously with ENOMEM (insert_vma's order-independent
-            // overlap scan then rejected the bogus placement).
-            let pos = vs.areas.iter().position(|v| v.base > shm_vma.base)
-                .unwrap_or(vs.areas.len());
-            vs.areas.insert(pos, shm_vma);
-            // W216 H_5j-B: notify the PFH install loop of the VMA-list
-            // mutation (this site bypasses insert_vma).
-            vs.generation.fetch_add(1, core::sync::atomic::Ordering::Release);
-        }
-    }
+        base
+    }; // PROCESS_TABLE released here
 
     crate::serial_println!(
         "[SHM] shmat id={} → vaddr={:#x} (pid={})",
-        shmid, map_vaddr, pid
+        shmid, base, pid
     );
-
-    map_vaddr as i64
+    base as i64
 }
 
-/// `shmdt(shmaddr)` — detach a shared memory segment at `shmaddr`.
+/// `shmdt(shmaddr)` — detach the shared memory segment attached at `shmaddr`.
 pub fn shmdt(shmaddr: u64) -> i64 {
+    use crate::mm::vma::VmBacking;
     let pid = crate::proc::current_pid();
 
-    // Find the VMA with this base address
-    let (phys_base, size) = {
+    let (cr3, length) = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
-        let vs = match crate::proc::address_space_mut(&mut procs, pid) {
-            Some(v) => v,
-            None => return -22,
-        };
-        let idx = vs.areas.iter().position(|a| {
-            a.base == shmaddr
-                && matches!(a.backing, crate::mm::vma::VmBacking::Device { .. })
-        });
-        match idx {
-            Some(i) => {
-                let vma = vs.areas.remove(i);
-                // W216 H_5j-B: notify the PFH install loop of the VMA-list
-                // mutation (this site bypasses remove_range).
-                vs.generation.fetch_add(1, core::sync::atomic::Ordering::Release);
-                match vma.backing {
-                    crate::mm::vma::VmBacking::Device { phys_base } => (phys_base, vma.length),
-                    _ => unreachable!(),
-                }
-            }
-            None => return -22, // EINVAL — not an shm mapping
-        }
-    };
-
-    // Unmap page table entries
-    let cr3 = get_cr3(pid);
-    let n_pages = size / PAGE_SIZE;
-    for i in 0..n_pages {
-        let vaddr = shmaddr + i * PAGE_SIZE;
-        crate::mm::vmm::unmap_page_in(cr3, vaddr);
-    }
-    // Coalesced TLB shootdown over the SHM range — other CPUs that had
-    // attached the same segment must drop their cached translations
-    // before the kernel hands the physical frames back to the next
-    // user of the segment.
-    if n_pages > 0 {
-        crate::mm::tlb::shootdown_range(cr3, shmaddr, shmaddr + n_pages * PAGE_SIZE);
-    }
-
-    // Decrement refcount on the segment
-    {
-        let mut segs = SEGMENTS.lock();
-        if let Some(seg) = segs.iter_mut().find(|s| s.in_use && s.phys_base == phys_base) {
-            if seg.refcount > 0 {
-                seg.refcount -= 1;
-            }
-        }
-    }
+        let Some(vs) = crate::proc::address_space_mut(&mut procs, pid) else { return -22 };
+        let Some(length) = vs.areas.iter()
+            .find(|v| v.base == shmaddr && matches!(v.backing, VmBacking::Shm { offset: 0, .. }))
+            .map(|v| v.length)
+            else { return -22 }; // EINVAL — not the start of an attachment
+        let _ = vs.remove_range(shmaddr, length);
+        (vs.cr3, length)
+    }; // PROCESS_TABLE released here
+    crate::mm::vmm::unmap_and_free_range_in(cr3, shmaddr, length);
 
     crate::serial_println!("[SHM] shmdt vaddr={:#x} (pid={})", shmaddr, pid);
     0
@@ -338,7 +314,7 @@ fn shmid_ds_bytes(seg: &ShmSegment) -> [u8; 112] {
     let mut ds = [0u8; 112];
     ds[0..4].copy_from_slice(&seg.key.to_le_bytes());
     ds[48..56].copy_from_slice(&seg.segsz.to_le_bytes());
-    ds[88..96].copy_from_slice(&(seg.refcount as u64).to_le_bytes());
+    ds[88..96].copy_from_slice(&(seg.nattch as u64).to_le_bytes());
     ds
 }
 
@@ -346,25 +322,19 @@ fn shmid_ds_bytes(seg: &ShmSegment) -> [u8; 112] {
 pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
     match cmd {
         IPC_RMID => {
-            let mut segs = SEGMENTS.lock();
-            if let Some(seg) = segs.iter_mut().find(|s| s.in_use && !s.removed && s.id == shmid) {
-                if seg.refcount == 0 {
-                    // While the kernel reads the segment its frames must stay.
-                    if seg.pins > 0 { seg.removed = true; } else { free_segment(seg); }
-                    crate::serial_println!("[SHM] shmctl IPC_RMID id={}", shmid);
-                }
-                // If refcount > 0, mark for deferred deletion (we just return 0)
-                0
-            } else {
-                -22 // EINVAL
+            // POSIX shmctl(): the identifier goes, and the segment with it once
+            // nothing is attached any more.
+            if find(&mut *SEGMENTS.lock(), shmid).is_none() {
+                return -22; // EINVAL
             }
+            let _ = update(shmid, |seg| seg.removed = true);
+            crate::serial_println!("[SHM] shmctl IPC_RMID id={}", shmid);
+            0
         }
         IPC_STAT => {
             // Built under the lock, copied out after it: a fault on `buf` may
             // block, and must not do so with the table locked.
-            let ds = SEGMENTS.lock().iter()
-                .find(|s| s.in_use && !s.removed && s.id == shmid)
-                .map(shmid_ds_bytes);
+            let ds = find(&mut *SEGMENTS.lock(), shmid).map(|seg| shmid_ds_bytes(seg));
             match ds {
                 Some(ds) => match crate::mm::uaccess::copy_out_user(buf, &ds) {
                     Ok(()) => 0,
@@ -377,14 +347,6 @@ pub fn shmctl(shmid: u32, cmd: i32, buf: u64) -> i64 {
     }
 }
 
-/// Give the frames of a segment back and empty its slot.
-fn free_segment(seg: &mut ShmSegment) {
-    for i in 0..seg.size / PAGE_SIZE {
-        crate::mm::pmm::free_page(seg.phys_base + i * PAGE_SIZE);
-    }
-    *seg = ShmSegment::empty();
-}
-
 /// Keeps the frames of a segment allocated while the kernel uses them: an
 /// IPC_RMID in the meantime takes effect when the last pin is dropped.  The table
 /// is not locked in between.
@@ -394,7 +356,7 @@ impl SegmentPin {
     /// Pin the segment `shmid`; `None` if there is none.
     pub fn new(shmid: u32) -> Option<Self> {
         let mut segs = SEGMENTS.lock();
-        let seg = segs.iter_mut().find(|s| s.in_use && !s.removed && s.id == shmid)?;
+        let seg = find(&mut *segs, shmid)?;
         seg.pins += 1;
         Some(SegmentPin { id: shmid, base: phys_to_kvirt(seg.phys_base), size: seg.size as usize })
     }
@@ -413,11 +375,7 @@ impl SegmentPin {
 
 impl Drop for SegmentPin {
     fn drop(&mut self) {
-        let mut segs = SEGMENTS.lock();
-        if let Some(seg) = segs.iter_mut().find(|s| s.in_use && s.id == self.id) {
-            seg.pins -= 1;
-            if seg.pins == 0 && seg.removed { free_segment(seg); }
-        }
+        let _ = update(self.id, |seg| seg.pins -= 1);
     }
 }
 
@@ -430,9 +388,7 @@ impl Drop for SegmentPin {
 /// kernel mode must use [`segment_kvirt`], which returns a higher-half virtual
 /// base valid for any frame.  Returns `None` if no in-use segment has that id.
 pub fn segment_phys(shmid: u32) -> Option<(u64, u64)> {
-    let segs = SEGMENTS.lock();
-    segs.iter()
-        .find(|s| s.in_use && !s.removed && s.id == shmid)
+    find(&mut *SEGMENTS.lock(), shmid)
         .map(|s| (s.phys_base, s.size))
 }
 
@@ -450,9 +406,7 @@ pub fn segment_phys(shmid: u32) -> Option<(u64, u64)> {
 /// guaranteed present for physical addresses above the 1 GiB identity range, so
 /// the raw `phys_base` must never be dereferenced directly.
 pub fn segment_kvirt(shmid: u32) -> Option<(u64, u64)> {
-    let segs = SEGMENTS.lock();
-    segs.iter()
-        .find(|s| s.in_use && !s.removed && s.id == shmid)
+    find(&mut *SEGMENTS.lock(), shmid)
         .map(|s| (phys_to_kvirt(s.phys_base) as u64, s.size))
 }
 
@@ -466,21 +420,10 @@ fn phys_to_kvirt(phys: u64) -> *mut u8 {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn get_cr3(pid: u64) -> u64 {
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    crate::proc::address_space_mut(&mut procs, pid).map_or(0, |vs| vs.cr3)
-}
-
-/// Find a free virtual address region of `size` bytes for `pid`.
-fn pick_vaddr(pid: u64, size: u64) -> u64 {
+/// Find a free virtual address region of `size` bytes in `vs`, or 0.
+fn pick_vaddr(vs: &crate::mm::vma::VmSpace, size: u64) -> u64 {
     let hint_base = 0x6000_0000u64;
     let hint_end  = 0x7000_0000u64;
-
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let vs = match crate::proc::address_space_mut(&mut procs, pid) {
-        Some(v) => v,
-        None => return 0,
-    };
 
     // Scan candidate addresses
     let mut candidate = hint_base;

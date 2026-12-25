@@ -2196,7 +2196,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
             // every resident frame (`mm::cache::insert`), so a cache frame
             // mapped here counts at least 2 and took the copy arm above.  A
             // count of 0 means the frame is outside page-reference accounting
-            // altogether (device, shared-memory segment or kernel memory), so
+            // altogether (device or kernel memory), so
             // refuse rather than grant write access to it.  A VMA-backed fault
             // keeps the old rule: its VMA already declared the page writable.
             // Count 0 or 1 here.  `resolve_present_write` refuses a VMA-less
@@ -4102,6 +4102,12 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                 crate::mm::vmm::map_page_in_fault_path(cr3, page_addr, phys, page_flags | crate::mm::vmm::PAGE_NO_CACHE);
                 crate::mm::vmm::invlpg(page_addr);
                 return true;
+            }
+            // The segment's own frame, with PROCESS_TABLE held since the lookup.
+            crate::mm::vma::VmBacking::Shm { shmid, offset } => {
+                let offset = offset + (page_addr - vma.base);
+                return crate::ipc::sysv_shm::map_page(cr3, page_addr, *shmid, offset, page_flags,
+                    crate::mm::vmm::map_page_in_if_absent);
             }
             crate::mm::vma::VmBacking::File { .. } => unreachable!(),
         }
