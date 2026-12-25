@@ -446,7 +446,8 @@ static MM_REGISTRY: Mutex<BTreeMap<u64, Arc<RwLock<()>>>> = Mutex::new(BTreeMap:
 // Fixed capacity and allocation-free: consulted from the mmap path and
 // published from the munmap path, neither of which may allocate here.
 const TEARDOWN_SLOTS: usize = 64;
-/// `0` = free.  Published last on begin, cleared first on retire.
+/// `0` = free, `u64::MAX` = being filled in.  Written last on begin, and the only
+/// word that retire writes: the bounds of a free slot are stale.
 static TEARDOWN_CR3: [AtomicU64; TEARDOWN_SLOTS] =
     [const { AtomicU64::new(0) }; TEARDOWN_SLOTS];
 static TEARDOWN_LO: [AtomicU64; TEARDOWN_SLOTS] =
@@ -492,8 +493,9 @@ pub fn teardown_publish(cr3: u64, lo: u64, hi: u64) -> usize {
             .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            TEARDOWN_LO[i].store(lo, Ordering::Relaxed);
-            TEARDOWN_HI[i].store(hi, Ordering::Relaxed);
+            // Release, so that a reader that sees these bounds also sees the claim.
+            TEARDOWN_LO[i].store(lo, Ordering::Release);
+            TEARDOWN_HI[i].store(hi, Ordering::Release);
             // Publish last: a reader that sees the cr3 also sees the bounds.
             TEARDOWN_CR3[i].store(cr3, Ordering::Release);
             TEARDOWN_LIVE.fetch_add(1, Ordering::Release);
@@ -519,13 +521,44 @@ pub fn teardown_publish(cr3: u64, lo: u64, hi: u64) -> usize {
 /// Retire a reservation published by [`teardown_publish`].
 pub fn teardown_retire(slot: usize) {
     if slot < TEARDOWN_SLOTS {
-        // Clear the bounds as well, so a free slot can never hand a reader the
-        // stale extent of the teardown that last occupied it.
-        TEARDOWN_LO[slot].store(0, Ordering::Relaxed);
-        TEARDOWN_HI[slot].store(0, Ordering::Relaxed);
+        #[cfg(feature = "test-mode")]
+        crate::syscall::map_fixed_test_hook::run(&IN_RETIRE, slot as u64, 0);
+        // Only the owner is cleared.  munmap retires without the record lock, so
+        // a reader on another CPU may already have matched the owner: were the
+        // bounds cleared too, it could combine a low bound of 0 with the old
+        // high bound, a range that takes in every address below the real one.
         TEARDOWN_CR3[slot].store(0, Ordering::Release);
         TEARDOWN_LIVE.fetch_sub(1, Ordering::Release);
     }
+}
+
+/// Lets a test act before a retire, given the slot, and in a reader that has
+/// matched an owner but not read its bounds.
+#[cfg(feature = "test-mode")]
+pub static IN_RETIRE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "test-mode")]
+pub static IN_READ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The range that slot `i` reserves in `cr3`, if it does.
+///
+/// With the record lock (`PROCESS_TABLE`) held the answer is exact, because
+/// every publish is made under that lock.  A slot can then only be retired while
+/// it is read, which leaves its bounds alone, so a reservation still in force is
+/// always seen, and seen with its own bounds.
+///
+/// Without the lock the slot may also be reused.  The second look at the owner
+/// refuses a slot that is free or another address space's by then.  It cannot
+/// tell that the slot was reused and is `cr3`'s again, and the bounds may then be
+/// mixed.  A caller without the lock may therefore use the answer to wait, but
+/// must look again under the lock before it places anything.
+fn teardown_range(i: usize, cr3: u64) -> Option<(u64, u64)> {
+    if TEARDOWN_CR3[i].load(Ordering::Acquire) != cr3 { return None; }
+    #[cfg(feature = "test-mode")]
+    crate::syscall::map_fixed_test_hook::run(&IN_READ, i as u64, 0);
+    // Acquire keeps the second look at the owner after both bounds.
+    let lo = TEARDOWN_LO[i].load(Ordering::Acquire);
+    let hi = TEARDOWN_HI[i].load(Ordering::Acquire);
+    (TEARDOWN_CR3[i].load(Ordering::Acquire) == cr3).then_some((lo, hi))
 }
 
 /// Lowest base among in-flight teardowns in `cr3` overlapping `[lo, hi)`.
@@ -553,11 +586,8 @@ pub fn teardown_conflict_except(cr3: u64, lo: u64, hi: u64, own: usize) -> Optio
     }
     let mut lowest: Option<u64> = None;
     for i in 0..TEARDOWN_SLOTS {
-        if i == own || TEARDOWN_CR3[i].load(Ordering::Acquire) != cr3 {
-            continue;
-        }
-        let t_lo = TEARDOWN_LO[i].load(Ordering::Relaxed);
-        let t_hi = TEARDOWN_HI[i].load(Ordering::Relaxed);
+        if i == own { continue; }
+        let Some((t_lo, t_hi)) = teardown_range(i, cr3) else { continue };
         if lo < t_hi && hi > t_lo {
             lowest = Some(lowest.map_or(t_lo, |c: u64| c.min(t_lo)));
         }
@@ -578,11 +608,8 @@ pub fn teardown_conflict_extent(cr3: u64, lo: u64, hi: u64, own: usize) -> Optio
     }
     let mut widest: Option<(u64, u64)> = None;
     for i in 0..TEARDOWN_SLOTS {
-        if i == own || TEARDOWN_CR3[i].load(Ordering::Acquire) != cr3 {
-            continue;
-        }
-        let t_lo = TEARDOWN_LO[i].load(Ordering::Relaxed);
-        let t_hi = TEARDOWN_HI[i].load(Ordering::Relaxed);
+        if i == own { continue; }
+        let Some((t_lo, t_hi)) = teardown_range(i, cr3) else { continue };
         if lo < t_hi && hi > t_lo {
             let span = t_hi.saturating_sub(t_lo);
             widest = match widest {

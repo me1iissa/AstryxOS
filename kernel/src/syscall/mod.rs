@@ -180,7 +180,7 @@ pub mod map_fixed_test_hook {
     pub fn arm(point: &AtomicUsize, f: fn(u64, u64)) {
         point.store(f as usize, SeqCst);
     }
-    pub(super) fn run(point: &AtomicUsize, base: u64, length: u64) {
+    pub(crate) fn run(point: &AtomicUsize, base: u64, length: u64) {
         let f = point.swap(0, SeqCst);
         if f != 0 {
             // SAFETY: only `arm` stores a non-zero value, and it is this type.

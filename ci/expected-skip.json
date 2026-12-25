@@ -131,6 +131,12 @@
       "tracking": null
     },
     {
+      "name": "[MM/VMA] retiring on one CPU, placing on another",
+      "reason": "CPU count: the test has two CPUs work against each other, and this job's guest has one; it runs in the two-vCPU job",
+      "max_cpus": 1,
+      "tracking": null
+    },
+    {
       "name": "firefox_oracle",
       "reason": "fixture download failed: Firefox ESR is fetched from the Mozilla archive on every CI run by install-firefox.sh, which create-data-disk.sh runs non-fatally; normally present (its failures are on ci/allow-fail.json)",
       "tracking": "#41",
