@@ -143,6 +143,12 @@
       "tracking": null
     },
     {
+      "name": "shared memory: two threads give up the same pages (userspace)",
+      "reason": "CPU count: two threads of the program spin to start together, and this job's guest has one CPU; it runs in the two-vCPU job",
+      "max_cpus": 1,
+      "tracking": null
+    },
+    {
       "name": "firefox_oracle",
       "reason": "fixture download failed: Firefox ESR is fetched from the Mozilla archive on every CI run by install-firefox.sh, which create-data-disk.sh runs non-fatally; normally present (its failures are on ci/allow-fail.json)",
       "tracking": "#41",

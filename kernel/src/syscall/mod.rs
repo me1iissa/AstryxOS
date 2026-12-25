@@ -4762,11 +4762,10 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     //     overlapping part of the existing mapping(s) will be discarded."  So
     //     MAP_FIXED must EVICT any overlap and place at the caller's exact
     //     base — it must not fail on overlap.  Phase 2a/2b already cleared the
-    //     range and the reservation keeps every other mmap out, but brk and
-    //     shmat at a named address do not consult it, and the table can be
-    //     full; the insert then hits Overlap.  Evict that
-    //     mapping and retry (bounded, ≤2×, then ENOMEM — a wrong success is
-    //     worse than ENOMEM, and the bound is livelock-safe against a sibling
+    //     range and the reservation keeps every other mmap out, but brk does
+    //     not consult it, and the table can be full; the insert then hits
+    //     Overlap.  Evict that mapping and retry (bounded, ≤2×, then ENOMEM — a
+    //     wrong success is worse than ENOMEM, and the bound is livelock-safe against a sibling
     //     that keeps re-racing).  The eviction MIRRORS the Phase 2a/2b split:
     //     remove the VMA record under PROCESS_TABLE, then DROP the lock before
     //     `unmap_and_free_range_in`, which issues a synchronous cross-CPU TLB
