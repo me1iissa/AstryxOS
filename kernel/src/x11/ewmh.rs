@@ -25,9 +25,10 @@ use proto::ROOT_WINDOW_ID as ROOT;
 pub(super) const WM_WINDOW: u32 = 0x100;
 
 /// What the desktop's window manager honours or sets.
-const SUPPORTED: [u32; 6] = [
+const SUPPORTED: [u32; 10] = [
     ATOM_NET_SUPPORTED, ATOM_NET_SUPPORTING_WM_CHECK, ATOM_NET_WM_NAME, ATOM_NET_ACTIVE_WINDOW,
-    ATOM_NET_CLOSE_WINDOW, ATOM_NET_FRAME_EXTENTS,
+    ATOM_NET_CLOSE_WINDOW, ATOM_NET_FRAME_EXTENTS, ATOM_NET_WM_STATE, ATOM_NET_WM_STATE_MAX_VERT,
+    ATOM_NET_WM_STATE_MAX_HORZ, ATOM_NET_WM_STATE_FULLSCREEN,
 ];
 
 /// Exists while the desktop manages windows.
@@ -108,6 +109,42 @@ pub(super) fn convert(srv: &mut Server, requestor: u32, target: u32, property: u
     publish(srv, requestor, property, type_, words)
 }
 
+/// Whether this list of states means maximized, and fullscreen.  A window can only be
+/// maximized in both directions at once, so one of them alone does not count.
+fn meant(states: impl Fn(u32) -> bool) -> (bool, bool) {
+    (states(ATOM_NET_WM_STATE_MAX_VERT) && states(ATOM_NET_WM_STATE_MAX_HORZ), states(ATOM_NET_WM_STATE_FULLSCREEN))
+}
+
+/// The state a window is to have when it is mapped: before that its client writes the
+/// property itself.
+pub(super) fn first_state(w: &WindowData) -> (bool, bool) {
+    let Some((ATOM_ATOM, 32, list)) = w.properties.get(ATOM_NET_WM_STATE) else { return (false, false) };
+    meant(|state| list.chunks_exact(4).any(|a| r32(a, 0) == state))
+}
+
+/// Say in _NET_WM_STATE what state a window is in.
+pub(super) fn publish_state(srv: &mut Server, id: u32, (max, full): (bool, bool)) {
+    let mut list = [0; 3];
+    let mut n = 0;
+    for (on, state) in [(max, ATOM_NET_WM_STATE_MAX_VERT), (max, ATOM_NET_WM_STATE_MAX_HORZ), (full, ATOM_NET_WM_STATE_FULLSCREEN)] {
+        if on { list[n] = state; n += 1; }
+    }
+    publish(srv, id, ATOM_NET_WM_STATE, ATOM_ATOM, &list[..n]);
+}
+
+/// The message _NET_WM_STATE: remove (0), add (1) or toggle (2) one or two states.
+fn change_state(srv: &mut Server, id: u32, action: u32, states: [u32; 2]) {
+    let Some(now) = draw::window(srv, id).and_then(frame::shown_state) else { return };
+    let named = meant(|state| states.contains(&state));
+    let to = |named: bool, now: bool| match action {
+        0 if named => false,
+        1 if named => true,
+        2 if named => !now,
+        _ => now,
+    };
+    frame::ask_state(srv, id, (to(named.0, now.0), to(named.1, now.1)));
+}
+
 /// A client has sent the root a ClientMessage of format 32 that is meant for the
 /// window manager.  All of it may be nonsense.
 pub(super) fn request(srv: &mut Server, id: u32, kind: u32, data: [u32; 5]) {
@@ -116,6 +153,7 @@ pub(super) fn request(srv: &mut Server, id: u32, kind: u32, data: [u32; 5]) {
         // SetInputFocus.
         ATOM_NET_ACTIVE_WINDOW => if let Some(time) = input::focus_time(srv, data[1]) { frame::bring_up(srv, id, time); },
         ATOM_NET_CLOSE_WINDOW => frame::close(srv, id),
+        ATOM_NET_WM_STATE => change_state(srv, id, data[0], [data[1], data[2]]),
         _ => {}
     }
 }

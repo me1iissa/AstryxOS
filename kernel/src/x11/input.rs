@@ -893,6 +893,23 @@ pub(super) fn pointer_at(srv: &mut Server, (x, y): (i32, i32)) {
     windows_changed_locked(srv);
 }
 
+/// The user takes the keyboard and the pointer back: active grabs end, whichever
+/// client has them, and no input stays held back.  A grab that ends with the release of
+/// a button or key goes on until then, so that its client hears of that.
+pub(super) fn end_grabs(srv: &mut Server) {
+    let t = Tree::build(srv);
+    for d in [PTR, KBD] {
+        if srv.seat.dev[d].grab.as_ref().map_or(false, |g| g.until == Until::Request) { srv.release(&t, d); }
+    }
+    // A key that was held back can set off a synchronous GrabKey, which freezes the
+    // keyboard again.  Every round but the last one takes at least one report.
+    loop {
+        for d in [PTR, KBD] { srv.seat.thaw(d); srv.seat.dev[d].refreeze = Refreeze::No; }
+        if srv.seat.held.is_empty() { break; }
+        srv.drain();
+    }
+}
+
 /// Windows were mapped, unmapped, moved or resized.
 pub(super) fn windows_changed() { windows_changed_locked(&mut SERVER.lock()); }
 

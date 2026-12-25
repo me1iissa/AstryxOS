@@ -100,6 +100,7 @@ const SC_LSHIFT: u8   = 0x2A;
 const SC_RSHIFT: u8   = 0x36;
 const SC_LCTRL: u8    = 0x1D;
 const SC_LALT: u8     = 0x38;
+const SC_F11: u8      = 0x57;
 // Break-code flag
 const SC_RELEASE: u8  = 0x80;
 
@@ -124,6 +125,8 @@ pub struct InputState {
     pub shift_held: bool,
     pub ctrl_held: bool,
     pub alt_held: bool,
+    /// F11 is down and the desktop has acted on it: it goes to nobody.
+    f11_taken: bool,
     scan_prefix: ScanPrefix,
 }
 
@@ -137,6 +140,7 @@ impl InputState {
             shift_held: false,
             ctrl_held: false,
             alt_held: false,
+            f11_taken: false,
             scan_prefix: ScanPrefix::None,
         }
     }
@@ -157,6 +161,7 @@ pub fn init() {
     state.shift_held = false;
     state.ctrl_held = false;
     state.alt_held = false;
+    state.f11_taken = false;
     state.scan_prefix = ScanPrefix::None;
 }
 
@@ -410,6 +415,15 @@ fn process_scancode(state: &mut InputState, active_hwnd: WindowHandle, scancode:
 
     // Track modifier keys locally.
     update_modifiers(state, key);
+
+    // Alt+F11 leaves fullscreen, whatever the program does.  Elsewhere it is the
+    // program's.  The release goes on to the X server in any case: it is an event
+    // only if a client was told of the press.
+    if key.code == SC_F11 && !key.extended {
+        let alone = state.alt_held && !state.ctrl_held && !state.shift_held;
+        state.f11_taken = key.pressed && (state.f11_taken || alone && frame::leave_fullscreen());
+        if state.f11_taken { return; }
+    }
 
     // The X server notes every key and says whether it goes to a client.
     let x11_keycode = crate::x11::keymap::keycode_from_set1(key.code, key.extended);

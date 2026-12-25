@@ -725,7 +725,7 @@ pub fn render_taskbar(handle: WindowHandle) {
 
     for &wh in z_order.iter() {
         let info = window::with_window(wh, |w| {
-            (w.title.clone(), w.focused, w.style.has_title_bar, w.handle)
+            (w.title.clone(), w.focused, w.style.has_title_bar || w.content != window::Content::Surface, w.handle)
         });
         let (title, focused, has_tb, _h) = match info {
             Some(i) => i,

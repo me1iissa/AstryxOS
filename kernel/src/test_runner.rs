@@ -1772,6 +1772,12 @@ pub fn run() -> ! {
     if test_xwm_maximize() { passed += 1; }
 
     total += 1;
+    if test_xwm_states() { passed += 1; }
+
+    total += 1;
+    if test_xwm_leave_fullscreen() { passed += 1; }
+
+    total += 1;
     if test_xwm_first_size() { passed += 1; }
 
     total += 1;
@@ -31781,7 +31787,8 @@ fn test_xwm_manager() -> bool {
         x11_want!(old.events.drain(..).any(|e| e[0] == 29), "the old manager keeps WM_S0");
 
         let names = ["_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_WM_NAME", "_NET_ACTIVE_WINDOW",
-            "_NET_CLOSE_WINDOW", "_NET_FRAME_EXTENTS"];
+            "_NET_CLOSE_WINDOW", "_NET_FRAME_EXTENTS", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
+            "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN"];
         let got = xwm_property(&mut c, X11_ROOT, "_NET_SUPPORTED")?;
         x11_want!(got.as_deref() == Some(&names.map(x11_atom)[..]), "_NET_SUPPORTED: {:?}", got);
         // Requests about the manager's window: what they are answered with.
@@ -32003,6 +32010,382 @@ fn test_xwm_requests() -> bool {
     x11_report(NAME, run())
 }
 
+/// A client whose pixmaps take all the memory there is for clients.
+fn xwm_hog() -> Result<X11TestClient, alloc::string::String> {
+    let mut hog = x11_open()?;
+    let mut n = 1;
+    for side in [2048, 1024, 256, 64] {
+        loop {
+            n += 1;
+            let id = hog.base + n;
+            hog.req32(53, 24, &[id, 1, side | side << 16]);
+            if !hog.sync()?.is_empty() { break; }
+            x11_want!(n < 200, "the memory for clients does not end");
+        }
+    }
+    Ok(hog)
+}
+
+/// Every way between the states a window can have, asked for by a client.
+fn test_xwm_states() -> bool {
+    const NAME: &str = "X11 frames: maximized and fullscreen by _NET_WM_STATE, together and from each state";
+    test_header!(NAME);
+    const STATE: &str = "_NET_WM_STATE";
+    const VERT: &str = "_NET_WM_STATE_MAXIMIZED_VERT";
+    const HORZ: &str = "_NET_WM_STATE_MAXIMIZED_HORZ";
+    const FULL: &str = "_NET_WM_STATE_FULLSCREEN";
+    fn ask(c: &mut X11TestClient, win: u32, action: u32, first: &str, second: &str) {
+        let atom = |name: &str| if name.is_empty() { 0 } else { x11_atom(name) };
+        xwm_ask(c, win, STATE, [action, atom(first), atom(second), 1, 0]);
+    }
+    /// The window is in this state, says so, and is where it belongs.
+    fn check(c: &mut X11TestClient, win: u32, normal: (i32, i32, u32, u32), max: bool, full: bool, what: &str) -> X11Check {
+        let (w, h) = crate::wm::desktop::screen_size();
+        let rect = if full { (0, 0, w, h) } else if max { (0, 0, w, h - 40) } else { normal };
+        x11_want!(xwm_frame(win) == Some(rect), "{}: frame {:?}, want {:?}", what, xwm_frame(win), rect);
+        let (side, top) = if full { (0, 0) } else { (1, 33) };
+        let inside = [rect.0 + side, rect.1 + top, rect.2 as i32 - 2 * side, rect.3 as i32 - top - side].map(|v| v as i16);
+        x11_want!(xwm_geometry(c, win)? == inside, "{}: contents {:?}, want {:?}", what, xwm_geometry(c, win)?, inside);
+        let states: alloc::vec::Vec<u32> = [(max, VERT), (max, HORZ), (full, FULL)].iter()
+            .filter(|s| s.0).map(|s| x11_atom(s.1)).collect();
+        let got = (xwm_property(c, win, STATE)?, xwm_property(c, win, "_NET_FRAME_EXTENTS")?);
+        let extents = [side, side, top, side].map(|v| v as u32).to_vec();
+        x11_want!(got == (Some(states), Some(extents)), "{}: state and extents {:?}", what, got);
+        crate::x11::frame::test_check().map_err(|e| alloc::format!("{}: {}", what, e))
+    }
+    fn run() -> X11Check {
+        const GREEN: u32 = 0x22AA33;
+        const RED: u32 = 0xAA2233;
+        let desk = XwmTest::start();
+        {
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let bar = NativeWindow::new("Bar", (0, sh as i32 - 40), (sw, 40), RED);
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (300, 200), (200, 100), X11_STRUCTURE | X11_BUTTONS);
+            c.req32(2, 0, &[win, 2, GREEN]);
+            let start = (300, 200, 202, 134);
+            c.req32(8, 0, &[win]);
+            check(&mut c, win, start, false, false, "mapped")?;
+            // Message, and maximized and fullscreen after it.
+            for (action, first, second, max, full) in [
+                (1, FULL, "", false, true), (1, FULL, "", false, true), (0, FULL, "", false, false), (0, FULL, "", false, false),
+                (1, VERT, HORZ, true, false), (2, FULL, "", true, true), (2, FULL, "", true, false), (2, HORZ, VERT, false, false),
+                (2, FULL, "", false, true), (1, HORZ, VERT, true, true), (0, FULL, "", true, false), (1, FULL, "", true, true),
+                (0, VERT, HORZ, false, true), (0, FULL, "", false, false),
+                // One direction alone, unknown actions and other states do nothing.
+                (1, VERT, "", false, false), (1, HORZ, HORZ, false, false), (3, FULL, "", false, false), (u32::MAX, VERT, HORZ, false, false),
+                (1, "_NET_WM_STATE_ABOVE", "", false, false), (1, "", "", false, false), (1, "_NET_WM_STATE_ABOVE", FULL, false, true),
+                (0, VERT, FULL, false, false),
+            ] {
+                ask(&mut c, win, action, first, second);
+                check(&mut c, win, start, max, full, &alloc::format!("action {} for {} {}", action, first, second))?;
+            }
+
+            // Over the taskbar and without a border, also when another window was on top.
+            let corners = [(0, 0), (sw as i32 - 1, sh as i32 - 1), (500, sh as i32 - 20)];
+            xwm_click(500, sh as i32 - 20);
+            xwm_events(&mut c, win)?;
+            ask(&mut c, win, 1, FULL, "");
+            x11_want!(xwm_events(&mut c, win)?.first() == Some(&(22, 0, 0)), "not told of its place");
+            xwm_pointer(900, 500, 0);
+            x11_want!(xwm_screen(&corners) == [GREEN; 3], "fullscreen on the screen: {:x?}", xwm_screen(&corners));
+            x11_want!(c.focus()?.1 == win, "fullscreen without the focus");
+            // The client gets clicks everywhere, nothing pulls the window, and it is
+            // refused another place.
+            c.log()?;
+            for (p, button) in [((0, 0), 0), ((0, 0), 1), ((60, 60), 1), ((60, 60), 0)] { xwm_pointer(p.0, p.1, button); }
+            c.expect("a pull at the corner", "press 1 w1>- 0,0; release 1 w1>- 60,60")?;
+            c.req32(12, 0, &[win, 15, 9, 9, 100, 100]);
+            x11_want!(xwm_events(&mut c, win)? == [(22 | 0x80, 0, 0)], "no synthetic event");
+            check(&mut c, win, start, false, true, "after requests")?;
+            // It has its button in the taskbar, and the pointer is out of the window when
+            // that gets smaller beside it.
+            const ACTIVE: u32 = 0xFF2D5AA0;
+            let row = NativeWindow::new("Row", (0, sh as i32), (8000, 80), 0); // room for every button
+            crate::gui::content::render_taskbar(row.0);
+            let button = crate::wm::window::with_window(row.0, |w| w.surface.contains(&ACTIVE));
+            drop(row);
+            x11_want!(button == Some(true), "the fullscreen window is not in the taskbar");
+            xwm_pointer(900, 500, 0);
+            c.req32(2, 0, &[win, 0x0800, X11_STRUCTURE | X11_BUTTONS | X11_CROSSING]);
+            for (action, want) in [(0, "leave w1>- "), (1, "enter w1>- ")] {
+                c.log()?;
+                ask(&mut c, win, action, FULL, "");
+                let got = c.log()?;
+                x11_want!(got.starts_with(want), "under the pointer after action {}: {}", action, got);
+            }
+
+            // Unmapped, destroyed, without a desktop, and without memory in each state.
+            for (n, max, full) in [(2, true, false), (3, false, true), (4, true, true)] {
+                for end in ["unmap", "destroy", "stop", "no memory"] {
+                    let what = alloc::format!("{} when maximized {}, fullscreen {}", end, max, full);
+                    let win = c.create(n, 1, (300, 200), (200, 100), 0);
+                    let states: alloc::vec::Vec<u32> = [(max, VERT), (max, HORZ), (full, FULL)].iter()
+                        .filter(|s| s.0).map(|s| x11_atom(s.1)).collect();
+                    // Set by the client before the window is mapped.
+                    let mut body = alloc::vec![win, x11_atom(STATE), 4, 32, states.len() as u32];
+                    body.extend_from_slice(&states);
+                    c.req32(18, 0, &body);
+                    c.req32(8, 0, &[win]);
+                    check(&mut c, win, start, max, full, &what)?;
+                    let small = [300, 200, 200, 100];
+                    match end {
+                        "destroy" => { c.req32(4, 0, &[win]); crate::x11::frame::test_check()?; continue; }
+                        "stop" => {
+                            crate::x11::frame::set_enabled(false);
+                            x11_want!(xwm_geometry(&mut c, win)? == small, "{}: {:?}", what, xwm_geometry(&mut c, win)?);
+                            x11_want!(xwm_property(&mut c, win, STATE)?.is_none(), "{}: a state is left", what);
+                            c.req32(4, 0, &[win]);
+                            // The other window is mapped again, for a frame.
+                            crate::x11::frame::set_enabled(true);
+                            continue;
+                        }
+                        "no memory" => {
+                            let hog = xwm_hog()?;
+                            ask(&mut c, win, 2, FULL, "");
+                            ask(&mut c, win, 2, VERT, HORZ);
+                            crate::x11::frame::test_check().map_err(|e| alloc::format!("{}: {}", what, e))?;
+                            c.req32(10, 0, &[win]);
+                            drop(hog);
+                        }
+                        _ => { c.req32(10, 0, &[win]); }
+                    }
+                    x11_want!(xwm_geometry(&mut c, win)? == small, "{}: {:?}", what, xwm_geometry(&mut c, win)?);
+                    x11_want!(xwm_property(&mut c, win, STATE)?.is_none(), "{}: a state is left", what);
+                    c.req32(8, 0, &[win]);
+                    check(&mut c, win, start, false, false, &what)?;
+                    c.req32(4, 0, &[win]);
+                }
+            }
+            for op in [10, 8] { c.req32(op, 0, &[win]); }
+
+            // Refused larger sizes change nothing.
+            {
+                let hog = xwm_hog()?;
+                for (first, second) in [(FULL, ""), (VERT, HORZ)] {
+                    ask(&mut c, win, 1, first, second);
+                    check(&mut c, win, start, false, false, "without memory")?;
+                }
+                drop(hog);
+            }
+            // Fullscreen can be left all the same, and the client is told to draw again:
+            // for less memory, and for more, which it then gets when it draws.
+            for (max, size) in [(false, (200, 100)), (true, (200, 100)), (false, (1300, 1000))] {
+                let big = c.create(6, 1, (300, 200), size, X11_STRUCTURE | X11_EXPOSURE);
+                // Its old contents would be kept if there were any (bit-gravity NorthWest).
+                c.req32(2, 0, &[big, 0x12, GREEN, 1]);
+                xwm_hints(&mut c, big, 0x20, &[(5, size.0 as i32), (6, size.1 as i32), (7, if max { 9999 } else { size.0 as i32 }), (8, if max { 9999 } else { size.1 as i32 })]);
+                if size.0 > sw { xwm_hints(&mut c, big, 0x30, &[(5, size.0 as i32), (6, size.1 as i32), (7, size.0 as i32), (8, size.1 as i32)]); }
+                c.req32(8, 0, &[big]);
+                if max { ask(&mut c, big, 1, VERT, HORZ); }
+                ask(&mut c, big, 1, FULL, "");
+                let hog = xwm_hog()?;
+                c.sync_clean()?;
+                c.events.clear();
+                ask(&mut c, big, 0, FULL, "");
+                check(&mut c, big, (300, 200, size.0 + 2, size.1 + 34), max, false, "fullscreen left without memory")?;
+                let told = xwm_geometry(&mut c, big)?;
+                let exposed = c.events.drain(..).filter(|e| e[0] == 12).map(|e| [8, 10, 12, 14].map(|o| X11TestClient::u16_at(&e, o) as i16)).last();
+                x11_want!(exposed == Some([0, 0, told[2], told[3]]), "exposed: {:?}", exposed);
+                let seen = xwm_screen(&[(400, 280)]);
+                drop(hog);
+                c.req32(61, 0, &[big, 0, 0]);
+                c.sync_clean()?;
+                x11_want!((size.0 > sw || seen == [GREEN]) && xwm_screen(&[(400, 280)]) == [GREEN], "on the screen: {:x?}", seen);
+                c.req32(4, 0, &[big]);
+            }
+            // The button shows the state also when the size stays.
+            let wide = c.show(7, 1, (0, 0), (sw - 2, sh - 40 - 34), 0);
+            let button: alloc::vec::Vec<(i32, i32)> = (0..46 * 28).map(|i| (sw as i32 - 1 - 92 + i % 46, 3 + i / 46)).collect();
+            let (x, y) = (sw as i32 - 1 - 46 - 23, 30);
+            xwm_pointer(x, y, 0);
+            let normal = xwm_screen(&button);
+            xwm_click(x, y);
+            x11_want!(xwm_frame(wide) == Some((0, 0, sw, sh - 40)) && xwm_screen(&button) != normal, "the button of a maximized window");
+            // Asked for by a message, that alone has the title bar painted again.
+            for add in [0, 1] {
+                c.sync_clean()?;
+                let noted = crate::gui::compositor::damage_noted_seq();
+                ask(&mut c, wide, add, VERT, HORZ);
+                c.sync_clean()?;
+                x11_want!(crate::gui::compositor::damage_noted_seq() != noted, "title bar not painted again, {}", add);
+            }
+            c.req32(4, 0, &[wide]);
+            // The hints rule out maximizing, but not fullscreen.
+            xwm_hints(&mut c, win, 0x20, &[(7, 500), (8, 500)]);
+            ask(&mut c, win, 1, VERT, HORZ);
+            check(&mut c, win, start, false, false, "maximized against the hints")?;
+            ask(&mut c, win, 1, FULL, "");
+            check(&mut c, win, start, false, true, "fullscreen against the hints")?;
+            ask(&mut c, win, 0, FULL, "");
+            xwm_hints(&mut c, win, 0, &[]);
+
+            // In the middle of a drag, which ends with that; and by another client.
+            let mut pager = x11_open()?;
+            for (x, button) in [(350, 0), (350, 1), (380, 1)] { xwm_pointer(x, 216, button); }
+            x11_want!(crate::gui::interaction::is_dragging(), "no drag");
+            ask(&mut pager, win, 1, VERT, HORZ);
+            for (x, button) in [(500, 1), (500, 0)] { xwm_pointer(x, 300, button); }
+            check(&mut c, win, (330, 200, 202, 134), true, false, "maximized while dragged")?;
+            // The button of the title bar tells of the state, too.
+            xwm_click(sw as i32 - 1 - 46 - 23, 16);
+            check(&mut c, win, (330, 200, 202, 134), false, false, "restored with the button")?;
+            // The active window goes, and one without a title bar takes over.
+            let other = pager.show(1, 1, (100, 100), (50, 50), 0);
+            ask(&mut c, win, 1, FULL, "");
+            xwm_ask(&mut pager, other, "_NET_ACTIVE_WINDOW", [1, 0, 0, 0, 0]);
+            pager.req32(4, 0, &[other]);
+            x11_want!(c.focus()?.1 == win, "the fullscreen window did not become active");
+            c.req32(4, 0, &[win]);
+            ask(&mut c, win, 1, FULL, "");
+            c.sync_clean()?;
+            drop(bar);
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Alt+F11 leaves fullscreen even if the program does nothing.
+fn test_xwm_leave_fullscreen() -> bool {
+    const NAME: &str = "X11 frames: Alt+F11 takes the active window out of fullscreen";
+    test_header!(NAME);
+    const ALT: u8 = 64;
+    const F11: u8 = 95;
+    /// Alt goes down, F11 goes down and repeats, F11 and Alt go up.
+    const ALT_F11: &[u8] = &[0x38, 0x57, 0x57, 0xD7, 0xB8];
+    /// The key events the client got: type (press 2, release 3) and keycode.
+    fn keys_of(c: &mut X11TestClient, bytes: &[u8]) -> Result<alloc::vec::Vec<(u8, u8)>, alloc::string::String> {
+        c.sync_clean()?;
+        c.events.clear();
+        crate::gui::input::test_feed_scancodes(bytes);
+        c.sync_clean()?;
+        Ok(c.events.iter().filter(|e| matches!(e[0], 2 | 3)).map(|e| (e[0], e[1])).collect())
+    }
+    fn run() -> X11Check {
+        let desk = XwmTest::start();
+        {
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let (mut c, mut other) = (x11_open()?, x11_open()?);
+            let win = c.show(1, 1, (300, 200), (200, 100), X11_STRUCTURE | X11_PROPERTY_CHANGE | X11_KEYS | X11_BUTTONS);
+            let (vert, horz, full) = ("_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN");
+            let state = |c: &mut X11TestClient, action, a, b| xwm_ask(c, win, "_NET_WM_STATE", [action, x11_atom(a), x11_atom(b), 1, 0]);
+            let whole = Some((0, 0, sw, sh));
+            for held in ["nothing", "the keyboard", "the keyboard, frozen", "the pointer", "the pointer, frozen", "both", "a key, frozen", "the memory"] {
+                for max in [false, true] {
+                    let normal = if max { (0, 0, sw, sh - 40) } else { (300, 200, 202, 134) };
+                    if max { state(&mut c, 1, vert, horz); }
+                    state(&mut c, 1, full, full);
+                    x11_want!(xwm_frame(win) == whole, "not fullscreen: {:?}", xwm_frame(win));
+                    let mut hog = None;
+                    let status = match held {
+                        "the keyboard" => c.grab(win, false, None, false, 0)?,
+                        "the keyboard, frozen" => c.grab(win, false, None, true, 0)?,
+                        "the pointer" => c.grab(win, false, Some(4), false, 0)?,
+                        "the pointer, frozen" => c.grab(win, false, Some(4), true, 0)?,
+                        "both" => c.grab(win, false, None, false, 0)? + c.grab(win, false, Some(4), false, 0)?,
+                        // GrabKey, any key with any modifiers.
+                        "a key, frozen" => { c.req32(33, 0, &[win, 0x8000 | 1 << 24, 0]); 0 }
+                        "the memory" => { hog = Some(xwm_hog()?); 0 }
+                        _ => 0,
+                    };
+                    x11_want!(status == 0, "no grab of {}", held);
+                    c.sync_clean()?;
+                    c.events.clear();
+                    // The client does nothing from here on.
+                    crate::gui::input::test_feed_scancodes(ALT_F11);
+                    x11_want!(xwm_frame(win) == Some(normal), "holding {}: {:?}, want {:?}", held, xwm_frame(win), normal);
+                    crate::x11::frame::test_check()?;
+                    // Others can have the keyboard and the pointer, and the user the window.
+                    for mask in [None, Some(4)] {
+                        let status = other.grab(X11_ROOT, false, mask, false, 0)?;
+                        x11_want!(status == 0, "{} is not given back: {}", held, status);
+                    }
+                    for op in [27, 32] { other.req32(op, 0, &[0]); }
+                    other.req32(44, 0, &[]);
+                    let down = other.answer().ok_or("no QueryKeymap reply")?;
+                    x11_want!(down[8..40].iter().all(|&b| b == 0), "keys are down");
+                    if !max {
+                        for (x, y, button) in [(350, 216, 0), (350, 216, 1), (380, 236, 1), (380, 236, 0)] { xwm_pointer(x, y, button); }
+                        x11_want!(xwm_frame(win) == Some((330, 220, 202, 134)), "holding {}, moved: {:?}", held, xwm_frame(win));
+                    }
+                    drop(hog);
+                    // It hears of Alt and not of F11, and of the state and the size.
+                    c.sync_clean()?;
+                    let events = core::mem::take(&mut c.events);
+                    let keys: alloc::vec::Vec<(u8, u8)> = events.iter().filter(|e| matches!(e[0], 2 | 3)).map(|e| (e[0], e[1])).collect();
+                    x11_want!(keys == [(2, ALT), (3, ALT)], "holding {}: keys {:?}", held, keys);
+                    let told = |code: u8, atom: u32| events.iter().any(|e| e[0] == code && (atom == 0 || X11TestClient::u32_at(e, 8) == atom));
+                    x11_want!(told(28, x11_atom("_NET_WM_STATE")) && told(22, 0), "holding {}: not told of the state or the size", held);
+                    let states = xwm_property(&mut c, win, "_NET_WM_STATE")?;
+                    x11_want!(states.as_ref().map(|s| s.len()) == Some(if max { 2 } else { 0 }), "states {:?}", states);
+
+                    // Now the key is the program's.
+                    let all = [(2, ALT), (2, F11), (2, F11), (3, F11), (3, ALT)];
+                    if held == "nothing" { x11_want!(keys_of(&mut c, ALT_F11)? == all, "not fullscreen: the program does not get the keys"); }
+                    c.req32(34, 0, &[win, 0x8000]);
+                    state(&mut c, 0, vert, horz);
+                    c.req32(12, 0, &[win, 3, 300, 200]);
+                }
+            }
+            // Other keys are the program's in any case.  F11 before Alt was its key, and
+            // its release is, too; F11 after Alt has no release for it.
+            state(&mut c, 1, full, full);
+            for (bytes, want) in [(&[0x57, 0xD7][..], &[(2, F11), (3, F11)][..]),
+                (&[0x1D, 0x38, 0x57, 0xD7, 0xB8, 0x9D], &[(2, 37), (2, ALT), (2, F11), (3, F11), (3, ALT), (3, 37)])] {
+                let got = keys_of(&mut c, bytes)?;
+                x11_want!(got == want && xwm_frame(win) == whole, "scan codes {:x?}: keys {:?}, frame {:?}", bytes, got, xwm_frame(win));
+            }
+            for (bytes, want) in [(&[0x57, 0x38, 0x57, 0xD7, 0xB8][..], &[(2, F11), (2, ALT), (3, F11), (3, ALT)][..]),
+                (&[0x38, 0x57, 0xB8, 0x57, 0xD7], &[(2, ALT), (3, ALT)])] {
+                state(&mut c, 1, full, full);
+                let got = keys_of(&mut c, bytes)?;
+                x11_want!(got == want && xwm_frame(win) != whole, "scan codes {:x?}: keys {:?}, frame {:?}", bytes, got, xwm_frame(win));
+            }
+            // Keys that wait while the keyboard is frozen set off the same grab again.
+            state(&mut c, 1, full, full);
+            c.req32(33, 0, &[win, 0x8000 | 1 << 24, 0]);
+            let got = keys_of(&mut c, &[0x1E, 0x9E, 0x30, 0xB0, 0x38, 0x57, 0xD7, 0xB8])?;
+            let want: alloc::vec::Vec<(u8, u8)> = [38, 56, ALT].iter().flat_map(|&k| [(2, k), (3, k)]).collect();
+            x11_want!(got == want && xwm_frame(win) != whole, "keys held back: {:?}, frame {:?}", got, xwm_frame(win));
+            let status = other.grab(X11_ROOT, false, None, false, 0)?;
+            x11_want!(status == 0, "frozen again by a key held back: {}", status);
+            other.req32(32, 0, &[0]);
+            c.req32(34, 0, &[win, 0x8000]);
+
+            // Another window became active: the topmost that covers the screen counts.
+            state(&mut c, 1, full, full);
+            let above = other.show(1, 1, (500, 300), (200, 100), 0);
+            xwm_ask(&mut other, above, "_NET_WM_STATE", [1, x11_atom(full), 0, 1, 0]);
+            let status = c.grab(win, false, None, true, 0)? + c.grab(win, false, Some(4), true, 0)?;
+            x11_want!(status == 0, "no grab: {}", status);
+            let native = NativeWindow::new("Native", (700, 300), (200, 100), 0);
+            crate::x11::frame::activate(native.0);
+            for want in [(whole, false), (Some((300, 200, 202, 134)), false)] {
+                crate::gui::input::test_feed_scancodes(ALT_F11);
+                let now = (xwm_frame(win), xwm_frame(above) == whole);
+                x11_want!(now == want, "not active: {:?}, want {:?}", now, want);
+                x11_want!(crate::wm::window::get_active_window() == Some(native.0), "another window became active");
+                let status = other.grab(X11_ROOT, false, Some(4), false, 0)?;
+                x11_want!(status == 0, "the pointer is not given back: {}", status);
+                other.req32(27, 0, &[0]);
+                crate::x11::frame::test_check()?;
+            }
+            drop(native);
+            // The active one comes first, also if it is not on top (SetInputFocus).
+            state(&mut c, 1, full, full);
+            xwm_ask(&mut other, above, "_NET_WM_STATE", [1, x11_atom(full), 0, 1, 0]);
+            other.sync_clean()?;
+            c.req32(42, 1, &[win, 0]);
+            c.sync_clean()?;
+            crate::gui::input::test_feed_scancodes(ALT_F11);
+            x11_want!(xwm_frame(win) != whole && xwm_frame(above) == whole, "active: {:?}, on top: {:?}", xwm_frame(win), xwm_frame(above));
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
 /// The maximize button fills the work area and gives back what was there before.
 fn test_xwm_maximize() -> bool {
     const NAME: &str = "X11 frames: maximize and restore, and requests in between";
@@ -32076,17 +32459,7 @@ fn test_xwm_maximize() -> bool {
             // The same without memory for the pixels of either size: what is there
             // belongs to another client.  It is told its size before UnmapNotify.
             {
-                let mut hog = x11_open()?;
-                let mut n = 1;
-                for side in [2048, 1024, 256, 64] {
-                    loop {
-                        n += 1;
-                        let id = hog.base + n;
-                        hog.req32(53, 24, &[id, 1, side | side << 16]);
-                        if !hog.sync()?.is_empty() { break; }
-                        x11_want!(n < 200, "the memory for clients does not end");
-                    }
-                }
+                let mut hog = xwm_hog()?;
                 xwm_events(&mut c, win)?;
                 c.req32(10, 0, &[win]);
                 c.sync_clean()?;

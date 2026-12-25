@@ -1214,7 +1214,12 @@ pub(super) fn remove_windows(fd: u64, data: &[u8]) {
 /// the background painted there.  The window's bit-gravity says where the old
 /// contents go; ForgetGravity (0), the default, drops them.  A window that is, or
 /// was, too large to be kept whole loses them too, and `fit` reports it.
-fn resize(srv: &mut Server, id: u32, size: (u16, u16), moved: (i32, i32),
+///
+/// `must` says that it gets the size in any case: if there is no memory for both the
+/// old and the new contents the old ones go first, and all is lost.  Pixels are only
+/// reached with the server locked, so nobody sees the window in between.  Should
+/// even that not do, it has no pixels, as when it is mapped without memory for them.
+fn resize(srv: &mut Server, id: u32, size: (u16, u16), moved: (i32, i32), must: bool,
           work: &mut i64) -> Result<Vec<Rect>, u8> {
     let Some(w) = window_mut(srv, id) else { return Err(ERR_WINDOW) };
     let (old, new) = ((w.width as i32, w.height as i32), (size.0 as i32, size.1 as i32));
@@ -1228,12 +1233,22 @@ fn resize(srv: &mut Server, id: u32, size: (u16, u16), moved: (i32, i32),
         (w.width, w.height) = size;
         return Ok(Vec::new());
     }
-    let mut px = PixelBuf::surface(new.0 as usize, new.1 as usize).ok_or(ERR_ALLOC)?;
+    let surface = || PixelBuf::surface(new.0 as usize, new.1 as usize);
+    let mut px = surface();
+    if px.is_none() && must {
+        w.drop_surface();
+        px = surface();
+        if px.is_none() {
+            (w.width, w.height) = size;
+            return Ok(vec![all]);
+        }
+    }
+    let mut px = px.ok_or(ERR_ALLOC)?;
     let (gx, gy) = match w.bit_gravity as i32 {
         g @ 1..=9 => ((g - 1) % 3 * (new.0 - old.0) / 2, (g - 1) / 3 * (new.1 - old.1) / 2),
         _ => (-moved.0, -moved.1), // StaticGravity: fixed on the screen
     };
-    let kept = if w.bit_gravity == 0 || w.oversize() { Rect::EMPTY }
+    let kept = if w.bit_gravity == 0 || w.oversize() || w.pixels.is_empty() { Rect::EMPTY }
         else { Rect::new(gx, gy, old.0, old.1).and(all) };
     copy_rows(&mut px, all, &w.pixels, old.0 as usize * 4, (gx, gy), kept);
     (w.pixels, w.area, w.holes) = (px, all, true);
@@ -1308,7 +1323,7 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
     }
     if (size.0 as u32, size.1 as u32) != (old[2], old[3]) {
         let moved = ((v[0] as i16 as i32) - (old[0] as i16 as i32), (v[1] as i16 as i32) - (old[1] as i16 as i32));
-        match resize(srv, id, size, moved, &mut work) {
+        match resize(srv, id, size, moved, false, &mut work) {
             Ok(rects) => lost = rects,
             Err(code) => {
                 // The window may have changed its place among its siblings.
@@ -1343,11 +1358,12 @@ pub(super) fn configure_window(fd: u64, data: &[u8]) {
 /// The desktop's window manager gives a top-level another place and size.  Its
 /// client gets a ConfigureNotify and has to draw what was lost; the windows beneath
 /// are not told, as when one is moved (see [`moved`]).  Returns false, and changes
-/// nothing, if there is no memory for the new size.
-pub(super) fn reshape(srv: &mut Server, id: u32, (x, y): (i16, i16), size: (u16, u16)) -> bool {
+/// nothing, if there is no memory for the new size; with `must` it always succeeds
+/// (see [`resize`]).
+pub(super) fn reshape(srv: &mut Server, id: u32, (x, y): (i16, i16), size: (u16, u16), must: bool) -> bool {
     let Some(w) = window(srv, id) else { return false };
     let moved_by = (x as i32 - w.x as i32, y as i32 - w.y as i32);
-    let Ok(lost) = resize(srv, id, size, moved_by, &mut { REQUEST_WORK }) else { return false };
+    let Ok(lost) = resize(srv, id, size, moved_by, must, &mut { REQUEST_WORK }) else { return false };
     let Some(w) = window_mut(srv, id) else { return false };
     (w.x, w.y) = (x, y);
     let ev = event::encode_configure_notify(0, id, x, y, size.0, size.1, w.border_width);

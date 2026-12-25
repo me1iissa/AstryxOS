@@ -103,7 +103,7 @@ pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mou
 }
 
 /// Start an operation on a window that has this rectangle, and capture the mouse
-/// for it.  A maximized window keeps its place and size.
+/// for it.  A maximized or fullscreen window keeps its place and size.
 ///
 /// The frame of an X window can be destroyed by any CPU.  So the drag state stays
 /// locked from looking the window up until all is set: a destruction either came
@@ -111,7 +111,7 @@ pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mou
 /// comes afterwards and finds both the operation and the capture.
 fn begin(handle: WindowHandle, operation: impl FnOnce((i32, i32, u32, u32)) -> DragOperation) {
     let mut state = DRAG_STATE.lock();
-    let rect = window::with_window(handle, |w| (w.state != WindowState::Maximized).then(|| w.window_rect()));
+    let rect = window::with_window(handle, |w| (w.state == WindowState::Normal).then(|| w.window_rect()));
     let Some(rect) = rect.flatten() else { return };
     #[cfg(feature = "test-mode")]
     test_meanwhile(handle);
@@ -133,12 +133,15 @@ pub fn drive_drag(mouse_x: i32, mouse_y: i32, button_down: bool) -> bool {
 
 /// Forget an operation on a window that has gone, and its capture of the mouse.
 /// Called once the window can no longer be looked up (see [`begin`]).
-pub fn window_destroyed(handle: WindowHandle) {
+pub fn window_destroyed(handle: WindowHandle) { forget(handle); }
+
+/// End an operation on this window, if there is one.  Returns whether there was.
+pub fn forget(handle: WindowHandle) -> bool {
     let mut state = DRAG_STATE.lock();
-    if state.window() == Some(handle) {
-        *state = DragOperation::None;
-        desktop::set_capture(None);
-    }
+    if state.window() != Some(handle) { return false; }
+    *state = DragOperation::None;
+    desktop::set_capture(None);
+    true
 }
 
 /// Place a native window, and owe the repaint of where it was and is.

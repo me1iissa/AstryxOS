@@ -134,6 +134,8 @@ pub enum WindowState {
     Normal,
     Minimized,
     Maximized,
+    /// Over the whole screen, without a border.
+    Fullscreen,
 }
 
 // ---------------------------------------------------------------------------
