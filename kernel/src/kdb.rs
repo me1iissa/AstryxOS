@@ -190,6 +190,12 @@ pub fn start_pump_thread() {
 pub fn pump() {
     if !INITED.load(Ordering::Relaxed) { return; }
 
+    // One pumper at a time; the others have nothing to do here.  They must not
+    // wait: `rip-trace` sleeps between its samples with KDB_SESSIONS held, and
+    // if every CPU spins on that lock, the sleeper never runs again.
+    static PUMPING: Mutex<()> = Mutex::new(());
+    let Some(_pumping) = PUMPING.try_lock() else { return };
+
     // Find Established child connections on KDB_PORT.
     let new_peers: Vec<([u8; 4], u16)> = tcp::snapshot_connections().iter()
         .filter(|c| c.local_port == KDB_PORT
