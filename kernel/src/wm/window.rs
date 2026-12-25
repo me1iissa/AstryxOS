@@ -168,6 +168,9 @@ pub struct Window {
     pub client_height: u32,
     pub style: WindowStyle,
     pub state: WindowState,
+    /// Where the window goes back to when it is no longer maximized:
+    /// (x, y, width, height).
+    pub restore: Option<(i32, i32, u32, u32)>,
     pub parent: Option<WindowHandle>,
     pub children: Vec<WindowHandle>,
     pub focused: bool,
@@ -217,6 +220,7 @@ impl Window {
             client_height,
             style,
             state: WindowState::Normal,
+            restore: None,
             parent,
             children: Vec::new(),
             focused: false,
