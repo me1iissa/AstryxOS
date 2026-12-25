@@ -284,6 +284,16 @@ pub enum ElfError {
     /// Rejected at load time to enforce W^X; runtime JIT pages must
     /// instead `mprotect()` the writable→executable transition explicitly.
     WritableExecutable,
+    /// The program-header table, or something it describes, does not lie
+    /// within the file.
+    BadProgramHeader,
+    /// Two parts of the image, or the image and the stack, the TLS block or the
+    /// vDSO, claim the same page.
+    SegmentOverlap,
+    /// A DT_RELR slot is not in the image.
+    BadRelocation,
+    /// argv and envp do not fit on the initial stack.
+    ArgumentsTooLong,
 }
 
 impl From<ElfError> for astryx_shared::NtStatus {
@@ -305,6 +315,10 @@ impl From<ElfError> for astryx_shared::NtStatus {
             ElfError::TooManyPhdrs => STATUS_INVALID_IMAGE_FORMAT,
             ElfError::BadSegmentSize => STATUS_INVALID_IMAGE_FORMAT,
             ElfError::WritableExecutable => STATUS_INVALID_IMAGE_FORMAT,
+            ElfError::BadProgramHeader => STATUS_INVALID_IMAGE_FORMAT,
+            ElfError::SegmentOverlap => STATUS_INVALID_IMAGE_FORMAT,
+            ElfError::BadRelocation => STATUS_INVALID_IMAGE_FORMAT,
+            ElfError::ArgumentsTooLong => STATUS_UNSUCCESSFUL,
         }
     }
 }
@@ -322,6 +336,128 @@ impl From<ElfError> for astryx_shared::NtStatus {
 /// "the number of entries in the program header table" — the spec does
 /// not mandate a cap, so the cap is policy.  CWE-119.
 const MAX_PHDRS: usize = 256;
+
+/// Longest PT_INTERP path, with its NUL (PATH_MAX, POSIX <limits.h>).
+const INTERP_PATH_MAX: u64 = 4096;
+
+/// Largest initial TLS block (policy; the gABI sets no limit).
+const TLS_BLOCK_MAX: u64 = 16 * 1024 * 1024;
+
+/// The bytes `[offset, offset + len)` of the file, if it has them all.  Every
+/// offset and size an image states goes through here: the sum is the file's to
+/// choose, and may wrap.
+fn file_range(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+    data.get(offset as usize..offset.checked_add(len)? as usize)
+}
+
+/// Copy out the program-header table.  An entry has the one size the gABI gives
+/// it, and the whole table must be in the file; its offset need not be aligned.
+fn program_headers(data: &[u8], header: &Elf64Header) -> Result<Vec<Elf64Phdr>, ElfError> {
+    const SIZE: usize = core::mem::size_of::<Elf64Phdr>();
+    let count = header.e_phnum as usize;
+    // CWE-119: see MAX_PHDRS.
+    if count > MAX_PHDRS {
+        crate::serial_println!("[ELF] reject e_phnum={} (exceeds cap of {})", count, MAX_PHDRS);
+        return Err(ElfError::TooManyPhdrs);
+    }
+    if count == 0 {
+        return Err(ElfError::NoLoadSegments);
+    }
+    if header.e_phentsize as usize != SIZE {
+        return Err(ElfError::BadProgramHeader);
+    }
+    let table = file_range(data, header.e_phoff, (count * SIZE) as u64)
+        .ok_or(ElfError::BadProgramHeader)?;
+    // SAFETY: each chunk has the size of an Elf64Phdr, which is all integers.
+    Ok(table.chunks_exact(SIZE)
+        .map(|c| unsafe { core::ptr::read_unaligned(c.as_ptr() as *const Elf64Phdr) })
+        .collect())
+}
+
+/// Check a PT_LOAD entry before anything is mapped for it.  Returns its address
+/// in the process and its bytes in the file.
+fn check_segment<'a>(data: &'a [u8], ph: &Elf64Phdr, bias: u64) -> Result<(u64, &'a [u8]), ElfError> {
+    let vaddr = ph.p_vaddr.wrapping_add(bias);
+    // The whole segment must be in the user half, not only its start: the page
+    // tables above it are shared by every process.
+    if crate::syscall::user_page_range(vaddr, ph.p_memsz).is_err() {
+        return Err(ElfError::AddressInKernelSpace);
+    }
+    // gABI ch. 5: the file image is the beginning of the memory image, "the file
+    // size may not be larger than the memory size".
+    if ph.p_filesz > ph.p_memsz {
+        crate::serial_println!("[ELF] reject PT_LOAD p_filesz={:#x} > p_memsz={:#x}", ph.p_filesz, ph.p_memsz);
+        return Err(ElfError::BadSegmentSize);
+    }
+    // W^X at load time (CWE-269): a mapping that is both writable and executable
+    // is a ready-made code-injection target.  A JIT asks for the transition with
+    // mprotect(2); ELF segments do not need it.
+    if ph.p_flags & PF_W != 0 && ph.p_flags & PF_X != 0 {
+        crate::serial_println!("[ELF] reject PT_LOAD with both PF_W and PF_X set (W^X policy)");
+        return Err(ElfError::WritableExecutable);
+    }
+    let file = file_range(data, ph.p_offset, ph.p_filesz).ok_or(ElfError::BadProgramHeader)?;
+    // Segments are backed page by page here, not on demand.
+    if ph.p_memsz / pmm::PAGE_SIZE as u64 >= pmm::free_page_count() {
+        return Err(ElfError::OutOfMemory);
+    }
+    Ok((vaddr, file))
+}
+
+/// The TLS template in the file, and the offset of the thread control block in
+/// the initial TLS block: the block's size rounded up to its alignment.
+fn check_tls<'a>(data: &'a [u8], ph: &Elf64Phdr) -> Result<(&'a [u8], u64), ElfError> {
+    // gABI: 0 and 1 mean no alignment, any other value is a power of two.  The
+    // control block itself needs 8.
+    let align = ph.p_align.max(8);
+    if !align.is_power_of_two() || ph.p_filesz > ph.p_memsz {
+        return Err(ElfError::BadSegmentSize);
+    }
+    let tcb = ph.p_memsz.checked_next_multiple_of(align)
+        .filter(|&size| size <= TLS_BLOCK_MAX)
+        .ok_or(ElfError::BadSegmentSize)?;
+    let template = file_range(data, ph.p_offset, ph.p_filesz).ok_or(ElfError::BadProgramHeader)?;
+    Ok((template, tcb))
+}
+
+/// The path of a PT_INTERP entry, without its NUL.
+fn interp_path_of(data: &[u8], ph: &Elf64Phdr) -> Result<alloc::string::String, ElfError> {
+    if ph.p_filesz > INTERP_PATH_MAX {
+        return Err(ElfError::BadProgramHeader);
+    }
+    let raw = file_range(data, ph.p_offset, ph.p_filesz).ok_or(ElfError::BadProgramHeader)?;
+    let raw = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    Ok(alloc::string::String::from_utf8_lossy(raw).into_owned())
+}
+
+/// The lowest PT_LOAD address, or `u64::MAX` if there is no such segment.
+fn min_load_vaddr(phdrs: &[Elf64Phdr]) -> u64 {
+    phdrs.iter().filter(|p| p.p_type == PT_LOAD).map(|p| p.p_vaddr).min().unwrap_or(u64::MAX)
+}
+
+/// Copy into the frame of page `page_va` the part of `file`, whose first byte
+/// belongs at address `start`, that falls in it.
+fn copy_file_page(file: &[u8], start: u64, page_va: u64, phys: u64) {
+    let in_page = start.saturating_sub(page_va) as usize;
+    let Some(rest) = file.get(page_va.saturating_sub(start) as usize..) else { return };
+    let n = rest.len().min(pmm::PAGE_SIZE - in_page);
+    // SAFETY: a frame of the image being loaded; `n` bytes end within it.
+    unsafe { core::ptr::copy_nonoverlapping(rest.as_ptr(), phys_to_virt(phys).add(in_page), n); }
+}
+
+/// Map a new frame of the image at a page nothing is mapped at yet, and give it
+/// the mapping's reference.  Replacing an entry would lose the frame behind it.
+fn map_new_page(cr3: u64, va: u64, phys: u64, flags: u64) -> Result<(), ElfError> {
+    if vmm::read_pte(cr3, va) & vmm::PAGE_PRESENT != 0 {
+        crate::serial_println!("[ELF] reject image: page {:#x} is claimed twice", va);
+        return Err(ElfError::SegmentOverlap);
+    }
+    if !vmm::map_page_in(cr3, va, phys, flags) {
+        return Err(ElfError::OutOfMemory);
+    }
+    crate::mm::refcount::page_ref_set(phys, 1);
+    Ok(())
+}
 
 /// Deterministic load base for ET_EXEC (fixed-address) executables.
 /// PIE / ET_DYN executables use a *randomised* base instead (see below).
@@ -347,14 +483,6 @@ fn pie_aslr_base() -> u64 {
     // fall back to PIE_BASE.  In practice 4 MiB + 1 TiB << 128 TiB limit.
     let base = PIE_BASE.saturating_add(offset);
     if base >= 0xFFFF_8000_0000_0000 { PIE_BASE } else { base }
-}
-
-/// ELF64 Dynamic section entry (Elf64_Dyn).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct Elf64Dyn {
-    d_tag: u64,
-    d_val: u64, // union d_un: both d_val and d_ptr are u64
 }
 
 /// Apply one DT_RELR relocation slot at link-time virtual address `slot_lva`.
@@ -395,8 +523,7 @@ pub(crate) fn relr_patch_slot(
 
 /// Apply DT_RELR packed relative relocations.
 ///
-/// Called after PT_LOAD segments are loaded. `relr_off` and `relr_sz` are the
-/// file offset and byte length of the DT_RELR table within `data`.
+/// Called after PT_LOAD segments are loaded. `table` is the DT_RELR table.
 /// `load_bias` is the ASLR offset applied to all VAs.
 /// `mapped_pages` is the (runtime_page_va, phys) table built during PT_LOAD.
 ///
@@ -410,33 +537,28 @@ pub(crate) fn relr_patch_slot(
 ///     advance base by 63*8 = 504 bytes.
 ///
 /// Reference: <https://sourceware.org/glibc/wiki/RelativeRelocations>
+///
+/// Returns `false` at the first slot that is not in the image.
 fn apply_relr_relocations(
-    data: &[u8],
-    relr_off: usize,
-    relr_sz: usize,
+    table: &[u8],
     load_bias: u64,
     mapped_pages: &[(u64, u64)],
-) {
-    if load_bias == 0 || relr_sz == 0 {
+) -> bool {
+    if load_bias == 0 {
         // No bias → all stored addresses are already correct runtime values.
-        return;
+        return true;
     }
 
-    let n_words = relr_sz / 8;
     let mut base_lva: u64 = 0; // current link-time VA of the group base
 
-    for i in 0..n_words {
-        let off = relr_off + i * 8;
-        if off + 8 > data.len() {
-            break;
-        }
-        let word = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+    for word in table.chunks_exact(8) {
+        let word = u64::from_le_bytes(word.try_into().unwrap());
 
         if word & 1 == 0 {
             // Address entry: this word itself is a pointer slot AND sets base_lva.
             // Apply the relocation to this slot first.
             base_lva = word; // link-time VA stored in the RELR entry = slot address
-            relr_patch_slot(mapped_pages, load_bias, base_lva);
+            if !relr_patch_slot(mapped_pages, load_bias, base_lva) { return false; }
             // base_lva now points just past this address entry; the next bitmap
             // (if any) starts from the slot AFTER this one.
             base_lva = base_lva.wrapping_add(8);
@@ -449,8 +571,10 @@ fn apply_relr_relocations(
             let mut bitmap = word >> 1;
             let mut slot_off: u64 = 0;
             while bitmap != 0 {
-                if bitmap & 1 != 0 {
-                    relr_patch_slot(mapped_pages, load_bias, base_lva.wrapping_add(slot_off));
+                if bitmap & 1 != 0
+                    && !relr_patch_slot(mapped_pages, load_bias, base_lva.wrapping_add(slot_off))
+                {
+                    return false;
                 }
                 bitmap >>= 1;
                 slot_off = slot_off.wrapping_add(8);
@@ -459,93 +583,60 @@ fn apply_relr_relocations(
             base_lva = base_lva.wrapping_add(63 * 8);
         }
     }
+    true
 }
 
 /// Parse the PT_DYNAMIC section of a loaded ELF and return
 /// `(relr_file_offset, relr_sz, has_gnu_hash)`.
 ///
-/// `data`     — raw ELF binary bytes.
-/// `phdrs`    — (p_type, p_offset, p_vaddr, p_filesz) tuples extracted from program headers.
-/// `load_bias`— PIE ASLR bias (0 for ET_EXEC).
+/// `data`  — raw ELF binary bytes.
+/// `phdrs` — its program headers.
+///
+/// The offset is `u64::MAX` if the table's address is in no PT_LOAD segment's
+/// file image; no table has that offset, so using it as one fails.
 ///
 /// The DT_RELR/DT_RELRSZ entries store *virtual addresses* (not file offsets).
 /// We convert VA → file offset by: `file_off = va - bias - (segment_vaddr - segment_foffset)`.
 /// For a minimal single-segment ET_DYN binary the segment's p_vaddr == 0 so
 /// `file_off = va - bias`.  For multi-segment binaries we search the PT_LOAD
 /// that covers the VA.
-fn parse_dynamic_for_relr(
-    data: &[u8],
-    header: &Elf64Header,
-    load_bias: u64,
-) -> (usize, usize, bool) {
-    let ph_off  = header.e_phoff as usize;
-    let ph_sz   = header.e_phentsize as usize;
-    let ph_cnt  = header.e_phnum as usize;
-
-    // Collect PT_LOAD segments so we can VA→file-offset translate.
-    let mut loads: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec::Vec::new(); // (p_vaddr, p_offset, p_filesz)
-    let mut dyn_off: usize = 0;
-    let mut dyn_sz: usize  = 0;
-
-    for i in 0..ph_cnt {
-        let base = ph_off + i * ph_sz;
-        if base + ph_sz > data.len() { continue; }
-        let phdr = unsafe { &*(data.as_ptr().add(base) as *const Elf64Phdr) };
-        if phdr.p_type == PT_LOAD {
-            loads.push((phdr.p_vaddr, phdr.p_offset, phdr.p_filesz));
-        }
-        if phdr.p_type == PT_DYNAMIC {
-            dyn_off = phdr.p_offset as usize;
-            dyn_sz  = phdr.p_filesz as usize;
-        }
-    }
-
-    if dyn_sz == 0 || dyn_off + dyn_sz > data.len() {
-        return (0, 0, false);
-    }
-
-    // VA → file offset translation helper.
-    // For a PIE binary loaded at link-time base 0 (typical), all VAs from the
-    // dynamic section are link-time VAs, so file_off = va (since p_vaddr == 0
-    // and p_offset == 0 for the first load segment in a minimal PIE).
-    let va_to_file_off = |va: u64| -> Option<usize> {
-        // Try each PT_LOAD segment.
-        for &(seg_va, seg_off, seg_filesz) in &loads {
-            if va >= seg_va && va < seg_va + seg_filesz {
-                return Some((seg_off + (va - seg_va)) as usize);
-            }
-        }
-        None
-    };
-
-    let n_entries = dyn_sz / 16; // each Elf64_Dyn is 16 bytes
+fn parse_dynamic_for_relr(data: &[u8], phdrs: &[Elf64Phdr]) -> (u64, u64, bool) {
     let mut relr_va:  u64 = 0;
     let mut relr_sz:  u64 = 0;
     let mut has_gnu_hash = false;
 
-    for i in 0..n_entries {
-        let base = dyn_off + i * 16;
-        if base + 16 > data.len() { break; }
-        let dyn_entry = unsafe { &*(data.as_ptr().add(base) as *const Elf64Dyn) };
-        match dyn_entry.d_tag {
+    for (tag, val) in dynamic_entries(data, phdrs) {
+        match tag {
             DT_NULL    => break,
-            DT_RELR    => { relr_va  = dyn_entry.d_val; }
-            DT_RELRSZ  => { relr_sz  = dyn_entry.d_val; }
+            DT_RELR    => { relr_va  = val; }
+            DT_RELRSZ  => { relr_sz  = val; }
             DT_GNU_HASH => { has_gnu_hash = true; }
             _ => {}
         }
     }
 
+    // DT_RELR is a link-time VA: find the PT_LOAD segment whose file image has it.
     let relr_file_off = if relr_va != 0 && relr_sz != 0 {
-        // DT_RELR stores a link-time VA (not adjusted by bias).
-        // Subtract bias first to get the link-time VA, then convert to file offset.
-        let lva = relr_va.wrapping_sub(load_bias);
-        va_to_file_off(lva).unwrap_or(0)
+        phdrs.iter()
+            .find(|p| p.p_type == PT_LOAD && relr_va >= p.p_vaddr && relr_va - p.p_vaddr < p.p_filesz)
+            .and_then(|p| p.p_offset.checked_add(relr_va - p.p_vaddr))
+            .unwrap_or(u64::MAX)
     } else {
         0
     };
 
-    (relr_file_off, relr_sz as usize, has_gnu_hash)
+    (relr_file_off, relr_sz, has_gnu_hash)
+}
+
+/// The `(d_tag, d_un)` pairs of PT_DYNAMIC, as far as they are in the file.
+fn dynamic_entries<'a>(data: &'a [u8], phdrs: &[Elf64Phdr]) -> impl Iterator<Item = (u64, u64)> + 'a {
+    let table = phdrs.iter().rfind(|p| p.p_type == PT_DYNAMIC)
+        .and_then(|p| file_range(data, p.p_offset, p.p_filesz))
+        .unwrap_or(&[]);
+    table.chunks_exact(16).map(|e| {
+        let (tag, val) = e.split_at(8);
+        (u64::from_le_bytes(tag.try_into().unwrap()), u64::from_le_bytes(val.try_into().unwrap()))
+    })
 }
 
 /// ── [ELF/INIT-ARRAY] diagnostic helper (feature-gated, byte-identical off) ──
@@ -590,7 +681,7 @@ fn read_u64_from_mapped(mapped_pages: &[(u64, u64)], va: u64) -> Option<u64> {
 #[cfg(feature = "elf-init-array-diag")]
 fn emit_init_array_diag(
     data: &[u8],
-    header: &Elf64Header,
+    phdrs: &[Elf64Phdr],
     load_bias: u64,
     mapped_pages: &[(u64, u64)],
     tag: &str,
@@ -604,22 +695,7 @@ fn emit_init_array_diag(
         return;
     }
 
-    let ph_off  = header.e_phoff as usize;
-    let ph_sz   = header.e_phentsize as usize;
-    let ph_cnt  = header.e_phnum as usize;
-    let mut dyn_off: usize = 0;
-    let mut dyn_sz:  usize = 0;
-    for i in 0..ph_cnt {
-        let base = ph_off + i * ph_sz;
-        if base + ph_sz > data.len() { continue; }
-        let phdr = unsafe { &*(data.as_ptr().add(base) as *const Elf64Phdr) };
-        if phdr.p_type == PT_DYNAMIC {
-            dyn_off = phdr.p_offset as usize;
-            dyn_sz  = phdr.p_filesz as usize;
-            break;
-        }
-    }
-    if dyn_sz == 0 || dyn_off + dyn_sz > data.len() {
+    if dynamic_entries(data, phdrs).next().is_none() {
         crate::serial_println!(
             "[ELF/INIT-ARRAY] binary={} no_pt_dynamic bias={:#x}", tag, load_bias
         );
@@ -628,23 +704,19 @@ fn emit_init_array_diag(
 
     // Walk DT_ entries.  Stored values for DT_INIT / DT_INIT_ARRAY /
     // DT_PREINIT_ARRAY are link-time VAs; runtime VA = link-time VA + bias.
-    let n = dyn_sz / 16;
     let mut dt_init_lva:       u64 = 0;
     let mut init_array_lva:    u64 = 0;
     let mut init_array_sz:     u64 = 0;
     let mut preinit_lva:       u64 = 0;
     let mut preinit_sz:        u64 = 0;
-    for i in 0..n {
-        let base = dyn_off + i * 16;
-        if base + 16 > data.len() { break; }
-        let e = unsafe { &*(data.as_ptr().add(base) as *const Elf64Dyn) };
-        match e.d_tag {
+    for (tag, val) in dynamic_entries(data, phdrs) {
+        match tag {
             DT_NULL            => break,
-            DT_INIT            => dt_init_lva       = e.d_val,
-            DT_INIT_ARRAY      => init_array_lva    = e.d_val,
-            DT_INIT_ARRAYSZ    => init_array_sz     = e.d_val,
-            DT_PREINIT_ARRAY   => preinit_lva       = e.d_val,
-            DT_PREINIT_ARRAYSZ => preinit_sz        = e.d_val,
+            DT_INIT            => dt_init_lva       = val,
+            DT_INIT_ARRAY      => init_array_lva    = val,
+            DT_INIT_ARRAYSZ    => init_array_sz     = val,
+            DT_PREINIT_ARRAY   => preinit_lva       = val,
+            DT_PREINIT_ARRAYSZ => preinit_sz        = val,
             _ => {}
         }
     }
@@ -706,7 +778,7 @@ fn emit_init_array_diag(
 #[cfg(not(feature = "elf-init-array-diag"))]
 #[inline(always)]
 fn emit_init_array_diag(
-    _data: &[u8], _header: &Elf64Header, _load_bias: u64,
+    _data: &[u8], _phdrs: &[Elf64Phdr], _load_bias: u64,
     _mapped_pages: &[(u64, u64)], _tag: &str,
 ) {}
 
@@ -760,9 +832,33 @@ pub fn load_elf(data: &[u8], cr3: u64) -> Result<ElfLoadResult, ElfError> {
 
 /// Like `load_elf` but lets the caller specify `argv` and `envp` that will be
 /// laid out on the initial user stack for the new process.
+///
+/// On failure every frame allocated for the image is free again, and `cr3` still
+/// has entries that name them: the caller must discard the address space.
 pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -> Result<ElfLoadResult, ElfError> {
-    let header = validate_elf(data)?;
     let mut allocated_pages: Vec<u64> = Vec::new();
+    let result = load_image(data, cr3, argv, envp, &mut allocated_pages);
+    match result {
+        Ok(loaded) => Ok(ElfLoadResult { allocated_pages, ..loaded }),
+        Err(e) => {
+            for page in allocated_pages {
+                // Drop the mapping's reference, if the page got that far.
+                crate::mm::refcount::page_ref_set(page, 0);
+                pmm::free_page(page);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Body of [`load_elf_with_args`].  Every frame goes into `allocated_pages` as
+/// soon as it is allocated; an error just returns.
+fn load_image(
+    data: &[u8], cr3: u64, argv: &[&str], envp: &[&str], allocated_pages: &mut Vec<u64>,
+) -> Result<ElfLoadResult, ElfError> {
+    let header = validate_elf(data)?;
+    let phdrs = program_headers(data, header)?;
+    let stack_size = initial_stack_size(argv, envp)?;
     // Track pages mapped by THIS load_elf call, for overlap detection.
     let mut mapped_pages: Vec<(u64, u64)> = Vec::new();
     let mut vmas: Vec<VmArea> = Vec::new();
@@ -770,54 +866,16 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     let mut load_end = 0u64;
     let mut has_load = false;
 
-    // ── First pass: find PT_INTERP and PT_PHDR ──────────────────────
-    let ph_offset = header.e_phoff as usize;
-    let ph_size = header.e_phentsize as usize;
-    let ph_count = header.e_phnum as usize;
-
-    // Cap `e_phnum` (CWE-119).  Without this cap a 65535-entry attacker
-    // image forces 65535 unsafe pointer reads through the load loops
-    // below — see MAX_PHDRS commentary for the rationale on the cap.
-    if ph_count > MAX_PHDRS {
-        crate::serial_println!(
-            "[ELF] reject e_phnum={} (exceeds cap of {}) — CWE-119",
-            ph_count, MAX_PHDRS,
-        );
-        return Err(ElfError::TooManyPhdrs);
-    }
-
+    // ── First pass: find PT_INTERP, PT_PHDR and PT_TLS ──────────────
     let mut interp_path: Option<alloc::string::String> = None;
     let mut phdr_vaddr: u64 = 0; // PT_PHDR virtual address (for AT_PHDR)
-
-    // PT_TLS: filesz bytes of initialised template + (memsz-filesz) bytes of zeros.
-    struct TlsInfo { offset: usize, filesz: usize, memsz: usize, align: usize }
-    let mut tls_info: Option<TlsInfo> = None;
-
-    for i in 0..ph_count {
-        let offset = ph_offset + i * ph_size;
-        if offset + ph_size > data.len() { continue; }
-        let phdr = unsafe { &*(data.as_ptr().add(offset) as *const Elf64Phdr) };
-
-        if phdr.p_type == PT_PHDR {
-            phdr_vaddr = phdr.p_vaddr;
-        }
-        if phdr.p_type == PT_INTERP {
-            let path_start = phdr.p_offset as usize;
-            let path_end = path_start + phdr.p_filesz as usize;
-            if path_end <= data.len() {
-                let raw = &data[path_start..path_end];
-                // Strip null terminator
-                let raw = raw.split(|&b| b == 0).next().unwrap_or(raw);
-                interp_path = Some(alloc::string::String::from_utf8_lossy(raw).into_owned());
-            }
-        }
-        if phdr.p_type == PT_TLS {
-            tls_info = Some(TlsInfo {
-                offset:  phdr.p_offset as usize,
-                filesz:  phdr.p_filesz as usize,
-                memsz:   phdr.p_memsz  as usize,
-                align:   phdr.p_align  as usize,
-            });
+    let mut tls_info: Option<(&[u8], u64)> = None;
+    for phdr in &phdrs {
+        match phdr.p_type {
+            PT_PHDR => phdr_vaddr = phdr.p_vaddr,
+            PT_INTERP => interp_path = Some(interp_path_of(data, phdr)?),
+            PT_TLS => tls_info = Some(check_tls(data, phdr)?),
+            _ => {}
         }
     }
 
@@ -828,15 +886,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     // same bias so intra-image relative references still resolve correctly.
     let pie_bias: u64 = if header.e_type == ET_DYN {
         // Find minimum PT_LOAD vaddr so we can compute the bias.
-        let mut min_vaddr = u64::MAX;
-        for i in 0..ph_count {
-            let offset = ph_offset + i * ph_size;
-            if offset + ph_size > data.len() { continue; }
-            let phdr = unsafe { &*(data.as_ptr().add(offset) as *const Elf64Phdr) };
-            if phdr.p_type == PT_LOAD && phdr.p_vaddr < min_vaddr {
-                min_vaddr = phdr.p_vaddr;
-            }
-        }
+        let min_vaddr = min_load_vaddr(&phdrs);
         if min_vaddr == u64::MAX { 0 } else {
             // ASLR: randomise the load base for each exec() of a PIE binary.
             pie_aslr_base().wrapping_sub(min_vaddr & !0xFFF)
@@ -847,59 +897,17 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     };
 
     // ── Second pass: load PT_LOAD segments ──────────────────────────
-    for i in 0..ph_count {
-        let offset = ph_offset + i * ph_size;
-        if offset + ph_size > data.len() {
-            continue;
-        }
-
-        let phdr = unsafe { &*(data.as_ptr().add(offset) as *const Elf64Phdr) };
-
+    for phdr in &phdrs {
         if phdr.p_type != PT_LOAD {
             continue;
         }
 
-        has_load = true;
-
-        let vaddr = phdr.p_vaddr.wrapping_add(pie_bias); // bias=0 for ET_EXEC
+        let (vaddr, file) = check_segment(data, phdr, pie_bias)?; // bias=0 for ET_EXEC
         let memsz = phdr.p_memsz;
-        let filesz = phdr.p_filesz;
-        let file_offset = phdr.p_offset as usize;
-
-        // Security: reject segments in kernel space.
-        if vaddr >= 0xFFFF_8000_0000_0000 {
-            return Err(ElfError::AddressInKernelSpace);
+        if memsz == 0 {
+            continue;
         }
-
-        // Per System V ABI Chapter 5 ("Program Loading"): "The bytes from
-        // the file are mapped to the beginning of the memory segment; the
-        // remaining `p_memsz` minus `p_filesz` bytes are zero-filled."  An
-        // image with `p_filesz > p_memsz` is malformed — the file image is
-        // larger than the in-memory image it is supposed to fit inside.
-        // Reject it rather than rely on downstream `min()` clamps to mask
-        // the issue (defence in depth — CWE-119).
-        if filesz > memsz {
-            crate::serial_println!(
-                "[ELF] reject PT_LOAD p_filesz={:#x} > p_memsz={:#x} (System V ABI ch. 5 violation)",
-                filesz, memsz,
-            );
-            return Err(ElfError::BadSegmentSize);
-        }
-
-        // Enforce W^X at load time (CWE-269 — improper privilege
-        // management).  A PT_LOAD segment with both PF_W and PF_X set
-        // would land in memory as a writable+executable mapping — a
-        // ready-made code-injection target for any out-of-bounds write
-        // bug elsewhere in the process.  Legitimate JITs must request
-        // the writable→executable transition explicitly via mprotect(2),
-        // which gives the kernel a chance to enforce policy at the
-        // transition point.  ELF segments do not need W+X to function.
-        if phdr.p_flags & PF_W != 0 && phdr.p_flags & PF_X != 0 {
-            crate::serial_println!(
-                "[ELF] reject PT_LOAD with both PF_W and PF_X set (W^X policy — CWE-269)",
-            );
-            return Err(ElfError::WritableExecutable);
-        }
+        has_load = true;
 
         // Track load range.
         if vaddr < load_base { load_base = vaddr; }
@@ -944,57 +952,10 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
                 (p, false)
             };
 
-            // Copy file data into this page if applicable.
-            let page_offset_in_segment = page_vaddr.saturating_sub(vaddr);
-            if page_offset_in_segment < filesz {
-                let copy_start = if page_vaddr < vaddr {
-                    (vaddr - page_vaddr) as usize
-                } else {
-                    0
-                };
-                let data_offset = if page_vaddr >= vaddr {
-                    file_offset + (page_vaddr - vaddr) as usize
-                } else {
-                    file_offset
-                };
-                let remaining_file = if data_offset < file_offset + filesz as usize {
-                    (file_offset + filesz as usize) - data_offset
-                } else {
-                    0
-                };
-                let copy_len = remaining_file.min(pmm::PAGE_SIZE - copy_start);
-
-                if copy_len > 0 && data_offset < data.len() {
-                    let actual_len = copy_len.min(data.len() - data_offset);
-                    unsafe {
-                        let dst = phys_to_virt(phys).add(copy_start);
-                        let src = data.as_ptr().add(data_offset);
-                        core::ptr::copy_nonoverlapping(src, dst, actual_len);
-                    }
-                }
-            }
+            copy_file_page(file, vaddr, page_vaddr, phys);
 
             if !already_mapped {
-                // Map the page into the target page table.
-                if !vmm::map_page_in(cr3, page_vaddr, phys, flags) {
-                    // Cleanup: every prior page in `allocated_pages` had
-                    // `page_ref_set(phys, 1)` applied after its successful
-                    // map_page_in.  The current iteration's page has NOT
-                    // had page_ref_set called yet (refcount==0 already), so
-                    // unconditionally clearing the refcount before free is
-                    // a no-op for it and the correct decrement for all
-                    // already-mapped predecessors.  Without this, the W215
-                    // pte_share_count free-time invariant would quarantine
-                    // every successfully-mapped frame on this OOM path,
-                    // leaking them for the rest of the boot.
-                    for &page in &allocated_pages {
-                        crate::mm::refcount::page_ref_set(page, 0);
-                        pmm::free_page(page);
-                    }
-                    return Err(ElfError::OutOfMemory);
-                }
-                // Set refcount for the newly allocated page.
-                crate::mm::refcount::page_ref_set(phys, 1);
+                map_new_page(cr3, page_vaddr, phys, flags)?;
                 mapped_pages.push((page_vaddr, phys));
             }
         }
@@ -1012,7 +973,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     // table never relocated" from "constructors ran, fault is elsewhere".
     // Feature-gated; default builds remain byte-identical.
     let _diag_tag = if interp_path.is_some() { "main" } else { "main-static" };
-    emit_init_array_diag(data, header, pie_bias, &mapped_pages, _diag_tag);
+    emit_init_array_diag(data, &phdrs, pie_bias, &mapped_pages, _diag_tag);
 
     // ── Apply DT_RELR packed relative relocations (PIE + ASLR) ─────────
     //
@@ -1046,20 +1007,23 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     let is_static_pie = interp_path.is_none();
     if pie_bias != 0 && is_static_pie {
         let (relr_off, relr_sz, _has_gnu_hash) =
-            parse_dynamic_for_relr(data, header, 0 /* link-time bias = 0 for ET_DYN */);
+            parse_dynamic_for_relr(data, &phdrs);
         if relr_sz > 0 {
             crate::serial_println!(
                 "[ELF] DT_RELR: applying {} bytes at file offset {:#x} with bias={:#x} (static PIE)",
                 relr_sz, relr_off, pie_bias
             );
-            apply_relr_relocations(data, relr_off, relr_sz, pie_bias, &mapped_pages);
+            let table = file_range(data, relr_off, relr_sz).ok_or(ElfError::BadRelocation)?;
+            if !apply_relr_relocations(table, pie_bias, &mapped_pages) {
+                return Err(ElfError::BadRelocation);
+            }
         }
     } else if pie_bias != 0 && interp_path.is_some() {
         // Dynamic PIE: log that we are deliberately skipping kernel-side
         // DT_RELR so post-mortem diagnostics can distinguish "skipped" from
         // "no DT_RELR present".
         let (_relr_off, relr_sz, _) =
-            parse_dynamic_for_relr(data, header, 0);
+            parse_dynamic_for_relr(data, &phdrs);
         if relr_sz > 0 {
             crate::serial_detail_println!(
                 "[ELF] DT_RELR: deferring {} bytes to dynamic linker (PT_INTERP present)",
@@ -1070,9 +1034,9 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
 
     // Allocate user stack (grows down from USER_STACK_TOP).
     // The full VMA covers USER_STACK_MAX (1 MiB) for lazy growth; only the
-    // top USER_STACK_PAGES are pre-mapped below.  A PROT_NONE guard page sits
+    // top `stack_size` bytes are pre-mapped below.  A PROT_NONE guard page sits
     // immediately below the VMA to catch runaway stack overflows.
-    let stack_bottom_eager = USER_STACK_TOP - USER_STACK_SIZE;
+    let stack_bottom_eager = USER_STACK_TOP - stack_size;
     let stack_bottom_max   = USER_STACK_TOP - USER_STACK_MAX;
     let guard_page_base    = stack_bottom_max - USER_STACK_GUARD;
     let stack_bottom = stack_bottom_eager; // kept for page-mapping loop below
@@ -1090,7 +1054,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     if stack_bottom_max < stack_bottom_eager {
         vmas.push(VmArea {
             base:   stack_bottom_max,
-            length: USER_STACK_MAX - USER_STACK_SIZE,
+            length: USER_STACK_MAX - stack_size,
             prot:   PROT_READ | PROT_WRITE,
             flags:  MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
             backing: VmBacking::Anonymous,
@@ -1100,7 +1064,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     // Eager top region (pre-mapped).
     vmas.push(VmArea {
         base: stack_bottom,
-        length: USER_STACK_SIZE,
+        length: stack_size,
         prot: PROT_READ | PROT_WRITE,
         flags: MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
         backing: VmBacking::Anonymous,
@@ -1120,22 +1084,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
         }
 
         let flags = vmm::PAGE_PRESENT | vmm::PAGE_WRITABLE | vmm::PAGE_USER | vmm::PAGE_NO_EXECUTE;
-        if !vmm::map_page_in(cr3, page_vaddr, phys, flags) {
-            // Cleanup mirrors the PT_LOAD path above: clear refcount on
-            // every page before free so the W215 pte_share_count free-time
-            // invariant does not quarantine the successfully-mapped
-            // predecessors.  The current page is still at refcount==0
-            // (page_ref_set has not yet been called) so the clear is a
-            // no-op for it.
-            for &page in &allocated_pages {
-                crate::mm::refcount::page_ref_set(page, 0);
-                pmm::free_page(page);
-            }
-            return Err(ElfError::OutOfMemory);
-        }
-
-        // Set refcount for the newly allocated page.
-        crate::mm::refcount::page_ref_set(phys, 1);
+        map_new_page(cr3, page_vaddr, phys, flags)?;
         stack_pages.push((page_vaddr, phys));
     }
 
@@ -1162,7 +1111,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
         match crate::vfs::read_file(&disk_path) {
             Ok(interp_data) => {
                 crate::serial_detail_println!("[ELF] PT_INTERP: {} bytes", interp_data.len());
-                match load_elf_dyn(&interp_data, cr3, interp_base, &mut allocated_pages, &mut vmas) {
+                match load_elf_dyn(&interp_data, cr3, interp_base, allocated_pages, &mut vmas) {
                     Ok(interp_entry) => {
                         crate::serial_println!(
                             "[ELF] Interpreter loaded at {:#x}, entry={:#x}",
@@ -1193,98 +1142,37 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     // itself at runtime.  All we must do is allocate a zeroed TLS area and set
     // FS.base to a valid TCB so early TLS accesses (errno, stack protector)
     // don't fault before musl initialises things properly.
-    let tls_base_for_thread: u64 = if let Some(ref ti) = tls_info {
-        let align  = ti.align.max(8);
-        let memsz  = (ti.memsz + align - 1) & !(align - 1);
-        // Total allocation = aligned TLS area + 8-byte TCB self-pointer
-        let total  = memsz + 8;
-
-        // Allocate from the PMM and map into the process address space.
-        // We pick a fixed VA in the upper user area: 0x0000_7FFF_FFF0_0000.
-        let tls_virt: u64 = 0x0000_7FFF_FFF0_0000;
-        let npages = (total + pmm::PAGE_SIZE - 1) / pmm::PAGE_SIZE;
-
-        if let Some(tls_phys) = crate::mm::pmm::alloc_pages(npages) {
-            // Zero entire TLS area.
-            let tls_slice = unsafe {
-                core::slice::from_raw_parts_mut(phys_to_virt(tls_phys), total)
-            };
-            tls_slice.fill(0);
-
-            // Copy the initialised data template (p_filesz bytes).
-            let filesz = ti.filesz.min(ti.memsz);
-            if filesz > 0 && ti.offset + filesz <= data.len() {
-                tls_slice[..filesz].copy_from_slice(&data[ti.offset..ti.offset + filesz]);
+    let tls_base_for_thread: u64 = if let Some((template, tcb_off)) = tls_info {
+        // Just below the stack's guard page: above everything the kernel places
+        // by itself, so an ordinary image has nothing there.
+        let length = (tcb_off + 8).next_multiple_of(pmm::PAGE_SIZE as u64);
+        let tls_virt = guard_page_base - length;
+        let tcb_va = tls_virt + tcb_off;
+        for off in (0..length).step_by(pmm::PAGE_SIZE) {
+            let phys = pmm::alloc_page().ok_or(ElfError::OutOfMemory)?;
+            allocated_pages.push(phys);
+            unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, pmm::PAGE_SIZE); }
+            copy_file_page(template, tls_virt, tls_virt + off, phys);
+            if tcb_off & !0xFFF == off {
+                // The TCB's first word points to itself.  It is 8-byte aligned.
+                unsafe { *(phys_to_virt(phys + (tcb_off & 0xFFF)) as *mut u64) = tcb_va; }
             }
-
-            // Write TCB self-pointer at offset `memsz` (points to itself).
-            let tcb_va   = tls_virt + memsz as u64;
-            let tcb_phys = tls_phys + memsz as u64;
-            unsafe { *(phys_to_virt(tcb_phys) as *mut u64) = tcb_va; }
-
-            // Track TLS pages so they are freed on process exit (same as PT_LOAD pages).
-            for pi in 0..npages {
-                allocated_pages.push(tls_phys + (pi * pmm::PAGE_SIZE) as u64);
-            }
-
-            // Register TLS region as a VMA so /proc/self/maps and CoW fork see it.
-            vmas.push(VmArea {
-                base:    tls_virt,
-                length:  (npages * pmm::PAGE_SIZE) as u64,
-                prot:    PROT_READ | PROT_WRITE,
-                flags:   MAP_PRIVATE | MAP_ANONYMOUS,
-                backing: VmBacking::Anonymous,
-                name:    "[tls]",
-            });
-
-            // Map TLS pages into the process page tables (one page at a time).
-            // Each successfully mapped frame receives refcount = 1, mirroring
-            // the PT_LOAD path (elf.rs ~1029 / ~1170).  Without this init,
-            // free_process_memory's VMA walk calls page_ref_dec on frames still
-            // at count 0, triggering [REFCOUNT/DEC-UNDERFLOW] and leaving the
-            // frames in a permanently quarantined / never-freed state.
-            //
-            // Ownership model (ELF gABI §3.4.1 / System V AMD64 ABI §3.4.6):
-            // PT_TLS pages are private to the process and must be released at
-            // exit.  The [tls] VMA registered above ensures the teardown VMA
-            // walk reaches these PTEs and issues exactly one page_ref_dec per
-            // frame, taking each refcount cleanly 1 → 0 → free.
-            //
-            // Known follow-ups (out of scope for this PR):
-            // (a) The [tls] VMA at tls_virt=0x7FFF_FFF0_0000 currently falls
-            //     inside the [stack grow] VMA range and is silently dropped by
-            //     insert_vma (Overlap error).  /proc/self/maps and CoW-fork
-            //     lose the [tls] region as a result.  Fix: choose a non-
-            //     colliding TLS VA (e.g. below INTERP_ASLR_MIN) and widen the
-            //     tls_base_for_thread plumbing accordingly.
-            // (b) The `let _ = insert_vma(...)` at usermode.rs:163 and
-            //     syscall/mod.rs:1281 swallows ALL insert errors silently.
-            //     A future hardening pass should log Overlap errors so VA-
-            //     layout regressions are visible in the serial log.
-            let flags = vmm::PAGE_PRESENT | vmm::PAGE_USER | vmm::PAGE_WRITABLE;
-            for pi in 0..npages {
-                vmm::map_page_in(
-                    cr3,
-                    tls_virt + (pi * pmm::PAGE_SIZE) as u64,
-                    tls_phys + (pi * pmm::PAGE_SIZE) as u64,
-                    flags,
-                );
-                // Initialise the live-PTE reference count.  Mirrors PT_LOAD
-                // page_ref_set(phys, 1) at elf.rs:~1029 and ~1170.
-                crate::mm::refcount::page_ref_set(
-                    tls_phys + (pi * pmm::PAGE_SIZE) as u64,
-                    1,
-                );
-            }
-
-            crate::serial_detail_println!(
-                "[ELF] PT_TLS: memsz={} filesz={} tcb_va={:#x}",
-                ti.memsz, ti.filesz, tcb_va
-            );
-            tcb_va // FS.base = TCB virtual address
-        } else {
-            0
+            map_new_page(cr3, tls_virt + off, phys,
+                vmm::PAGE_PRESENT | vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE)?;
         }
+        // /proc/self/maps, fork and teardown find the block by this VMA.
+        vmas.push(VmArea {
+            base:    tls_virt,
+            length,
+            prot:    PROT_READ | PROT_WRITE,
+            flags:   MAP_PRIVATE | MAP_ANONYMOUS,
+            backing: VmBacking::Anonymous,
+            name:    "[tls]",
+        });
+        crate::serial_detail_println!(
+            "[ELF] PT_TLS: size={} filesz={} tcb_va={:#x}", tcb_off, template.len(), tcb_va
+        );
+        tcb_va // FS.base = TCB virtual address
     } else {
         0
     };
@@ -1310,6 +1198,10 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     // Provides __vdso_clock_gettime / __vdso_gettimeofday / __vdso_time /
     // __vdso_getcpu — see kernel/src/proc/vdso.rs and vdso(7).  A failed
     // mapping is non-fatal: the process still works via raw syscalls.
+    // It has a fixed address, which an image must leave alone.
+    if super::vdso::window_pages().any(|va| vmm::read_pte(cr3, va) & vmm::PAGE_PRESENT != 0) {
+        return Err(ElfError::SegmentOverlap);
+    }
     let vdso_base = super::vdso::map_vdso(cr3, &mut vmas).unwrap_or(0);
     if vdso_base != 0 {
         extra_auxv.push((AT_SYSINFO_EHDR, vdso_base));
@@ -1360,7 +1252,7 @@ pub fn load_elf_with_args(data: &[u8], cr3: u64, argv: &[&str], envp: &[&str]) -
     Ok(ElfLoadResult {
         entry_point: actual_entry,  // interpreter entry if dynamic, else main entry
         user_stack_ptr,
-        allocated_pages,
+        allocated_pages: Vec::new(), // the caller has them
         load_base,
         load_end,
         vmas,
@@ -1405,38 +1297,8 @@ pub enum LibcFlavor {
 pub fn pt_interp_path(data: &[u8]) -> Option<alloc::string::String> {
     let header = validate_elf(data).ok()?;
 
-    let ph_offset = header.e_phoff as usize;
-    let ph_size = header.e_phentsize as usize;
-    let ph_count = header.e_phnum as usize;
-
-    // Same CWE-119 phdr-count cap as the loader, plus a minimum entry size so
-    // the in-bounds proof below holds.
-    if ph_count > MAX_PHDRS || ph_size < core::mem::size_of::<Elf64Phdr>() {
-        return None;
-    }
-
-    for i in 0..ph_count {
-        let offset = ph_offset.checked_add(i.checked_mul(ph_size)?)?;
-        if offset.checked_add(ph_size)? > data.len() {
-            continue;
-        }
-        // SAFETY: `offset + ph_size <= data.len()` and `ph_size >=
-        // size_of::<Elf64Phdr>()` were both checked above, so the read stays
-        // in-bounds.  Elf64Phdr is `repr(C)`; the file buffer is a heap Vec
-        // (8-byte aligned), matching the struct's alignment.
-        let phdr = unsafe { &*(data.as_ptr().add(offset) as *const Elf64Phdr) };
-        if phdr.p_type == PT_INTERP {
-            let path_start = phdr.p_offset as usize;
-            let path_end = path_start.checked_add(phdr.p_filesz as usize)?;
-            if path_end <= data.len() {
-                let raw = &data[path_start..path_end];
-                // Strip the NUL terminator.
-                let raw = raw.split(|&b| b == 0).next().unwrap_or(raw);
-                return Some(alloc::string::String::from_utf8_lossy(raw).into_owned());
-            }
-        }
-    }
-    None
+    let phdrs = program_headers(data, header).ok()?;
+    interp_path_of(data, phdrs.iter().find(|p| p.p_type == PT_INTERP)?).ok()
 }
 
 /// Classify the C-library flavour of an ELF image from its `PT_INTERP`.
@@ -1688,7 +1550,13 @@ pub fn apply_relr_in_place(image: &mut [u8], relr_off: usize, relr_sz: usize, lo
 #[cfg(feature = "test-mode")]
 pub fn parse_dynamic_test(data: &[u8]) -> (usize, usize, bool) {
     match validate_elf(data) {
-        Ok(h) => parse_dynamic_for_relr(data, h, 0),
+        Ok(h) => match program_headers(data, h) {
+            Ok(phdrs) => {
+                let (off, sz, gnu_hash) = parse_dynamic_for_relr(data, &phdrs);
+                (off as usize, sz as usize, gnu_hash)
+            }
+            Err(_) => (0, 0, false),
+        },
         Err(_) => (0, 0, false),
     }
 }
@@ -1723,66 +1591,21 @@ fn load_elf_dyn(
     if header.e_type != ET_DYN              { return Err(ElfError::NotExecutable); }
     if header.e_machine != EM_X86_64       { return Err(ElfError::WrongArch); }
 
-    let ph_offset = header.e_phoff as usize;
-    let ph_size   = header.e_phentsize as usize;
-    let ph_count  = header.e_phnum as usize;
-
-    // Same MAX_PHDRS cap as the main loader (CWE-119) — see commentary on
-    // `MAX_PHDRS` for the rationale.  An untrusted interpreter image must
-    // not be allowed to force 65535 unsafe pointer reads.
-    if ph_count > MAX_PHDRS {
-        crate::serial_println!(
-            "[ELF/interp] reject e_phnum={} (exceeds cap of {}) — CWE-119",
-            ph_count, MAX_PHDRS,
-        );
-        return Err(ElfError::TooManyPhdrs);
-    }
+    let phdrs = program_headers(data, header)?;
 
     // Find the lowest PT_LOAD vaddr to compute the load bias.
-    let mut min_vaddr = u64::MAX;
-    for i in 0..ph_count {
-        let offset = ph_offset + i * ph_size;
-        if offset + ph_size > data.len() { continue; }
-        let phdr = unsafe { &*(data.as_ptr().add(offset) as *const Elf64Phdr) };
-        if phdr.p_type == PT_LOAD && phdr.p_vaddr < min_vaddr {
-            min_vaddr = phdr.p_vaddr;
-        }
-    }
+    let min_vaddr = min_load_vaddr(&phdrs);
     if min_vaddr == u64::MAX { return Err(ElfError::NoLoadSegments); }
 
     // bias = base - page-aligned min_vaddr
     let bias = base.wrapping_sub(min_vaddr & !0xFFF);
     let mut mapped_pages: Vec<(u64, u64)> = Vec::new();
 
-    for i in 0..ph_count {
-        let offset = ph_offset + i * ph_size;
-        if offset + ph_size > data.len() { continue; }
-        let phdr = unsafe { &*(data.as_ptr().add(offset) as *const Elf64Phdr) };
+    for phdr in &phdrs {
         if phdr.p_type != PT_LOAD { continue; }
-
-        let vaddr     = phdr.p_vaddr.wrapping_add(bias);
-        let memsz     = phdr.p_memsz;
-        let filesz    = phdr.p_filesz;
-        let file_off  = phdr.p_offset as usize;
-
-        if vaddr >= 0xFFFF_8000_0000_0000 { return Err(ElfError::AddressInKernelSpace); }
-
-        // System V ABI Chapter 5: p_filesz must not exceed p_memsz.
-        if filesz > memsz {
-            crate::serial_println!(
-                "[ELF/interp] reject PT_LOAD p_filesz={:#x} > p_memsz={:#x}",
-                filesz, memsz,
-            );
-            return Err(ElfError::BadSegmentSize);
-        }
-
-        // W^X policy — reject simultaneous PF_W and PF_X (CWE-269).
-        if phdr.p_flags & PF_W != 0 && phdr.p_flags & PF_X != 0 {
-            crate::serial_println!(
-                "[ELF/interp] reject PT_LOAD with both PF_W and PF_X set (W^X policy)",
-            );
-            return Err(ElfError::WritableExecutable);
-        }
+        let (vaddr, file) = check_segment(data, phdr, bias)?;
+        let memsz = phdr.p_memsz;
+        if memsz == 0 { continue; }
 
         let mut flags = vmm::PAGE_PRESENT | vmm::PAGE_USER;
         if phdr.p_flags & PF_W != 0 { flags |= vmm::PAGE_WRITABLE; }
@@ -1826,32 +1649,10 @@ fn load_elf_dyn(
                 (p, false, _rc_before)
             };
 
-            // Copy file content into the page.
-            let seg_base = phdr.p_vaddr.wrapping_add(bias);
-            let page_seg_off = page_vaddr.saturating_sub(seg_base);
-            if page_seg_off < filesz {
-                let copy_start = if page_vaddr < seg_base { (seg_base - page_vaddr) as usize } else { 0 };
-                let data_offset = if page_vaddr >= seg_base {
-                    file_off + (page_vaddr - seg_base) as usize
-                } else { file_off };
-                let remaining = (file_off + filesz as usize).saturating_sub(data_offset);
-                let copy_len = remaining.min(pmm::PAGE_SIZE - copy_start);
-                if copy_len > 0 && data_offset < data.len() {
-                    let actual = copy_len.min(data.len() - data_offset);
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            data.as_ptr().add(data_offset),
-                            phys_to_virt(phys).add(copy_start),
-                            actual,
-                        );
-                    }
-                }
-            }
+            copy_file_page(file, vaddr, page_vaddr, phys);
 
             if !already {
-                if !vmm::map_page_in(cr3, page_vaddr, phys, flags) {
-                    return Err(ElfError::OutOfMemory);
-                }
+                map_new_page(cr3, page_vaddr, phys, flags)?;
                 // W215 dispatch-4 probe (w215-diag gated, additive): log
                 // each interpreter page's (pid, interp-VA, phys, rc_before) so a
                 // crash victim phys can be correlated back to the load that
@@ -1878,7 +1679,6 @@ fn load_elf_dyn(
                         );
                     }
                 }
-                crate::mm::refcount::page_ref_set(phys, 1);
                 mapped_pages.push((page_vaddr, phys));
             }
         }
@@ -1889,7 +1689,7 @@ fn load_elf_dyn(
     // (`_dl_init` family); record the constructor-table addresses + first
     // four fn_ptrs as loaded.  Per ELF gABI §5.7 the interpreter's own
     // bootstrap (`_dl_start`) drives these — the kernel never invokes them.
-    emit_init_array_diag(data, header, bias, &mapped_pages, "interp");
+    emit_init_array_diag(data, &phdrs, bias, &mapped_pages, "interp");
 
     // ── DT_RELR for the interpreter: DO NOT apply from the kernel ───────
     //
@@ -1931,6 +1731,18 @@ fn load_elf_dyn(
 //     ptr to argv_string[0]
 //     argc (u64)                     ← RSP points here
 //   [low address]
+
+/// How much of the stack to back in advance: what `setup_user_stack` writes for
+/// these arguments, and room to start in.  execve(2) lets a caller pass more than
+/// the usual [`USER_STACK_SIZE`]; half of the stack is the limit.
+fn initial_stack_size(argv: &[&str], envp: &[&str]) -> Result<u64, ElfError> {
+    const ROOM: u64 = 16 * 1024; // also covers the auxiliary vector and alignment
+    let used: u64 = argv.iter().chain(envp).map(|s| s.len() as u64 + 1 + 8).sum();
+    if used > USER_STACK_MAX / 2 {
+        return Err(ElfError::ArgumentsTooLong);
+    }
+    Ok((used + ROOM).next_multiple_of(pmm::PAGE_SIZE as u64).max(USER_STACK_SIZE))
+}
 
 /// Write a u64 into the user stack at the given virtual address.
 ///

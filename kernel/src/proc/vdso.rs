@@ -236,6 +236,11 @@ pub fn init() {
     );
 }
 
+/// The pages [`map_vdso`] maps.
+pub fn window_pages() -> impl Iterator<Item = u64> {
+    (VDSO_WINDOW_BASE..VDSO_ELF_BASE + (vdso_n_pages() * PAGE_SIZE) as u64).step_by(PAGE_SIZE)
+}
+
 /// Map the global vvar + vDSO pages into the address space rooted at `cr3`.
 ///
 /// Both pages are mapped read-only-for-user (the vvar page would also

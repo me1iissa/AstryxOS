@@ -3925,6 +3925,11 @@ pub fn run() -> ! {
         if test_mm_syscalls_refuse_non_user_ranges() { passed += 1; }
         total += 1;
         if test_mm_walkers_refuse_kernel_half() { passed += 1; }
+        total += 1;
+        if test_elf_loader_checks_header_fields() { passed += 1; }
+        total += 1;
+        if run_case_program("execve(2) of malformed images and long argument lists",
+            &["elf_image_test"], "ELFIMG") { passed += 1; }
     }
 
     // ── Test 251: sigaction rejects out-of-range handler addresses ─────────
@@ -70350,6 +70355,184 @@ fn test_mm_walkers_refuse_kernel_half() -> bool {
     }
 
     owned.release();
+    if ok {
+        test_pass!(NAME);
+    }
+    ok
+}
+
+/// A program header: type, flags, offset, address, file size, memory size,
+/// alignment.
+type TestPhdr = (u32, u32, u64, u64, u64, u64, u64);
+/// A segment at 0x400000 that exits with status 77.
+const TEST_CODE: TestPhdr = (1, 5, 0x1000, 0x40_0000, 64, 64, 0x1000);
+
+/// A 0x3000-byte ELF file: program headers at 64, the code of [`TEST_CODE`] at
+/// 0x1000, whose address is the entry point.
+fn test_elf_image(e_type: u16, phdrs: &[TestPhdr]) -> alloc::vec::Vec<u8> {
+    let mut f = alloc::vec![0u8; 0x3000];
+    let mut put = |at: usize, b: &[u8]| f[at..at + b.len()].copy_from_slice(b);
+    put(0, b"\x7FELF\x02\x01\x01");
+    put(16, &e_type.to_le_bytes());
+    put(18, &62u16.to_le_bytes());                  // e_machine
+    put(24, &TEST_CODE.3.to_le_bytes());            // e_entry
+    put(32, &64u64.to_le_bytes());                  // e_phoff
+    put(54, &56u16.to_le_bytes());                  // e_phentsize
+    put(56, &(phdrs.len() as u16).to_le_bytes());   // e_phnum
+    for (i, p) in phdrs.iter().enumerate() {
+        let at = 64 + i * 56;
+        put(at, &p.0.to_le_bytes());
+        put(at + 4, &p.1.to_le_bytes());
+        for (off, v) in [(8, p.2), (16, p.3), (32, p.4), (40, p.5), (48, p.6)] {
+            put(at + off, &v.to_le_bytes());
+        }
+    }
+    // mov edi, 77; mov eax, 60; syscall
+    put(0x1000, &[0xBF, 77, 0, 0, 0, 0xB8, 60, 0, 0, 0, 0x0F, 0x05]);
+    f
+}
+
+/// Every field of an ELF file that the loader uses as an offset, a size, a count
+/// or an address is checked before it is used, and a refused image keeps no
+/// memory.  Each case names the error, so that a case refused for another reason
+/// does not pass.
+#[cfg(any(feature = "firefox-test-core", feature = "test-mode"))]
+fn test_elf_loader_checks_header_fields() -> bool {
+    use crate::mm::{pmm::free_page_count, vma::VmSpace, vmm};
+    use crate::proc::elf::load_elf_with_args;
+    const NAME: &str = "ELF loader: header fields are checked before use";
+    test_header!(NAME);
+    const LOADS: &str = "";
+    const HEADER: &str = "BadProgramHeader";
+    const SIZE: &str = "BadSegmentSize";
+    const RELOC: &str = "BadRelocation";
+    const ADDRESS: &str = "AddressInKernelSpace";
+    const HUGE: u64 = u64::MAX;
+    const TLS: u32 = 7;
+    const DATA: u64 = 0x50_0000;
+    let mut ok = true;
+
+    // One load in an address space of its own; `look` sees it before it goes.
+    let load = |image: &[u8], argv: &[&str], look: &mut dyn FnMut(u64, &crate::proc::elf::ElfLoadResult) -> bool| {
+        let vm = VmSpace::new_user().expect("a page table");
+        let mut vm = vm;
+        let got = match load_elf_with_args(image, vm.cr3, argv, &[]) {
+            Err(e) => alloc::format!("{:?}", e),
+            Ok(mut l) => {
+                let seen = look(vm.cr3, &l);
+                vm.insert_loader_vmas(core::mem::take(&mut l.vmas));
+                alloc::string::String::from(if seen { LOADS } else { "a wrong layout" })
+            }
+        };
+        crate::proc::free_vm_space(vm);
+        got
+    };
+    let mut check = |what: &str, got: &str, want: &str| {
+        test_println!("  {}: {:?}", what, got);
+        if got != want {
+            test_fail!(NAME, "{}: {:?}, want {:?}", what, got, want);
+            ok = false;
+        }
+    };
+
+    let two = |p: TestPhdr| test_elf_image(2, &[TEST_CODE, p]);
+    let patched = |at: usize, b: &[u8]| {
+        let mut f = test_elf_image(2, &[TEST_CODE]);
+        f[at..at + b.len()].copy_from_slice(b);
+        f
+    };
+    // A static PIE whose DT_RELR table is at `va`, `size` bytes; the word at
+    // 0x2100 is the address of one slot.
+    let relr = |va: u64, size: u64, slot: u64| {
+        let mut f = test_elf_image(3, &[(1, 4, 0, 0, 0x3000, 0x3000, 0x1000), (2, 4, 0x2000, 0x2000, 48, 48, 8)]);
+        for (i, v) in [36, va, 35, size].iter().enumerate() {
+            f[0x2000 + i * 8..0x2008 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        f[0x2100..0x2108].copy_from_slice(&slot.to_le_bytes());
+        f
+    };
+    let cases: [(&str, alloc::vec::Vec<u8>, &str); 34] = [
+        ("well-formed image", test_elf_image(2, &[TEST_CODE]), LOADS),
+        ("e_phoff wraps", patched(32, &(HUGE - 55).to_le_bytes()), HEADER),
+        ("e_phoff past the end", patched(32, &0x2FF0u64.to_le_bytes()), HEADER),
+        ("e_phentsize too small", patched(54, &8u16.to_le_bytes()), HEADER),
+        ("e_phnum runs past the end", patched(56, &230u16.to_le_bytes()), HEADER),
+        ("e_phnum too large", patched(56, &HUGE.to_le_bytes()[..2]), "TooManyPhdrs"),
+        ("e_phnum 0", patched(56, &[0, 0]), "NoLoadSegments"),
+        ("PT_INTERP offset wraps", two((3, 4, HUGE, 0, 2, 2, 1)), HEADER),
+        ("PT_INTERP size wraps", two((3, 4, 0x2000, 0, HUGE, HUGE, 1)), HEADER),
+        ("PT_INTERP path too long", two((3, 4, 0x1000, 0, 4097, 4097, 1)), HEADER),
+        ("PT_TLS offset wraps", two((TLS, 4, HUGE - 7, 0, 16, 16, 8)), HEADER),
+        ("PT_TLS template past the end", two((TLS, 4, 0x2FF8, 0, 16, 16, 8)), HEADER),
+        ("PT_TLS p_filesz above p_memsz", two((TLS, 4, 0, 0, 16, 8, 8)), SIZE),
+        ("PT_TLS p_align 24", two((TLS, 4, 0, 0, 0, 8, 24)), SIZE),
+        ("PT_TLS p_align 2^63", two((TLS, 4, 0, 0, 0, 8, 1 << 63)), SIZE),
+        ("PT_TLS p_memsz 2^64-1", two((TLS, 4, 0, 0, 0, HUGE, 8)), SIZE),
+        ("PT_TLS p_memsz above the limit", two((TLS, 4, 0, 0, 0, (16 << 20) + 1, 1)), SIZE),
+        ("PT_LOAD p_offset past the end", two((1, 6, 0x2FF8, DATA, 16, 16, 0x1000)), HEADER),
+        ("PT_LOAD p_offset wraps", two((1, 6, HUGE - 7, DATA, 16, 16, 0x1000)), HEADER),
+        ("PT_LOAD p_filesz above p_memsz", two((1, 6, 0, DATA, 16, 8, 0x1000)), SIZE),
+        ("PT_LOAD p_memsz above free memory", two((1, 6, 0, DATA, 0, 1 << 46, 0x1000)), "OutOfMemory"),
+        ("PT_LOAD p_memsz wraps", two((1, 6, 0, DATA, 0, HUGE, 0x1000)), ADDRESS),
+        ("PT_LOAD beyond the user half", two((1, 6, 0, 1 << 47, 0, 16, 0x1000)), ADDRESS),
+        ("PT_LOAD ends beyond the user half", two((1, 6, 0, (1 << 47) - 0x1000, 0, 0x1001, 0x1000)), ADDRESS),
+        ("PT_LOAD of no bytes", two((1, 6, 0, DATA, 0, 0, 0x1000)), LOADS),
+        ("PT_LOAD p_align 3 is not used", two((1, 6, 0, DATA, 16, 16, 3)), LOADS),
+        ("two segments share a page", two((1, 6, 0, 0x40_0800, 16, 16, 0x1000)), LOADS),
+        ("segment over the stack", two((1, 6, 0, 0x7FFF_FFFE_F000, 0, 16, 0x1000)), "SegmentOverlap"),
+        ("segment over the vDSO", two((1, 6, 0, crate::proc::vdso::VDSO_ELF_BASE, 0, 16, 0x1000)), "SegmentOverlap"),
+        ("DT_RELR slot in the image", relr(0x2100, 8, 0x2800), LOADS),
+        ("DT_RELR slot outside the image", relr(0x2100, 8, 0x10_0000), RELOC),
+        ("DT_RELR table outside the image", relr(0x9000, 8, 0x2800), RELOC),
+        ("DT_RELR size wraps", relr(0x2100, HUGE - 7, 0x2800), RELOC),
+        ("DT_RELR table past the end", relr(0x2FF8, 16, 0x2800), RELOC),
+    ];
+    // Round 0 fills caches; round 1 has to give back what it takes.  Another
+    // CPU may use a page meanwhile, a lost image is more than that.
+    for round in 0..2 {
+        for (what, image, want) in &cases {
+            let before = free_page_count();
+            let got = load(image, &["t"], &mut |_, _| true);
+            let lost = before.abs_diff(free_page_count());
+            if round == 0 { check(what, &got, want); }
+            else if lost > 8 { check(what, &alloc::format!("{} pages lost or freed twice", lost), want); }
+        }
+    }
+
+    // A TLS block of any allowed size has a mapping of its own, not executable,
+    // that touches no other, and ends in a control block that points to itself.
+    for pages in [1u64, 255, 256, 257, 4096] {
+        let image = two((TLS, 4, 0x1000, 0, 12, pages * 0x1000 - 8, 8));
+        let got = load(&image, &["t"], &mut |cr3, l| {
+            let Some(tls) = l.vmas.iter().find(|v| v.name == "[tls]") else { return false };
+            let word = |va: u64| vmm::virt_to_phys_in(cr3, va)
+                .map(|p| unsafe { *((vmm::PHYS_OFF + p) as *const u64) });
+            let nx = |va: u64| vmm::read_pte(cr3, va) & (vmm::PAGE_PRESENT | vmm::PAGE_NO_EXECUTE)
+                == vmm::PAGE_PRESENT | vmm::PAGE_NO_EXECUTE;
+            tls.length == pages * 0x1000
+                && l.tls_base == tls.end() - 8
+                && word(l.tls_base) == Some(l.tls_base)
+                && word(tls.base) == Some(u64::from_le_bytes([0xBF, 77, 0, 0, 0, 0xB8, 60, 0]))
+                && nx(tls.base) && nx(tls.end() - 0x1000)
+                && !l.vmas.iter().any(|v| v.name != "[tls]" && v.overlaps(tls.base, tls.length))
+        });
+        check(&alloc::format!("PT_TLS block of {} pages", pages), &got, LOADS);
+    }
+
+    // Arguments: more than the usual stack, and more than the limit.
+    let arg = "x".repeat(4000);
+    let mut argv = alloc::vec![arg.as_str(); 40];
+    let image = test_elf_image(2, &[TEST_CODE]);
+    let got = load(&image, &argv, &mut |cr3, l| {
+        let word = |va: u64| vmm::virt_to_phys_in(cr3, va)
+            .map(|p| unsafe { *((vmm::PHYS_OFF + p) as *const u64) });
+        word(l.user_stack_ptr) == Some(40)
+            && word(l.user_stack_ptr + 8 * 40).and_then(word) == Some(u64::from_le_bytes(*b"xxxxxxxx"))
+    });
+    check("160000 bytes of arguments", &got, LOADS);
+    argv.resize(200, arg.as_str());
+    check("800000 bytes of arguments", &load(&image, &argv, &mut |_, _| true), "ArgumentsTooLong");
+    drop(check);
     if ok {
         test_pass!(NAME);
     }
