@@ -675,8 +675,8 @@ pub fn resize_frame(h: WindowHandle, part: HitTestResult, start: (i32, i32, i32,
     if ended { log(srv, id); }
 }
 
-/// The user wants to leave fullscreen (Alt+F11).  Returns false if no window
-/// covers the screen.  Its client may hang, and hold the keyboard or the pointer.
+/// The user wants to leave fullscreen (Alt+F11).  Returns false if there is no window
+/// to do that with.  Its client may hang, and hold the keyboard or the pointer.
 pub fn leave_fullscreen() -> bool {
     let srv = &mut *SERVER.lock();
     let Some(id) = covering(srv) else { return false };
@@ -697,18 +697,39 @@ pub fn leave_fullscreen() -> bool {
 /// The framed window that covers the screen: the active one if it does, or else the
 /// topmost.  Another window may have become active on its own, and while a client that
 /// hangs holds the pointer, no click makes the one that covers the screen active again.
+///
+/// Input that a client has grabbed stays with it, unless it has a covering window
+/// itself, which must not be above the one that is chosen.  And there is none to choose
+/// beneath a window without a frame that covers the screen: the user cannot see it.
 fn covering(srv: &Server) -> Option<u32> {
-    let order = zorder::get_z_order().into_iter().rev()
-        .filter(|&h| native::with_window(h, |f| f.style.visible).unwrap_or(false));
-    native::get_active_window().into_iter().chain(order).filter_map(contents)
-        .find(|&id| draw::window(srv, id).map_or(false, covers))
+    let hidden = draw::root_children(srv).into_iter().filter_map(|id| draw::window(srv, id))
+        .any(|w| w.mapped && w.frame.is_none() && w.class != INPUT_ONLY && fills(with_x_border(w)));
+    if hidden { return None; }
+    let all: Vec<u32> = zorder::get_z_order().into_iter().rev()
+        .filter(|&h| native::with_window(h, |f| f.style.visible).unwrap_or(false))
+        .filter_map(contents)
+        .filter(|&id| draw::window(srv, id).map_or(false, covers))
+        .collect();
+    let free = |id: u32| all.iter().position(|&o| o == id)
+        .map_or(false, |at| input::grabs_belong_to(srv, &all[at..]));
+    native::get_active_window().and_then(contents).into_iter().chain(all.iter().copied()).find(|&id| free(id))
 }
 
 /// Whether the contents of a framed window hide all of the screen.  A title bar or a
 /// border stays in reach, so such a window has none.
 fn covers(w: &WindowData) -> bool {
-    let ((x, y, width, height), (sw, sh)) = (outer(w), desktop::screen_size());
-    border(w) == BARE && x <= 0 && y <= 0 && x + width >= sw as i32 && y + height >= sh as i32
+    border(w) == BARE && fills(outer(w))
+}
+
+/// The rectangle of a top-level without a frame.
+fn with_x_border(w: &WindowData) -> (i32, i32, i32, i32) {
+    let twice = 2 * w.border_width as i32;
+    (w.x as i32, w.y as i32, w.width as i32 + twice, w.height as i32 + twice)
+}
+
+fn fills((x, y, width, height): (i32, i32, i32, i32)) -> bool {
+    let (sw, sh) = desktop::screen_size();
+    x <= 0 && y <= 0 && x + width >= sw as i32 && y + height >= sh as i32
 }
 
 /// Maximize a window, or give it back exactly the place and size it had.
