@@ -246,7 +246,13 @@ fn create_user_process_impl(
 
 
     // Load ELF into the new page table with the provided argv/envp.
-    let result = elf::load_elf_with_args(elf_data, vm_space.cr3, argv, envp)?;
+    let result = match elf::load_elf_with_args(elf_data, vm_space.cr3, argv, envp) {
+        Ok(result) => result,
+        Err(e) => {
+            proc::free_vm_space(vm_space);
+            return Err(e);
+        }
+    };
 
     crate::serial_println!(
         "[USER] ELF loaded: entry={:#x}, stack={:#x}, range={:#x}-{:#x}, {} pages, {} VMAs",

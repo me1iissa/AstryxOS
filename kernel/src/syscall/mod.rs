@@ -2336,7 +2336,13 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
         Ok(r) => r,
         Err(e) => {
             crate::serial_println!("[SYSCALL] exec: ELF load failed: {:?}", e);
-            return -22;
+            crate::proc::free_vm_space(new_vm_space);
+            use crate::proc::elf::ElfError;
+            return match e {
+                ElfError::OutOfMemory => -12,     // ENOMEM
+                ElfError::ArgumentsTooLong => -7, // E2BIG
+                _ => -22,                         // EINVAL
+            };
         }
     };
 
