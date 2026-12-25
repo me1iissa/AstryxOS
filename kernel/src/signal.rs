@@ -396,8 +396,10 @@ pub struct SignalState {
     /// `blocked`.  A thread that is not in it while others are has ended, or is left
     /// over from before execve(2): it takes no signal and changes no set.
     threads: alloc::vec::Vec<ThreadSignals>,
-    /// A signal that will end the process although no thread is left that could
-    /// take it, see [`SignalState::remove_thread`].
+    /// The signal that ends the process: a thread has taken it, or none is left that
+    /// could ([`SignalState::remove_thread`]).  Never cleared.  From here on every
+    /// thread that is about to enter user mode ends the process instead, and the
+    /// process reports this signal whichever thread ends it (`proc::claim_exit`).
     ending: Option<u8>,
     /// Action table indexed by signal number (0..MAX_SIGNAL).
     pub actions: [SigAction; MAX_SIGNAL as usize],
@@ -661,17 +663,14 @@ impl SignalState {
         Some(sig)
     }
 
-    /// Dequeue and clear the fast-path hint for `pid`.
-    pub fn dequeue_for_pid(&mut self, pid: u64) -> Option<u8> {
-        let sig = lowest_signal(self.pending & !self.blocked)?;
-        self.pending &= !sigbit(sig);
-        self.publish_hint(pid);
-        Some(sig)
-    }
-
-    /// Dequeue the lowest signal that thread `tid` can take.
-    fn dequeue_by(&mut self, tid: u64, pid: u64) -> Option<u8> {
-        self.take_from_set(tid, self.deliverable(tid), pid)
+    /// Dequeue the lowest signal that thread `tid` can take, and say whether it ends
+    /// the process.  That is decided first: the pending hint is read without a lock,
+    /// so it must not be zero for a moment between the two.
+    fn dequeue_by(&mut self, tid: u64, pid: u64) -> Option<(u8, bool)> {
+        let sig = lowest_signal(self.deliverable(tid))?;
+        let fatal = sig == SIGKILL || (pid != INIT_PID && self.ends_process(sig));
+        if fatal { self.end_by(sig, pid) } else { self.take_from_set(tid, sigbit(sig), pid); }
+        Some((sig, fatal))
     }
 
     /// Dequeue the lowest pending signal that ends the process: SIGKILL, or one
@@ -680,13 +679,13 @@ impl SignalState {
     /// them.
     fn dequeue_fatal_for_pid(&mut self, pid: u64) -> Option<u8> {
         let sig = self.fatal_pending()?;
-        self.forget(sig, pid);
+        self.end_by(sig, pid);
         Some(sig)
     }
 
-    /// Remove every instance of `sig`, which now ends the process.
-    fn forget(&mut self, sig: u8, pid: u64) {
-        self.ending = None;
+    /// `sig` is taken, every instance of it, and ends the process.
+    fn end_by(&mut self, sig: u8, pid: u64) {
+        self.ending = Some(sig);
         self.pending &= !sigbit(sig);
         self.threads.iter_mut().for_each(|t| t.pending &= !sigbit(sig));
         self.publish_hint(pid);
@@ -772,7 +771,7 @@ impl SignalState {
     fn claim(&mut self, tid: u64, sig: u8, wait_mask: u64, pid: u64) {
         let alone = self.pending_alone(tid) & sigbit(sig) != 0;
         let fatal = self.ending == Some(sig) || self.ends_process(sig);
-        if fatal { self.forget(sig, pid) } else { self.take_from_set(tid, sigbit(sig), pid); }
+        if fatal { self.end_by(sig, pid) } else { self.take_from_set(tid, sigbit(sig), pid); }
         self.claimed.retain(|c| c.tid != tid);
         self.claimed.push(ClaimedSignal { tid, sig, wait_mask, fatal, alone });
         self.publish_hint(pid);
@@ -1263,9 +1262,9 @@ pub fn finish_wait_without_frame() {
             Some(c) if c.fatal => (Some(c.sig), false),
             Some(c) => {
                 if c.alone { ss.send_to_thread(c.sig, tid, pid) } else { ss.send_for_pid(c.sig, pid) }
-                (ss.fatal_pending(), true)
+                (ss.dequeue_fatal_for_pid(pid), true)
             }
-            None => (ss.fatal_pending(), false),
+            None => (ss.dequeue_fatal_for_pid(pid), false),
         }
     };
     if let Some(sig) = fatal {
@@ -1290,89 +1289,6 @@ pub fn take_or_interrupted(pid: u64, set: u64) -> Result<u8, bool> {
     }
     let blocked = ss.blocked_by(tid);
     Err(next_interrupting_signal(proc, tid, blocked).is_some())
-}
-
-/// Check and deliver pending signals for the current process.
-/// Called from the scheduler before returning to user mode.
-/// Returns true if a signal was handled (process may have been terminated).
-pub fn check_signals() -> bool {
-    let pid = crate::proc::current_pid();
-    
-    let mut procs = crate::proc::PROCESS_TABLE.lock();
-    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
-        Some(p) => p,
-        None => return false,
-    };
-
-    let sig_state = match proc.signal_state.as_mut() {
-        Some(s) => s,
-        None => return false,
-    };
-
-    let sig = match sig_state.dequeue_for_pid(pid) {
-        Some(s) => s,
-        None => return false,
-    };
-
-    // SIGKILL and SIGSTOP cannot be caught or ignored
-    if sig == SIGKILL {
-        crate::serial_println!("[SIGNAL] Process {} killed by SIGKILL", pid);
-        drop(procs);
-        // Per `signal(7)` ("Standard signals"): a lethal signal terminates
-        // every thread in the target process, not just the thread that
-        // observes it.  Conceptually equivalent to `exit_group(2)`, so
-        // every sibling owes a CLEARTID write + FUTEX_WAKE per `clone(2)`
-        // ("C library/kernel ABI differences", CLONE_CHILD_CLEARTID) and
-        // `futex(2)` (NOTES on task-exit semantics) — otherwise a cross-
-        // thread joiner parked in `FUTEX_WAIT` on a sibling's joinstate
-        // never wakes (CWE-833 Deadlock).  Helper from PR #375 already
-        // covers `exit_group(2)`; this is the K1 audit's lethal-signal
-        // companion (F1b).
-        crate::proc::exit_group_signaled(sig, -(sig as i64));
-    }
-
-    match sig_state.actions[sig as usize] {
-        SigAction::Ignore => {
-            // Do nothing
-            false
-        }
-        SigAction::Default => {
-            match SignalState::default_action(sig) {
-                SigDefault::Terminate | SigDefault::CoreDump => {
-                    crate::serial_println!("[SIGNAL] Process {} terminated by signal {}", pid, sig);
-                    drop(procs);
-                    // See SIGKILL branch above: a default-action terminate
-                    // (`signal(7)` "Term"/"Core") is also a group exit per
-                    // POSIX-1.2017 `_exit(2)` / `kill(2)` and Linux
-                    // `clone(2)`; CLEARTID for every sibling is required.
-                    crate::proc::exit_group_signaled(sig, -(sig as i64));
-                }
-                SigDefault::Stop => {
-                    // Never take an exit another thread has begun back.
-                    if !proc.state.is_terminating() {
-                        proc.state = crate::proc::ProcessState::Waiting;
-                    }
-                    crate::serial_println!("[SIGNAL] Process {} stopped by signal {}", pid, sig);
-                    true
-                }
-                SigDefault::Continue => {
-                    if proc.state == crate::proc::ProcessState::Waiting {
-                        proc.state = crate::proc::ProcessState::Active;
-                    }
-                    false
-                }
-                SigDefault::Ignore => false,
-            }
-        }
-        SigAction::Handler { .. } => {
-            // Handler delivery is done by signal_check_on_syscall_return().
-            // If we reach here (called from scheduler), just log and skip.
-            crate::serial_println!("[SIGNAL] Process {} has handler for signal {} (delivery via syscall return path)", pid, sig);
-            // Re-queue the signal so the syscall-return path can pick it up.
-            sig_state.send_for_pid(sig, pid);
-            false
-        }
-    }
 }
 
 // ── SA_SIGINFO flag constant (per POSIX.1-2017 sigaction(2)) ────────────────
@@ -1560,7 +1476,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
     // ── Lock-free fast path ─────────────────────────────────────────────────
     // Read the per-PID hint atomically (Acquire) before touching any lock.
     // If the hint is zero, no signals are pending: Release store in
-    // send_for_pid/dequeue_for_pid guarantees visibility.
+    // publish_hint guarantees visibility.
     let pid = crate::proc::current_pid_lockless();
     if crate::proc::signal_pending_hint_get(pid) == 0 {
         SIGNAL_FAST_PATH_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1588,10 +1504,13 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
     // under the set it waited with.
     let tid = crate::proc::current_tid();
     let blocked = sig_state.blocked_by(tid);
-    let (sig, mask, fatal) = match sig_state.take_claimed(tid, pid) {
-        Some(c) => (c.sig, c.wait_mask, c.fatal),
-        None => match sig_state.dequeue_by(tid, pid) {
-            Some(s) => (s, blocked, s == SIGKILL),
+    let claimed = sig_state.take_claimed(tid, pid);
+    let (sig, mask, fatal) = match (sig_state.ending, claimed) {
+        // Another thread has taken a signal that ends the process.
+        (Some(s), _) => (s, blocked, true),
+        (None, Some(c)) => (c.sig, c.wait_mask, c.fatal),
+        (None, None) => match sig_state.dequeue_by(tid, pid) {
+            Some((s, fatal)) => (s, blocked, fatal),
             // One that this thread blocks and another does not ends the process
             // all the same, and this may be the thread that was woken for it.
             None => match sig_state.dequeue_fatal_for_pid(pid) {
@@ -1601,14 +1520,15 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         },
     };
 
-    // SIGKILL, or a signal that this thread left its wait for because it ends the
-    // process (`ClaimedSignal::fatal`) — terminate immediately.
-    if fatal {
-        crate::serial_println!("[SIGNAL] Process {} killed by signal {} (syscall return)", pid, sig);
+    // One that ends the process: terminate immediately.  That includes one claimed for
+    // a handler that another thread has removed since, but not for process 1.
+    if fatal || (pid != INIT_PID && sig_state.ends_process(sig)) {
+        // In the hold in which it was taken: no exit can come between.
+        sig_state.end_by(sig, pid);
+        crate::serial_println!("[SIGNAL] Process {} terminated by signal {} (syscall return)", pid, sig);
         drop(procs);
-        // Mirror of the `check_signals()` SIGKILL branch.  Per `signal(7)`
-        // a lethal signal kills the whole thread group; CLEARTID must
-        // fire for every sibling before any of them is reaped, otherwise
+        // Per `signal(7)` a lethal signal kills the whole thread group; CLEARTID
+        // must fire for every sibling before any of them is reaped, otherwise
         // `pthread_join(3)` waiters on this group block indefinitely
         // (CWE-833).  See `clone(2)` CLONE_CHILD_CLEARTID and `futex(2)`
         // NOTES on task-exit semantics.
@@ -1623,18 +1543,9 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
         SigAction::Default if pid == INIT_PID => 0,
         SigAction::Default => {
             match SignalState::default_action(sig) {
-                SigDefault::Terminate | SigDefault::CoreDump => {
-                    crate::serial_println!(
-                        "[SIGNAL] Process {} terminated by signal {} (syscall return)",
-                        pid, sig
-                    );
-                    drop(procs);
-                    // Default-action terminate is also a group exit; see
-                    // the SIGKILL branch above for the full citation.
-                    crate::proc::exit_group_signaled(sig, -(sig as i64));
-                }
+                SigDefault::Terminate | SigDefault::CoreDump => 0, // done above
                 SigDefault::Stop => {
-                    // As in `check_signals`: an exit already begun stands.
+                    // An exit already begun stands.
                     if !proc_entry.state.is_terminating() {
                         proc_entry.state = crate::proc::ProcessState::Waiting;
                     }

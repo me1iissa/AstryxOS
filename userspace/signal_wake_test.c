@@ -23,6 +23,8 @@
  *   directed signals sent to one thread (tgkill(2), raise(3), pthread_cancel(3)):
  *            each thread has its own, whatever the others have pending, and takes
  *            them along when it ends; and the blocked set after execve(2).
+ *   status       a process that a signal ends reports that signal, whatever its
+ *                other threads do meanwhile;
  *   exit-signal  SIGTERM for a thread that is ending already, sent by a hook in
  *            the kernel of the test runner when the thread's exit status is 0x51.
  *   loop [N] the eight threads of `threads` and SIGTERM again and again, after N
@@ -32,7 +34,9 @@
  *
  * "Ends" means within LIMIT_MS of kill(2).  A process that has not ended after
  * GIVE_UP_MS counts as one that never does.  The program passes on any system
- * that keeps to signal(7).
+ * that keeps to signal(7), with one exception: "exit_group after SIGQUIT" in
+ * `status`.  POSIX leaves open which of the two is first there, and a system may
+ * let the exit win.
  *
  * One "[SIGWAKE] PASS|FAIL <case>" line per case; the exit status is the number
  * of failed cases.
@@ -979,6 +983,93 @@ static void section_directed(void) {
         outcome(start(cases[i].run), cases[i].want, cases[i].name);
 }
 
+/* From the moment at which a signal that ends the process is sent, the process ends
+ * by it, whatever its threads do next: an exit with a status of its own, or an
+ * execve(2).  Whoever sends it to the own process blocks it and must not even
+ * return to user mode.  In the last cases signal and exit come at the same time,
+ * and either may be first. */
+enum sender {
+    TO_YIELDER,     /* a thread; the other one, which takes it, is in system calls */
+    TO_SLEEPER,     /* a thread; the other one is in pause(2) */
+    BEFORE,         /* the parent, whose kill(2) returns before the process goes on */
+    BESIDE          /* the parent, at about the same time */
+};
+enum end { EXIT_GROUP, EXIT, EXECVE };
+static const struct { const char *name; int sig; enum sender from; enum end end; } ends[] = {
+    { "exit_group after SIGTERM", SIGTERM, BEFORE, EXIT_GROUP },
+    { "exit after SIGTERM", SIGTERM, BEFORE, EXIT },
+    { "execve after SIGTERM", SIGTERM, BEFORE, EXECVE },
+    { "exit_group after SIGTERM for a sleeping thread", SIGTERM, TO_SLEEPER, EXIT_GROUP },
+    { "exit_group after SIGTERM for a running thread", SIGTERM, TO_YIELDER, EXIT_GROUP },
+    { "exit_group after SIGQUIT for a running thread", SIGQUIT, TO_YIELDER, EXIT_GROUP },
+    { "exit after SIGTERM for a running thread", SIGTERM, TO_YIELDER, EXIT },
+    { "exit_group beside SIGTERM", SIGTERM, BESIDE, EXIT_GROUP },
+    { "exit_group beside SIGKILL", SIGKILL, BESIDE, EXIT_GROUP },
+};
+#define ENDS (sizeof ends / sizeof *ends)
+static volatile int *shared;    /* [0]: ready, [1]: the sender went on, [2]: kill returned */
+static void *yields(void *unused) {
+    for (;; sched_yield()) shared[0] = 1;
+    return unused;
+}
+static void *pauses(void *unused) {
+    for (shared[0] = 1;;) pause();
+    return unused;
+}
+static void end_by(unsigned how) {
+    static char *args[] = { "signal_wake_test", "exit77", NULL };
+    enum sender from = ends[how].from;
+    pthread_t t;
+    if (from == BEFORE) {
+        /* No system call, which would notice the signal, but now and then, for the
+         * parent's sake if there is one CPU. */
+        shared[0] = 1;
+        for (unsigned n = 1; !shared[2]; n++) if (n % 1000000 == 0) sched_yield();
+    } else {
+        pthread_create(&t, NULL, from == TO_SLEEPER ? pauses : yields, NULL);
+        while (!shared[0]) sched_yield();
+    }
+    if (from == TO_SLEEPER) sleep_ms(5);
+    if (from == TO_SLEEPER || from == TO_YIELDER) {
+        change_mask(SIG_BLOCK, BIT(SIGTERM) | BIT(SIGQUIT));
+        kill(getpid(), ends[how].sig);
+        shared[1] = 1;
+    }
+    if (ends[how].end == EXIT) syscall(SYS_exit, 77);
+    if (ends[how].end == EXECVE) {
+        execv("/disk/bin/signal_wake_test", args);
+        execv("/proc/self/exe", args);
+        _exit(98);
+    }
+    _exit(77);
+}
+/* Without an argument for some ten seconds at most. */
+static void section_status(int rounds, int only) {
+    int n[ENDS] = { 0 }, wrong[ENDS] = { 0 }, on[ENDS] = { 0 }, last[ENDS] = { 0 };
+    shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    long begin = now_ms();
+    for (int i = 0; i < (rounds ? rounds : 180) && now_ms() - begin < (rounds ? 45000 : 10000); i++) {
+        unsigned how = only < 0 ? i % ENDS : (unsigned)only;
+        int st = -1;
+        shared[0] = shared[1] = shared[2] = 0;
+        pid_t pid = fork();
+        if (pid == 0) end_by(how);
+        if (ends[how].from >= BEFORE) {
+            while (!shared[0]) sched_yield();
+            kill(pid, ends[how].sig);
+            shared[2] = 1;
+        }
+        waitpid(pid, &st, 0);
+        n[how]++;
+        if (st != ends[how].sig && !(ends[how].from == BESIDE && st == 0x4d00)) { wrong[how]++; last[how] = st; }
+        on[how] += shared[1];
+    }
+    for (unsigned i = 0; i < ENDS; i++)
+        if (only < 0 || i == (unsigned)only)
+            check(n[i] && !wrong[i] && !on[i], ends[i].name, "of %d: %d wrong status (%#x), %d went on",
+                  n[i], wrong[i], last[i], on[i]);
+}
+
 /* The only thread that can take SIGTERM is ending when it is sent. */
 static void *ends_with_hook(void *unused) {
     sleep_ms(2 * SETTLE_MS);
@@ -1030,6 +1121,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(section, "masks")) section_masks();
     else if (!strcmp(section, "directed")) section_directed();
     else if (!strcmp(section, "exit-signal")) section_exit_signal();
+    else if (!strcmp(section, "status")) section_status(argc > 2 ? atoi(argv[2]) : 0, argc > 3 ? atoi(argv[3]) : -1);
+    else if (!strcmp(section, "exit77")) return 77;
     else if (!strcmp(section, "exec-mask")) return exec_mask();
     else if (!strcmp(section, "loop")) section_loop(argc > 2 ? atoi(argv[2]) : 0);
     else if (!strcmp(section, "orphan-exec") && argc > 2) return write(atoi(argv[2]), "e", 1) != 1;
