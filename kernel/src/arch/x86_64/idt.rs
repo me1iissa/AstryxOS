@@ -1617,6 +1617,25 @@ pub(crate) fn anon_vma_identity_matches(
         && v.base + v.length == vma_end
 }
 
+/// Install `phys`, a frame nobody else has, as the private page at `page_addr`,
+/// unless another CPU has mapped one there meanwhile; then `phys` is freed and the
+/// access runs again on the other one.  Returns whether `phys` was installed.
+///
+/// The entry's reference is counted before the entry can be seen: from then on a
+/// fork may share the frame (POSIX.1-2017 fork()), and adds its own reference to
+/// the count that it finds.
+fn install_private_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> bool {
+    use crate::mm::refcount::{page_ref_dec, page_ref_set};
+    page_ref_set(phys, 1);
+    let installed = crate::mm::vmm::map_page_in_if_absent(cr3, page_addr, phys, page_flags);
+    if !installed {
+        let _ = page_ref_dec(phys);
+        crate::mm::pmm::free_page(phys);
+    }
+    crate::mm::vmm::invlpg(page_addr);
+    installed
+}
+
 /// Re-confirm, under a fresh `PROCESS_TABLE` acquisition, that the anonymous
 /// VMA an in-flight demand-page allocation was made for is still the same
 /// mapping — the anonymous counterpart of [`revalidate_file_vma_generation`].
@@ -1687,20 +1706,8 @@ fn install_anon_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> b
         core::ptr::write_bytes(
             (PHYS_OFF + phys) as *mut u8, 0, crate::mm::pmm::PAGE_SIZE);
     }
-    if crate::mm::vmm::map_page_in_if_absent(cr3, page_addr, phys, page_flags) {
-        // We won the race and published the PTE — record the single PTE
-        // reference and refresh our local TLB.  The refcount is set AFTER a
-        // successful install so a lost race leaves the frame at refcount 0 and
-        // frees cleanly (`pmm::free_page` refuses to free a frame whose
-        // pte_share_count is non-zero).
-        crate::mm::refcount::page_ref_set(phys, 1);
-        crate::mm::vmm::invlpg(page_addr);
-        return true;
-    }
-    // Lost the race: a sibling CPU already mapped this VA.  Our frame was never
-    // installed (refcount still 0), so it frees cleanly.  Refresh THIS CPU's
-    // TLB so the faulting instruction re-walks to the winner's authoritative
-    // PTE.
+    if install_private_frame(cr3, page_addr, page_flags, phys) { return true; }
+    // Lost the race: a sibling CPU already mapped this VA, and our frame is freed.
     #[cfg(feature = "firefox-test-core")]
     {
         static RACE: core::sync::atomic::AtomicU64 =
@@ -1713,8 +1720,6 @@ fn install_anon_frame(cr3: u64, page_addr: u64, page_flags: u64, phys: u64) -> b
                 n, page_addr, phys);
         }
     }
-    crate::mm::pmm::free_page(phys);
-    crate::mm::vmm::invlpg(page_addr);
     true
 }
 
@@ -2573,15 +2578,8 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // Per MAP_PRIVATE a private VA in a shared address space
                         // must resolve to exactly ONE backing frame.
                         //
-                        // Install with a present-recheck atomic under VMM_LOCK.
-                        // The refcount on `private_phys` is set only AFTER a
-                        // successful install, so a lost race leaves it at 0 and
-                        // it frees cleanly.
-                        if crate::mm::vmm::map_page_in_if_absent(
-                            cr3, page_addr, private_phys, page_flags)
-                        {
-                            crate::mm::refcount::page_ref_set(private_phys, 1);
-                            crate::mm::vmm::invlpg(page_addr);
+                        // `install_private_frame` re-checks under VMM_LOCK.
+                        if install_private_frame(cr3, page_addr, page_flags, private_phys) {
                             // Release the guard ref acquired by
                             // `lookup_and_acquire`.  The PTE now refers to
                             // `private_phys`, not `cached_phys`; the cache still
@@ -2597,12 +2595,10 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                             return true;
                         }
                         // Lost the race: a sibling CPU already published a PTE
-                        // for this VA.  `private_phys` was never mapped and its
-                        // refcount is still 0, so it frees cleanly.  Release the
+                        // for this VA, and `private_phys` is freed.  Release the
                         // guard ref exactly as the winner path does (the cache's
-                        // own ref keeps `cached_phys` alive), refresh THIS CPU's
-                        // TLB so the faulting instruction re-walks to the
-                        // winner's authoritative PTE, and report success.
+                        // own ref keeps `cached_phys` alive) and report success, so
+                        // that the faulting instruction re-walks to the winner's PTE.
                         #[cfg(feature = "firefox-test-core")]
                         {
                             static RACE: core::sync::atomic::AtomicU64 =
@@ -2615,8 +2611,6 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                     n, page_addr, private_phys);
                             }
                         }
-                        crate::mm::pmm::free_page(private_phys);
-                        crate::mm::vmm::invlpg(page_addr);
                         let _ = crate::mm::refcount::page_ref_dec(cached_phys);
                         return true;
                     } else {
@@ -3343,24 +3337,17 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // between them.  An unconditional `map_page_in` would
                         // then overwrite the winner's leaf PTE with our DIFFERENT
                         // `private_phys` frame — the cross-CPU store-visibility
-                        // failure on a libxul private-writable page.  Install
-                        // with a present-recheck atomic under VMM_LOCK; set the
-                        // refcount only AFTER a successful install so a lost race
-                        // frees `private_phys` cleanly.
-                        if crate::mm::vmm::map_page_in_if_absent(
-                            cr3, vaddr, private_phys, page_flags)
-                        {
-                            crate::mm::refcount::page_ref_set(private_phys, 1);
+                        // failure on a libxul private-writable page.
+                        // `install_private_frame` re-checks under VMM_LOCK.
+                        if install_private_frame(cr3, vaddr, page_flags, private_phys) {
                             // Cache keeps its ref to phys (the clean shared copy).
                             // Drop guard ref — steady state: cache ref(phys) = 1.
                             let _ = crate::mm::refcount::page_ref_dec(phys);
-                            crate::mm::vmm::invlpg(vaddr);
                         } else {
-                            // Lost the race: a sibling already published this VA.
-                            // `private_phys` was never mapped (refcount still 0)
-                            // → frees cleanly; release the guard ref on the cache
-                            // frame exactly as the winner path does, refresh THIS
-                            // CPU's TLB, and move to the next readahead page.
+                            // Lost the race: a sibling already published this VA,
+                            // and `private_phys` is freed.  Release the guard ref on
+                            // the cache frame exactly as the winner path does, and
+                            // move to the next readahead page.
                             #[cfg(feature = "firefox-test-core")]
                             {
                                 static RACE: core::sync::atomic::AtomicU64 =
@@ -3373,9 +3360,7 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                         n, vaddr, private_phys);
                                 }
                             }
-                            crate::mm::pmm::free_page(private_phys);
                             let _ = crate::mm::refcount::page_ref_dec(phys);
-                            crate::mm::vmm::invlpg(vaddr);
                             continue;
                         }
                     } else {
@@ -3779,25 +3764,17 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                         // `private_phys`.  An unconditional `map_page_in` lets
                         // the loser overwrite the winner's leaf PTE with a
                         // DIFFERENT frame — the cross-CPU store-visibility
-                        // failure.  Install with a present-recheck atomic under
-                        // VMM_LOCK; set the refcount only AFTER a successful
-                        // install so a lost race frees `private_phys` cleanly.
-                        if crate::mm::vmm::map_page_in_if_absent(
-                            cr3, page_addr, private_phys, page_flags)
-                        {
-                            crate::mm::refcount::page_ref_set(private_phys, 1);
-                            crate::mm::vmm::invlpg(page_addr);
+                        // failure.  `install_private_frame` re-checks under VMM_LOCK.
+                        if install_private_frame(cr3, page_addr, page_flags, private_phys) {
                             // Cache keeps its own ref to phys (clean shared copy).
                             // Release guard — steady state: cache ref(phys) = 1.
                             let _ = crate::mm::refcount::page_ref_dec(phys);
                             return true;
                         }
-                        // Lost the race: a sibling already published this VA.
-                        // `private_phys` was never mapped (refcount still 0) →
-                        // frees cleanly; release the guard ref on the cache frame
-                        // exactly as the winner path does, refresh THIS CPU's TLB,
-                        // and report success so the faulting instruction re-walks
-                        // to the winner's authoritative PTE.
+                        // Lost the race: a sibling already published this VA, and
+                        // `private_phys` is freed.  Release the guard ref on the cache
+                        // frame exactly as the winner path does, and report success so
+                        // the faulting instruction re-walks to the winner's PTE.
                         #[cfg(feature = "firefox-test-core")]
                         {
                             static RACE: core::sync::atomic::AtomicU64 =
@@ -3810,8 +3787,6 @@ fn handle_page_fault(faulting_addr: u64, error_code: u64, frame: &mut InterruptF
                                     n, page_addr, private_phys);
                             }
                         }
-                        crate::mm::pmm::free_page(private_phys);
-                        crate::mm::vmm::invlpg(page_addr);
                         let _ = crate::mm::refcount::page_ref_dec(phys);
                         return true;
                     } else {

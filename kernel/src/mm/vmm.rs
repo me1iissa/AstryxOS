@@ -911,6 +911,10 @@ pub fn map_page_in_if_absent(
             virt_addr, phys_addr & ADDR_MASK, pml4_phys, ring_caller_rip());
     }
 
+    #[cfg(feature = "test-mode")]
+    crate::syscall::map_fixed_test_hook::run(
+        &crate::syscall::map_fixed_test_hook::IN_INSTALL, virt_addr, phys_addr);
+
     true
 }
 

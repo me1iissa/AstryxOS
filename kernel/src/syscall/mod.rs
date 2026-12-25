@@ -180,6 +180,9 @@ pub mod map_fixed_test_hook {
     pub static IN_CLEAR: AtomicUsize = AtomicUsize::new(0);
     /// Other CPUs may still reach the pages (`tlb::shootdown_range`).
     pub static IN_FLUSH: AtomicUsize = AtomicUsize::new(0);
+    /// A fault has just installed an entry (`vmm::map_page_in_if_absent`); called
+    /// with the page and its frame, and with `VMM_LOCK` held, so only to look.
+    pub static IN_INSTALL: AtomicUsize = AtomicUsize::new(0);
 
     /// Call `f(base, length)` the next time `point` is reached, once.
     pub fn arm(point: &AtomicUsize, f: fn(u64, u64)) {
