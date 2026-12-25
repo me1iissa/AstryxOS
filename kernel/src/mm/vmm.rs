@@ -1132,7 +1132,7 @@ pub fn cow_break_if_unchanged(
     expected_phys: u64,
     generation: Option<(&core::sync::atomic::AtomicU64, u64)>,
 ) -> CowBreak {
-    // Draining write acquire: this runs inside the `#PF` handler with IF=0, so
+    // Draining write acquire: this can run inside the `#PF` handler with IF=0, so
     // a plain blocking `write()` would make this CPU unserviceable to a peer's
     // shootdown for the whole wait.  See `vma::mm_sem_write_draining`.
     //
@@ -1145,7 +1145,23 @@ pub fn cow_break_if_unchanged(
     let _mm_write = _mm_guard
         .as_ref()
         .map(|s| crate::mm::vma::mm_sem_write_draining(s));
+    cow_break_locked(_mm_write.as_ref(), pml4_phys, virt_addr, new_phys, flags, expected_phys, generation)
+}
 
+/// [`cow_break_if_unchanged`] for a caller that already has this address space's
+/// `mm_sem` for writing (`None`: it has no `mm_sem`).  A caller that took it under
+/// `PROCESS_TABLE`, together with its look at the mapping, needs no `generation`: a
+/// change of the mapping since then has yet to change the entry, for which it needs
+/// `mm_sem`.  `PROCESS_TABLE` must be released by now, as above.
+pub fn cow_break_locked(
+    _mm_write: Option<&spin::RwLockWriteGuard<'_, ()>>,
+    pml4_phys: u64,
+    virt_addr: u64,
+    new_phys: u64,
+    flags: u64,
+    expected_phys: u64,
+    generation: Option<(&core::sync::atomic::AtomicU64, u64)>,
+) -> CowBreak {
     let pml4_idx = ((virt_addr >> 39) & 0x1FF) as usize;
     let pdpt_idx = ((virt_addr >> 30) & 0x1FF) as usize;
     let pd_idx = ((virt_addr >> 21) & 0x1FF) as usize;

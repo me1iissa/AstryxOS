@@ -2904,6 +2904,14 @@ pub(crate) fn sys_fork_impl(clone_flags: u64, child_tidptr: u64) -> i64 {
 
     crate::serial_detail_println!("[SYSCALL] fork() from PID {} TID {}", parent_pid, parent_tid);
 
+    // The child's ID word is stored through the child's page tables, which are not
+    // in use then, so a page that is still to be read from its file cannot be
+    // provided there.  Reading the word provides it here, and the child inherits
+    // it.  An address that cannot be read is not an error: nothing is stored.
+    if clone_flags & CLONE_CHILD_SETTID != 0 && child_tidptr != 0 {
+        let _ = crate::mm::uaccess::get_user_u32(child_tidptr);
+    }
+
     // Create a new process (child) with a new PID and thread.
     match crate::proc::fork_process(parent_pid, parent_tid, &parent_regs) {
         Some((child_pid, child_tid)) => {
@@ -3220,13 +3228,16 @@ fn note_user_word_store(cr3: u64, vaddr: u64, phys: u64, val: u32) {
 /// `arch::x86_64::idt::handle_page_fault`: it is invoked from the thread-exit
 /// path (`write_u32_to_user` → CLONE_CHILD_CLEARTID) where no real `#PF` will
 /// be taken because the write goes through the kernel direct map rather than
-/// the user PTE.  It reproduces only the two arms reachable for a
-/// `clear_child_tid` target — which musl/glibc guarantee is a writable libc
-/// global (anonymous `.bss`/`.data`) or a COW page after fork:
+/// the user PTE, and from the calls that write to a user buffer
+/// (`preflight_user_write_range`).  The arms:
 ///
 ///   * **not-present + writable anonymous VMA** → allocate a zeroed frame and
 ///     install it RW|User (clone(2) guarantees the word is mapped; an unwritten
 ///     `.bss`/lock word reads as zero, which is the correct content).
+///   * **not-present, backed by a file or a device** → read from the page, so
+///     that the page-fault handler installs it with its content.  Only possible
+///     in the address space in use; for any other the result is `false`.
+///   * **present + read-only, MAP_SHARED** → flip the frame writable in place.
 ///   * **present + read-only COW** → if the frame is shared (`refcount > 1`)
 ///     copy it to a private frame, else flip the existing frame writable;
 ///     shoot down stale read-only TLB entries on sibling CPUs.
@@ -3237,12 +3248,11 @@ fn note_user_word_store(cr3: u64, vaddr: u64, phys: u64, val: u32) {
 /// hardware write-`#PF` on the *identical* VA (CLONE_VM/vfork threads share one
 /// CR3 across logical processors — clone(2)).  Both would resolve the same
 /// page.  Every install here therefore goes through the SAME CAS-guarded
-/// primitives the `#PF` handler uses — `map_page_in_cow_if_unchanged` (Arm A)
-/// and `map_page_in_if_absent` (Arm B) — which install only if the leaf PTE
-/// still holds the value the arm's decision was based on.  A sibling that
-/// resolved first wins; this side observes the guard's `false` return, frees
-/// its now-redundant frame (undoing any refcount it set, so the frame frees at
-/// share-count 0), leaves the winner's frame accounting untouched, and retries.
+/// primitives the `#PF` handler uses — `upgrade_leaf_if_unchanged` and
+/// `cow_break_locked` (Arm A), `map_page_in_if_absent` (Arm B) — which install
+/// only if the leaf PTE still holds the value the arm's decision was based on.
+/// A sibling that resolved first wins; this side observes the guard's `false`
+/// return, frees its now-redundant frame at share-count 0, leaves the winner's frame accounting untouched, and retries.
 /// `page_ref_dec(old_phys)` in the shared-copy arm happens ONLY after a
 /// successful CAS install — never speculatively — so the decrement is always
 /// exactly the single live-PTE transition this break performed.  Without this,
@@ -3256,26 +3266,35 @@ fn note_user_word_store(cr3: u64, vaddr: u64, phys: u64, val: u32) {
 /// case the caller declines the write, preserving the historical no-op outcome
 /// but only for genuinely-unresolvable targets.
 ///
-/// Locking: takes `PROCESS_TABLE` only in short snapshot critical sections and
-/// drops it before the install primitives (which take the per-CR3 `mm_sem` in
-/// read mode via the shootdown-draining acquire).  It is called from
-/// `exit_thread` with no table lock held, so no lock-order inversion is
-/// introduced.  Cite Intel SDM Vol. 3A §4.10.4.3 (optional invalidation),
+/// Locking: must be called with none of `PROCESS_TABLE`, `mm_sem` and `VMM_LOCK`
+/// held.  An entry is changed in place, or filled, with `PROCESS_TABLE` held since
+/// the mapping was looked up; `mm_sem` (read, shootdown-draining) and then `VMM_LOCK`
+/// nest inside it, as in the write-fault handler and mprotect(2).  A copy-on-write
+/// break takes `mm_sem` for writing under `PROCESS_TABLE`, as fork(2) does, and then
+/// releases the latter: it is never held across a shootdown, nor across an
+/// allocation that may reclaim.  Cite Intel
+/// SDM Vol. 3A §4.10.4.3 (optional invalidation),
 /// §4.10.5 (TLB/paging-structure caches) and §8.2.3 (memory-ordering of stores).
 /// Test-only injection seam for `resolve_user_write_page` (test-mode builds).
 ///
-/// A unit test can install a callback that fires once inside the shared-copy
-/// arm — after the private frame is allocated + refcounted, before the CAS
-/// install — to flip the PTE out from under the call (simulating a sibling
-/// CPU's `#PF` CoW-break winning the race) and thereby drive the PRODUCTION
-/// CAS-loss / back-out / retry branch end-to-end.  Compiled out of every
-/// shipping build.
+/// A unit test can install a callback that fires between the decision how to make
+/// a page writable and the store that does it, where it can change the entry as a
+/// sibling CPU's fault would, and thereby drive the PRODUCTION back-out / retry
+/// branches end-to-end.  PROCESS_TABLE is held there, so no mapping can change and
+/// the callback must not take the lock.  `new_phys` is the frame for the private
+/// copy, or 0 if the entry is about to be changed in place, or filled.  Compiled
+/// out of every shipping build.
 #[cfg(feature = "test-mode")]
 pub(crate) mod cleartid_cow_test_hook {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static HOOK: AtomicUsize = AtomicUsize::new(0);
 
-    /// Install a `fn(cr3, page_addr, new_phys)` fired before the shared-arm CAS.
+    /// In place of `new_phys`: the second call for a copy, once PROCESS_TABLE is
+    /// released.  A mapping can change then, but not an entry: `mm_sem` is held for
+    /// writing, so the callback must take neither that nor call mprotect(2).
+    pub const TABLE_RELEASED: u64 = u64::MAX;
+
+    /// Install a `fn(cr3, page_addr, new_phys)`.
     pub fn set(f: fn(u64, u64, u64)) {
         HOOK.store(f as usize, Ordering::SeqCst);
     }
@@ -3310,9 +3329,9 @@ pub(crate) mod cleartid_cow_test_hook {
 /// — right up until the handler *cannot* resolve the fault; the dominant cause
 /// is a frame allocator with nothing left to hand out.  At that point the two
 /// privilege levels diverge sharply: a ring-3 fault costs one process
-/// (SIGSEGV), whereas a ring-0 fault has nowhere to return to, because this
-/// tree has no exception-table / fault-fixup mechanism, and so it takes the
-/// machine down with a bugcheck.
+/// (SIGSEGV), whereas a ring-0 fault of a plain copy has nowhere to return to
+/// (only the accessors of `mm::uaccess` have an exception-table entry), and so it
+/// takes the machine down with a bugcheck.
 ///
 /// Resolving the destination up-front converts exactly that failure from an
 /// unrecoverable ring-0 fault into an ordinary `false` return the caller can
@@ -3328,8 +3347,8 @@ pub(crate) mod cleartid_cow_test_hook {
 /// in another thread is enough, no adversarial intent required — and the copy
 /// then takes the very fault this helper exists to avoid.  No check performed
 /// at one instant can observe a change that happens at the next; closing the
-/// residue requires re-validating at the moment of access, which is what an
-/// exception table provides and what this kernel still lacks.
+/// residue requires a copy that recovers from the fault, as those of
+/// `mm::uaccess` do.
 ///
 /// Callers must therefore treat this as hardening, not as a guarantee, and
 /// must still be correct if the copy faults anyway.
@@ -3357,6 +3376,31 @@ pub(crate) fn preflight_would_deadlock() -> bool {
     crate::proc::process_table_held_here()
 }
 
+/// A frame that [`resolve_user_write_page`] has allocated and not installed yet: it
+/// is mapped nowhere, has a count of 0 and is freed at the end.
+struct SpareFrame(Option<u64>);
+
+impl SpareFrame {
+    /// Have a frame if the allocator has one at hand.  May be called with
+    /// PROCESS_TABLE held.
+    fn fill(&mut self) -> bool {
+        if self.0.is_none() { self.0 = crate::mm::pmm::try_alloc_page(); }
+        self.0.is_some()
+    }
+    /// Have a frame even if the allocator must reclaim one, which it can do only
+    /// without PROCESS_TABLE.
+    fn fill_reclaiming(&mut self) -> bool {
+        if self.0.is_none() { self.0 = crate::mm::pmm::alloc_page(); }
+        self.0.is_some()
+    }
+}
+
+impl Drop for SpareFrame {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0 { crate::mm::pmm::free_page(frame); }
+    }
+}
+
 pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
     use crate::mm::vmm::{
         read_pte, ADDR_MASK, PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER,
@@ -3364,29 +3408,26 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
     const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
     let page_addr = crate::mm::vma::page_align_down(vaddr);
 
-    // Bounded resolve-and-retry.  Every install below is CAS-guarded: it takes
-    // effect only if the leaf PTE still holds the value the arm's decision was
-    // based on, so a sibling CPU's genuine hardware `#PF` on the SAME VA
-    // (CLONE_VM threads share one CR3 across logical processors — clone(2)) can
-    // never be clobbered.  On such a loss the guard writes nothing and the PTE
-    // is already resolved by the winner; we drop any redundant frame and retry.
+    // Resolve and retry.  An entry is changed only if it still is what the decision
+    // was based on, so a sibling CPU's fault on the same page (CLONE_VM threads
+    // share the page tables, clone(2)) is never overwritten: whoever comes second
+    // writes nothing and looks at the page again.
     //
-    // Convergence / why MAX_ATTEMPTS == 4 suffices: every retry is triggered by
-    // a concurrent winner, and each winner's transition is monotone toward
-    // "present + writable": a sibling `#PF` CoW-break or anon-fault installs a
-    // present (usually writable) PTE, so the immediately-following iteration's
-    // Arm-A `writable` check returns `true`; a fork-race refusal in the
-    // sole-owner arm leaves the PTE present+RO but raises the refcount, so the
-    // next pass takes the shared-copy arm and its CAS then wins deterministically
-    // (fork does not move the frame, so `expected == old_phys` still holds).
-    // Thus at most one productive retry per racing CPU; with the dual-core
-    // ceiling that is ≤3 iterations, and 4 gives margin.  On the (practically
-    // unreachable) exhaustion the loop falls through to the truthful current-
-    // state re-read below and the caller declines the store — per clone(2)
-    // CLONE_CHILD_CLEARTID / set_tid_address(2) that drops the clear+wake, which
-    // can strand a `pthread_join` waiter, so the bound is deliberately generous
-    // rather than minimal; it is never hit outside adversarial same-VA churn.
-    const MAX_ATTEMPTS: u32 = 4;
+    // A pass is repeated only
+    //   * after another CPU has changed the entry of THIS page between our look at
+    //     it and our store.  That is usually a fault that made it present and
+    //     writable, or madvise(2) that emptied it;
+    //   * once, with the page the page-fault handler has provided;
+    //   * once, with the frame the allocator had to reclaim;
+    //   * after making room for a page table that could not be allocated.
+    // Changes to other mappings of the address space, however many, cost none:
+    // PROCESS_TABLE keeps the mapping as it was looked up, so nothing here depends
+    // on the address space's generation, which counts all of them.
+    //
+    // A caller that is refused drops its store, which can strand a pthread_join
+    // waiter (clone(2), CLONE_CHILD_CLEARTID), so the limit is a generous one.
+    const MAX_ATTEMPTS: u32 = 64;
+    let mut spare = SpareFrame(None);
     for _ in 0..MAX_ATTEMPTS {
         let pte = read_pte(cr3, page_addr);
 
@@ -3398,40 +3439,84 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
             // Confirm the VMA actually permits writes before breaking COW; a
             // genuinely read-only mapping (e.g. a const .rodata word) must not
             // be promoted — that would be a real protection error.
-            let writable_vma = {
-                let procs = crate::proc::PROCESS_TABLE.lock();
-                procs.iter()
-                    .find(|p| p.cr3 == cr3)
-                    .and_then(|p| p.vm_space.as_ref())
-                    .and_then(|vs| vs.find_vma(page_addr))
-                    .map(|vma| vma.prot & crate::mm::vma::PROT_WRITE != 0)
-                    .unwrap_or(false)
-            };
-            if !writable_vma {
-                return false;
+            //
+            // As in the write-fault handler, the lock is held from here until the
+            // entry has been changed in place: mprotect(2) changes a mapping and its
+            // entries under it, and munmap(2) removes the mapping under it before it
+            // clears the entries, so they come before the decision or act on the
+            // changed entry.  It is dropped before any shootdown.  Draining,
+            // because a caller that came in through INT 0x80 or INT 0x2E has IF = 0
+            // (interrupt gates, Intel SDM Vol. 3A §6.12.1.2), while fork(2) holds the
+            // lock and waits for this CPU to acknowledge a shootdown.
+            let held = crate::proc::mark_process_table_held();
+            let procs = crate::proc::lock_process_table_draining();
+            let Some(vma) = procs.iter().find(|p| p.cr3 == cr3).and_then(|p| p.vm_space.as_ref())
+                .and_then(|vs| vs.find_vma(page_addr))
+                .filter(|vma| vma.prot & crate::mm::vma::PROT_WRITE != 0)
+                else { return false };
+            let action = crate::mm::vma::write_fault_action(vma.flags);
+            // The entry as it is now that the mapping cannot change.
+            let pte = read_pte(cr3, page_addr);
+            if pte & (PAGE_PRESENT | PAGE_WRITABLE) != PAGE_PRESENT {
+                continue;
             }
             let old_phys = pte & ADDR_MASK;
             let flags = (pte & !ADDR_MASK) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
 
+            // A MAP_SHARED page is written in the frame that every mapping of it
+            // has, however many there are, and never copied (POSIX mmap()); the
+            // write-fault handler follows the same rule.
+            if action == crate::mm::vma::WriteFaultAction::WriteThrough {
+                #[cfg(feature = "test-mode")]
+                cleartid_cow_test_hook::fire(cr3, page_addr, 0);
+                let changed = crate::mm::vmm::upgrade_leaf_if_unchanged(
+                    cr3, page_addr, old_phys, crate::mm::vmm::LeafUpgrade::WriteShared(flags));
+                drop(procs);
+                drop(held);
+                if changed {
+                    crate::mm::tlb::shootdown_page(cr3, page_addr);
+                    return true;
+                }
+                continue;
+            }
+
             if crate::mm::refcount::page_ref_count(old_phys) > 1 {
-                // Shared frame — copy to a private one, then install ONLY if the
-                // leaf PTE still maps old_phys.  This mirrors the hardware
-                // write-fault CoW arm in `handle_page_fault` exactly: on a
-                // shared CR3 a sibling CPU can CoW-break the same VA
-                // concurrently; an unconditional install would overwrite its
-                // freshly-published private PTE with a second private frame (one
-                // VA, two frames — a silent lost cross-CPU store) and double-dec
-                // old_phys (dropping a frame a fork sibling still maps).
+                // Shared frame — give this address space a private copy, if the entry
+                // still maps old_phys.  That the count may have dropped to 1 by now
+                // (the other owner exited) is benign: a copy is right for any count.
+                if !spare.fill() {
+                    drop(procs);
+                    drop(held);
+                    if !spare.fill_reclaiming() { return false; }
+                    continue;
+                }
+                let Some(new_phys) = spare.0 else { return false };
+                // Test-only seam: lets a unit test change the entry as a sibling
+                // CPU's fault would, to drive the back-out below.
+                #[cfg(feature = "test-mode")]
+                cleartid_cow_test_hook::fire(cr3, page_addr, new_phys);
+                // Unlike an upgrade in place, a break sends a shootdown, which must
+                // not happen under PROCESS_TABLE.  So take over from it with
+                // `mm_sem`: PROCESS_TABLE → `mm_sem` (write) is the order of
+                // fork(2).  An mprotect(2) or munmap(2) that starts once
+                // PROCESS_TABLE is free changes the mapping, but needs `mm_sem` to
+                // change the entry, so it finds the entry made here.
                 //
-                // The inverse stale read (refcount sampled >1 here but dropped to
-                // 1 before the CAS, e.g. a sibling exited) is benign: we make an
-                // unnecessary private copy, but copying is correct for ANY
-                // refcount, so no invariant is violated — only the dangerous
-                // 1→2 direction (handled by the sole-owner arm below) can corrupt.
-                let new_phys = match crate::mm::pmm::alloc_page() {
-                    Some(p) => p,
-                    None => return false,
-                };
+                // The wait is bounded: who has `mm_sem` of an address space that is
+                // still in the table finishes without PROCESS_TABLE, and a system
+                // call or fault that starts now needs PROCESS_TABLE before it gets
+                // to `mm_sem`.  Draining, for IF = 0: the holder may be waiting
+                // for this CPU to acknowledge a shootdown.
+                let mm = crate::mm::vma::mm_sem_for_cr3(cr3);
+                let mm_write = mm.as_ref().map(|s| crate::mm::vma::mm_sem_write_draining(s));
+                drop(procs);
+                drop(held);
+                #[cfg(feature = "test-mode")]
+                cleartid_cow_test_hook::fire(cr3, page_addr, cleartid_cow_test_hook::TABLE_RELEASED);
+                // Copied under `mm_sem`: as long as the entry maps old_phys, our
+                // reference keeps the frame, and no CPU can store to it through
+                // this address space.  If the entry has changed, the copy is
+                // worthless and the break refuses it.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         (PHYS_OFF + old_phys) as *const u8,
@@ -3439,17 +3524,9 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
                         crate::mm::pmm::PAGE_SIZE,
                     );
                 }
-                // Mark the private copy before publishing so a concurrent
-                // faulter that observes the installed PTE never sees a
-                // 0-refcount frame.
+                // Before publishing, so that a faulter that sees the installed
+                // entry never sees a 0-refcount frame.
                 crate::mm::refcount::page_ref_set(new_phys, 1);
-                // Test-only seam (test-mode builds): lets a unit test flip the
-                // PTE out from under this call — simulating a sibling CPU's #PF
-                // CoW-break winning the race — to drive the PRODUCTION CAS-loss
-                // back-out branch below end-to-end.  No-op / zero-cost in every
-                // shipping build.
-                #[cfg(feature = "test-mode")]
-                cleartid_cow_test_hook::fire(cr3, page_addr, new_phys);
                 // Break-before-make, identical to the hardware write-fault CoW
                 // arm: clear the leaf, invalidate the old translation on every
                 // CPU, then publish — and release the old frame's reference only
@@ -3459,77 +3536,46 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
                 // other side of the fork take old_phys's count to zero and
                 // recycle it while this address space could still reach it
                 // through a cached entry (Intel SDM Vol. 3A §4.10.4.3).
-                //
-                // The lock context here differs from the `#PF` caller and is
-                // worth stating.  This runs on the CLONE_CHILD_CLEARTID
-                // thread-exit path, and whether interrupts are enabled for it
-                // depends on how the exiting thread entered the kernel:
-                //
-                //   * SYSCALL — `IA32_FMASK` clears IF at the transition (Intel
-                //     SDM Vol. 3A §5.8.8), but the entry stub re-enables it with
-                //     `sti` once it is on the kernel stack, so IF=1 here.
-                //   * INT 0x80 / INT 0x2E — both vectors are installed as 64-bit
-                //     **interrupt** gates (type 0xE), and an interrupt gate
-                //     clears IF on entry where a trap gate does not (Intel SDM
-                //     Vol. 3A §6.12.1.2).  Neither stub issues `sti`, so the
-                //     whole kernel-side call runs with IF=0.
-                //
-                // On those two gates the draining acquire inside
-                // `cow_break_if_unchanged` is therefore **load-bearing**, not
-                // merely superset-safe: with IF=0 a plain spin for `mm_sem`
-                // could never acknowledge a peer's shootdown IPI, so a peer
-                // waiting on our acknowledgement while holding the lock we spin
-                // for would wedge both CPUs.  Draining while spinning is what
-                // breaks that cycle — the same reason the `#PF` caller needs it.
-                //
-                // No lock is held across the call: the `PROCESS_TABLE` borrow
-                // taken for the VMA check above is scoped and already released,
-                // and `mm_sem` is not held on this path — `free_process_memory`,
-                // the one `mm_sem.write()` holder on thread exit, has returned
-                // well before the CLEARTID store is attempted.
-                match crate::mm::vmm::cow_break_if_unchanged(
-                    cr3, page_addr, new_phys, flags, old_phys, None,
-                ) {
+                let outcome = crate::mm::vmm::cow_break_locked(
+                    mm_write.as_ref(), cr3, page_addr, new_phys, flags, old_phys, None);
+                drop(mm_write);
+                match outcome {
                     crate::mm::vmm::CowBreak::Installed { .. } => {
-                        // Won: release this address space's reference to
-                        // old_phys — and ONLY now, after the break flush has
-                        // completed, never before, so the dec is exactly the
-                        // single live-PTE transition this break performed.
+                        spare.0 = None;
                         let _ = crate::mm::refcount::page_ref_dec(old_phys);
                         return true;
                     }
                     crate::mm::vmm::CowBreak::Lost => {
-                        // Lost: a sibling CoW-broke this VA first and published
-                        // its own private frame.  Drop our redundant copy (undo
-                        // the ref we set, 1→0, so free_page's share-count==0
-                        // invariant holds) and leave old_phys's count UNTOUCHED —
-                        // the sibling's install already accounted for removing
-                        // the old mapping.  Nothing was written and no shootdown
-                        // was issued.  Retry: the PTE is now present+writable and
-                        // the next pass returns true.
+                        // Another CPU changed the entry before we had `mm_sem`.
+                        // Nothing was written.  The copy goes back to being the
+                        // spare frame, with count 0, and old_phys's count is left
+                        // alone: whoever changed the entry has accounted for it.
                         let _ = crate::mm::refcount::page_ref_dec(new_phys);
-                        crate::mm::pmm::free_page(new_phys);
                         continue;
                     }
                 }
             }
 
-            // Sole owner (refcount sampled == 1) — flip writable in place.  The
-            // refcount was sampled WITHOUT a lock, so a concurrent `fork()`
-            // (`clone_for_fork`, under `mm_sem.write()`) can raise old_phys's
-            // share-count 1→2 and mirror a read-only child PTE — WITHOUT moving
-            // the frame — between that sample and this install.  A phys-only CAS
-            // is blind to it and would flip a now-fork-shared frame writable (a
-            // silent CoW violation).  `upgrade_leaf_if_unchanged` therefore
-            // re-validates `pte_share_count <= 1` atomically under `VMM_LOCK`,
+            // Sole owner (refcount sampled == 1) — flip writable in place.  A
+            // `fork()` that raised old_phys's share-count 1→2 and mirrored a
+            // read-only child PTE — WITHOUT moving the frame — between that sample
+            // and this install would be invisible to a phys-only CAS, which would
+            // flip a now-fork-shared frame writable (a silent CoW violation).
+            // `fork_process` holds PROCESS_TABLE, as we do, but the rule does not
+            // rest on that alone: `upgrade_leaf_if_unchanged` re-validates
+            // `pte_share_count <= 1` atomically under `VMM_LOCK`,
             // where the held `mm_sem` read lock excludes the fork's `mm_sem`
             // write walk (the W216 invariant).  On refusal — the frame is now
             // fork-shared, or the PTE was remapped — retry: the top-of-loop
             // re-samples the refcount and takes the shared-copy arm (correct for
             // any refcount).  Same phys ⇒ no refcount change on success.
-            if crate::mm::vmm::upgrade_leaf_if_unchanged(
-                cr3, page_addr, old_phys, crate::mm::vmm::LeafUpgrade::WriteExclusive(flags),
-            ) {
+            #[cfg(feature = "test-mode")]
+            cleartid_cow_test_hook::fire(cr3, page_addr, 0);
+            let changed = crate::mm::vmm::upgrade_leaf_if_unchanged(
+                cr3, page_addr, old_phys, crate::mm::vmm::LeafUpgrade::WriteExclusive(flags));
+            drop(procs);
+            drop(held);
+            if changed {
                 crate::mm::tlb::shootdown_page(cr3, page_addr);
                 return true;
             }
@@ -3539,49 +3585,69 @@ pub(crate) fn resolve_user_write_page(cr3: u64, vaddr: u64) -> bool {
         // ── Arm B: not present — demand-fault an anonymous frame ────────────
         // Look up the covering VMA and require it to be writable (a
         // clear_child_tid target is always a writable libc global per clone(2)).
-        // We install a zeroed RW|User frame; for an untouched .bss/lock word
-        // zero IS the correct file/anon content, and the caller immediately
-        // overwrites it with the CLEARTID value anyway.
-        let install_flags = {
-            let procs = crate::proc::PROCESS_TABLE.lock();
-            match procs.iter()
-                .find(|p| p.cr3 == cr3)
-                .and_then(|p| p.vm_space.as_ref())
-                .and_then(|vs| vs.find_vma(page_addr))
+        // An untouched anonymous page reads as zero, so a zeroed RW|User frame is
+        // installed for it.  Any other page has content of its own.
+        // The lock is held from the lookup to the install, as in Arm A.
+        let held = crate::proc::mark_process_table_held();
+        let procs = crate::proc::lock_process_table_draining();
+        let Some(vma) = procs.iter().find(|p| p.cr3 == cr3).and_then(|p| p.vm_space.as_ref())
+            .and_then(|vs| vs.find_vma(page_addr))
+            .filter(|vma| vma.prot & crate::mm::vma::PROT_WRITE != 0)
+            else { return false }; // no VMA, or non-writable VMA → real error
+        if !matches!(vma.backing, crate::mm::vma::VmBacking::Anonymous) {
+            // The page-fault handler knows how to get the content (from the file,
+            // the page cache or the device): let it, by reading from the page as
+            // the program could, then decide again on the entry it made.  That
+            // needs the address space to be the one in use.
+            drop(procs);
+            drop(held);
+            if cr3 != crate::mm::vmm::get_cr3()
+                || crate::mm::uaccess::get_user_u32(page_addr).is_err()
             {
-                Some(vma) if vma.prot & crate::mm::vma::PROT_WRITE != 0 => {
-                    // Build flags from the VMA but force writable+user+present;
-                    // the VMA's own to_page_flags already encodes NX correctly.
-                    vma.to_page_flags() | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER
-                }
-                _ => return false, // no VMA, or non-writable VMA → real error
+                return false;
             }
-        };
-        let phys = match crate::mm::pmm::alloc_page() {
-            Some(p) => p,
-            None => return false,
-        };
+            continue;
+        }
+        // Build flags from the VMA but force writable+user+present; the VMA's own
+        // to_page_flags already encodes NX correctly.
+        let install_flags = vma.to_page_flags() | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+        if !spare.fill() {
+            drop(procs);
+            drop(held);
+            if !spare.fill_reclaiming() { return false; }
+            continue;
+        }
+        let Some(phys) = spare.0 else { return false };
         unsafe {
             core::ptr::write_bytes((PHYS_OFF + phys) as *mut u8, 0, crate::mm::pmm::PAGE_SIZE);
         }
+        #[cfg(feature = "test-mode")]
+        cleartid_cow_test_hook::fire(cr3, page_addr, 0);
         // Install atomically-with-present-check: a sibling CPU may have faulted
         // the same anonymous VA in first.  `map_page_in_if_absent` writes
         // nothing (returns false) in that case, so we never overwrite its frame
         // with our zero page (which would drop its populated data and leak its
         // frame at refcount 1).  Set the refcount AFTER a successful install so
-        // a lost race leaves the frame at 0 and frees cleanly (pmm::free_page
-        // refuses a frame whose share-count is non-zero).
-        if crate::mm::vmm::map_page_in_if_absent(cr3, page_addr, phys, install_flags) {
+        // a lost race leaves the frame at 0, as a spare frame has to be.
+        let installed = crate::mm::vmm::map_page_in_if_absent(cr3, page_addr, phys, install_flags);
+        if installed {
             crate::mm::refcount::page_ref_set(phys, 1);
-            crate::mm::vmm::invlpg(page_addr);
+            spare.0 = None;
+        }
+        drop(procs);
+        drop(held);
+        crate::mm::vmm::invlpg(page_addr);
+        if installed {
             return true;
         }
-        // Lost: a sibling already mapped this VA.  Our frame was never installed
-        // (refcount still 0) so it frees cleanly; retry to observe the winner's
-        // PTE (present → Arm A returns true if it is writable).
-        crate::mm::pmm::free_page(phys);
-        crate::mm::vmm::invlpg(page_addr);
-        continue;
+        // Lost: a sibling already mapped this VA.  Retry to observe the winner's
+        // PTE (present → Arm A returns true if it is writable).  Or there was no
+        // memory for a page table: let the allocator reclaim.  A table that was
+        // made stays, so the next pass needs fewer.
+        if read_pte(cr3, page_addr) & PAGE_PRESENT == 0 {
+            let Some(room) = crate::mm::pmm::alloc_page() else { return false };
+            crate::mm::pmm::free_page(room);
+        }
     }
 
     // Retries exhausted (pathological concurrent churn on this VA): report the

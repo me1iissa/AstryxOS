@@ -871,6 +871,22 @@ pub fn run() -> ! {
     total += 1;
     if test_cleartid_cow_refcount_balance() { passed += 1; }
 
+    // ── A mapping that changes while a page is made ready for a kernel write ──
+
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_user_write_page_mapping_change() { passed += 1; }
+    }
+
+    // ── A kernel write while another thread changes other mappings ──
+
+    #[cfg(feature = "test-mode")]
+    {
+        total += 1;
+        if test_user_write_page_busy_sibling() { passed += 1; }
+    }
+
     // ── A word that spans two pages is stored in both, or in neither ──
 
     total += 1;
@@ -6871,7 +6887,7 @@ fn test_word_across_two_pages() -> bool {
 // ── Sub-test (d) injection state (test-mode only) ───────────────────────────
 // The seam `crate::syscall::cleartid_cow_test_hook` fires `cleartid_loss_hook`
 // once inside the shared-copy arm of `resolve_user_write_page` (after the
-// private frame is alloc'd + refcounted, before the CAS install).  It stands in
+// private frame is alloc'd, before the CAS install).  It stands in
 // for a sibling CPU winning the CoW-break race so the PRODUCTION loss / back-out
 // / retry branch runs end-to-end.  All state is single-boot, single-threaded
 // (the suite runs on one CPU), so plain atomics with SeqCst suffice.  Compiled
@@ -6894,8 +6910,8 @@ static CLEARTID_HOOK_FIRED: core::sync::atomic::AtomicBool = core::sync::atomic:
 /// observes the changed PTE, loses, and runs its back-out (dec+free the
 /// redundant frame, leave `old` untouched, retry) — the path sub-test (d)
 /// verifies.  Fires at most once; the resolve retry converges on the winner
-/// PTE without re-entering the shared arm.  No lock is held by `resolve` at the
-/// fire point, so the ordinary `map_page_in` / refcount calls here are safe.
+/// PTE without re-entering the shared arm.  `resolve` holds only PROCESS_TABLE at
+/// the fire point, so the ordinary `map_page_in` / refcount calls here are safe.
 #[cfg(feature = "test-mode")]
 fn cleartid_loss_hook(cr3: u64, page_addr: u64, new_phys: u64) {
     use core::sync::atomic::Ordering::SeqCst;
@@ -7234,6 +7250,265 @@ fn test_cleartid_cow_refcount_balance() -> bool {
         test_pass!("CLEARTID CoW-break refcount balance");
     }
     ok
+}
+
+/// The page `mapping_change_hook` acts for, how often it was called, and whether
+/// PROCESS_TABLE was held then, so that no other CPU could change a mapping.
+#[cfg(feature = "test-mode")]
+static MC_PAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "test-mode")]
+static MC_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "test-mode")]
+static MC_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// `mm_sem` was held for writing once PROCESS_TABLE was released for a copy, so that
+/// no other CPU could change an entry.
+#[cfg(feature = "test-mode")]
+static MC_MM_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Calls mprotect(2), as another CPU could, between the decision how to make a page
+/// writable and the change of its entry.
+#[cfg(feature = "test-mode")]
+fn mapping_change_hook(cr3: u64, page: u64, new_phys: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    if page != MC_PAGE.load(SeqCst) { return; }
+    if new_phys == crate::syscall::cleartid_cow_test_hook::TABLE_RELEASED {
+        // mprotect(2) would wait for `mm_sem` with its change of the entry.
+        if crate::mm::vma::mm_sem_for_cr3(cr3).map_or(false, |s| s.try_read().is_none()) {
+            MC_MM_HELD.store(true, SeqCst);
+        } else {
+            let _ = crate::subsys::linux::syscall::sys_mprotect_test(page, MF_PAGE, MF_RO);
+        }
+        return;
+    }
+    let calls = MC_CALLS.fetch_add(1, SeqCst);
+    // The mark says that this thread holds the lock; it must be locked, too.
+    if crate::proc::process_table_held_here() {
+        MC_HELD.store(crate::proc::PROCESS_TABLE.try_lock().is_none(), SeqCst);
+    } else if calls == 0 {
+        let _ = crate::subsys::linux::syscall::sys_mprotect_test(page, MF_PAGE, MF_RO);
+    }
+}
+
+/// The kernel makes a page writable for a store of its own only if the mapping
+/// allows it at that moment: after mprotect(PROT_READ) the entry is read-only,
+/// whichever comes first (mprotect(2)).
+#[cfg(feature = "test-mode")]
+fn test_user_write_page_mapping_change() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::mm::{pmm, refcount::{page_ref_count, page_ref_set}};
+    use crate::mm::vmm::{map_page_in, read_pte, ADDR_MASK, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE};
+    use crate::subsys::linux::syscall::sys_mprotect_test;
+    const NAME: &str = "a mapping that changes while its page is made writable";
+    const SHARED: u64 = 0x21;       // MAP_SHARED | MAP_ANONYMOUS
+    const PRIVATE: u64 = 0x22;      // MAP_PRIVATE | MAP_ANONYMOUS
+    test_header!(NAME);
+    let mut wrong = 0;
+    for (what, map, owners) in [
+        ("shared page, two owners", SHARED, 2u16),
+        ("private page, one owner", PRIVATE, 1),
+        ("private page, two owners", PRIVATE, 2),
+        ("private page not present", PRIVATE, 0),
+    ] {
+        let va = crate::syscall::dispatch_linux_kernel(9, 0, MF_PAGE, MF_RW, map, u64::MAX, 0);
+        // No owners: the page is not present.
+        let frame = if va > 0 && owners > 0 { mf_touch(va as u64) } else { 0 };
+        if va <= 0 || (frame == 0) != (owners == 0) {
+            test_fail!(NAME, "{}: no memory (mmap {:#x})", what, va);
+            return false;
+        }
+        let page = va as u64;
+        let cr3 = mf_look(page).0;
+        if frame != 0 {
+            page_ref_set(frame, owners);
+            map_page_in(cr3, page, frame, PAGE_PRESENT | PAGE_USER);
+        }
+
+        MC_PAGE.store(page, SeqCst);
+        MC_CALLS.store(0, SeqCst);
+        MC_HELD.store(false, SeqCst);
+        MC_MM_HELD.store(false, SeqCst);
+        crate::syscall::cleartid_cow_test_hook::set(mapping_change_hook);
+        let resolved = crate::syscall::resolve_user_write_page(cr3, page);
+        crate::syscall::cleartid_cow_test_hook::clear();
+        let (calls, held, mm_held) = (MC_CALLS.load(SeqCst), MC_HELD.load(SeqCst), MC_MM_HELD.load(SeqCst));
+
+        // With the lock held, the mprotect comes after the change of the entry.
+        if held { let _ = sys_mprotect_test(page, MF_PAGE, MF_RO); }
+        let (prot, pte) = (mf_look(page).1, read_pte(cr3, page));
+        let (writable, same) = (pte & PAGE_WRITABLE != 0, frame == 0 || pte & ADDR_MASK == frame);
+        let count = if frame != 0 { page_ref_count(frame) } else { 0 };
+        // Only a private page with another owner is copied, and only if the store
+        // may be made; its frame then has one owner less.
+        let copied = held && map == PRIVATE && owners == 2;
+        let ok = calls == 1 && resolved == held && prot == Some(MF_RO as u32) && !writable
+            && mm_held == copied && same != copied && count == owners - copied as u16;
+        test_println!("  {} {}: resolved {}, hook calls {} (lock held {}, mm_sem {}), prot {:?}, entry \
+                       writable {}, same frame {}, count {}", if ok { "ok   " } else { "WRONG" },
+                      what, resolved, calls, held, mm_held, prot, writable, same, count);
+        wrong += !ok as u32;
+
+        if frame != 0 { page_ref_set(frame, same as u16); }
+        if !same { pmm::free_page(frame); }
+        mf_munmap(va, MF_PAGE);
+    }
+    if wrong != 0 {
+        test_fail!(NAME, "{} of 4 cases wrong", wrong);
+        return false;
+    }
+    test_pass!(NAME);
+    true
+}
+
+/// `busy_sibling`: 0 before it runs on another CPU, then 1; 2 tells it to stop; 3 at
+/// its end.  How often it went round, the page whose protection it changes (0: it
+/// maps and unmaps other memory), and how often that page was writable while its
+/// mapping was not.
+#[cfg(feature = "test-mode")]
+static BS_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "test-mode")]
+static BS_ROUNDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "test-mode")]
+static BS_PAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "test-mode")]
+static BS_WRONG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The CPU the test itself runs on.
+#[cfg(feature = "test-mode")]
+static BS_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "test-mode")]
+fn busy_sibling() {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::arch::x86_64::{apic::cpu_index, irq::get_ticks};
+    use crate::mm::vmm::{read_pte, PAGE_PRESENT, PAGE_WRITABLE};
+    use crate::subsys::linux::syscall::sys_mprotect_test;
+    crate::hal::enable_interrupts();
+    let start = get_ticks();
+    while cpu_index() as u64 == BS_CPU.load(SeqCst) && BS_STATE.load(SeqCst) == 0 && get_ticks() < start + 500 {
+        crate::sched::yield_cpu();
+    }
+    if cpu_index() as u64 != BS_CPU.load(SeqCst) && BS_STATE.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() {
+        let page = BS_PAGE.load(SeqCst);
+        let cr3 = mf_look(page).0;
+        while BS_STATE.load(SeqCst) != 2 && get_ticks() < start + 2000 {
+            BS_ROUNDS.fetch_add(1, SeqCst);
+            if page == 0 {
+                mf_munmap(mf_mmap(0, MF_PAGE, MF_RW, false), MF_PAGE);
+                continue;
+            }
+            let _ = sys_mprotect_test(page, MF_PAGE, MF_RO);
+            let writable = |_| read_pte(cr3, page) & (PAGE_PRESENT | PAGE_WRITABLE) == PAGE_PRESENT | PAGE_WRITABLE;
+            if (0..50).any(writable) { BS_WRONG.fetch_add(1, SeqCst); }
+            let _ = sys_mprotect_test(page, MF_PAGE, MF_RW);
+        }
+    }
+    BS_STATE.store(3, SeqCst);
+    crate::proc::exit_thread(0);
+}
+
+/// One thread changes mappings all the time, on another CPU, and the kernel writes to
+/// a page that is not writable yet.  A change of OTHER mappings must never make such
+/// a write fail (read(2) has no such error).  A change of the page's own protection
+/// may, but must not leave the page writable (mprotect(2)).
+#[cfg(feature = "test-mode")]
+fn test_user_write_page_busy_sibling() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::arch::x86_64::{apic::{cpu_count, cpu_index}, irq::get_ticks};
+    use crate::mm::{pmm, refcount::page_ref_set};
+    use crate::mm::vmm::{map_page_in, read_pte, ADDR_MASK, PAGE_PRESENT, PAGE_USER};
+    use crate::syscall::dispatch_linux_kernel as call;
+    const NAME: &str = "a kernel write while another thread changes mappings";
+    const TICKS: u64 = 150;         // for each case
+    test_header!(NAME);
+    if cpu_count() < 2 {
+        test_skip!(NAME, "needs two CPUs");
+        return true;
+    }
+    let fd = call(2, b"/disk/bin/id_word_test\0".as_ptr() as u64, 0, 0, 0, 0, 0);
+    if fd < 0 {
+        test_fail!(NAME, "cannot open id_word_test: {}", fd);
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Page { TwoOwners, OneOwner, Shared, Absent, AbsentFile }
+    use Page::*;
+    let mut wrong = 0;
+    for (what, kind, read, own) in [
+        ("private page, two owners", TwoOwners, false, false),
+        ("private page, two owners, pread", TwoOwners, true, false),
+        ("private page, one owner", OneOwner, false, false),
+        ("shared page, two owners", Shared, false, false),
+        ("page not present", Absent, false, false),
+        ("page of a file, not present", AbsentFile, false, false),
+        ("private page, two owners; its own protection changes", TwoOwners, false, true),
+    ] {
+        let (flags, file) = match kind { Shared => (0x21, u64::MAX), AbsentFile => (2, fd as u64), _ => (0x22, u64::MAX) };
+        let va = call(9, 0, MF_PAGE, MF_RW, flags, file, 0);
+        let absent = matches!(kind, Absent | AbsentFile);
+        let frame = if va > 0 && !absent { mf_touch(va as u64) } else { 0 };
+        if va <= 0 || (frame == 0) != absent {
+            test_fail!(NAME, "{}: no memory (mmap {:#x})", what, va);
+            return false;
+        }
+        let page = va as u64;
+        let cr3 = mf_look(page).0;
+
+        BS_CPU.store(cpu_index() as u64, SeqCst);
+        BS_PAGE.store(if own { page } else { 0 }, SeqCst);
+        BS_ROUNDS.store(0, SeqCst);
+        BS_WRONG.store(0, SeqCst);
+        BS_STATE.store(0, SeqCst);
+        let was_active = crate::sched::is_active();
+        if !was_active { crate::sched::enable(); }
+        crate::proc::create_thread(crate::proc::current_pid_lockless(), "busy-sibling",
+                                   busy_sibling as *const () as u64);
+        let running = yield_until_ticks(300, || BS_STATE.load(SeqCst) != 0) && BS_STATE.load(SeqCst) == 1;
+
+        let (mut writes, mut refused, mut error) = (0u32, 0u32, 0i64);
+        let end = get_ticks() + TICKS;
+        while running && get_ticks() < end {
+            // The page as fork(2), or a page that nobody has touched, leaves it.
+            if absent {
+                let _ = call(28, page, MF_PAGE, 4, 0, 0, 0);         // MADV_DONTNEED
+            } else {
+                page_ref_set(frame, if kind == OneOwner { 1 } else { 2 });
+                map_page_in(cr3, page, frame, PAGE_PRESENT | PAGE_USER);
+            }
+            writes += 1;
+            if read {
+                let got = call(17, fd as u64, page, MF_PAGE, 0, 0, 0);
+                if got != MF_PAGE as i64 { refused += 1; error = got; }
+            } else if !crate::syscall::resolve_user_write_page(cr3, page) {
+                refused += 1;
+            }
+            let now = read_pte(cr3, page) & ADDR_MASK;
+            if !absent && now != frame && now != 0 {                 // the copy
+                map_page_in(cr3, page, frame, PAGE_PRESENT | PAGE_USER);
+                crate::mm::tlb::shootdown_page(cr3, page);
+                page_ref_set(now, 0);
+                pmm::free_page(now);
+            }
+        }
+        // Stops the thread, also one that never got to another CPU.
+        let ended = BS_STATE.swap(2, SeqCst) == 3 || yield_until_ticks(600, || BS_STATE.load(SeqCst) == 3);
+        if !was_active { crate::sched::disable(); }
+        let (rounds, still_writable) = (BS_ROUNDS.load(SeqCst), BS_WRONG.load(SeqCst));
+        if frame != 0 { page_ref_set(frame, 1); }
+        mf_munmap(va, MF_PAGE);
+
+        let ok = running && ended && rounds > 10 && writes > 10 && still_writable == 0 && (own || refused == 0);
+        test_println!("  {} {}: {} writes, {} refused (last error {}), {} rounds of the other thread, \
+                       writable after mprotect {}", if ok { "ok   " } else { "WRONG" },
+                      what, writes, refused, error, rounds, still_writable);
+        wrong += !ok as u32;
+        if !ended { break; }        // it may still use what the next case sets up
+    }
+    let _ = call(3, fd as u64, 0, 0, 0, 0, 0);
+    if wrong != 0 {
+        test_fail!(NAME, "{} cases wrong", wrong);
+        return false;
+    }
+    test_pass!(NAME);
+    true
 }
 
 // ============================================================================
