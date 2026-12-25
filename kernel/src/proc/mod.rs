@@ -2863,20 +2863,28 @@ pub fn address_space_or_kernel(
 }
 
 /// Take ownership of `pid`'s exit and record how it ended.  Exactly one caller
-/// per process gets `true`: that one releases the address space, publishes the
-/// Zombie state and notifies the parent, and its status is the one a wait
-/// reports (POSIX.1-2017 `_exit()`: a process terminates once, with one
-/// status).  `false`: another thread owns the exit, or the process is gone.
-fn claim_exit(pid: Pid, exit_code: i64, term_signal: u8) -> bool {
+/// per process gets the recorded exit code and signal: that one releases the
+/// address space, publishes the Zombie state and notifies the parent, and its
+/// status is the one a wait reports (POSIX.1-2017 `_exit()`: a process
+/// terminates once, with one status).  `None`: another thread owns the exit, or the process is gone.
+///
+/// A signal that ends the process and was sent before this goes first: the caller
+/// may be another thread than the one that has taken it, and exit(2) with a status
+/// of its own.
+fn claim_exit(pid: Pid, exit_code: i64, term_signal: u8) -> Option<(i64, u8)> {
     let mut procs = PROCESS_TABLE.lock();
     match procs.iter_mut().find(|p| p.pid == pid) {
         Some(p) if !p.state.is_terminating() => {
+            let (exit_code, term_signal) = match p.signal_state.as_ref().and_then(|ss| ss.fatal_pending()) {
+                Some(sig) if sig != term_signal => (-(sig as i64), sig),
+                _ => (exit_code, term_signal),
+            };
             p.state = ProcessState::Exiting;
             p.exit_code = exit_code as i32;
             p.term_signal = term_signal;
-            true
+            Some((exit_code, term_signal))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -2993,7 +3001,7 @@ pub fn exit_thread(exit_code: i64) -> ! {
 
     // Step 3: The last thread ends the process, unless a group exit already
     // owns that (this thread was killed on its way here).  Checked again below.
-    let mut ends_process = all_dead && claim_exit(pid, exit_code, 0);
+    let mut ends_process = all_dead && claim_exit(pid, exit_code, 0).is_some();
     if !ends_process { keep_cpu_time(pid, Some(tid)); }
 
     // If this thread is a vfork child that ends without execve(2), give back
@@ -3085,7 +3093,7 @@ pub fn exit_thread(exit_code: i64) -> ! {
             }
             last
         };
-        if last && claim_exit(pid, exit_code, 0) {
+        if last && claim_exit(pid, exit_code, 0).is_some() {
             #[cfg(feature = "test-mode")]
             exit_test_hook::life(pid, exit_test_hook::LATE_CLAIM);
             // In this order, unlike above: a waiting vfork(2) parent has been
@@ -4713,8 +4721,12 @@ fn exit_group_with(exit_code: i64, term_signal: u8) -> ! {
     // per-process syscall ring buffer to serial.  Both must run BEFORE any
     // teardown so the caller's CR3 and VMAs are still live.  Neither dump
     // takes locks that conflict with the teardown below.
+    //
+    // Only the thread that owns the exit does this: several can get here, and the
+    // owner frees the page tables that the stack is read through.
+    let owned = claim_exit(pid, exit_code, term_signal);
     #[cfg(feature = "firefox-test-core")]
-    {
+    if let Some((exit_code, term_signal)) = owned {
         if pid >= 1 {
             if exit_code != 0 {
                 // SIGKILL is another process's decision (Firefox ends its spare
@@ -4735,7 +4747,7 @@ fn exit_group_with(exit_code: i64, term_signal: u8) -> ! {
         }
     }
 
-    if claim_exit(pid, exit_code, term_signal) {
+    if let Some((exit_code, _)) = owned {
         exit_group_inner(pid, tid, exit_code, /* yield_self = */ true);
     } else if let Some(t) = THREAD_TABLE.lock().iter_mut()
         .find(|t| t.tid == tid && !t.has_vfork_ranges() && t.vfork_parent_tid.is_none())
@@ -4778,7 +4790,7 @@ pub fn exit_group_pid(pid: Pid, exit_code: i64) {
 
 /// `exit_group_pid` for a process terminated by signal `sig` (0 = none).
 pub fn exit_group_pid_signaled(pid: Pid, sig: u8, exit_code: i64) {
-    if claim_exit(pid, exit_code, sig) {
+    if let Some((exit_code, _)) = claim_exit(pid, exit_code, sig) {
         // calling_tid = 0 means "no thread in the dying group is special";
         // every thread gets the Dead transition in one pass.
         exit_group_inner(pid, 0, exit_code, /* yield_self = */ false);

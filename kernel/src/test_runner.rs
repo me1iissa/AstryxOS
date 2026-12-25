@@ -3895,6 +3895,9 @@ pub fn run() -> ! {
     if test_signals_for_one_thread_userspace() { passed += 1; }
     total += 1;
     if test_signal_for_ending_thread() { passed += 1; }
+    total += 1;
+    if run_case_program("a process reports the signal that ended it (userspace)",
+        &["signal_wake_test", "status"], "SIGWAKE") { passed += 1; }
 
     // ── mm system calls: address ranges outside the user half ─────────────
     // mmap/munmap/mprotect/madvise/mremap/msync/mincore/mlock/brk/shmat refuse
@@ -4296,9 +4299,8 @@ pub fn run() -> ! {
 
     // ── Test 269: lethal-signal sibling teardown fires CLEARTID (F1b) ───
     // Companion to Test 268 — verifies the same `fire_cleartid_for_group`
-    // helper is wired into the lethal-signal paths in `signal.rs` (the
-    // SIGKILL branch and the default-action Terminate/CoreDump branch of
-    // both `check_signals()` and `signal_check_on_syscall_return()`).
+    // helper is wired into the lethal-signal path in `signal.rs`
+    // (`signal_check_on_syscall_return()`).
     //
     // Per `signal(7)` ("Standard signals"): "If a signal whose default
     // action is Term, Core, or Stop is delivered to a process which has
@@ -61159,7 +61161,7 @@ fn test_signal_fast_path_counter() -> bool {
     test_println!("  hint after dequeue: {:#018x} (expected 0)", hint_after_dequeue);
     if hint_after_dequeue != 0 {
         test_fail!("signal_fast_path",
-            "pending hint is {:#018x} after dequeue — dequeue_for_pid not clearing table",
+            "pending hint is {:#018x} after dequeue — hint not cleared",
             hint_after_dequeue);
         return false;
     }
@@ -79123,8 +79125,6 @@ fn test_268_exit_group_clears_sibling_cleartid() -> bool {
 ///
 /// PR #375 (Test 268) closed the `exit_group(2)` side of the K1 audit's
 /// exec/exit CLEARTID family.  This test closes the lethal-signal side:
-/// the SIGKILL branch and the default-action Terminate/CoreDump branch
-/// of both `signal::check_signals()` and
 /// `signal::signal_check_on_syscall_return()` must call
 /// `proc::fire_cleartid_for_group(pid)` before the calling thread enters
 /// `exit_thread`, so every sibling of the dying process gets its
@@ -79138,7 +79138,7 @@ fn test_268_exit_group_clears_sibling_cleartid() -> bool {
 /// Strategy: install the same synthetic-group fixture as Test 268 (two
 /// CLEARTID-bearing siblings + one parked waiter), then invoke the
 /// helper directly — exactly as `signal.rs` invokes it from the lethal-
-/// signal site.  Driving `check_signals()` end-to-end would require a
+/// signal site.  Driving that end-to-end would require a
 /// real PROCESS_TABLE entry and tear down the test runner; the helper-
 /// level invocation here is the same code path the lethal route now
 /// takes, with a distinct synthetic PID/TID/uaddr set so the test runs
@@ -79253,8 +79253,7 @@ fn test_269_sigkill_clears_sibling_cleartid() -> bool {
     }
 
     // Exercise: this is the EXACT call the lethal-signal path now makes
-    // (signal.rs SIGKILL branch + default-Terminate/CoreDump branch in
-    // both `check_signals` and `signal_check_on_syscall_return`).
+    // (`signal_check_on_syscall_return`).
     crate::proc::fire_cleartid_for_group(SYNTH_PID);
 
     // Snapshot post-helper state, then uninstall the synthetic group so
