@@ -820,8 +820,8 @@ fn op_vfs_mounts(out: &mut String) {
         }
     };
     out.push_str(r#"{"mounts":["#);
-    for (i, m) in mounts.iter().enumerate() {
-        if i > 0 { out.push(','); }
+    for (i, m) in mounts.iter() {
+        if i > 0 { out.push(','); } // number 0 is "/", which stays
         out.push('{');
         j_kv_str(out, "mountpoint", &m.path);
         j_kv_str(out, "fstype", m.fs.name());

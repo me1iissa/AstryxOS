@@ -843,7 +843,7 @@ pub fn generate_mounts() -> Vec<u8> {
     let snapshot: alloc::vec::Vec<(alloc::string::String, alloc::string::String)> = {
         let mounts = crate::vfs::MOUNTS.lock();
         mounts.iter()
-            .map(|m| (m.path.clone(), alloc::string::String::from(m.fs.name())))
+            .map(|(_, m)| (m.path.clone(), alloc::string::String::from(m.fs.name())))
             .collect()
     };
 
@@ -899,10 +899,10 @@ pub fn generate_mounts() -> Vec<u8> {
 /// LOCKING: takes `MOUNTS`, as `generate_mounts` does.
 pub fn generate_mountinfo() -> Vec<u8> {
     // Snapshot under the MOUNTS lock, then release before formatting.
-    let snapshot: alloc::vec::Vec<(alloc::string::String, alloc::string::String, u64)> = {
+    let snapshot: alloc::vec::Vec<(usize, alloc::string::String, alloc::string::String, u64)> = {
         let mounts = crate::vfs::MOUNTS.lock();
         mounts.iter()
-            .map(|m| (m.path.clone(), alloc::string::String::from(m.fs.name()), m.dev))
+            .map(|(i, m)| (i, m.path.clone(), alloc::string::String::from(m.fs.name()), m.dev))
             .collect()
     };
 
@@ -910,8 +910,8 @@ pub fn generate_mountinfo() -> Vec<u8> {
     // The root mount is special: its parent_id is itself, by convention.
     // Subsequent mounts list mount #1 (the root "/") as parent — correct for a
     // single-level mount tree, which is all AstryxOS exposes.
-    for (idx, (path, fstype, dev)) in snapshot.iter().enumerate() {
-        let mount_id = (idx as u32) + 1;
+    for (idx, path, fstype, dev) in &snapshot {
+        let mount_id = (*idx as u32) + 1;
         // First mount is the root ("/") if present; otherwise treat all as
         // siblings of mount #1.
         let parent_id = if mount_id == 1 { 1 } else { 1 };

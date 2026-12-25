@@ -973,6 +973,18 @@ pub fn evict(mount_idx: usize, inode: u64, page_offset: u64) -> Option<u64> {
     Some(evicted_phys)
 }
 
+/// Drop all pages of a mount that is gone.
+pub fn forget_mount(mount_idx: usize) {
+    let mut frames = alloc::vec::Vec::new();
+    {
+        let mut cache = PAGE_CACHE.lock();
+        let keys: alloc::vec::Vec<CacheKey> = cache
+            .range((mount_idx, 0, 0)..(mount_idx + 1, 0, 0)).map(|(&key, _)| key).collect();
+        frames.extend(keys.iter().filter_map(|key| cache.remove(key)).map(|page| page.phys));
+    }
+    for frame in frames { release(frame); }
+}
+
 /// Mark all dirty pages for a given inode as clean.
 /// (Actual writeback through VFS would be added in a future milestone.)
 pub fn sync_inode(mount_idx: usize, inode: u64) {
