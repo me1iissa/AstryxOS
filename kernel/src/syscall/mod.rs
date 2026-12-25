@@ -4434,6 +4434,10 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     //
     // (backing, name, base, cr3) is computed atomically under the lock so
     // address-space invariants are preserved at decision time.
+    //
+    // Another thread may close the descriptor, and unlink the file, before the
+    // VMA is in the list and pins it.  Dropped when this returns, without a lock.
+    let mut _file_hold = None;
     let mmap_setup = {
         let mut procs = crate::proc::PROCESS_TABLE.lock();
 
@@ -4567,6 +4571,7 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
                     } else {
                         0
                     };
+                    _file_hold = Some(crate::vfs::InodeHold::new(fd_entry.mount_idx, fd_entry.inode));
                     (VmBacking::File {
                         mount_idx: fd_entry.mount_idx,
                         inode: fd_entry.inode,

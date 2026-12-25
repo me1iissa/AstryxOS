@@ -29,6 +29,7 @@ pub mod devpts;
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -51,7 +52,8 @@ pub enum VfsError {
     /// The process that a file of /proc describes has ended.
     NoProcess = 3,      // ESRCH
     PermissionDenied = 13, // EACCES
-    /// The directory to remove or rename is a mount point.
+    /// The directory to remove or rename is a mount point, or the file is in use and
+    /// its file system cannot keep it without a name.
     Busy = 16,          // EBUSY
     FileExists = 17,    // EEXIST
     /// The two names of a rename(2) are on different file systems.
@@ -290,7 +292,7 @@ pub fn alloc_inode_number() -> u64 {
 static DELETED_INODES: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
 /// Inodes pinned alive by a kernel reference that is NOT a process fd-table
-/// slot: (mount_idx, inode_number, pin_count).
+/// slot, and how often: a mapping ([`vma_pin_file`]), or a descriptor in a message.
 ///
 /// The unlink-on-last-close machinery in [`close`] decides whether a
 /// deferred-deleted inode may be freed by scanning every process fd table for
@@ -307,19 +309,15 @@ static DELETED_INODES: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 /// A pinned inode is never freed by `close`; it is freed only once both the
 /// last fd-table slot is gone AND the pin count reaches zero (see
 /// [`unpin_inode`]).
-static PINNED_INODES: Mutex<Vec<(usize, u64, u32)>> = Mutex::new(Vec::new());
+static PINNED_INODES: Mutex<BTreeMap<(usize, u64), u32>> = Mutex::new(BTreeMap::new());
 
 /// Add one kernel pin on `(mount_idx, inode)` so [`close`] will not free it
 /// even when no process fd table references it (e.g. an SCM_RIGHTS descriptor
-/// queued for delivery).  Balance every call with exactly one [`unpin_inode`].
+/// queued for delivery).  Balance every call with exactly one [`unpin_inode`] or
+/// [`unpin_inode_deferred`].
 pub fn pin_inode(mount_idx: usize, inode: u64) {
     if mount_idx == usize::MAX { return; } // sentinel fds (pipes etc.) have no inode
-    let mut p = PINNED_INODES.lock();
-    if let Some(e) = p.iter_mut().find(|(m, n, _)| *m == mount_idx && *n == inode) {
-        e.2 = e.2.saturating_add(1);
-    } else {
-        p.push((mount_idx, inode, 1));
-    }
+    *PINNED_INODES.lock().entry((mount_idx, inode)).or_insert(0) += 1;
 }
 
 /// Inodes whose last kernel pin was dropped by an *under-lock* caller (one that
@@ -328,32 +326,24 @@ pub fn pin_inode(mount_idx: usize, inode: u64) {
 /// the caller releases PROCESS_TABLE.  Entries: `(mount_idx, inode_number)`.
 ///
 /// This mirrors the fd-close machinery's split between a lock-free fast path and
-/// a deferred free: the VMA-list edit that drops a `MAP_SHARED` mapping's pin
+/// a deferred free: the VMA-list edit that drops a mapping's pin
 /// (munmap, `MAP_FIXED` replacement, a hole-punch split) runs inside the
 /// `mmap`/`munmap` PROCESS_TABLE critical section, so the actual inode-free —
 /// which itself must scan PROCESS_TABLE for surviving fd references — is queued
 /// here and reaped once the lock is dropped.  Calling a PROCESS_TABLE-taking
 /// helper while PROCESS_TABLE is held would self-deadlock the non-reentrant
 /// spin lock.
-static PENDING_INODE_REAP: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+static PENDING_INODE_REAP: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
 
 /// Decrement the pin count on `(mount_idx, inode)`.  Returns `true` iff this call
 /// dropped the *last* pin (count reached zero and the entry was removed).  Does
 /// NOT take any lock other than `PINNED_INODES`, so it is safe to call with
 /// `PROCESS_TABLE` held.
 fn dec_pin(mount_idx: usize, inode: u64) -> bool {
-    let mut p = PINNED_INODES.lock();
-    if let Some(idx) = p.iter().position(|(m, n, _)| *m == mount_idx && *n == inode) {
-        if p[idx].2 > 1 {
-            p[idx].2 -= 1;
-            false
-        } else {
-            p.remove(idx);
-            true
-        }
-    } else {
-        false
-    }
+    let mut pins = PINNED_INODES.lock();
+    let Some(count) = pins.get_mut(&(mount_idx, inode)) else { return false };
+    *count -= 1;
+    *count == 0 && pins.remove(&(mount_idx, inode)).is_some()
 }
 
 /// Files that a thread uses though no descriptor table may show it, as `(thread,
@@ -448,7 +438,7 @@ fn try_free_orphan_inode(mount_idx: usize, inode: u64) -> bool {
     if held {
         // By a thread that may be killed before it lets go: look again later.
         let mut pending = PENDING_INODE_REAP.lock();
-        if !pending.contains(&(mount_idx, inode)) { pending.push((mount_idx, inode)); }
+        if !pending.contains(&(mount_idx, inode)) { pending.push_back((mount_idx, inode)); }
     }
     if in_use { return false; }
     let was_deleted = {
@@ -492,26 +482,24 @@ pub fn unpin_inode(mount_idx: usize, inode: u64) -> bool {
 pub fn unpin_inode_deferred(mount_idx: usize, inode: u64) {
     if mount_idx == usize::MAX { return; }
     if dec_pin(mount_idx, inode) {
-        PENDING_INODE_REAP.lock().push((mount_idx, inode));
+        PENDING_INODE_REAP.lock().push_back((mount_idx, inode));
     }
 }
 
-/// Drain [`PENDING_INODE_REAP`] and free any inode whose last `MAP_SHARED`
-/// mapping pin was dropped under `PROCESS_TABLE` and which is now orphaned
+/// Drain [`PENDING_INODE_REAP`] and free any inode whose last mapping pin was
+/// dropped under `PROCESS_TABLE` and which is now orphaned
 /// (deferred-deleted, no open fd, no other pin).  MUST be called with
 /// `PROCESS_TABLE` *not* held; the syscall layer invokes it after every
 /// `mmap`/`munmap` that may have unpinned an inode, so a still-mapped shm
 /// inode is freed the moment its last mapping is torn down (the POSIX shm
 /// `shm_open`→`mmap`→`close`→`shm_unlink` idiom).
 pub fn reap_pending_inodes() {
-    // Move the queue out under its own lock so we are not iterating while the
-    // (possibly slow) free path runs, and so a re-entrant push cannot deadlock.
-    let pending: Vec<(usize, u64)> = {
-        let mut q = PENDING_INODE_REAP.lock();
-        if q.is_empty() { return; }
-        core::mem::take(&mut *q)
-    };
-    for (mount_idx, inode) in pending {
+    // One at a time: this thread may be killed in the disk driver, and what it had
+    // taken out would be lost.  Not more than there are now: a file that a thread
+    // holds goes back to the end.
+    let waiting = PENDING_INODE_REAP.lock().len();
+    for _ in 0..waiting {
+        let Some((mount_idx, inode)) = PENDING_INODE_REAP.lock().pop_front() else { return };
         try_free_orphan_inode(mount_idx, inode);
     }
 }
@@ -519,11 +507,11 @@ pub fn reap_pending_inodes() {
 /// True if `(mount_idx, inode)` currently has at least one kernel pin
 /// (see [`pin_inode`]).
 fn inode_is_pinned(mount_idx: usize, inode: u64) -> bool {
-    PINNED_INODES.lock().iter().any(|(m, n, c)| *m == mount_idx && *n == inode && *c > 0)
+    PINNED_INODES.lock().contains_key(&(mount_idx, inode))
 }
 
 /// Public view of [`inode_is_pinned`] for regression tests that assert the
-/// MAP_SHARED-file pin balance (see test_runner Test 119b).  Test-mode only.
+/// pin balance of file mappings (see test_runner Test 119b).  Test-mode only.
 #[cfg(feature = "test-mode")]
 pub fn inode_is_pinned_pub(mount_idx: usize, inode: u64) -> bool {
     inode_is_pinned(mount_idx, inode)
@@ -535,67 +523,43 @@ pub fn inode_is_pinned_pub(mount_idx: usize, inode: u64) -> bool {
 /// only.
 #[cfg(feature = "test-mode")]
 pub fn inode_pin_count_pub(mount_idx: usize, inode: u64) -> u32 {
-    PINNED_INODES.lock().iter()
-        .find(|(m, n, _)| *m == mount_idx && *n == inode)
-        .map(|(_, _, c)| *c)
-        .unwrap_or(0)
+    PINNED_INODES.lock().get(&(mount_idx, inode)).copied().unwrap_or(0)
 }
 
-/// Place one kernel pin on the inode backing a `MAP_SHARED` file-backed VMA.
+/// How many files wait for [`reap_pending_inodes`].
+#[cfg(feature = "test-mode")]
+pub fn pending_reaps_for_test() -> usize {
+    PENDING_INODE_REAP.lock().len()
+}
+
+/// How many pins there are, and how many files that lost their name and are kept.
+#[cfg(feature = "test-mode")]
+pub fn inode_references_for_test() -> (u64, usize) {
+    (PINNED_INODES.lock().values().map(|&n| n as u64).sum(), DELETED_INODES.lock().len())
+}
+
+/// Pin the file behind a VMA that joins an address space, if there is one.
 ///
-/// POSIX `mmap(2)` makes a mapping an independent reference on the underlying
-/// open file description: "The mmap() function adds an extra reference to the
-/// file associated with the file descriptor fildes which is not removed by a
-/// subsequent close() on that file descriptor."  Combined with `unlink(2)`
-/// ("if [the link count] was the last link ... but [a] process has the file
-/// open, the file shall remain in existence until ... the file is no longer
-/// open"), a live `MAP_SHARED` mapping must keep an unlinked file's inode (and
-/// its data) alive until the mapping is torn down.
+/// POSIX mmap(): the mapping "adds an extra reference to the file associated with
+/// the file descriptor fildes which is not removed by a subsequent close() on that
+/// file descriptor", and unlink() and rename() keep a file whose name they take away
+/// until all references are gone.  That holds for `MAP_PRIVATE` too: a page nobody
+/// has touched yet is still read from the file.
 ///
-/// This is exactly the POSIX shared-memory idiom — `shm_open` → `ftruncate` →
-/// `mmap(MAP_SHARED)` → `close(fd)` → `shm_unlink` — used by, among others,
-/// the cross-process IPC shared buffers of large desktop applications.  Without
-/// this pin the `close(fd)` after `mmap` triggers unlink-on-last-close (see
-/// [`close`]'s C5 path), `remove_inode` frees the ramfs/tmpfs inode, and the
-/// next demand-fault on the still-live mapping reads a now-absent inode →
-/// SIGSEGV.
-///
-/// `MAP_PRIVATE` file mappings (e.g. ELF `PT_LOAD` segments) do NOT pin: a
-/// private mapping copies file pages into anonymous frames and does not require
-/// the inode to survive past `close`.  Anonymous and device mappings have no
-/// inode and are ignored.
-///
-/// Balanced by [`vma_unpin_if_shared_file`]; one pin per VMA-list membership.
-pub fn vma_pin_if_shared_file(
-    flags: crate::mm::vma::VmFlags,
-    backing: &crate::mm::vma::VmBacking,
-) {
-    if flags & crate::mm::vma::MAP_SHARED == 0 {
-        return;
-    }
+/// One pin for each VMA in a list, dropped by [`vma_unpin_file`]; the callers are
+/// `VmArea::opened` and `VmArea::closed`.  What the kernel loads itself (exec) is
+/// copied into anonymous memory and needs no file.
+pub fn vma_pin_file(backing: &crate::mm::vma::VmBacking) {
     if let crate::mm::vma::VmBacking::File { mount_idx, inode, .. } = backing {
         pin_inode(*mount_idx, *inode);
     }
 }
 
-/// Drop the kernel pin placed by [`vma_pin_if_shared_file`] when a `MAP_SHARED`
-/// file-backed VMA leaves a process's address space (munmap, `MAP_FIXED`
-/// replacement, a hole-punch split, or whole-address-space teardown at
-/// exit/exec).
+/// Drop the pin of [`vma_pin_file`]: the VMA leaves the address space.
 ///
-/// This uses [`unpin_inode_deferred`], which NEVER takes `PROCESS_TABLE`, so it
-/// is safe to call from inside `VmSpace::remove_range` (run under PROCESS_TABLE
-/// by `mmap`/`munmap`) and from the address-space teardown VMA walks.  When this
-/// drops the last pin of an already-unlinked shm inode, the actual free is
-/// queued; the caller frees it by calling [`reap_pending_inodes`] after it
-/// releases PROCESS_TABLE.
-pub fn vma_unpin_if_shared_file(
-    flags: crate::mm::vma::VmFlags,
-    backing: &crate::mm::vma::VmBacking,
-) {
-    if flags & crate::mm::vma::MAP_SHARED == 0 {
-        return;
-    }
+/// Never takes `PROCESS_TABLE`, which the caller may hold.  A file whose last pin
+/// this was is freed by the next [`reap_pending_inodes`].
+pub fn vma_unpin_file(backing: &crate::mm::vma::VmBacking) {
     if let crate::mm::vma::VmBacking::File { mount_idx, inode, .. } = backing {
         unpin_inode_deferred(*mount_idx, *inode);
     }
@@ -2436,7 +2400,7 @@ pub fn remove(path: &str) -> VfsResult<()> {
 /// Remove a name: unlink(2), rmdir(2) or remove(3), as `kind` says.
 ///
 /// The directory entry goes immediately; the inode is kept until no descriptor
-/// and no shared mapping refers to it (unlink-on-last-close, C5).
+/// and no mapping refers to it (unlink-on-last-close, C5).
 pub fn unlink(path: &str, kind: Unlink) -> VfsResult<()> {
     let if_dot = if kind == Unlink::File { VfsError::IsADirectory } else { VfsError::InvalidArg };
     let last = resolve_parent(path, if_dot)?;
@@ -2464,7 +2428,10 @@ pub fn unlink(path: &str, kind: Unlink) -> VfsResult<()> {
             release_unlinked(mount_idx, inode);
         }
         // A file system that cannot keep a file without a name, such as FAT.
-        Err(VfsError::Unsupported) if !inode_is_open(mount_idx, target) => {
+        Err(VfsError::Unsupported) => {
+            if inode_is_open(mount_idx, target) || inode_is_pinned(mount_idx, target) {
+                return Err(VfsError::Busy);
+            }
             kind.check(is_dir)?;
             fs.remove(parent_inode, name)?;
             forget_file_contents(mount_idx, target);
@@ -3934,7 +3901,7 @@ pub fn sys_mount(
 /// A proper EBUSY check would require scanning all open file descriptors for
 /// any `mount_idx` that resolves to the target mount.  That is correct but
 /// expensive.  For v1 we perform a conservative check: if any process has an
-/// open fd whose `mount_idx` matches the target mount, we return -EBUSY.
+/// open fd or mapping whose `mount_idx` matches the target mount, we return -EBUSY.
 ///
 /// Returns 0 on success, or a negative errno on failure:
 ///   -ENOENT  (2)  — no mount at target
@@ -3974,7 +3941,7 @@ pub fn sys_umount(target: &str, _flags: u64) -> i64 {
             p.file_descriptors.iter().any(|fdo| {
                 fdo.as_ref().map(|f| f.mount_idx == mount_idx).unwrap_or(false)
             })
-        });
+        }) || PINNED_INODES.lock().keys().any(|&(m, _)| m == mount_idx); // mapped, or in a message
         if busy {
             crate::serial_println!("[VFS] umount: '{}' is busy", target);
             return -16; // EBUSY

@@ -7784,7 +7784,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     drop(procs);
 
     // A partial-overlap split above may have dropped the last pin of an
-    // already-unlinked shm inode (vma_unpin_if_shared_file queues the orphan
+    // already-unlinked shm inode (vma_unpin_file queues the orphan
     // free under the lock).  Free it now that PROCESS_TABLE is released — same
     // wiring as sys_munmap's post-Phase-1 reap.  No-op when nothing was
     // unpinned.  See vfs::reap_pending_inodes.

@@ -3614,6 +3614,12 @@ pub fn run() -> ! {
     total += 1;
     if test_map_fixed_threads_program() { passed += 1; }
 
+    // ── A mapping shows the bytes of the file it was made of ──
+    total += 1;
+    if test_mapping_keeps_file_program() { passed += 1; }
+    total += 1;
+    if test_unlink_of_files_in_use() { passed += 1; }
+
     // ── Test 747: vfork range teardown removes records before clearing PTEs ──
     // The two vfork cleanups ran the phases in the inverse order, leaving a
     // stale record over a range whose entries were being cleared.  Sampled at
@@ -82800,7 +82806,7 @@ fn test_288_scm_memfd_inode_lifecycle() -> bool {
 // C5 + PINNED_INODES authority + PENDING_INODE_REAP).
 // Refs: mmap(2), munmap(2), memfd_create(2), shm_open(3).
 fn test_shm_mmap_pin_survives_unlink_close() -> bool {
-    use crate::mm::vma::{VmBacking, MAP_SHARED, MAP_PRIVATE};
+    use crate::mm::vma::VmBacking;
     test_header!("MAP_SHARED-file inode pin survives unlink + last close (Test 119b)");
     const MFD_CLOEXEC: u64 = 0x0001;
 
@@ -82844,20 +82850,10 @@ fn test_shm_mmap_pin_survives_unlink_close() -> bool {
     let shared_backing = VmBacking::File { mount_idx: mnt, inode: ino, offset: 0, elf_load_delta: 0 };
     test_println!("  memfd inode {} on mount {} ✓", ino, mnt);
 
-    // A MAP_PRIVATE mapping must NOT pin (it copies file pages into anon frames
-    // and does not need the inode to outlive close) — assert the gate first.
-    crate::vfs::vma_pin_if_shared_file(MAP_PRIVATE, &shared_backing);
-    if crate::vfs::inode_is_pinned_pub(mnt, ino) {
-        test_fail!("shm_mmap_pin", "MAP_PRIVATE wrongly pinned the inode");
-        crate::subsys::linux::syscall::sys_close_test(fd as u64);
-        return false;
-    }
-    test_println!("  MAP_PRIVATE does not pin ✓");
-
-    // Now the live MAP_SHARED mapping takes its inode pin (as insert_vma does).
-    crate::vfs::vma_pin_if_shared_file(MAP_SHARED, &shared_backing);
+    // Now the live mapping takes its inode pin (as insert_vma does).
+    crate::vfs::vma_pin_file(&shared_backing);
     if !crate::vfs::inode_is_pinned_pub(mnt, ino) {
-        test_fail!("shm_mmap_pin", "MAP_SHARED did not pin the inode");
+        test_fail!("shm_mmap_pin", "the mapping did not pin the inode");
         crate::subsys::linux::syscall::sys_close_test(fd as u64);
         return false;
     }
@@ -82879,7 +82875,7 @@ fn test_shm_mmap_pin_survives_unlink_close() -> bool {
                 test_fail!("shm_mmap_pin",
                     "inode read after close = {:?} buf={:?} (want Ok(4) {:?}) — freed early",
                     other, rbuf, surf);
-                crate::vfs::vma_unpin_if_shared_file(MAP_SHARED, &shared_backing);
+                crate::vfs::vma_unpin_file(&shared_backing);
                 crate::vfs::reap_pending_inodes();
                 return false;
             }
@@ -82892,7 +82888,7 @@ fn test_shm_mmap_pin_survives_unlink_close() -> bool {
     // Tear down the mapping (the unpin remove_range / address-space teardown
     // performs).  This drops the last pin; the deferred reaper then frees the
     // now-orphaned (unlinked, no open fd, no pin) inode.
-    crate::vfs::vma_unpin_if_shared_file(MAP_SHARED, &shared_backing);
+    crate::vfs::vma_unpin_file(&shared_backing);
     if crate::vfs::inode_is_pinned_pub(mnt, ino) {
         test_fail!("shm_mmap_pin", "inode still pinned after the only mapping's unpin");
         crate::vfs::reap_pending_inodes();
@@ -82922,8 +82918,8 @@ fn test_shm_mmap_pin_survives_unlink_close() -> bool {
 // mapping by splitting the containing VMA into up to three pieces (a left
 // remnant at the old prot, the middle at the new prot, a right remnant at the
 // old prot).  Each surviving piece is an independent VMA-list membership that
-// still maps the same backing inode, so the kernel's one-pin-per-MAP_SHARED-
-// file-VMA-membership invariant (see vfs::vma_pin_if_shared_file) requires the
+// still maps the same backing inode, so the kernel's one-pin-per-
+// file-VMA-membership invariant (see vfs::vma_pin_file) requires the
 // split to drop the original's single pin and place one pin per piece.
 //
 // Before the fix, sys_mprotect's partial-overlap arm removed the original VMA
@@ -86644,4 +86640,163 @@ fn test_753_oom_scores_resident_not_reserved() -> bool {
 
     test_pass!(NAME);
     true
+}
+
+// ── A mapping shows the bytes of the file it was made of (POSIX mmap()) ──────
+
+const FM_FILE: &str = "/disk/file_map_test";
+
+/// Write a file of `size` bytes that holds word numbers, and start
+/// userspace/file_map_test.c on it.  The process and the file.
+fn fm_start(size: usize, args: &[&str]) -> Result<(u64, (usize, u64)), alloc::string::String> {
+    let data: alloc::vec::Vec<u8> = (0..size as u64 / 8 + 1).flat_map(u64::to_le_bytes).take(size).collect();
+    let _ = crate::vfs::remove(FM_FILE);
+    crate::vfs::create_file(FM_FILE).map_err(|e| alloc::format!("creating {}: {:?}", FM_FILE, e))?;
+    crate::vfs::write_file(FM_FILE, &data).map_err(|e| alloc::format!("writing {}: {:?}", FM_FILE, e))?;
+    let file = crate::vfs::resolve_path(FM_FILE).map_err(|e| alloc::format!("{}: {:?}", FM_FILE, e))?;
+    let elf = crate::vfs::read_file("/disk/bin/file_map_test")
+        .map_err(|_| "no /disk/bin/file_map_test: rebuild data.img")?;
+    let mut argv = alloc::vec!["file_map_test", FM_FILE];
+    argv.extend_from_slice(args);
+    let pid = blocked_user_process("file_map_test", &elf, &argv).ok_or("cannot start file_map_test")?;
+    Ok((pid, file))
+}
+
+/// Let it run to its end: the exit status and the signal.
+fn fm_finish(pid: u64) -> Option<(i32, u8)> {
+    fm_finish_and(pid, || {})
+}
+
+/// [`fm_finish`], and call `look` all the time.
+fn fm_finish_and(pid: u64, mut look: impl FnMut()) -> Option<(i32, u8)> {
+    crate::proc::unblock_process(pid);
+    let mut end = None;
+    yield_until_ticks(60 * crate::arch::x86_64::irq::TICK_HZ, || {
+        look();
+        end = crate::proc::PROCESS_TABLE.lock().iter()
+            .find(|p| p.pid == pid && p.state == crate::proc::ProcessState::Zombie)
+            .map(|p| (p.exit_code, p.term_signal as u8));
+        end.is_some()
+    });
+    if end.is_none() { let _ = crate::signal::kill(pid, 9); }
+    let _ = yield_until_ticks(300, || crate::proc::waitpid(0, pid as i64).is_some());
+    let _ = crate::vfs::remove(FM_FILE);
+    end
+}
+
+/// Run `body` with the scheduler on and report what it returns.
+fn fm_test(name: &str, body: impl FnOnce() -> Result<(), alloc::string::String>) -> bool {
+    test_header!(name);
+    let was_active = crate::sched::is_active();
+    if !was_active { crate::sched::enable(); }
+    let result = body();
+    if !was_active { crate::sched::disable(); }
+    match result {
+        Ok(()) => { test_pass!(name); true }
+        Err(e) => { test_fail!(name, "{}", e); false }
+    }
+}
+
+/// How many VMAs all processes have of this file, and how many pins it has.  A pin
+/// comes before its VMA is in the list, and goes after it has left.
+fn fm_maps_and_pins(mount: usize, inode: u64) -> (usize, usize) {
+    use crate::mm::vma::VmBacking;
+    let procs = crate::proc::PROCESS_TABLE.lock();
+    let maps = procs.iter().filter_map(|p| p.vm_space.as_ref()).flat_map(|s| &s.areas)
+        .filter(|a| matches!(a.backing, VmBacking::File { mount_idx: m, inode: i, .. } if (m, i) == (mount, inode)))
+        .count();
+    (maps, crate::vfs::inode_pin_count_pub(mount, inode) as usize)
+}
+
+/// A private mapping keeps its file, through fork(2), exec, munmap(2) of a part,
+/// mprotect(2) and MAP_FIXED, though the file is closed and has lost its name, and
+/// new files are made.  Each piece has a pin of its own all the time: one that is
+/// missing is not noticed at the end, because dropping it then does nothing.  The
+/// last one gone, the file is freed.
+fn test_mapping_keeps_file_program() -> bool {
+    fm_test("a private mapping keeps a file that lost its name (userspace)", || {
+        for way in ["0", "1"] {
+            let before = crate::vfs::inode_references_for_test();
+            let (pid, (mount, inode)) = fm_start(128 * 4096, &["gone", way])?;
+            let (mut most, mut missing) = (0, 0);
+            let end = fm_finish_and(pid, || {
+                let (maps, pins) = fm_maps_and_pins(mount, inode);
+                most = most.max(maps);
+                missing = missing.max(maps.saturating_sub(pins));
+            });
+            let after = crate::vfs::inode_references_for_test();
+            let size = crate::vfs::fs_at(mount).and_then(|(fs, _)| fs.stat(inode).ok()).map(|s| s.size);
+            test_println!("  way {}: (exit status, signal) {:?}; (pins, files without a name) {:?} -> {:?}; size after {:?}; {} VMAs, {} without a pin",
+                way, end, before, after, size, most, missing);
+            if end != Some((0, 0)) { return Err("the mapping lost its file".into()); }
+            // The parent alone has four in the end.
+            if most < 4 || missing != 0 { return Err("a VMA has no pin, or not all were seen".into()); }
+            if after != before || size.unwrap_or(0) != 0 { return Err("the file was not freed".into()); }
+        }
+        Ok(())
+    })
+}
+
+/// A file system whose inodes 5 and 6 are called "5" and "6", which notes what waits
+/// to be freed whenever it frees one.
+struct ReapFs;
+static REAP_LEFT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl crate::vfs::FileSystemOps for ReapFs {
+    fn name(&self) -> &str { "reap" }
+    fn create_file(&self, _: u64, _: &str) -> crate::vfs::VfsResult<u64> { Err(crate::vfs::VfsError::Unsupported) }
+    fn create_dir(&self, _: u64, _: &str) -> crate::vfs::VfsResult<u64> { Err(crate::vfs::VfsError::Unsupported) }
+    fn remove(&self, _: u64, _: &str) -> crate::vfs::VfsResult<()> { Err(crate::vfs::VfsError::Unsupported) }
+    fn lookup(&self, _: u64, name: &str) -> crate::vfs::VfsResult<u64> {
+        name.parse().map_err(|_| crate::vfs::VfsError::NotFound)
+    }
+    fn read(&self, _: u64, _: u64, _: &mut [u8]) -> crate::vfs::VfsResult<usize> { Ok(0) }
+    fn write(&self, _: u64, _: u64, _: &[u8]) -> crate::vfs::VfsResult<usize> { Ok(0) }
+    fn stat(&self, inode: u64) -> crate::vfs::VfsResult<crate::vfs::FileStat> {
+        let file_type = if inode == 1 { crate::vfs::FileType::Directory } else { crate::vfs::FileType::RegularFile };
+        Ok(crate::vfs::FileStat { inode, file_type, permissions: 0o755, ..Default::default() })
+    }
+    fn readdir(&self, _: u64) -> crate::vfs::VfsResult<alloc::vec::Vec<(alloc::string::String, u64, crate::vfs::FileType)>> {
+        Ok(alloc::vec::Vec::new())
+    }
+    fn truncate(&self, _: u64, _: u64) -> crate::vfs::VfsResult<()> { Ok(()) }
+    fn unlink_entry(&self, _: u64, name: &str, _: crate::vfs::Unlink) -> crate::vfs::VfsResult<u64> { self.lookup(1, name) }
+    fn remove_inode(&self, _: u64) -> crate::vfs::VfsResult<()> {
+        REAP_LEFT.fetch_add(crate::vfs::pending_reaps_for_test(), core::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// While one file is freed, the others stay in the queue: the thread may be killed.
+/// And a file system that cannot keep a file without a name says EBUSY for one in use.
+fn test_unlink_of_files_in_use() -> bool {
+    use crate::vfs::{self, VfsError};
+    fm_test("unlink of files in use: freed one at a time, EBUSY on FAT", || {
+        vfs::reap_pending_inodes();
+        vfs::mount("/tmp/reap", alloc::boxed::Box::new(ReapFs), 1);
+        REAP_LEFT.store(0, core::sync::atomic::Ordering::SeqCst);
+        let mut mount = 0;
+        for inode in [5, 6] {
+            let path = alloc::format!("/tmp/reap/{}", inode);
+            mount = vfs::resolve_path(&path).map_err(|e| alloc::format!("{}: {:?}", path, e))?.0;
+            vfs::pin_inode(mount, inode);
+            vfs::remove(&path).map_err(|e| alloc::format!("{}: {:?}", path, e))?;
+        }
+        for inode in [5, 6] { vfs::unpin_inode_deferred(mount, inode); }
+        vfs::reap_pending_inodes();
+        let left = REAP_LEFT.load(core::sync::atomic::Ordering::SeqCst);
+        let umount = vfs::sys_umount("/tmp/reap", 0);
+
+        const FAT: &str = "/mnt/inuse.txt";
+        let _ = vfs::create_file(FAT);
+        let (mount, inode) = vfs::resolve_path(FAT).map_err(|e| alloc::format!("{}: {:?}", FAT, e))?;
+        vfs::pin_inode(mount, inode);
+        let used = vfs::remove(FAT).err();
+        vfs::unpin_inode(mount, inode);
+        let free = vfs::remove(FAT);
+        test_println!("  {} waited while the first was freed; umount {}; FAT: {:?}, then {:?}", left, umount, used, free);
+        if left != 1 || umount != 0 { return Err("the queue was taken out as a whole".into()); }
+        if used != Some(VfsError::Busy) || free.is_err() { return Err("not EBUSY, or not removed later".into()); }
+        Ok(())
+    })
 }
