@@ -10059,7 +10059,7 @@ fn sys_pipe2_linux(fds_out: u64, flags: u32) -> i64 {
     let extra_flags: u32 = flags & (0x0008_0000 | 0x0800); // cloexec | nonblock
     match crate::syscall::open_pipe(fds_out, extra_flags) {
         Ok((ri, wi, _)) => {
-            crate::serial_println!("[PIPE2] pid={} read_fd={} write_fd={} flags={:#x}",
+            crate::serial_detail_println!("[PIPE2] pid={} read_fd={} write_fd={} flags={:#x}",
                 crate::proc::current_pid_lockless(), ri, wi, flags);
             0
         }

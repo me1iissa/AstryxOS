@@ -10131,7 +10131,8 @@ def cmd_log_ring(args):
     """Drain / flush / toggle the near-zero-overhead guest-RAM log ring.
 
     The cheap high-volume log transport (drivers::log_ring) collects the
-    firehose trace families (serial_fast_println!, e.g. `[SC]`) into a lock-free
+    firehose trace families (serial_fast_println!, e.g. `[SC]`) and the
+    per-event detail lines (serial_detail_println!, e.g. `[BOOT]`) in a lock-free
     ring in guest RAM with ZERO VM-exits, replacing the per-byte COM1 16550 PIO
     path. This wrapper drains it out of band.
 
@@ -11362,7 +11363,7 @@ def cmd_cache_aliasing(args):
         resp["_verdict"] = "PROCEED-TO-FIX (H3a via PFH path): pfh_writable_alias_cache > 0"
     elif isinstance(mmap_sw, int) and mmap_sw > 0:
         resp["_verdict"] = ("PROCEED-TO-FIX (H3a via mmap path): sys_mmap_shared_write_filebacked > 0 "
-                            "— check [H3a/mmap] lines in serial log for inode match")
+                            "— check [H3a/mmap] lines (`log-ring drain`) for inode match")
     elif isinstance(pfh_alias, int) and isinstance(mmap_sw, int) and pfh_alias == 0 and mmap_sw == 0:
         resp["_verdict"] = "ABORT-AND-ESCALATE: both H3a counters zero — escalate to H3b"
     else:

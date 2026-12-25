@@ -476,13 +476,6 @@ const STARVE_FORCE_TICKS: u64 = 100;
 /// peers — the proportional-share / virtual-deadline fair-scheduler family.)
 const STARVE_FORCE_TICKS_BSP: u64 = 1;
 
-/// Throttle factor for the `[SCHED/STARVE] force-select` diagnostic: the line
-/// is emitted on the first force and then once per this many force-selects.
-/// The monotone `SCHED_STARVE_FORCE_TOTAL` counter is unaffected and remains
-/// the authoritative rate source.  64 keeps a steady-but-quiet trail under a
-/// ~1 Hz re-starve without flooding a multi-minute soak log.
-const STARVE_FORCE_LOG_EVERY: u64 = 64;
-
 /// Cumulative count of force-selects performed by the anti-starvation backstop
 /// (`STARVE_FORCE_TICKS` reached).  A non-zero value means at least one Ready
 /// thread was rescued from indefinite starvation; the test suite snapshots this
@@ -2250,12 +2243,21 @@ fn select_next(
     if let Some((fidx, force_age)) = forced {
         let n = SCHED_STARVE_FORCE_TOTAL.fetch_add(1, Ordering::Relaxed);
         let deadline: u64 = force_deadline_for_tid(threads[fidx].tid);
-        if n == 0 || n % STARVE_FORCE_LOG_EVERY == 0 {
-            crate::serial_println!(
-                "[SCHED/STARVE] force-select tid={} (waited {} ticks >= {}) on cpu={} \
-                 total={} — anti-starvation backstop",
-                threads[fidx].tid, force_age, deadline, cpu, n + 1,
-            );
+        macro_rules! starve_line {
+            ($print:ident) => {
+                crate::$print!(
+                    "[SCHED/STARVE] force-select tid={} (waited {} ticks >= {}) on cpu={} \
+                     total={} — anti-starvation backstop",
+                    threads[fidx].tid, force_age, deadline, cpu, n + 1,
+                )
+            };
+        }
+        // Ordinary on the BSP, whose deadline is one tick: on the port at 1, 2,
+        // 4, 8, ..., and a steady trail in the ring.
+        if (n + 1).is_power_of_two() {
+            starve_line!(serial_println);
+        } else if n % 64 == 0 {
+            starve_line!(serial_detail_println);
         }
     }
     (best_idx, ready_peers)
