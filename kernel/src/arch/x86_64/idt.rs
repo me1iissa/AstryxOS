@@ -4340,7 +4340,10 @@ isr_with_error!(isr_alignment_check, 17u64);
 isr_no_error!(isr_machine_check, 18u64);
 isr_no_error!(isr_simd_fp, 19u64);
 
-/// INT 0x80 syscall handler — saves full register state, calls dispatch, restores state.
+/// INT 0x80 system-call gate: the same calls, numbers and argument registers as
+/// SYSCALL (RAX; RDI, RSI, RDX, R10, R8, R9), result in RAX, and every other
+/// register preserved, RCX and R11 too.  It builds no `syscall_entry` frame, so
+/// calls that need one are refused: see `syscall::dispatch_int80`.
 #[unsafe(naked)]
 extern "C" fn isr_syscall_int80() {
     core::arch::naked_asm!(
@@ -4371,11 +4374,13 @@ extern "C" fn isr_syscall_int80() {
         "push r10",
         "push r11",
 
-        // Call dispatch_int80(num=rax, a1=rdi, a2=rsi, a3=rdx, a4=r10, a5=r8)
-        // Map to C calling convention: rdi, rsi, rdx, rcx, r8, r9
-        // Save original arg values before shuffling
-        "mov r11, r8",      // Save a5
-        "mov r9, r11",      // a5 -> r9 (6th param)
+        // Call dispatch_int80(num=rax, a1=rdi, a2=rsi, a3=rdx, a4=r10, a5=r8, a6=r9)
+        // Map to C calling convention: rdi, rsi, rdx, rcx, r8, r9, [rsp].  From
+        // here: [rsp] = a6, then the ten slots above, RAX's at +72.  With the
+        // CPU's five words that is 16 in all, so RSP is 16-byte aligned at the
+        // call (psABI section 3.2.2).
+        "push r9",          // a6 (7th param)
+        "mov r9, r8",       // a5 -> r9 (6th param)
         "mov r8, r10",      // a4 -> r8 (5th param)
         "mov rcx, rdx",     // a3 -> rcx (4th param)
         "mov rdx, rsi",     // a2 -> rdx (3rd param)
@@ -4385,6 +4390,7 @@ extern "C" fn isr_syscall_int80() {
 
         // Result in RAX — store it where RAX was saved on the stack
         "mov [rsp + 72], rax",
+        "add rsp, 8",       // a6
 
         "pop r11",
         "pop r10",

@@ -1376,13 +1376,19 @@ pub fn restore_entry_state(s: SyscallEntryState) {
 /// (`arch::x86_64::idt`).  That gate builds no `syscall_entry` frame, so the
 /// entry record left by this thread's previous `SYSCALL` is cleared first:
 /// fork/clone then fail cleanly (`read_fork_user_regs`) instead of starting
-/// a child from that earlier call's registers.  Entered with interrupts
+/// a child from that earlier call's registers, and `sys_exec` does not write a
+/// `syscall_entry` frame over this gate's.  Entered with interrupts
 /// disabled (interrupt gate), so the clear cannot race a context switch.
-pub extern "C" fn dispatch_int80(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+pub extern "C" fn dispatch_int80(
+    num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64, arg6: u64,
+) -> i64 {
     crate::arch::x86_64::idt::note_entry_direction_flag(
         crate::arch::x86_64::idt::INT80_SYSCALL_VECTOR);
     let _ = take_entry_state();
-    let result = dispatch(num, arg1, arg2, arg3, arg4, arg5, 0);
+    // As `syscall_entry` does: a call may take long, and one that waits for a
+    // lock must answer the TLB shootdown of the CPU that holds it.
+    crate::hal::enable_interrupts();
+    let result = dispatch(num, arg1, arg2, arg3, arg4, arg5, arg6);
     crate::signal::finish_wait_without_frame();
     result
 }
@@ -1747,6 +1753,29 @@ pub fn dispatch_aether(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg
 /// through `syscall_entry`); the caller fails the fork/clone rather than
 /// start a child from registers that are not its parent's.
 pub(crate) fn read_fork_user_regs() -> Option<crate::proc::ForkUserRegs> {
+    let p = current_entry_frame()?;
+    // SAFETY: the 17 slots `syscall_entry` pushed on this thread's kernel stack.
+    unsafe {
+        Some(crate::proc::ForkUserRegs {
+            rbp: *p.add(11),
+            rbx: *p.add(10),
+            r12: *p.add(9),
+            r13: *p.add(8),
+            r14: *p.add(7),
+            r15: *p.add(6),
+            r10: *p.add(5),
+            r9:  *p.add(4),
+            r8:  *p.add(3),
+            rdx: *p.add(2),
+            rsi: *p.add(1),
+            rdi: *p,
+        })
+    }
+}
+
+/// The frame `syscall_entry` pushed for the system call in progress, or `None`
+/// (logged) if the current thread did not enter through it.
+fn current_entry_frame() -> Option<*const u64> {
     let cpu = cpu_index();
     let pcs = unsafe { &PER_CPU_SYSCALL[cpu as usize] };
     let rsp = pcs.frame_rsp;
@@ -1766,28 +1795,12 @@ pub(crate) fn read_fork_user_regs() -> Option<crate::proc::ForkUserRegs> {
         || rsp & 0x7 != 0
     {
         crate::serial_println!(
-            "[FORK] no syscall entry frame for tid={} (frame_rsp={:#x} kstack_top={:#x}); refusing to clone",
+            "[SYSCALL] no syscall entry frame for tid={} (frame_rsp={:#x} kstack_top={:#x}); call refused",
             crate::proc::current_tid(), rsp, kstack_top,
         );
         return None;
     }
-    unsafe {
-        let p = rsp as *const u64;
-        Some(crate::proc::ForkUserRegs {
-            rbp: *p.add(11),
-            rbx: *p.add(10),
-            r12: *p.add(9),
-            r13: *p.add(8),
-            r14: *p.add(7),
-            r15: *p.add(6),
-            r10: *p.add(5),
-            r9:  *p.add(4),
-            r8:  *p.add(3),
-            rdx: *p.add(2),
-            rsi: *p.add(1),
-            rdi: *p,
-        })
-    }
+    Some(rsp as *const u64)
 }
 
 ///
@@ -2126,6 +2139,14 @@ pub(crate) fn sys_exec(dirfd: u64, path_ptr: u64, path_len: u64, argv_ptr: u64, 
             }
         }
     };
+
+    // Step 6 below starts the new image by writing `syscall_entry`'s frame.  A
+    // call that came through another gate has a different one there, which its
+    // IRETQ would then take CS and RFLAGS from: refuse it while the old image is
+    // still whole.
+    if current_entry_frame().is_none() {
+        return -38; // ENOSYS
+    }
 
     // Log the final argv so content-process roles (--contentproc <type> <fd>)
     // are visible in the serial trace.  Truncated to 16 args and 2 KiB
