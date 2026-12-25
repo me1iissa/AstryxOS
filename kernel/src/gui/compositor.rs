@@ -1490,7 +1490,7 @@ pub fn compose() {
     let z_order: Vec<WindowHandle> = crate::wm::zorder::get_z_order();
     let mut win32: Vec<WindowSnapshot> = Vec::new();
     for &handle in z_order.iter() {
-        let snap = crate::wm::window::with_window(handle, |w| WindowSnapshot {
+        let snap = crate::wm::window::with_window(handle, |w| w.shown().then(|| WindowSnapshot {
             handle: w.handle,
             x: w.x,
             y: w.y,
@@ -1506,14 +1506,8 @@ pub fn compose() {
             style: w.style,
             state: w.state,
             content: w.content,
-        });
-        let snap = match snap {
-            Some(s) => s,
-            None => continue,
-        };
-        if !snap.style.visible || snap.state == WindowState::Minimized {
-            continue;
-        }
+        }));
+        let Some(snap) = snap.flatten() else { continue };
         if snap.x + (snap.width as i32) <= 0
             || snap.y + (snap.height as i32) <= 0
             || snap.x >= sw as i32

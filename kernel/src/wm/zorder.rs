@@ -60,7 +60,7 @@ pub fn window_from_point(x: i32, y: i32) -> Option<WindowHandle> {
     // Iterate front→back.
     for &handle in order.iter().rev() {
         let hit = window::with_window(handle, |w| {
-            w.style.visible && w.contains_point(x, y)
+            w.shown() && w.contains_point(x, y)
         });
         if hit == Some(true) {
             return Some(handle);

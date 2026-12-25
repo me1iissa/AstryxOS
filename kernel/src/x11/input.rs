@@ -127,7 +127,9 @@ impl Tree {
                     size: (w.width as i32, w.height as i32),
                     mask: w.event_mask, no_propagate: w.do_not_propagate,
                     mapped: w.mapped && !going, viewable: false, doomed: going,
-                    managed: !w.override_redirect && w.class != 2, popup: w.override_redirect,
+                    // One that got its frame before it became override-redirect stays managed.
+                    managed: w.frame.is_some() || !w.override_redirect && w.class != 2,
+                    popup: w.override_redirect && w.frame.is_none(),
                     framed: w.frame.is_some(),
                 });
             }

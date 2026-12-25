@@ -116,8 +116,10 @@ pub const ATOM_TARGETS:               u32 = 87;
 pub const ATOM_TIMESTAMP:             u32 = 88;
 pub const ATOM_VERSION:               u32 = 89;
 pub const ATOM_UTF8_STRING:           u32 = 90;
+pub const ATOM_NET_WM_STATE_HIDDEN:   u32 = 91;
+pub const ATOM_WM_CHANGE_STATE:       u32 = 92;
 
-const BUILTIN_NAMES: [(&str, u32); 90] = [
+const BUILTIN_NAMES: [(&str, u32); 92] = [
     ("PRIMARY",             1), ("SECONDARY",            2),
     ("ARC",                 3), ("ATOM",                 4),
     ("BITMAP",              5), ("CARDINAL",             6),
@@ -173,11 +175,13 @@ const BUILTIN_NAMES: [(&str, u32); 90] = [
     ("TIMESTAMP", ATOM_TIMESTAMP),
     ("VERSION", ATOM_VERSION),
     ("UTF8_STRING", ATOM_UTF8_STRING),
+    ("_NET_WM_STATE_HIDDEN", ATOM_NET_WM_STATE_HIDDEN),
+    ("WM_CHANGE_STATE", ATOM_WM_CHANGE_STATE),
 ];
 
 // ── Dynamic atom storage ──────────────────────────────────────────────────────
 
-const FIRST_DYNAMIC_ATOM: u32 = 91;
+const FIRST_DYNAMIC_ATOM: u32 = 93;
 
 /// Limits on what clients can make the table hold.  Atoms are never freed (X
 /// protocol: they live until the last connection closes) and any client can

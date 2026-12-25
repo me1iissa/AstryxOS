@@ -14,7 +14,11 @@
 //! - the window manager owns the stacking order of frames, and the `stack`
 //!   numbers of X windows mirror it ([`sync_stack`]);
 //! - the window manager owns which window is active, and the X input focus is
-//!   inside that window, or None while a native window is active.
+//!   inside that window, or None while a native window is active;
+//! - the window manager owns which windows are minimized.  To its client such a window
+//!   is unmapped, but it keeps its frame, its place in the stacking order and its
+//!   pixels, so that bringing it back needs no memory.  A top-level has a frame
+//!   exactly as long as it is mapped or minimized.
 //!
 //! Lock order: INPUT_STATE, COMPOSITOR, SERVER, then the locks of the window
 //! manager, the message queues, the drag state and the damage list, which are
@@ -87,6 +91,10 @@ pub fn set_enabled(on: bool) {
 }
 
 // ── Looking things up ────────────────────────────────────────────────────────
+
+fn adjustable(h: WindowHandle) -> bool { native::with_window(h, |f| f.adjustable()).unwrap_or(false) }
+
+fn minimized(h: WindowHandle) -> bool { native::with_window(h, |f| f.minimized).unwrap_or(false) }
 
 /// The X window in a frame; `None` for a native window.
 pub fn contents(h: WindowHandle) -> Option<u32> {
@@ -245,8 +253,17 @@ fn fit_style(w: &WindowData, h: WindowHandle) {
         let new = (resizable, can_fill || link.max);
         core::mem::replace(&mut f.style.resizable, new.0) != new.0
             | (core::mem::replace(&mut f.style.has_maximize_button, new.1) != new.1)
+            | fit_buttons(f)
     });
     if changed == Some(true) { damage_decorations(h); }
+}
+
+/// A narrow window has no minimize button, because the user needs some of its title bar
+/// to move it.  Its button in the taskbar minimizes it too.  Returns whether that changed.
+fn fit_buttons(f: &mut native::Window) -> bool {
+    let others = 1 + f.style.has_maximize_button as i32;
+    let room = f.width as i32 >= (others + 1) * decorator::BUTTON_WIDTH as i32 + 2 * SIDE + REACH;
+    core::mem::replace(&mut f.style.has_minimize_button, room) != room
 }
 
 fn outer(w: &WindowData) -> (i32, i32, i32, i32) {
@@ -280,6 +297,7 @@ fn fit_frame(srv: &Server, id: u32) {
     native::with_window_mut(link.handle, |f| {
         (f.x, f.y, f.width, f.height) = (new.0, new.1, new.2 as u32, new.3 as u32);
         f.recompute_client_area();
+        fit_buttons(f);
     });
 }
 
@@ -351,14 +369,22 @@ fn log(srv: &Server, id: u32) {
 /// Give a window that is about to be mapped its frame, if it gets one: children
 /// of other windows, menus and tooltips (override-redirect) and InputOnly
 /// windows do not.  The client hears of its new position before MapNotify.
-pub(super) fn manage(srv: &mut Server, id: u32) {
-    if !enabled() { return; }
-    let Some(w) = draw::window_mut(srv, id) else { return };
-    if w.parent != ROOT || w.override_redirect || w.class == INPUT_ONLY || w.frame.is_some() { return; }
+///
+/// Returns false if the window is not to be mapped now, because its client wants it
+/// minimized at first.  That counts only for a window without a frame: mapping one that
+/// is minimized brings it back (ICCCM 4.1.4).
+pub(super) fn manage(srv: &mut Server, id: u32) -> bool {
+    if !enabled() { return true; }
+    let Some(w) = draw::window_mut(srv, id) else { return true };
+    if let Some(h) = w.frame.as_ref().map(|l| l.handle) {
+        wake(srv, h);
+        return true;
+    }
+    if w.parent != ROOT || w.override_redirect || w.class == INPUT_ONLY { return true; }
     let asked = (w.x, w.y);
     (w.x, w.y) = contents_at(w, asked.0 as i32, asked.1 as i32);
     let told = shrink(srv, id);
-    let Some(w) = draw::window_mut(srv, id) else { return };
+    let Some(w) = draw::window_mut(srv, id) else { return true };
     let (at, bare, (x, y, width, height)) = ((w.x, w.y), border(w) == BARE, outer(w));
     let handle = native::create_frame(&title(w), x, y, width as u32, height as u32, id);
     queue::create_queue(handle);
@@ -368,8 +394,9 @@ pub(super) fn manage(srv: &mut Server, id: u32) {
     sync_stack(srv);
     if at != asked && !told { tell_position(srv, id); }
     // What the client has written there is what it wants at first.
-    let Some(w) = draw::window(srv, id) else { return };
-    let first = ewmh::first_state(w);
+    let Some(w) = draw::window(srv, id) else { return true };
+    let (first, hidden) = (ewmh::first_state(w), ewmh::starts_minimized(w));
+    native::with_window_mut(handle, |f| f.minimized = hidden);
     if first != (false, false) {
         change_state(srv, id, first);
         if let Some(w) = draw::window_mut(srv, id) { w.ensure_pixels(); }
@@ -377,6 +404,7 @@ pub(super) fn manage(srv: &mut Server, id: u32) {
     show_state(srv, id);
     damage((x, y, width, height));
     log(srv, id);
+    !hidden
 }
 
 /// Make a window that is about to be mapped fit into the work area, if it can be
@@ -409,8 +437,10 @@ fn shrink(srv: &mut Server, id: u32) -> bool {
 /// every such change, whether the window is mapped or not.
 ///
 /// The contents of a window that goes are lost anyway, so it needs no memory for the
-/// size.  One that stays needs some, and keeps the size it has if there is none.
+/// size.  One that stays needs some, and keeps the size it has if there is none; if it
+/// is minimized it comes back, as there would be no other way to get at it.
 pub(super) fn unmanage(srv: &mut Server, id: u32, stays: bool) {
+    if let Some(h) = frame_of(srv, id).filter(|_| stays) { bring_back(srv, h); }
     let Some(w) = draw::window_mut(srv, id) else { return };
     let (x, y, ..) = outer(w);
     let Some(link) = w.frame.take() else { return };
@@ -441,15 +471,18 @@ pub(super) fn unmanage(srv: &mut Server, id: u32, stays: bool) {
 /// WM_STATE (ICCCM 4.1.3.1).
 const WITHDRAWN: u32 = 0;
 const NORMAL: u32 = 1;
+/// What users call minimized.
+pub(super) const ICONIC: u32 = 3;
 
 /// Say in the properties of a framed window what state it is in.
 fn show_state(srv: &mut Server, id: u32) {
     let Some(w) = draw::window(srv, id) else { return };
     let ((side, top), Some(now)) = (border(w), shown_state(w)) else { return };
     let (side, top) = (side as u32, top as u32);
-    ewmh::publish(srv, id, atoms::ATOM_WM_STATE, atoms::ATOM_WM_STATE, &[NORMAL, 0]); // no icon window
+    let hidden = frame_of(srv, id).map_or(false, minimized);
+    ewmh::publish(srv, id, atoms::ATOM_WM_STATE, atoms::ATOM_WM_STATE, &[if hidden { ICONIC } else { NORMAL }, 0]); // no icon window
     ewmh::publish(srv, id, atoms::ATOM_NET_FRAME_EXTENTS, atoms::ATOM_CARDINAL, &[side, side, top, side]);
-    ewmh::publish_state(srv, id, now);
+    ewmh::publish_state(srv, id, now, hidden);
 }
 
 /// Destroy a native window.  With frames, another one may have to become active.
@@ -498,21 +531,25 @@ pub(super) fn show_active(srv: &mut Server) {
     ewmh::publish(srv, ROOT, atoms::ATOM_NET_ACTIVE_WINDOW, atoms::ATOM_WINDOW, &[id]);
 }
 
-/// Make a window the active one and raise it.  Everything that does so goes
-/// through here.  The X focus follows, but stays where it is inside the window.
+/// Make a window the active one and raise it, and bring it back if it is minimized.
+/// Everything that does so goes through here.  The X focus follows, but stays where it
+/// is inside the window.  The taskbar is raised and does not become active.
 pub fn activate(h: WindowHandle) {
+    let takes = native::with_window(h, |w| !w.style.no_activate).unwrap_or(true);
     if !enabled() {
-        native::set_active_window(h);
+        native::with_window_mut(h, |w| w.minimized = false);
+        if takes { native::set_active_window(h); }
         zorder::bring_to_front(h);
         return;
     }
     let srv = &mut *SERVER.lock();
     // The window may have gone since the caller found it.
     if native::get_window_rect(h).is_none() { return; }
-    make_active(srv, h, input::server_time());
+    if takes { make_active(srv, h, input::server_time()); } else { raise(srv, h); }
 }
 
 fn make_active(srv: &mut Server, h: WindowHandle, time: u32) {
+    bring_back(srv, h);
     raise(srv, h);
     set_active(srv, h);
     input::follow_active(srv, contents(h), time);
@@ -544,12 +581,77 @@ pub(super) fn successor(srv: &mut Server, viewable: impl Fn(u32) -> bool) -> Opt
     let next = zorder::get_z_order().into_iter().rev().find(|&h| {
         // The taskbar has no title bar.
         let x = contents(h);
-        native::with_window(h, |w| w.style.visible && (w.style.has_title_bar || x.is_some())) == Some(true)
+        native::with_window(h, |w| w.shown() && (w.style.has_title_bar || x.is_some())) == Some(true)
             && x.map_or(true, &viewable)
     });
     let Some(next) = next else { show_active(srv); return None };
     set_active(srv, next);
     Some(contents(next))
+}
+
+// ── Minimizing ───────────────────────────────────────────────────────────────
+
+/// The user minimizes a window.
+pub fn minimize(h: WindowHandle) {
+    #[cfg(feature = "test-mode")]
+    crate::gui::interaction::test_meanwhile(h);
+    hide(&mut *SERVER.lock(), h);
+}
+
+/// A click on the button of a window in the taskbar: the active window is minimized,
+/// and any other one becomes active, whether it is minimized or not.
+pub fn taskbar_clicked(h: WindowHandle) {
+    #[cfg(feature = "test-mode")]
+    crate::gui::interaction::test_meanwhile(h);
+    let srv = &mut *SERVER.lock();
+    // It may have gone since the taskbar was drawn.
+    if native::get_window_rect(h).is_none() { return; }
+    if native::get_active_window() == Some(h) { hide(srv, h) } else { make_active(srv, h, input::server_time()) }
+}
+
+/// A client wants a window minimized (WM_CHANGE_STATE).
+pub(super) fn iconify(srv: &mut Server, id: u32) {
+    if let Some(h) = frame_of(srv, id) { hide(srv, h); }
+}
+
+/// Minimize a window, unless it is that or has gone.  The topmost of those that are
+/// still shown becomes active in its place.  A client is told as if it had unmapped
+/// the window, and grabs in it end likewise.
+fn hide(srv: &mut Server, h: WindowHandle) {
+    if native::with_window_mut(h, |f| core::mem::replace(&mut f.minimized, true)) != Some(false) { return; }
+    if let Some(r) = rect_of(h) { damage(r); }
+    native::clear_active_window(h);
+    // After it is marked, so that none can begin any more (see `interaction::begin`).
+    if let Some(id) = contents(h) {
+        if srv.asked.map_or(false, |a| a.0 == id) { srv.asked = None; }
+        end_drag(srv, id);
+        draw::set_mapped(srv, id, false);
+        show_state(srv, id);
+        crate::serial_println!("[XWM] frame {:#x} minimized", id);
+    } else {
+        interaction::forget(h);
+    }
+    input::windows_changed_locked(srv);
+}
+
+/// A window is no longer minimized; its contents are still to be mapped.  Returns
+/// false if it was not.
+fn wake(srv: &mut Server, h: WindowHandle) -> bool {
+    if native::with_window_mut(h, |f| core::mem::replace(&mut f.minimized, false)) != Some(true) { return false; }
+    if let Some(r) = rect_of(h) { damage(r); }
+    if let Some(id) = contents(h) {
+        draw::discard_contents(srv, id);
+        show_state(srv, id);
+        log(srv, id);
+    }
+    true
+}
+
+/// Show a minimized window again, in the state and the place it has.  The caller lets
+/// the input know.
+fn bring_back(srv: &mut Server, h: WindowHandle) {
+    if !wake(srv, h) { return; }
+    if let Some(id) = contents(h) { draw::set_mapped(srv, id, true); }
 }
 
 // ── Requests of the client ───────────────────────────────────────────────────
@@ -613,8 +715,8 @@ pub fn move_frame(h: WindowHandle, x: i32, y: i32, pointer: (i32, i32), last: bo
     let srv = &mut *SERVER.lock();
     let Some(w) = draw::window_mut(srv, id) else { return };
     let to = reachable(border(w), w.width, x, y);
-    // Another CPU may have maximized it since the drag was looked up.
-    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h && state(h) == WindowState::Normal) else { return };
+    // Another CPU may have maximized or minimized it since the drag was looked up.
+    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h && adjustable(h)) else { return };
     link.moved |= (w.x, w.y) != to;
     let due = crate::arch::x86_64::irq::get_ticks().wrapping_sub(link.tick) >= TELL_TICKS;
     let tell = link.told != to && (last || due);
@@ -638,7 +740,7 @@ pub fn resize_frame(h: WindowHandle, part: HitTestResult, start: (i32, i32, i32,
     let srv = &mut *SERVER.lock();
     let Some(w) = draw::window_mut(srv, id) else { return };
     let ([width, height], now, edge) = (Axis::both(w), outer(w), border(w));
-    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h && state(h) == WindowState::Normal) else { return };
+    let Some(link) = w.frame.as_mut().filter(|l| l.handle == h && adjustable(h)) else { return };
     let ticks = crate::arch::x86_64::irq::get_ticks();
     if last || ticks.wrapping_sub(link.sized) >= RESIZE_TICKS {
         let ((ex, ey), (top, bottom)) = (interaction::edges(part), rows());
@@ -706,7 +808,7 @@ fn covering(srv: &Server) -> Option<u32> {
         .any(|w| w.mapped && w.frame.is_none() && w.class != INPUT_ONLY && fills(with_x_border(w)));
     if hidden { return None; }
     let all: Vec<u32> = zorder::get_z_order().into_iter().rev()
-        .filter(|&h| native::with_window(h, |f| f.style.visible).unwrap_or(false))
+        .filter(|&h| native::with_window(h, |f| f.shown()).unwrap_or(false))
         .filter_map(contents)
         .filter(|&id| draw::window(srv, id).map_or(false, covers))
         .collect();
@@ -748,12 +850,13 @@ pub(super) fn shown_state(w: &WindowData) -> Option<(bool, bool)> {
 }
 
 /// The user or a client wants a window (maximized, fullscreen) or not.  One that
-/// becomes fullscreen covers all others, the taskbar too, and gets the focus.
+/// becomes fullscreen covers all others, the taskbar too, and gets the focus.  A
+/// minimized one stays that, and is in the new state when it comes back.
 pub(super) fn ask_state(srv: &mut Server, id: u32, want: (bool, bool)) {
     let Some(was) = draw::window(srv, id).and_then(shown_state) else { return };
     if !change_state(srv, id, want) { return; }
     show_state(srv, id);
-    if let Some(h) = frame_of(srv, id).filter(|_| want.1 && !was.1) { make_active(srv, h, input::user_time(srv)); }
+    if let Some(h) = frame_of(srv, id).filter(|&h| want.1 && !was.1 && !minimized(h)) { make_active(srv, h, input::user_time(srv)); }
     input::windows_changed_locked(srv);
     log(srv, id);
 }
@@ -845,7 +948,7 @@ pub fn begin_asked(buttons: u8, held: u8) -> bool {
     let Some((id, part)) = srv.asked.take() else { return false };
     if (buttons, held) != (1, 1) { return false; }
     let Some(h) = frame_of(srv, id) else { return false };
-    let allowed = native::with_window(h, |f| f.state == WindowState::Normal && (part.is_none() || f.style.resizable));
+    let allowed = native::with_window(h, |f| f.adjustable() && (part.is_none() || f.style.resizable));
     if allowed != Some(true) { return false; }
     let Some((x, y)) = input::take_button(srv, id) else { return false };
     match part {
@@ -999,7 +1102,7 @@ pub fn test_check() -> Result<(), String> {
     for id in draw::root_children(srv) {
         let Some(w) = draw::window(srv, id) else { continue };
         match &w.frame {
-            Some(l) if !w.mapped => return bad(&alloc::format!("frame {} of an unmapped window", l.handle), id),
+            Some(l) if w.mapped == minimized(l.handle) => return bad(&alloc::format!("frame {}, minimized: {}", l.handle, w.mapped), id),
             Some(l) if rect_of(l.handle) != Some(outer(w)) => return bad("the frame is not around its window", id),
             Some(l) if native::with_window(l.handle, |f| f.restore.is_some()) != Some(state(l.handle) != WindowState::Normal) =>
                 return bad("a frame is maximized or fullscreen and has nothing to go back to, or the reverse", id),
@@ -1014,6 +1117,7 @@ pub fn test_check() -> Result<(), String> {
         }
     }
     if framed != stacked { return bad("X and the window manager stack the frames differently", 0); }
+    if native::get_active_window().map_or(false, minimized) { return bad("the active window is minimized", 0); }
     let top = srv.focus_top();
     match native::get_active_window().filter(|_| enabled()) {
         Some(h) if contents(h) != top.filter(|&t| frame_of(srv, t).is_some()) =>

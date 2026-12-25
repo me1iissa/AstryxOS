@@ -103,7 +103,7 @@ pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mou
 }
 
 /// Start an operation on a window that has this rectangle, and capture the mouse
-/// for it.  A maximized or fullscreen window keeps its place and size.
+/// for it.  A maximized, fullscreen or minimized window keeps its place and size.
 ///
 /// The frame of an X window can be destroyed by any CPU.  So the drag state stays
 /// locked from looking the window up until all is set: a destruction either came
@@ -111,7 +111,7 @@ pub fn begin_resize(handle: WindowHandle, edge: HitTestResult, mouse_x: i32, mou
 /// comes afterwards and finds both the operation and the capture.
 fn begin(handle: WindowHandle, operation: impl FnOnce((i32, i32, u32, u32)) -> DragOperation) {
     let mut state = DRAG_STATE.lock();
-    let rect = window::with_window(handle, |w| (w.state == WindowState::Normal).then(|| w.window_rect()));
+    let rect = window::with_window(handle, |w| w.adjustable().then(|| w.window_rect()));
     let Some(rect) = rect.flatten() else { return };
     #[cfg(feature = "test-mode")]
     test_meanwhile(handle);
@@ -264,10 +264,7 @@ pub fn handle_nonclient_click(
 
         // --- Minimize button ---
         HitTestResult::MinimizeButton => {
-            window::with_window_mut(handle, |w| {
-                w.state = WindowState::Minimized;
-            });
-            window::show_window(handle, false);
+            crate::x11::frame::minimize(handle);
         }
 
         // --- Maximize / restore toggle ---
@@ -324,8 +321,6 @@ fn toggle_maximize(handle: WindowHandle) {
         }
         w.restore = Some(w.window_rect());
         w.state = WindowState::Maximized;
-        // Covers restore-from-minimized.
-        w.style.visible = true;
         full
     });
     if let Some((x, y, width, height)) = rect { place(handle, x, y, Some((width, height))); }

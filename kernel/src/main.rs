@@ -1750,6 +1750,8 @@ user_pref("security.sandbox.content.level", 0);
             crate::gui::terminal::FF_GUI_MODE
                 .store(gui_mode, core::sync::atomic::Ordering::Release);
             crate::x11::frame::set_enabled(gui_mode);
+            // Without it a minimized window could not be brought back.
+            if gui_mode { gui::desktop::create_taskbar(); }
             serial_println!("[FFTEST] launch mode: {}", if gui_mode { "GUI/X11" } else { "headless" });
             // Debug-only: arm a CoW-private userspace breakpoint at
             // libxul_load_base + <astryx.ubreak=offset> for every Linux process
@@ -1885,6 +1887,7 @@ user_pref("security.sandbox.content.level", 0);
             // reactor's effective service rate (iterations / 10 s) is directly
             // observable for single-core poll-reactor bandwidth measurement.
             let mut reactor_iters: u64 = 0;
+            let mut last_taskbar = None;
             loop {
                 reactor_iters += 1;
                 // The window's title bar works through window messages.
@@ -1921,6 +1924,7 @@ user_pref("security.sandbox.content.level", 0);
                 }
 
                 crate::gui::terminal::poll_output();
+                if gui_mode { gui::desktop::refresh_taskbar(&mut last_taskbar); }
                 // Drive the compositor through the rate-gated, damage-driven
                 // entry point.  `compose_if_due()` caps repaints at ~50 Hz and
                 // skips entirely when no on-screen content changed, so the BSP

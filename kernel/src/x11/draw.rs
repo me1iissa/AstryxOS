@@ -110,6 +110,9 @@ const BUF_OVERHEAD: usize = 128;
 
 static CLIENT_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "test-mode")]
+pub fn test_client_bytes() -> usize { CLIENT_BYTES.load(Ordering::Relaxed) }
+
 /// A share of `CLIENT_BYTES_MAX`, given back when dropped.
 struct Charge(usize);
 
@@ -993,8 +996,10 @@ fn paint_background(srv: &mut Server, all: &[Shown], id: u32, rects: &[Rect], gc
 /// Give windows that just became visible their background, unless they have had
 /// it: what a client drew since then must stay.
 pub(super) fn first_paint(ids: &[u32]) {
-    if ids.is_empty() { return; }
-    let srv = &mut *SERVER.lock();
+    if !ids.is_empty() { first_paint_locked(&mut SERVER.lock(), ids); }
+}
+
+fn first_paint_locked(srv: &mut Server, ids: &[u32]) {
     let (all, mut work) = (shown(srv), REQUEST_WORK);
     for &id in ids {
         let me = all.iter().find(|s| s.id == id);
@@ -1136,12 +1141,15 @@ fn add_piece(list: &mut Vec<(usize, Rect)>, place: usize, r: Rect) {
 
 // ── UnmapWindow (10), UnmapSubwindows (11), DestroyWindow (4, 5) ─────────────
 
-/// Unmap a window.  Its contents and those of its inferiors are lost.
+/// Unmap a window.  Its contents and those of its inferiors are lost.  A minimized
+/// window, which its client was told is unmapped, only loses its frame and the contents.
 fn unmap(srv: &mut Server, tree: &Tree, id: u32) {
+    let minimized = window(srv, id).map_or(false, |w| w.frame.is_some() && !w.mapped);
     frame::unmanage(srv, id, false);
     let Some(w) = window_mut(srv, id) else { return };
-    if !core::mem::replace(&mut w.mapped, false) { return; }
-    let notify = w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0;
+    let mapped = core::mem::replace(&mut w.mapped, false);
+    if !mapped && !minimized { return; }
+    let notify = mapped && w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0;
     for i in tree.subtree(id) {
         if let Some(w) = window_mut(srv, i) {
             w.drop_surface();
@@ -1149,6 +1157,41 @@ fn unmap(srv: &mut Server, tree: &Tree, id: u32) {
         }
     }
     if notify { notify_owner(srv, id, event::encode_unmap_notify(0, id)); }
+}
+
+/// The desktop minimizes a framed window or brings it back.  For its client that is
+/// unmapping and mapping, with the events of those.  The surfaces of it and its
+/// inferiors are kept, so that this cannot fail (see [`discard_contents`]).
+pub(super) fn set_mapped(srv: &mut Server, id: u32, on: bool) {
+    let Some(w) = window_mut(srv, id) else { return };
+    if core::mem::replace(&mut w.mapped, on) == on { return; }
+    if on {
+        // It has none if there was no memory when it last got another size.
+        w.ensure_pixels();
+        let Some(c) = srv.clients.iter().flatten().find(|c| c.owns_id(id)) else { return };
+        let seen = tell_mapped(c, id, c.seq);
+        first_paint_locked(srv, &seen);
+    } else if w.event_mask & EVENT_MASK_STRUCTURE_NOTIFY != 0 {
+        notify_owner(srv, id, event::encode_unmap_notify(0, id));
+    }
+}
+
+/// A window is about to be mapped again whose surface was kept.  X either keeps the contents
+/// of a window or paints its background and sends Expose.  Those that will be sent
+/// Expose are treated as in the second case; the others keep what was drawn.
+pub(super) fn discard_contents(srv: &mut Server, id: u32) {
+    for i in Tree::new(srv).subtree(id) {
+        if let Some(w) = window_mut(srv, i).filter(|w| w.event_mask & EVENT_MASK_EXPOSURE != 0) { w.bg_painted = false; }
+    }
+}
+
+/// A client withdraws its top-level with the synthetic UnmapNotify of ICCCM 4.1.4.
+pub(super) fn withdraw(srv: &mut Server, id: u32) {
+    if window(srv, id).map_or(true, |w| w.frame.is_none()) { return; }
+    let (before, tree) = (shown(srv), Tree::new(srv));
+    unmap(srv, &tree, id);
+    uncover(srv, &before, None, &mut { REQUEST_WORK });
+    input::windows_changed_locked(srv);
 }
 
 pub(super) fn notify_owner(srv: &Server, id: u32, ev: [u8; 32]) {
@@ -1193,8 +1236,14 @@ pub(super) fn remove_windows(fd: u64, data: &[u8]) {
     // The root can be neither unmapped nor destroyed: that has no effect.
     if srv.is_fixed(id) && !subwindows { return; }
     let (before, tree) = (shown(srv), Tree::new(srv));
-    let targets: Vec<u32> = if subwindows { tree.children(id).collect() } else { vec![id] };
+    let mut targets: Vec<u32> = if subwindows { tree.children(id).collect() } else { vec![id] };
     let destroys = matches!(data[0], OP_DESTROY_WINDOW | OP_DESTROY_SUBWINDOWS);
+    // Unmapping an unmapped window has no effect, but for the client that withdraws its
+    // own minimized one.
+    if !destroys {
+        let own = srv.clients.iter().flatten().any(|c| c.fd == fd && c.owns_id(id));
+        targets.retain(|&t| window(srv, t).map_or(false, |w| w.mapped) || own);
+    }
     if destroys {
         let mut going: Vec<u32> = targets.clone();
         going.sort_unstable();
