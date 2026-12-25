@@ -333,6 +333,8 @@ pub(super) struct Seat {
     pointer:    (i16, i16),
     /// Path of the window the pointer is in; empty before the first look.
     path:       Vec<u32>,
+    /// The top-level that got the press since which a button is down, and where.
+    pressed:    (u32, (i16, i16)),
     /// Path of the focus window, when `Server::focus_window` is a window.
     focus_path: Vec<u32>,
     revert_to:  u8,
@@ -354,7 +356,7 @@ impl Seat {
     pub(super) const fn new() -> Self {
         Seat {
             pointer: ((proto::SCREEN_WIDTH / 2) as i16, (proto::SCREEN_HEIGHT / 2) as i16),
-            path: Vec::new(), focus_path: Vec::new(), revert_to: REVERT_POINTER_ROOT, last_focus: 0, last_press: 0,
+            path: Vec::new(), pressed: (0, (0, 0)), focus_path: Vec::new(), revert_to: REVERT_POINTER_ROOT, last_focus: 0, last_press: 0,
             dev: [Device::new(), Device::new()], passive: Vec::new(), hinted: None,
             held: VecDeque::new(), waiting_since: 0,
         }
@@ -760,6 +762,9 @@ impl Server {
         let ev = event::Input::device(kind, detail, state, r.time);
         if down && below.is_none() { self.seat.last_press = r.time; }
         let mut t = Tree::build(self);
+        if d == PTR && down && state & BUTTONS == 0 {
+            self.seat.pressed = (self.pointer_path().get(1).copied().unwrap_or(0), self.seat.pointer);
+        }
         if down && self.seat.dev[d].grab.is_none() {
             if d == PTR {
                 let top = self.pointer_path().get(1).copied().unwrap_or(0);
@@ -891,6 +896,22 @@ pub(super) fn follow_active(srv: &mut Server, top: Option<u32>, time: u32) {
 pub(super) fn pointer_at(srv: &mut Server, (x, y): (i32, i32)) {
     srv.seat.pointer = (x as i16, y as i16);
     windows_changed_locked(srv);
+}
+
+/// The desktop goes on with the press of button 1 in the top-level `top` as a drag.  To
+/// X the button is up from now on, without an event, as when a window manager grabs the
+/// pointer.  Returns where the press was, or `None` if there is no such press or if
+/// a client holds the pointer by its own request.
+pub(super) fn take_button(srv: &mut Server, top: u32) -> Option<(i32, i32)> {
+    let (pressed, (x, y)) = srv.seat.pressed;
+    let ours = srv.seat.dev[PTR].grab.as_ref().map_or(true, |g|
+        g.until == Until::ButtonsUp && g.path.get(1) == Some(&top));
+    let only = srv.input.mask() & BUTTONS == 1 << 8;
+    if pressed != top || !ours || !only || srv.seat.frozen(PTR) { return None; }
+    srv.input.button(1, false);
+    let t = Tree::build(srv);
+    srv.release(&t, PTR);
+    Some((x as i32, y as i32))
 }
 
 /// The user takes the keyboard and the pointer back: active grabs end, whichever

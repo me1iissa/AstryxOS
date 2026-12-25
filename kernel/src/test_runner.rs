@@ -1778,6 +1778,9 @@ pub fn run() -> ! {
     if test_xwm_leave_fullscreen() { passed += 1; }
 
     total += 1;
+    if test_xwm_own_title_bar() { passed += 1; }
+
+    total += 1;
     if test_xwm_first_size() { passed += 1; }
 
     total += 1;
@@ -31788,7 +31791,7 @@ fn test_xwm_manager() -> bool {
 
         let names = ["_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_WM_NAME", "_NET_ACTIVE_WINDOW",
             "_NET_CLOSE_WINDOW", "_NET_FRAME_EXTENTS", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
-            "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN"];
+            "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_MOVERESIZE"];
         let got = xwm_property(&mut c, X11_ROOT, "_NET_SUPPORTED")?;
         x11_want!(got.as_deref() == Some(&names.map(x11_atom)[..]), "_NET_SUPPORTED: {:?}", got);
         // Requests about the manager's window: what they are answered with.
@@ -32380,6 +32383,264 @@ fn test_xwm_leave_fullscreen() -> bool {
             c.sync_clean()?;
             crate::gui::input::test_feed_scancodes(ALT_F11);
             x11_want!(xwm_frame(win) != whole && xwm_frame(above) == whole, "active: {:?}, on top: {:?}", xwm_frame(win), xwm_frame(above));
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// A window whose client draws its own title bar: no border, and the desktop moves and
+/// resizes it when the client asks.
+fn test_xwm_own_title_bar() -> bool {
+    const NAME: &str = "X11 frames: windows with their own title bar, moved and resized by _NET_WM_MOVERESIZE";
+    test_header!(NAME);
+    const EXTENTS: &str = "_NET_FRAME_EXTENTS";
+    fn motif(c: &mut X11TestClient, win: u32, words: &[u32]) {
+        let mut body = alloc::vec![win, x11_atom("_MOTIF_WM_HINTS"), x11_atom("_MOTIF_WM_HINTS"), 32, words.len() as u32];
+        body.extend_from_slice(words);
+        c.req32(18, 0, &body);
+    }
+    /// Ask for a drag, with a position that must not count.
+    fn drag(c: &mut X11TestClient, win: u32, direction: u32, button: u32) {
+        xwm_ask(c, win, "_NET_WM_MOVERESIZE", [0x7FFF_FFFF, u32::MAX, direction, button, 1]);
+    }
+    /// The buttons down in X's state.
+    fn held(c: &mut X11TestClient) -> Result<u16, alloc::string::String> {
+        c.req32(38, 0, &[X11_ROOT]);
+        Ok(X11TestClient::u16_at(&c.answer().ok_or("no QueryPointer reply")?, 24) & 0x1F00)
+    }
+    fn run() -> X11Check {
+        const BARE: &[u32] = &[2, 0, 0, 0, 0];
+        let desk = XwmTest::start();
+        {
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let mut c = x11_open()?;
+            let win = c.create(1, 1, (300, 200), (200, 100), X11_STRUCTURE | X11_BUTTONS);
+            // Only the decorations count, and only if the flags say so.
+            for (words, bare) in [(BARE, true), (&[1, 0, 0, 0, 0][..], false), (&[2, 0, 1, 0, 0], false), (&[2, 0], false),
+                (&[], false), (&[u32::MAX, 0, 0], true)] {
+                motif(&mut c, win, words);
+                c.req32(8, 0, &[win]);
+                let want = if bare { (300, 200, 200, 100) } else { (300, 200, 202, 134) };
+                x11_want!(xwm_frame(win) == Some(want), "hints {:?}: {:?}", words, xwm_frame(win));
+                let extents = xwm_property(&mut c, win, EXTENTS)?;
+                x11_want!(extents == Some(if bare { alloc::vec![0; 4] } else { alloc::vec![1, 1, 33, 1] }), "extents {:?}", extents);
+                crate::x11::frame::test_check()?;
+                c.req32(10, 0, &[win]);
+                x11_want!(xwm_geometry(&mut c, win)? == [300, 200, 200, 100], "unmapped: {:?}", xwm_geometry(&mut c, win)?);
+            }
+            // Changed while it is mapped, in every state.
+            c.req32(8, 0, &[win]);
+            let state = |c: &mut X11TestClient, action, a, b| xwm_ask(c, win, "_NET_WM_STATE", [action, x11_atom(a), x11_atom(b), 1, 0]);
+            let (vert, horz, full) = ("_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN");
+            for step in 0..3 {
+                if step == 1 { state(&mut c, 1, vert, horz); }
+                if step == 2 { state(&mut c, 1, full, full); }
+                for bare in [true, false, true] {
+                    motif(&mut c, win, if bare { BARE } else { &[2, 0, 1] });
+                    let (edge, top) = if bare { (0, 0) } else { (1, 33) };
+                    let want = match step {
+                        0 => [300 + edge, 200 + top, 200, 100],
+                        1 => [edge, top, sw as i16 - 2 * edge, sh as i16 - 40 - top - edge],
+                        _ => [0, 0, sw as i16, sh as i16],
+                    };
+                    x11_want!(xwm_geometry(&mut c, win)? == want, "step {}, bare {}: {:?}", step, bare, xwm_geometry(&mut c, win)?);
+                    let extents = xwm_property(&mut c, win, EXTENTS)?;
+                    x11_want!(extents == Some(if bare || step == 2 { alloc::vec![0; 4] } else { alloc::vec![1, 1, 33, 1] }), "step {}, bare {}: extents {:?}", step, bare, extents);
+                    crate::x11::frame::test_check()?;
+                }
+                motif(&mut c, win, &[]);
+            }
+            motif(&mut c, win, BARE);
+            state(&mut c, 0, full, full);
+            state(&mut c, 0, vert, horz);
+            let start = (300, 200, 200, 100);
+            x11_want!(xwm_frame(win) == Some(start), "back: {:?}", xwm_frame(win));
+
+            // Move and resize, from a press in the window.
+            for (direction, want) in [(8, (340, 230, 200, 100)), (3, (300, 200, 240, 100)), (4, (300, 200, 240, 130)),
+                (0, (340, 220, 160, 80)), (1, (300, 220, 200, 80)), (2, (300, 220, 240, 80)), (5, (300, 200, 200, 130)),
+                (6, (340, 200, 160, 130)), (7, (340, 200, 160, 100))] {
+                let by = if (0..3).contains(&direction) { (40, 20) } else { (40, 30) };
+                c.log()?;
+                xwm_pointer(350, 220, 0);
+                xwm_pointer(350, 220, 1);
+                drag(&mut c, win, direction, 1);
+                xwm_pointer(360, 225, 1);
+                x11_want!(crate::gui::interaction::is_dragging() && held(&mut c)? == 0, "direction {} starts nothing", direction);
+                xwm_pointer(350 + by.0, 220 + by.1, 1);
+                xwm_pointer(350 + by.0, 220 + by.1, 0);
+                x11_want!(xwm_frame(win) == Some(want), "direction {}: {:?}, want {:?}", direction, xwm_frame(win), want);
+                x11_want!(!crate::gui::interaction::is_dragging() && held(&mut c)? == 0, "direction {} does not end", direction);
+                let log = c.log()?;
+                x11_want!(log.starts_with("press 1 w1>- 50,20") && !log.contains("release"), "direction {}: [{}]", direction, log);
+                crate::x11::frame::test_check()?;
+                c.req32(12, 0, &[win, 15, 300, 200, 200, 100]);
+                // The next click is the client's again.
+                xwm_click(350, 220);
+                c.expect("a click after the drag", "press 1 w1>- 50,20; release 1 w1>- 50,20")?;
+            }
+
+            // Nothing begins: after the release, for a window without the press, for a
+            // held middle button, with the keyboard, and with nonsense.
+            let other = c.show(2, 1, (700, 200), (200, 100), X11_BUTTONS);
+            xwm_click(350, 220);
+            drag(&mut c, win, 8, 1);
+            for (x, y) in [(360, 220), (400, 260)] { xwm_pointer(x, y, 0); }
+            x11_want!(!crate::gui::interaction::is_dragging(), "a drag without a button");
+            for (id, direction, button, buttons) in [(other, 8, 1, 1), (win + 9, 8, 1, 1), (X11_ROOT, 8, 1, 1), (win, 8, 2, 1), (win, 8, 1, 4),
+                (win, 9, 1, 1), (win, 10, 1, 1), (win, 12, 1, 1), (win, u32::MAX, 1, 1), (win, 8, u32::MAX, 1), (win, 8, 1, 5)] {
+                xwm_pointer(350, 220, 0);
+                xwm_pointer(350, 220, buttons);
+                drag(&mut c, id, direction, button);
+                xwm_pointer(380, 240, buttons);
+                x11_want!(!crate::gui::interaction::is_dragging(), "a drag of {:#x}, direction {}, button {}, held {}", id, direction, button, buttons);
+                xwm_pointer(380, 240, 0);
+                x11_want!(xwm_frame(win) == Some(start) && held(&mut c)? == 0, "moved: {:?}", xwm_frame(win));
+            }
+            // A client that has not given the pointer back, and a maximized window.
+            // Released before the desktop looked: the release is still the client's.
+            c.log()?;
+            xwm_pointer(350, 220, 0);
+            xwm_pointer(350, 220, 1);
+            drag(&mut c, win, 8, 1);
+            xwm_pointer(380, 240, 0);
+            c.expect("released before the desktop looked", "press 1 w1>- 50,20; release 1 w1>- 80,40")?;
+            x11_want!(xwm_frame(win) == Some(start), "moved after the release: {:?}", xwm_frame(win));
+            // As toolkits do it: they end the grab of the press first.
+            for (id, starts) in [(other, false), (win, true)] {
+                xwm_pointer(350, 220, 0);
+                xwm_pointer(350, 220, 1);
+                c.req32(27, 0, &[0]);
+                drag(&mut c, id, 8, 1);
+                xwm_pointer(360, 220, 1);
+                x11_want!(crate::gui::interaction::is_dragging() == starts, "a drag of {:#x} after UngrabPointer", id);
+                xwm_pointer(350, 220, 1);
+                xwm_pointer(350, 220, 0);
+            }
+            // From the press of button 1, although another one was pressed later, and not
+            // while a client has the pointer frozen.
+            for (x, y, buttons) in [(350, 220, 0), (350, 220, 1), (360, 230, 1), (360, 230, 3), (360, 230, 1)] { xwm_pointer(x, y, buttons); }
+            drag(&mut c, win, 8, 1);
+            xwm_pointer(370, 240, 1);
+            x11_want!(xwm_frame(win) == Some((320, 220, 200, 100)), "dragged from the press: {:?}", xwm_frame(win));
+            xwm_pointer(350, 220, 1);
+            xwm_pointer(350, 220, 0);
+            xwm_pointer(350, 220, 1);
+            c.req32(31, 0, &[win, 0, 0x0100]);
+            x11_want!(c.answer().map(|r| r[1]) == Some(0), "no grab that freezes the pointer");
+            drag(&mut c, win, 8, 1);
+            xwm_pointer(360, 230, 1);
+            x11_want!(!crate::gui::interaction::is_dragging(), "a drag with the pointer frozen");
+            c.req32(32, 0, &[0]);
+            xwm_pointer(350, 220, 0);
+            x11_want!(xwm_frame(win) == Some(start) && held(&mut c)? == 0, "after that: {:?}", xwm_frame(win));
+            // The press that follows is not X's: here it is for a title bar.
+            xwm_pointer(750, 216, 1);
+            x11_want!(crate::gui::interaction::is_dragging(), "the press after a drag went to the client");
+            xwm_pointer(750, 216, 0);
+            xwm_pointer(350, 220, 0);
+            xwm_pointer(350, 220, 1);
+            c.req32(26, 0, &[win, 0x0101_0004, 0, 0, 0]);
+            c.answer();
+            drag(&mut c, win, 8, 1);
+            xwm_pointer(380, 240, 1);
+            x11_want!(!crate::gui::interaction::is_dragging(), "a drag during a grab");
+            c.req32(27, 0, &[0]);
+            state(&mut c, 1, vert, horz);
+            drag(&mut c, win, 8, 1);
+            xwm_pointer(390, 250, 1);
+            x11_want!(!crate::gui::interaction::is_dragging(), "a drag of a maximized window");
+            x11_want!(held(&mut c)? == 0x100, "a maximized window lost its press");
+            xwm_pointer(390, 250, 0);
+            state(&mut c, 0, vert, horz);
+
+            // Cancelled, before and after it began.
+            for early in [true, false] {
+                xwm_pointer(350, 220, 0);
+                xwm_pointer(350, 220, 1);
+                drag(&mut c, win, 8, 1);
+                xwm_events(&mut c, win)?;
+                // Too fast to be told of every step.
+                if !early { for x in 340..=360 { xwm_pointer(x, 220, 1); } }
+                drag(&mut c, other, 11, 0);
+                x11_want!(crate::gui::interaction::is_dragging() != early, "cancelled for another window");
+                drag(&mut c, win, 11, 0);
+                xwm_pointer(400, 300, 1);
+                x11_want!(!crate::gui::interaction::is_dragging(), "cancelled, early {}", early);
+                xwm_pointer(400, 300, 0);
+                let want = if early { start } else { (310, 200, 200, 100) };
+                x11_want!(xwm_frame(win) == Some(want) && held(&mut c)? == 0, "cancelled: {:?}", xwm_frame(win));
+                let told = xwm_events(&mut c, win)?;
+                x11_want!(told.last() == if early { None } else { Some(&(22 | 0x80, 310, 200)) }, "told of the last place: {:?}", told.last());
+                crate::x11::frame::test_check()?;
+            }
+            // A window as large as the screen gets that size, but not a larger one.
+            for (by, want) in [(0, [0, 0, sw as i16, sh as i16]), (8, [0, 0, sw as i16, sh as i16 - 40])] {
+                let big = c.create(3, 1, (0, 0), (sw + by, sh + by), 0);
+                motif(&mut c, big, BARE);
+                c.req32(8, 0, &[big]);
+                x11_want!(xwm_geometry(&mut c, big)? == want, "screen size and {}: {:?}", by, xwm_geometry(&mut c, big)?);
+                c.req32(4, 0, &[big]);
+            }
+            // Alt+F11 brings back the taskbar also from such a window, which is not in the
+            // state fullscreen or was that large before.  Then the key is the program's.
+            let (whole, area) = ([0, 0, sw as i16, sh as i16], [0, 0, sw as i16, sh as i16 - 40]);
+            for case in ["resizable", "fixed size", "larger", "fullscreen", "not active"] {
+                let big = c.create(3, 1, (0, 0), (sw, sh), X11_STRUCTURE | X11_KEYS);
+                motif(&mut c, big, BARE);
+                if case == "fixed size" { xwm_hints(&mut c, big, 0x30, &[(5, sw as i32), (6, sh as i32), (7, sw as i32), (8, sh as i32)]); }
+                c.req32(8, 0, &[big]);
+                if case == "larger" { c.req32(12, 0, &[big, 15, -5i32 as u32, 0, sw + 10, sh + 10]); }
+                if case == "fullscreen" { xwm_ask(&mut c, big, "_NET_WM_STATE", [1, x11_atom(full), 0, 1, 0]); }
+                let now = xwm_geometry(&mut c, big)?;
+                x11_want!(now == if case == "larger" { [-5, 0, sw as i16 + 10, sh as i16 + 10] } else { whole }, "{}: {:?}", case, now);
+                let status = c.grab(big, false, None, true, 0)? + c.grab(big, false, Some(4), true, 0)?;
+                x11_want!(status == 0, "no grab: {}", status);
+                let native = (case == "not active").then(|| NativeWindow::new("Native", (700, 300), (200, 100), 0));
+                if let Some(n) = &native { crate::x11::frame::activate(n.0); }
+                c.sync_clean()?;
+                c.events.clear();
+                for (press, keys) in [(1, &[(2, 64), (3, 64)][..]), (2, &[(2, 64), (2, 95), (3, 95), (3, 64)])] {
+                    crate::gui::input::test_feed_scancodes(&[0x38, 0x57, 0xD7, 0xB8]);
+                    x11_want!(xwm_geometry(&mut c, big)? == area, "{}, press {}: {:?}", case, press, xwm_geometry(&mut c, big)?);
+                    let events = core::mem::take(&mut c.events);
+                    let got: alloc::vec::Vec<(u8, u8)> = events.iter().filter(|e| matches!(e[0], 2 | 3)).map(|e| (e[0], e[1])).collect();
+                    x11_want!(native.is_some() || got == keys, "{}, press {}: keys {:?}", case, press, got);
+                    x11_want!(events.iter().any(|e| e[0] == 22) == (press == 1), "{}, press {}: ConfigureNotify", case, press);
+                    crate::x11::frame::test_check()?;
+                    // Nobody has the keyboard or the pointer.
+                    let mut other = x11_open()?;
+                    for mask in [None, Some(4)] {
+                        let status = other.grab(X11_ROOT, false, mask, false, 0)?;
+                        x11_want!(status == 0, "{}, press {}: not given back: {}", case, press, status);
+                    }
+                }
+                drop(native);
+                c.req32(4, 0, &[big]);
+            }
+            // One that leaves a part of the screen free is none of the desktop's business.
+            for (w, h) in [(sw - 1, sh), (sw, sh - 1)] {
+                let big = c.create(3, 1, (0, 0), (w, h), X11_KEYS);
+                motif(&mut c, big, BARE);
+                xwm_hints(&mut c, big, 0x30, &[(5, w as i32), (6, h as i32), (7, w as i32), (8, h as i32)]);
+                c.req32(8, 0, &[big]);
+                c.sync_clean()?;
+                c.events.clear();
+                crate::gui::input::test_feed_scancodes(&[0x38, 0x57, 0xD7, 0xB8]);
+                let now = xwm_geometry(&mut c, big)?;
+                let keys = c.events.iter().filter(|e| matches!(e[0], 2 | 3)).count();
+                x11_want!(now == [0, 0, w as i16, h as i16] && keys == 4, "{}x{}: {:?}, {} keys", w, h, now, keys);
+                c.req32(4, 0, &[big]);
+            }
+            // The window goes while it is dragged.
+            xwm_pointer(350, 220, 1);
+            drag(&mut c, win, 8, 1);
+            xwm_pointer(360, 220, 1);
+            c.req32(4, 0, &[win]);
+            xwm_pointer(400, 300, 1);
+            xwm_pointer(400, 300, 0);
+            c.sync_clean()?;
         }
         desk.clean()
     }
