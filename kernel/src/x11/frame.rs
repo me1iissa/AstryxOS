@@ -802,10 +802,12 @@ pub fn leave_fullscreen() -> bool {
 ///
 /// Input that a client has grabbed stays with it, unless it has a covering window
 /// itself, which must not be above the one that is chosen.  And there is none to choose
-/// beneath a window without a frame that covers the screen: the user cannot see it.
+/// beneath a window without a frame that covers the screen, because the user cannot see
+/// it.  Such a window counts even if it was never painted, and so shows what is beneath;
+/// its X border does not, because it is never painted.
 fn covering(srv: &Server) -> Option<u32> {
     let hidden = draw::root_children(srv).into_iter().filter_map(|id| draw::window(srv, id))
-        .any(|w| w.mapped && w.frame.is_none() && w.class != INPUT_ONLY && fills(with_x_border(w)));
+        .any(|w| w.mapped && w.frame.is_none() && w.class != INPUT_ONLY && fills((w.x as i32, w.y as i32, w.width as i32, w.height as i32)));
     if hidden { return None; }
     let all: Vec<u32> = zorder::get_z_order().into_iter().rev()
         .filter(|&h| native::with_window(h, |f| f.shown()).unwrap_or(false))
@@ -821,12 +823,6 @@ fn covering(srv: &Server) -> Option<u32> {
 /// border stays in reach, so such a window has none.
 fn covers(w: &WindowData) -> bool {
     border(w) == BARE && fills(outer(w))
-}
-
-/// The rectangle of a top-level without a frame.
-fn with_x_border(w: &WindowData) -> (i32, i32, i32, i32) {
-    let twice = 2 * w.border_width as i32;
-    (w.x as i32, w.y as i32, w.width as i32 + twice, w.height as i32 + twice)
 }
 
 fn fills((x, y, width, height): (i32, i32, i32, i32)) -> bool {

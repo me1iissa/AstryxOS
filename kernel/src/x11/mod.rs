@@ -52,7 +52,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-pub use input::{claims_pointer, inject_key_event, inject_mouse_event, release_focus};
+pub use input::{claims_pointer, unless_grabbed, inject_key_event, inject_mouse_event, release_focus};
 
 use crate::net::unix;
 use spin::Mutex;

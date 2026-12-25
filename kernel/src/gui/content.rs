@@ -134,13 +134,14 @@ pub fn handle_start_menu_click(screen_x: i32, screen_y: i32) -> bool {
     true // consumed (inside popup)
 }
 
-/// Toggle the start menu open/closed.
+/// Toggle the start menu open/closed.  It does not open while a client has a grab, which
+/// may have begun after the click.
 pub fn toggle_start_menu() {
-    {
-        let mut open = START_MENU_OPEN.lock();
-        *open = !*open;
-    }
-    start_menu_changed();
+    if is_start_menu_open() { return close_start_menu(); }
+    crate::x11::unless_grabbed(|| {
+        *START_MENU_OPEN.lock() = true;
+        start_menu_changed();
+    });
 }
 
 /// Owe the repaint of the place of the start menu.  This is done here and not by

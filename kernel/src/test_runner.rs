@@ -32478,7 +32478,7 @@ fn test_xwm_grabs_of_others() -> bool {
         for kind in ["fullscreen", "borderless"] { for active in ["it", "another program", "a native window"] {
             // How the locker holds the input: grabs with its window over the screen, with an
             // InputOnly one, or with a small one, and the window alone, its grabs not made yet.
-            for hold in ["window", "input only", "small", "frozen", "no grab"] {
+            for hold in ["window", "input only", "small", "frozen", "no grab", "pointer only"] {
                 let what = alloc::format!("{}, active: {}, locker: {}", kind, active, hold);
                 let native = NativeWindow::new("Native", (700, 300), (200, 100), 0);
                 let (mut l, mut a, mut o) = (x11_open()?, x11_open()?, x11_open()?);
@@ -32494,13 +32494,14 @@ fn test_xwm_grabs_of_others() -> bool {
                     _ => crate::x11::frame::activate(native.0),
                 }
                 let lock = l.base + 1;
-                let (size, class) = match hold { "small" => (50 | 50 << 16, 1), "input only" => (sw | sh << 16, 2), _ => (sw | sh << 16, 1) };
+                let (size, class) = match hold { "small" | "pointer only" => (50 | 50 << 16, 1), "input only" => (sw | sh << 16, 2), _ => (sw | sh << 16, 1) };
                 // Override-redirect, and the event mask.
                 l.req32(1, 0, &[lock, 1, 0, size, class << 16, 0, 0x0A00, 1, X11_KEYS | X11_BUTTONS]);
                 l.req32(8, 0, &[lock]);
                 if hold != "no grab" {
                     let sync = hold == "frozen";
-                    let status = l.grab(lock, false, Some(12), false, 0)? + l.grab(lock, false, None, sync, 0)?;
+                    let mut status = l.grab(lock, false, Some(12), false, 0)?;
+                    if hold != "pointer only" { status += l.grab(lock, false, None, sync, 0)?; }
                     x11_want!(status == 0, "{}: no grab", what);
                 }
                 for c in [&mut l, &mut a, &mut o] { input_of(c)?; }
@@ -32513,6 +32514,11 @@ fn test_xwm_grabs_of_others() -> bool {
                     // The key is that of whoever has the focus, as any other.
                     let n = input_of(&mut a)?.len() + input_of(&mut o)?.len();
                     x11_want!(n == if active == "a native window" { 0 } else { 4 }, "{}: {} events", what, n);
+                    continue;
+                }
+                if hold == "pointer only" {
+                    let status = o.grab(X11_ROOT, false, Some(4), false, 0)?;
+                    x11_want!(status == 1, "{}: the locker lost its grab ({})", what, status);
                     continue;
                 }
                 if hold == "frozen" {
@@ -32570,6 +32576,74 @@ fn test_xwm_grabs_of_others() -> bool {
             c.req32(8, 0, &[c.base + 3]);
             crate::gui::input::test_feed_scancodes(ALT_F11);
             x11_want!(xwm_frame(under) == Some((100, 100, 202, 134)), "beneath an InputOnly window: {:?}", xwm_frame(under));
+            c.req32(4, 0, &[c.base + 3]);
+            // Nor does one that is not mapped, or that has only a border there: none is painted.
+            for (n, size, border) in [(4, sw | sh << 16, 0), (5, 1 | 1 << 16, sw)] {
+                xwm_ask(&mut other, under, "_NET_WM_STATE", [1, full, 0, 1, 0]);
+                c.req32(1, 0, &[c.base + n, 1, 0, size, border | 1 << 16, 0, 0x0200, 1]);
+                if border != 0 { c.req32(8, 0, &[c.base + n]); }
+                crate::gui::input::test_feed_scancodes(ALT_F11);
+                x11_want!(xwm_frame(under) == Some((100, 100, 202, 134)), "window {}: {:?}", n, xwm_frame(under));
+                c.req32(4, 0, &[c.base + n]);
+            }
+
+            // GrabKey of another client, any key, synchronous: Alt has set it off and the
+            // keyboard is frozen, or it will be with the next key (AllowEvents SyncKeyboard).
+            xwm_ask(&mut other, under, "_NET_WM_STATE", [1, full, 0, 1, 0]);
+            let mut l = x11_open()?;
+            l.req32(33, 0, &[X11_ROOT, 0x8000 | 1 << 24, 0]);
+            for step in [false, true] {
+                crate::gui::input::test_feed_scancodes(&[0x38]);
+                x11_want!(input_of(&mut l)? == [(2, 64)], "the grab was not set off");
+                if step { l.req32(35, 4, &[0]); }
+                crate::gui::input::test_feed_scancodes(&[0x57, 0xD7]);
+                let got = input_of(&mut l)?;
+                x11_want!(got == if step { &[(2, 95)][..] } else { &[] }, "stepping {}: thawed: {:?}", step, got);
+                x11_want!(xwm_frame(under) == Some((0, 0, sw, sh)), "stepping {}: {:?}", step, xwm_frame(under));
+                crate::gui::input::test_feed_scancodes(&[0xB8]);
+                l.req32(35, 3, &[0]);
+                let got = input_of(&mut l)?;
+                let want = [(2, 95), (3, 95), (3, 64)];
+                x11_want!(got == want[step as usize..], "stepping {}: then {:?}", step, got);
+                l.sync_clean()?;
+            }
+            drop(l);
+            crate::x11::poll();
+
+            // An open start menu is closed when a client gets the pointer or the keyboard.
+            for mask in [None, Some(12)] {
+                let mut l = x11_open()?;
+                let lock = l.base + 1;
+                l.req32(1, 0, &[lock, 1, 0, sw | sh << 16, 1 << 16, 0, 0x0A00, 1, X11_KEYS | X11_BUTTONS]);
+                crate::gui::content::close_start_menu();
+                crate::gui::content::toggle_start_menu();
+                l.req32(8, 0, &[lock]);
+                let status = l.grab(lock, false, mask, false, 0)?;
+                x11_want!(status == 0 && !crate::gui::content::is_start_menu_open(), "status {}, or the menu is open", status);
+                xwm_click(60, sh as i32 - 200);
+                x11_want!(input_of(&mut l)? == [(4, 1), (5, 1)], "the click where the menu was");
+            }
+            // Nor does it open when the grab comes between the press on the start button and
+            // the message about it.
+            let bar = NativeWindow(crate::gui::desktop::create_taskbar());
+            let start = (40, sh as i32 - 20);
+            xwm_click(start.0, start.1);
+            x11_want!(crate::gui::content::is_start_menu_open(), "the start button does not work");
+            crate::gui::content::close_start_menu();
+            for mask in [None, Some(12)] {
+                let mut l = x11_open()?;
+                let lock = l.base + 1;
+                l.req32(1, 0, &[lock, 1, 0, sw | sh << 16, 1 << 16, 0, 0x0A00, 1, X11_KEYS | X11_BUTTONS]);
+                xwm_pointer(start.0, start.1, 0);
+                crate::drivers::mouse::set_state(start.0, start.1, 1);
+                crate::gui::input::pump_input();
+                l.req32(8, 0, &[lock]);
+                let status = l.grab(lock, false, mask, false, 0)?;
+                crate::gui::desktop::serve_input();
+                x11_want!(status == 0 && !crate::gui::content::is_start_menu_open(), "status {}, or the menu opened", status);
+                xwm_pointer(start.0, start.1, 0);
+            }
+            drop(bar);
         }
         desk.clean()
     }
