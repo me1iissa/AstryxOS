@@ -35,7 +35,8 @@ static CALCULATOR_HANDLE: spin::Mutex<Option<WindowHandle>> = spin::Mutex::new(N
 // launch_desktop — create the demo desktop layout
 // ---------------------------------------------------------------------------
 
-/// Focus an app window by name. Called from start menu click handler.
+/// Bring an app window to the front by name, also a minimized one.  Called from the
+/// start menu click handler.
 pub fn focus_app(name: &str) {
     let handle = match name {
         "explorer" => *EXPLORER_HANDLE.lock(),
@@ -46,13 +47,40 @@ pub fn focus_app(name: &str) {
         _ => None,
     };
     if let Some(h) = handle {
-        // Unminimize if needed
-        crate::wm::window::with_window_mut(h, |w| {
-            if w.state == crate::wm::window::WindowState::Minimized {
-                w.state = crate::wm::window::WindowState::Normal;
-            }
-        });
         crate::x11::frame::activate(h);
+    }
+}
+
+/// Let another window be the file explorer; returns the one that was.
+#[cfg(feature = "test-mode")]
+pub fn test_set_explorer(h: Option<WindowHandle>) -> Option<WindowHandle> {
+    core::mem::replace(&mut *EXPLORER_HANDLE.lock(), h)
+}
+
+/// Create the taskbar: borderless, at the bottom of the screen.
+pub fn create_taskbar() -> WindowHandle {
+    let (width, height) = crate::wm::desktop::screen_size();
+    let taskbar = crate::wm::create_window(
+        "Static", "Taskbar",
+        0, height.saturating_sub(TASKBAR_HEIGHT) as i32, width, TASKBAR_HEIGHT,
+        WindowStyle { no_activate: true, ..WindowStyle::borderless() },
+        None,
+    );
+    crate::msg::queue::create_queue(taskbar);
+    *TASKBAR_HANDLE.lock() = Some(taskbar);
+    taskbar
+}
+
+/// Draw the taskbar again if it is time to: it shows a clock, and the windows there
+/// are.  `last` is when that was done last.
+pub fn refresh_taskbar(last: &mut Option<u64>) {
+    let now = crate::arch::x86_64::irq::get_ticks();
+    if last.map_or(false, |t| now.wrapping_sub(t) < TASKBAR_TICKS) { return; }
+    *last = Some(now);
+    let taskbar = *TASKBAR_HANDLE.lock();
+    if let Some(tb) = taskbar {
+        crate::gui::content::render_taskbar(tb);
+        damage_window(Some(tb));
     }
 }
 
@@ -66,19 +94,8 @@ pub fn launch_desktop() {
     let (screen_width, screen_height) =
         crate::wm::desktop::with_desktop(|desk| (desk.width, desk.height));
 
-    // (b) Taskbar — borderless, pinned to the bottom of the screen.
-    let taskbar: WindowHandle = crate::wm::create_window(
-        "Static",
-        "Taskbar",
-        0,
-        (screen_height - TASKBAR_HEIGHT) as i32,
-        screen_width,
-        TASKBAR_HEIGHT,
-        WindowStyle::borderless(),
-        None,
-    );
-    crate::msg::queue::create_queue(taskbar);
-    *TASKBAR_HANDLE.lock() = Some(taskbar);
+    // (b) Taskbar.
+    let taskbar = create_taskbar();
 
     // 3×2 grid layout, 1920×1080-tuned, 20 px outer margin.
     //   Row 1 (y=20):  File Explorer 600×400  |  Text Editor 520×380  |  Settings 450×300
@@ -267,7 +284,7 @@ fn dispatch_desktop_message(hwnd: WindowHandle, msg: &Message) {
             if explorer_hwnd == Some(hwnd) {
                 crate::gui::content::explorer_click(cx, cy);
             } else if taskbar_hwnd == Some(hwnd) {
-                crate::gui::content::handle_taskbar_click(cx, cy);
+                crate::gui::content::handle_taskbar_click(hwnd, cx);
             } else if calc_hwnd == Some(hwnd) {
                 crate::gui::calculator::handle_click(cx, cy);
             } else {
@@ -483,14 +500,7 @@ impl DesktopLoop {
         }
 
         // 4. Re-render the taskbar periodically.
-        if self.last_taskbar.map_or(true, |t| now.wrapping_sub(t) >= TASKBAR_TICKS) {
-            self.last_taskbar = Some(now);
-            let taskbar = *TASKBAR_HANDLE.lock();
-            if let Some(tb) = taskbar {
-                crate::gui::content::render_taskbar(tb);
-                damage_window(Some(tb));
-            }
-        }
+        refresh_taskbar(&mut self.last_taskbar);
 
         // 5. Composite and display what changed, at the compositor's rate.
         crate::gui::compositor::compose_if_due();

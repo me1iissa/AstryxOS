@@ -47,6 +47,9 @@ pub struct WindowStyle {
     pub topmost: bool,
     pub child: bool,
     pub popup: bool,
+    /// Never the active window: a click raises it and nothing more.  The taskbar is
+    /// one, because its buttons act on the window that is active.
+    pub no_activate: bool,
 }
 
 impl WindowStyle {
@@ -63,6 +66,7 @@ impl WindowStyle {
             topmost: false,
             child: false,
             popup: false,
+            no_activate: false,
         }
     }
 
@@ -79,6 +83,7 @@ impl WindowStyle {
             topmost: false,
             child: false,
             popup: true,
+            no_activate: false,
         }
     }
 
@@ -95,6 +100,7 @@ impl WindowStyle {
             topmost: false,
             child: true,
             popup: false,
+            no_activate: false,
         }
     }
 
@@ -111,6 +117,7 @@ impl WindowStyle {
             topmost: false,
             child: false,
             popup: false,
+            no_activate: false,
         }
     }
 
@@ -132,7 +139,6 @@ impl WindowStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowState {
     Normal,
-    Minimized,
     Maximized,
     /// Over the whole screen, without a border.
     Fullscreen,
@@ -170,6 +176,9 @@ pub struct Window {
     pub client_height: u32,
     pub style: WindowStyle,
     pub state: WindowState,
+    /// Hidden until the user or its program brings it back.  It keeps its `state`
+    /// and its rectangle for then.
+    pub minimized: bool,
     /// Where the window goes back to when it is no longer maximized:
     /// (x, y, width, height).
     pub restore: Option<(i32, i32, u32, u32)>,
@@ -222,6 +231,7 @@ impl Window {
             client_height,
             style,
             state: WindowState::Normal,
+            minimized: false,
             restore: None,
             parent,
             children: Vec::new(),
@@ -253,6 +263,12 @@ impl Window {
     pub fn client_to_screen(&self, cx: i32, cy: i32) -> (i32, i32) {
         (cx + self.x + self.client_x, cy + self.y + self.client_y)
     }
+
+    /// Whether the window is on the screen, though others may cover it.
+    pub fn shown(&self) -> bool { self.style.visible && !self.minimized }
+
+    /// Whether the user can move and resize the window at the moment.
+    pub fn adjustable(&self) -> bool { self.state == WindowState::Normal && self.shown() }
 
     /// Mark the window as needing a repaint.
     pub fn invalidate(&mut self) {
@@ -334,7 +350,6 @@ pub fn create_window(
 /// size hints of the X window decide later whether it can be resized.
 pub fn create_frame(title: &str, x: i32, y: i32, width: u32, height: u32, xid: u32) -> WindowHandle {
     let style = WindowStyle {
-        has_minimize_button: false,
         has_maximize_button: false,
         resizable: false,
         ..WindowStyle::overlapped()
@@ -522,6 +537,14 @@ pub fn set_active_window(handle: WindowHandle) {
 
     desktop::with_desktop_mut(|desk| {
         desk.active_window = Some(handle);
+    });
+}
+
+/// This window is no longer the active one; then none is.
+pub fn clear_active_window(handle: WindowHandle) {
+    with_window_mut(handle, |w| w.focused = false);
+    desktop::with_desktop_mut(|desk| {
+        if desk.active_window == Some(handle) { desk.active_window = None; }
     });
 }
 

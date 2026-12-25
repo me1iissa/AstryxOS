@@ -1781,6 +1781,18 @@ pub fn run() -> ! {
     if test_xwm_grabs_of_others() { passed += 1; }
 
     total += 1;
+    if test_xwm_minimize() { passed += 1; }
+
+    total += 1;
+    if test_xwm_minimized_requests() { passed += 1; }
+
+    total += 1;
+    if test_xwm_minimize_input() { passed += 1; }
+
+    total += 1;
+    if test_xwm_taskbar() { passed += 1; }
+
+    total += 1;
     if test_xwm_own_title_bar() { passed += 1; }
 
     total += 1;
@@ -31281,7 +31293,7 @@ fn test_xwm_stacking_focus() -> bool {
             let got = xwm_screen(&points);
             x11_want!(got == [LOW, MID, MID, HIGH, HIGH, HIGH], "X between the two: {:x?}", got);
             // Of X: the title bar, right of the title, and the left border.
-            let frame_at = [(500, 180), (299, 450)];
+            let frame_at = [(470, 180), (299, 450)];
             let got = xwm_screen(&frame_at);
             x11_want!(got == INACTIVE, "the frame of an inactive X window: {:x?}", got);
             x11_want!(c.focus()?.1 == 0, "a native window is active and X has the focus {:#x}", c.focus()?.1);
@@ -31839,7 +31851,7 @@ fn test_xwm_manager() -> bool {
 
         let names = ["_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_WM_NAME", "_NET_ACTIVE_WINDOW",
             "_NET_CLOSE_WINDOW", "_NET_FRAME_EXTENTS", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
-            "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_MOVERESIZE"];
+            "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_HIDDEN", "_NET_WM_MOVERESIZE"];
         let got = xwm_property(&mut c, X11_ROOT, "_NET_SUPPORTED")?;
         x11_want!(got.as_deref() == Some(&names.map(x11_atom)[..]), "_NET_SUPPORTED: {:?}", got);
         // Requests about the manager's window: what they are answered with.
@@ -32431,6 +32443,15 @@ fn test_xwm_leave_fullscreen() -> bool {
             c.sync_clean()?;
             crate::gui::input::test_feed_scancodes(ALT_F11);
             x11_want!(xwm_frame(win) != whole && xwm_frame(above) == whole, "active: {:?}, on top: {:?}", xwm_frame(win), xwm_frame(above));
+
+            // A window with a title bar covers nothing, however large it is.
+            xwm_ask(&mut other, above, "_NET_WM_STATE", [0, x11_atom(full), 0, 1, 0]);
+            let huge = c.show(9, 1, (0, 0), (300, 200), 0);
+            c.req32(12, 0, &[huge, 15, 0, 0, sw, sh]);
+            let frame = Some((0, 0, sw + 2, sh + 34));
+            x11_want!(xwm_frame(huge) == frame, "the huge window: {:?}", xwm_frame(huge));
+            crate::gui::input::test_feed_scancodes(ALT_F11);
+            x11_want!(xwm_frame(huge) == frame, "Alt+F11 changed a window with a title bar: {:?}", xwm_frame(huge));
         }
         desk.clean()
     }
@@ -32543,8 +32564,632 @@ fn test_xwm_grabs_of_others() -> bool {
             xwm_pointer(600, 380, 0);
             x11_want!(xwm_frame(under) == Some((100, 100, 202, 134)), "with a button down: {:?}", xwm_frame(under));
             x11_want!(input_of(&mut c)? == [(4, 1), (5, 1)], "the press and the release in {:#x}", small);
+            // An InputOnly window over the screen hides nothing.
+            xwm_ask(&mut other, under, "_NET_WM_STATE", [1, full, 0, 1, 0]);
+            c.req32(1, 0, &[c.base + 3, 1, 0, sw | sh << 16, 2 << 16, 0, 0x0200, 1]);
+            c.req32(8, 0, &[c.base + 3]);
+            crate::gui::input::test_feed_scancodes(ALT_F11);
+            x11_want!(xwm_frame(under) == Some((100, 100, 202, 134)), "beneath an InputOnly window: {:?}", xwm_frame(under));
         }
         desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// The minimize button of the title bar of an X window.
+fn xwm_minimize(win: u32) -> X11Check {
+    let h = crate::x11::frame::test_frame(win).ok_or("no frame")?;
+    x11_want!(crate::wm::window::with_window(h, |w| w.style.has_minimize_button) == Some(true), "no minimize button");
+    let (x, y, w, _) = xwm_frame(win).ok_or("no frame")?;
+    xwm_click(x + w as i32 - 1 - 2 * 46 - 23, y + 16);
+    Ok(())
+}
+
+/// The codes of the events about a window's state since the last call: Expose 12,
+/// DestroyNotify 17, UnmapNotify 18, MapNotify 19.
+fn xwm_told(c: &mut X11TestClient, id: u32) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+    c.sync_clean()?;
+    Ok(c.events.drain(..).filter(|e| X11TestClient::u32_at(e, 4) == id && matches!(e[0] & 0x7F, 12 | 17..=19))
+        .map(|e| e[0]).collect())
+}
+
+/// Whether a window is minimized; its properties and map state must say the same.
+fn xwm_is_hidden(c: &mut X11TestClient, win: u32) -> Result<bool, alloc::string::String> {
+    crate::x11::frame::test_check()?;
+    let h = crate::x11::frame::test_frame(win).ok_or("no frame")?;
+    let hidden = crate::wm::window::with_window(h, |w| w.minimized).ok_or("no window")?;
+    let state = xwm_property(c, win, "WM_STATE")?;
+    x11_want!(state == Some(alloc::vec![if hidden { 3 } else { 1 }, 0]), "minimized {}, WM_STATE {:?}", hidden, state);
+    let says = xwm_property(c, win, "_NET_WM_STATE")?.map_or(false, |s| s.contains(&x11_atom("_NET_WM_STATE_HIDDEN")));
+    x11_want!(says == hidden, "minimized {}, _NET_WM_STATE_HIDDEN {}", hidden, says);
+    c.req32(3, 0, &[win]);
+    let viewable = c.answer().ok_or("no GetWindowAttributes reply")?[26] == 2;
+    x11_want!(viewable != hidden, "minimized {}, viewable {}", hidden, viewable);
+    Ok(hidden)
+}
+
+/// Minimize a window and bring it back, from each state and in every way there is.
+fn test_xwm_minimize() -> bool {
+    const NAME: &str = "X11 frames: minimize and restore, from normal, maximized and fullscreen";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        const GREEN: u32 = 0x22AA33;
+        const RED: u32 = 0xAA2233;
+        const VERT: &str = "_NET_WM_STATE_MAXIMIZED_VERT";
+        const HORZ: &str = "_NET_WM_STATE_MAXIMIZED_HORZ";
+        const FULL: &str = "_NET_WM_STATE_FULLSCREEN";
+        let desk = XwmTest::start();
+        {
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let below = NativeWindow::new("Below", (250, 150), (400, 300), RED);
+            let (mut c, mut other) = (x11_open()?, x11_open()?);
+            let win = c.create(1, 1, (300, 200), (200, 100), X11_STRUCTURE | X11_EXPOSURE);
+            c.req32(2, 0, &[win, 2, GREEN]);
+            c.req32(8, 0, &[win]);
+            let frame = crate::x11::frame::test_frame(win).ok_or("no frame")?;
+            let state = |c: &mut X11TestClient, action, a, b| xwm_ask(c, win, "_NET_WM_STATE", [action, x11_atom(a), x11_atom(b), 1, 0]);
+            let normal = (300, 200, 202, 134);
+            for (max, full, rect) in [(false, false, normal), (true, false, (0, 0, sw, sh - 40)), (false, true, (0, 0, sw, sh)), (true, true, (0, 0, sw, sh))] {
+                for how in ["map", "active", "desktop", "without memory"] {
+                    let what = alloc::format!("maximized {}, fullscreen {}, {}", max, full, how);
+                    if max { state(&mut c, 1, VERT, HORZ); }
+                    if full { state(&mut c, 1, FULL, FULL); }
+                    x11_want!(xwm_frame(win) == Some(rect) && c.focus()?.1 == win, "{}: {:?}", what, xwm_frame(win));
+                    x11_want!(xwm_screen(&[(400, 280)]) == [GREEN], "{}: not on the screen", what);
+                    xwm_told(&mut c, win)?;
+                    let before = xwm_property(&mut c, win, "_NET_WM_STATE")?.ok_or("no state")?;
+                    // By the button if there is one, or by the client; a second time does nothing.
+                    let bytes = crate::x11::draw::test_client_bytes();
+                    if full { xwm_ask(&mut c, win, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]); } else { xwm_minimize(win)?; }
+                    xwm_ask(&mut other, win, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]);
+                    let told = xwm_told(&mut c, win)?;
+                    x11_want!(told == [18], "{}: events {:?}", what, told);
+                    x11_want!(xwm_is_hidden(&mut c, win)?, "{}: not minimized", what);
+                    x11_want!(xwm_screen(&[(400, 280), (340, 216)]) == [RED; 2], "{}: still on the screen", what);
+                    // A click there is for the window beneath.
+                    xwm_click(400, 216);
+                    x11_want!(xwm_is_hidden(&mut c, win)?, "{}: brought back by a click where it was", what);
+                    x11_want!(crate::wm::window::get_active_window() == Some(below.0) && c.focus()?.1 == 0, "{}: the next window is not active", what);
+                    x11_want!(xwm_property(&mut c, X11_ROOT, "_NET_ACTIVE_WINDOW")? == Some(alloc::vec![0]), "{}: _NET_ACTIVE_WINDOW", what);
+                    x11_want!(crate::x11::draw::test_client_bytes() == bytes, "{}: the pixels are accounted for differently", what);
+                    let last = c.seq;
+                    let hog = if how == "without memory" { Some(xwm_hog()?) } else { None };
+                    match how {
+                        "map" => { c.req32(8, 0, &[win]); }
+                        "active" => xwm_ask(&mut other, win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]),
+                        _ => crate::x11::frame::activate(frame),
+                    }
+                    c.sync_clean()?;
+                    // They follow the last request the client has made.
+                    let numbers: alloc::vec::Vec<u16> = c.events.iter().map(|e| X11TestClient::u16_at(e, 2)).collect();
+                    x11_want!(numbers.iter().all(|&n| n == last + (how == "map") as u16), "{}: numbers {:?} after {}", what, numbers, last);
+                    let told = xwm_told(&mut c, win)?;
+                    x11_want!(told == [19, 12], "{}: events on the way back {:?}", what, told);
+                    x11_want!(!xwm_is_hidden(&mut c, win)? && xwm_frame(win) == Some(rect), "{}: back at {:?}", what, xwm_frame(win));
+                    x11_want!(xwm_property(&mut c, win, "_NET_WM_STATE")? == Some(before), "{}: another state", what);
+                    x11_want!(xwm_screen(&[(400, 280)]) == [GREEN], "{}: not on the screen again", what);
+                    x11_want!(crate::wm::window::get_active_window() == Some(frame) && c.focus()?.1 == win, "{}: not active", what);
+                    drop(hog);
+                    // The first rectangle is still behind the state.
+                    if full { state(&mut c, 0, FULL, FULL); }
+                    if max { state(&mut c, 0, VERT, HORZ); }
+                    x11_want!(xwm_frame(win) == Some(normal), "{}: then {:?}", what, xwm_frame(win));
+                }
+            }
+
+            // None is active if no other window is shown.
+            drop(below);
+            let others: alloc::vec::Vec<u64> = crate::wm::zorder::get_z_order().into_iter().filter(|&h| h != frame
+                && crate::wm::window::with_window(h, |w| w.shown()) == Some(true)).collect();
+            for &h in &others { crate::wm::window::with_window_mut(h, |w| w.style.visible = false); }
+            let clicked = xwm_minimize(win);
+            let active = crate::wm::window::get_active_window();
+            for &h in &others { crate::wm::window::with_window_mut(h, |w| w.style.visible = true); }
+            clicked?;
+            x11_want!(active.is_none(), "{:?} is active, and nothing is shown", active);
+            c.req32(8, 0, &[win]);
+
+            // A native window keeps its state, too.
+            let native = NativeWindow::new("Native", (700, 300), (300, 200), RED);
+            crate::x11::frame::activate(native.0);
+            xwm_click(1000 - 1 - 46 - 23, 316);
+            let at = crate::wm::get_window_rect(native.0).ok_or("no rectangle")?;
+            x11_want!(at.0 == 0 && at.2 == sw, "not maximized: {:?}", at);
+            xwm_click(sw as i32 - 1 - 2 * 46 - 23, 16);
+            let get = || crate::wm::window::with_window(native.0, |w| (w.minimized, w.state)).ok_or("no window");
+            x11_want!(get()? == (true, crate::wm::window::WindowState::Maximized), "native: {:?}", get()?);
+            x11_want!(crate::wm::window::get_active_window() == Some(frame) && c.focus()?.1 == win, "the X window is not active");
+            crate::x11::frame::activate(native.0);
+            x11_want!(get()? == (false, crate::wm::window::WindowState::Maximized) && crate::wm::get_window_rect(native.0) == Some(at), "native, back: {:?}", get()?);
+            // A narrow window has room to be dragged instead of the button.
+            for (n, width, has) in [(5, 197, false), (6, 198, true)] {
+                let w = c.show(n, 1, (300, 500), (width, 50), 0);
+                let h = crate::x11::frame::test_frame(w).ok_or("no frame")?;
+                let got = crate::wm::window::with_window(h, |w| w.style.has_minimize_button);
+                x11_want!(got == Some(has), "{} wide: button {:?}", width, got);
+                c.req32(12, 0, &[w, 4, 395 - width]);
+                let got = crate::wm::window::with_window(h, |w| w.style.has_minimize_button);
+                x11_want!(got == Some(!has), "{} wide after a change: button {:?}", 395 - width, got);
+            }
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// What clients can do with minimized windows, their own and others'.
+fn test_xwm_minimized_requests() -> bool {
+    const NAME: &str = "X11 frames: requests, hints and the end of a client while its window is minimized";
+    test_header!(NAME);
+    const ICONIFY: [u32; 5] = [3, 0, 0, 0, 0];
+    const FULL: &str = "_NET_WM_STATE_FULLSCREEN";
+    /// The synthetic UnmapNotify with which a client withdraws its window (ICCCM 4.1.4).
+    fn withdraw(c: &mut X11TestClient, win: u32) {
+        c.req32(25, 0, &[X11_ROOT, 0x18_0000, 18, X11_ROOT, win, 0, 0, 0, 0, 0]);
+    }
+    fn motif(c: &mut X11TestClient, win: u32, words: &[u32]) {
+        let mut body = alloc::vec![win, x11_atom("_MOTIF_WM_HINTS"), x11_atom("_MOTIF_WM_HINTS"), 32, words.len() as u32];
+        body.extend_from_slice(words);
+        c.req32(18, 0, &body);
+    }
+    fn run() -> X11Check {
+        const GREEN: u32 = 0x22AA33;
+        let desk = XwmTest::start();
+        {
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let (mut c, mut other) = (x11_open()?, x11_open()?);
+            let mut n = 0;
+            let mut minimized = |c: &mut X11TestClient| -> Result<u32, alloc::string::String> {
+                n += 1;
+                let win = c.create(n, 1, (300, 200), (200, 100), X11_STRUCTURE | X11_EXPOSURE);
+                c.req32(2, 0, &[win, 2, GREEN]);
+                c.req32(8, 0, &[win]);
+                xwm_ask(c, win, "WM_CHANGE_STATE", ICONIFY);
+                x11_want!(xwm_is_hidden(c, win)?, "not minimized");
+                xwm_told(c, win)?;
+                Ok(win)
+            };
+            // Withdrawn: no second UnmapNotify, no frame, no pixels, no state.  Then mapping
+            // it shows a new window.
+            for how in ["unmap", "message", "unmap subwindows"] {
+                let bytes = crate::x11::draw::test_client_bytes();
+                let win = minimized(&mut c)?;
+                let child = c.show(100, win, (0, 0), (50, 50), 0);
+                match how {
+                    "unmap" => { c.req32(10, 0, &[win]); }
+                    "message" => withdraw(&mut c, win),
+                    // That is for mapped windows.
+                    _ => {
+                        c.req32(11, 0, &[X11_ROOT]);
+                        x11_want!(xwm_is_hidden(&mut c, win)?, "withdrawn by UnmapSubwindows");
+                        c.req32(10, 0, &[win]);
+                    }
+                }
+                x11_want!(xwm_told(&mut c, win)?.is_empty(), "{}: told again", how);
+                x11_want!(xwm_frame(win).is_none() && xwm_geometry(&mut c, win)? == [300, 200, 200, 100], "{}: {:?}", how, xwm_frame(win));
+                x11_want!(crate::x11::draw::test_client_bytes() == bytes, "{}: {} bytes, before {}", how, crate::x11::draw::test_client_bytes(), bytes);
+                let state = (xwm_property(&mut c, win, "WM_STATE")?, xwm_property(&mut c, win, "_NET_WM_STATE")?);
+                x11_want!(state == (Some(alloc::vec![0, 0]), None), "{}: properties {:?}", how, state);
+                c.req32(8, 0, &[win]);
+                x11_want!(xwm_told(&mut c, win)? == [19, 12] && !xwm_is_hidden(&mut c, win)?, "{}: mapped again", how);
+                c.req32(4, 0, &[child]);
+                xwm_told(&mut c, win)?;
+                // The message works for a window that is mapped, too, and is then an unmap.
+                withdraw(&mut c, win);
+                let told = xwm_told(&mut c, win)?;
+                x11_want!(told == [18] && xwm_frame(win).is_none(), "{}: a mapped window by message: {:?}, {:?}", how, told, xwm_frame(win));
+                c.req32(4, 0, &[win]);
+            }
+
+            // Another client cannot take the window away, and can only bring it back.
+            let win = minimized(&mut c)?;
+            other.req32(10, 0, &[win]);
+            other.req32(11, 0, &[X11_ROOT]);
+            withdraw(&mut other, win);
+            x11_want!(xwm_is_hidden(&mut c, win)? && xwm_told(&mut c, win)?.is_empty(), "another client withdrew it");
+            // Requests that mean nothing here.
+            let shown = other.show(1, 1, (600, 500), (100, 100), 0);
+            for data in [[0; 5], [1, 0, 0, 0, 0], [4, 0, 0, 0, 0], [u32::MAX; 5]] {
+                for w in [win, shown] { xwm_ask(&mut other, w, "WM_CHANGE_STATE", data); }
+            }
+            x11_want!(!xwm_is_hidden(&mut other, shown)?, "minimized by a request for another state");
+            other.req32(4, 0, &[shown]);
+            for action in 0..4 { xwm_ask(&mut c, win, "_NET_WM_STATE", [action, x11_atom("_NET_WM_STATE_HIDDEN"), 0, 1, 0]); }
+            for id in [0, X11_ROOT, win + 77] { xwm_ask(&mut other, id, "WM_CHANGE_STATE", ICONIFY); withdraw(&mut other, id); }
+            other.sync()?;
+            other.events.clear();
+            x11_want!(xwm_is_hidden(&mut c, win)? && xwm_told(&mut c, win)?.is_empty(), "such a request changed something");
+            // Place, size, hints and state change behind the scenes.
+            c.req32(12, 0, &[win, 15, 400, 300, 260, 120]);
+            xwm_hints(&mut c, win, 0x20, &[(7, 260), (8, 120)]);
+            for words in [&[2, 0, 0, 0, 0][..], &[]] { motif(&mut c, win, words); }
+            x11_want!(xwm_is_hidden(&mut c, win)? && xwm_frame(win) == Some((400, 300, 262, 154)), "changed: {:?}", xwm_frame(win));
+            let active = crate::wm::window::get_active_window();
+            xwm_ask(&mut c, win, "_NET_WM_STATE", [1, x11_atom(FULL), 0, 1, 0]);
+            x11_want!(xwm_is_hidden(&mut c, win)? && crate::wm::window::get_active_window() == active, "fullscreen brought it back");
+            x11_want!(!xwm_told(&mut c, win)?.iter().any(|&e| matches!(e, 18 | 19)), "told that it was mapped or unmapped");
+            xwm_ask(&mut other, win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]);
+            x11_want!(!xwm_is_hidden(&mut c, win)? && xwm_frame(win) == Some((0, 0, sw, sh)), "back as fullscreen: {:?}", xwm_frame(win));
+            xwm_ask(&mut c, win, "_NET_WM_STATE", [0, x11_atom(FULL), 0, 1, 0]);
+            x11_want!(xwm_frame(win) == Some((400, 300, 262, 154)), "and normal again: {:?}", xwm_frame(win));
+
+            // A flood; there is one event for each change and no more.
+            xwm_told(&mut c, win)?;
+            for i in 0..300u32 {
+                xwm_ask(&mut other, win, "WM_CHANGE_STATE", ICONIFY);
+                if i % 3 != 0 { xwm_ask(&mut other, win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]); }
+                if i % 60 == 59 {
+                    let told = xwm_told(&mut c, win)?;
+                    let count = |code| told.iter().filter(|&&e| e == code).count();
+                    x11_want!((count(18), count(19)) == (40, 40), "a flood, at {}: {} and {}", i, count(18), count(19));
+                }
+            }
+            x11_want!(!xwm_is_hidden(&mut c, win)?, "after the flood");
+            c.req32(4, 0, &[win]);
+
+            // It starts minimized if its client wants that, by either request, and only then.
+            for (n, op, flags, value, want) in [(40, 8, 2, 3, true), (41, 9, 2, 3, true), (42, 8, 1, 3, false), (43, 8, 2, 1, false)] {
+                let win = c.create(n, 1, (300, 200), (200, 100), X11_STRUCTURE | X11_EXPOSURE);
+                c.req32(2, 0, &[win, 2, if n == 41 { 0xFF0000 } else { GREEN }]);
+                let hints = |c: &mut X11TestClient, len: usize| {
+                    let mut body = alloc::vec![win, 35, 35, 32, len as u32];
+                    body.extend_from_slice(&[flags, 0, value, 0, 0, 0, 0, 0, 0][..len]);
+                    c.req32(18, 0, &body);
+                };
+                hints(&mut c, 9);
+                if n == 41 {
+                    // A green pixmap for a background, which is only painted when it is shown.
+                    let (pixmap, gc) = (c.base + 60, c.base + 61);
+                    c.req32(53, 24, &[pixmap, 1, 8 | 8 << 16]);
+                    c.req32(55, 0, &[gc, pixmap, 4, GREEN]);
+                    c.req32(70, 0, &[pixmap, gc, 0, 8 | 8 << 16]);
+                    c.req32(2, 0, &[win, 1, pixmap]);
+                }
+                let active = crate::wm::window::get_active_window();
+                c.req32(op, 0, &[if op == 8 { win } else { X11_ROOT }]);
+                let told = xwm_told(&mut c, win)?;
+                x11_want!(xwm_is_hidden(&mut c, win)? == want && told.is_empty() == want, "hint {} {}: events {:?}", flags, value, told);
+                x11_want!(!want || crate::wm::window::get_active_window() == active, "it took the focus");
+                // The next request is meant to show it, whatever the hint says.
+                if want {
+                    if n == 40 { c.req32(8, 0, &[win]); } else { xwm_ask(&mut other, win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]); }
+                    x11_want!(xwm_told(&mut c, win)? == [19, 12] && !xwm_is_hidden(&mut c, win)?, "hint, opcode {}: not brought back", op);
+                    x11_want!(xwm_screen(&[(400, 280)]) == [GREEN], "not on the screen");
+                    // A hint cut short is none.
+                    c.req32(10, 0, &[win]);
+                    hints(&mut c, 2);
+                    c.req32(8, 0, &[win]);
+                    x11_want!(!xwm_is_hidden(&mut c, win)?, "a short hint counts");
+                }
+                c.req32(4, 0, &[win]);
+            }
+
+            // What was drawn is gone if the client is told to draw it again, and only then,
+            // in the window and in its child, in whatever way the window comes back.
+            for exposure in [X11_EXPOSURE, 0] {
+                for how in ["map", "map all", "active"] {
+                    let win = c.create(70, 1, (300, 200), (200, 100), X11_STRUCTURE | exposure);
+                    let child = c.create(71, win, (100, 0), (100, 100), X11_EXPOSURE ^ exposure);
+                    for w in [win, child] { c.req32(2, 0, &[w, 2, GREEN]); c.req32(8, 0, &[w]); }
+                    c.req32(55, 0, &[c.base + 72, win, 4, 0xAA2233]);
+                    for w in [win, child] { c.req32(70, 0, &[w, c.base + 72, 20 | 20 << 16, 40 | 40 << 16]); }
+                    let at = [(341, 273), (441, 273)];
+                    x11_want!(xwm_screen(&at) == [0xAA2233; 2], "not drawn");
+                    xwm_ask(&mut c, win, "WM_CHANGE_STATE", ICONIFY);
+                    match how {
+                        "map" => { c.req32(8, 0, &[win]); }
+                        "map all" => { c.req32(9, 0, &[X11_ROOT]); }
+                        _ => xwm_ask(&mut other, win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]),
+                    }
+                    let want = if exposure != 0 { [GREEN, 0xAA2233] } else { [0xAA2233, GREEN] };
+                    x11_want!(xwm_screen(&at) == want, "{}, exposure {:#x}: {:x?}", how, exposure, xwm_screen(&at));
+                    c.req32(4, 0, &[win]);
+                    c.req32(60, 0, &[c.base + 72]);
+                    c.sync_clean()?;
+                }
+            }
+
+            // It becomes override-redirect meanwhile: it is still a framed window, below a menu.
+            let win = minimized(&mut c)?;
+            let menu = c.base + 73;
+            c.req32(1, 0, &[menu, 1, 350 | 260 << 16, 60 | 40 << 16, 1 << 16, 0, 0x0A00, 1, X11_BUTTONS]);
+            c.req32(8, 0, &[menu]);
+            c.req32(2, 0, &[win, 0x200, 1]);
+            c.req32(8, 0, &[win]);
+            x11_want!(!xwm_is_hidden(&mut c, win)? && crate::wm::window::get_active_window() == crate::x11::frame::test_frame(win), "override-redirect: not active");
+            c.sync_clean()?;
+            c.events.clear();
+            xwm_click(370, 280);
+            c.sync_clean()?;
+            x11_want!(c.events.drain(..).any(|e| e[0] == 4 && X11TestClient::u32_at(&e, 12) == menu), "the click on the menu went elsewhere");
+            for w in [win, menu] { c.req32(4, 0, &[w]); }
+
+            // Destroyed, and the end of the desktop, with which it comes back.
+            let win = minimized(&mut c)?;
+            c.req32(4, 0, &[win]);
+            x11_want!(xwm_told(&mut c, win)? == [17], "destroyed");
+            crate::x11::frame::test_check()?;
+            let win = minimized(&mut c)?;
+            crate::x11::frame::set_enabled(false);
+            x11_want!(xwm_told(&mut c, win)?.contains(&19) && xwm_screen(&[(400, 250)]) == [GREEN], "lost with the desktop");
+            crate::x11::frame::set_enabled(true);
+            c.req32(4, 0, &[win]);
+            // A dialog stays where it is when its main window goes, with its own frame.
+            let main = minimized(&mut c)?;
+            let dialog = c.create(50, 1, (500, 400), (100, 100), 0);
+            c.req32(18, 0, &[dialog, 68, 33, 32, 1, main]);
+            c.req32(8, 0, &[dialog]);
+            x11_want!(xwm_is_hidden(&mut c, main)? && !xwm_is_hidden(&mut c, dialog)?, "mapping a dialog changed its main window");
+            c.req32(8, 0, &[main]);
+            xwm_ask(&mut c, main, "WM_CHANGE_STATE", ICONIFY);
+            x11_want!(xwm_is_hidden(&mut c, main)? && !xwm_is_hidden(&mut c, dialog)?, "the dialog went with its window");
+        }
+        // Both clients have gone, one with a minimized window.
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// Input that is under way when a window is minimized.
+fn test_xwm_minimize_input() -> bool {
+    const NAME: &str = "X11 frames: grabs, drags, buttons and keys when a window is minimized";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        let desk = XwmTest::start();
+        {
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let (mut c, mut other) = (x11_open()?, x11_open()?);
+            let win = c.show(1, 1, (300, 200), (200, 100), X11_STRUCTURE | X11_BUTTONS | X11_KEYS);
+            let frame = crate::x11::frame::test_frame(win).ok_or("no frame")?;
+            let hide = |c: &mut X11TestClient| xwm_ask(c, win, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]);
+            for held in ["the pointer", "the pointer, frozen", "the keyboard", "the keyboard, frozen", "a button", "a key"] {
+                xwm_pointer(400, 280, 0);
+                let status = match held {
+                    "the pointer" => c.grab(win, false, Some(12), false, 0)?,
+                    "the pointer, frozen" => c.grab(win, false, Some(12), true, 0)?,
+                    "the keyboard" => c.grab(win, false, None, false, 0)?,
+                    "the keyboard, frozen" => c.grab(win, false, None, true, 0)?,
+                    "a button" => { xwm_pointer(400, 280, 1); 0 }
+                    _ => { crate::gui::input::test_feed_scancodes(&[0x1E]); 0 }
+                };
+                x11_want!(status == 0, "no grab of {}", held);
+                hide(&mut c);
+                x11_want!(xwm_is_hidden(&mut c, win)?, "{}: not minimized", held);
+                for mask in [None, Some(4)] {
+                    let status = other.grab(X11_ROOT, false, mask, false, 0)?;
+                    x11_want!(status == 0, "{} is not given back: {}", held, status);
+                }
+                for op in [27, 32] { other.req32(op, 0, &[0]); }
+                other.sync_clean()?;
+                c.sync_clean()?;
+                c.events.clear();
+                xwm_pointer(400, 280, 0);
+                crate::gui::input::test_feed_scancodes(&[0x9E, 0x30, 0xB0]);
+                c.sync_clean()?;
+                x11_want!(!c.events.iter().any(|e| matches!(e[0], 2..=8)), "{}: a minimized window gets input", held);
+                other.req32(44, 0, &[]);
+                let down = other.answer().ok_or("no QueryKeymap reply")?;
+                x11_want!(down[8..40].iter().all(|&b| b == 0), "{}: keys are down", held);
+                other.req32(38, 0, &[X11_ROOT]);
+                let buttons = X11TestClient::u16_at(&other.answer().ok_or("no QueryPointer reply")?, 24) & 0x1F00;
+                x11_want!(buttons == 0, "{}: buttons {:#x}", held, buttons);
+                crate::x11::frame::activate(frame);
+                x11_want!(!xwm_is_hidden(&mut c, win)?, "{}: not back", held);
+            }
+            // A drag and a resize end where they are, and none begins for a hidden window.
+            for (x, y) in [(350, 216), xwm_grip((300, 200, 202, 134), (1, 1))] {
+                for button in [0, 1] { xwm_pointer(x, y, button); }
+                x11_want!(crate::gui::interaction::is_dragging(), "no drag");
+                hide(&mut c);
+                x11_want!(!crate::gui::interaction::is_dragging(), "the drag goes on");
+                for button in [1, 0] { xwm_pointer(x + 90, y + 90, button); }
+                x11_want!(xwm_frame(win) == Some((300, 200, 202, 134)), "dragged while minimized: {:?}", xwm_frame(win));
+                crate::gui::interaction::test_check()?;
+                crate::x11::frame::activate(frame);
+            }
+            for hidden_first in [true, false] {
+                for button in [0, 1] { xwm_pointer(400, 280, button); }
+                if hidden_first { hide(&mut c); }
+                xwm_ask(&mut c, win, "_NET_WM_MOVERESIZE", [400, 280, 8, 1, 1]);
+                if !hidden_first { hide(&mut c); }
+                for button in [1, 0] { xwm_pointer(480, 380, button); }
+                x11_want!(!crate::gui::interaction::is_dragging() && xwm_frame(win) == Some((300, 200, 202, 134)), "asked for, minimized first {}: {:?}", hidden_first, xwm_frame(win));
+                crate::x11::frame::activate(frame);
+            }
+            // The window is withdrawn while its button is clicked.
+            *crate::gui::interaction::TEST_MEANWHILE.lock() = Some(crate::x11::frame::test_unmanage);
+            xwm_minimize(win)?;
+            x11_want!(crate::gui::interaction::TEST_MEANWHILE.lock().take().is_none(), "no click");
+            c.req32(3, 0, &[win]);
+            x11_want!(c.answer().ok_or("no GetWindowAttributes reply")?[26] == 2, "withdrawn, and unmapped by the click");
+            for op in [10, 8] { c.req32(op, 0, &[win]); }
+            x11_want!(!xwm_is_hidden(&mut c, win)?, "not mapped again");
+
+            // Alt+F11 is for the topmost one that is shown.
+            const ALT_F11: &[u8] = &[0x38, 0x57, 0xD7, 0xB8];
+            let whole = Some((0, 0, sw, sh));
+            let full = x11_atom("_NET_WM_STATE_FULLSCREEN");
+            let above = other.show(1, 1, (500, 300), (200, 100), 0);
+            for (c, w) in [(&mut c, win), (&mut other, above)] { xwm_ask(c, w, "_NET_WM_STATE", [1, full, 0, 1, 0]); }
+            let native = NativeWindow::new("Native", (700, 300), (200, 100), 0);
+            xwm_ask(&mut other, above, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]);
+            crate::x11::frame::activate(native.0);
+            let order = crate::wm::zorder::get_z_order();
+            let place = |w| crate::x11::frame::test_frame(w).and_then(|h| order.iter().position(|&o| o == h));
+            x11_want!(place(above) > place(win), "the minimized window is not above the other one");
+            crate::gui::input::test_feed_scancodes(ALT_F11);
+            x11_want!((xwm_frame(win), xwm_frame(above)) == (Some((300, 200, 202, 134)), whole), "Alt+F11: {:?}, minimized {:?}", xwm_frame(win), xwm_frame(above));
+            // Now none covers the screen, and the key is the program's.
+            crate::x11::frame::activate(crate::x11::frame::test_frame(win).ok_or("no frame")?);
+            c.sync_clean()?;
+            c.events.clear();
+            crate::gui::input::test_feed_scancodes(ALT_F11);
+            c.sync_clean()?;
+            x11_want!(c.events.iter().filter(|e| e[0] == 2).count() == 2, "the program does not get the keys");
+            x11_want!(xwm_frame(above) == whole && xwm_is_hidden(&mut other, above)?, "a minimized window left fullscreen");
+            drop(native);
+
+            // A screen locker keeps the input and stays on top, whatever windows do beneath.
+            let mut l = x11_open()?;
+            let lock = l.base + 1;
+            l.req32(1, 0, &[lock, 1, 0, sw | sh << 16, 1 << 16, 0, 0x0A02, 0x553311, 1, X11_KEYS | X11_BUTTONS]);
+            l.req32(8, 0, &[lock]);
+            let status = l.grab(lock, false, None, false, 0)? + l.grab(lock, false, Some(12), false, 0)?;
+            x11_want!(status == 0, "no grab for the locker");
+            let bar = NativeWindow(crate::gui::desktop::create_taskbar());
+            crate::gui::content::render_taskbar(bar.0);
+            let at = crate::gui::content::test_button(frame).unwrap_or(300);
+            for what in ["minimized by a client", "restored by a client", "minimized", "activated", "fullscreen", "the taskbar"] {
+                let h = crate::x11::frame::test_frame(win).ok_or("no frame")?;
+                match what {
+                    "minimized by a client" => hide(&mut c),
+                    "restored by a client" => xwm_ask(&mut c, win, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]),
+                    "minimized" => crate::x11::frame::minimize(h),
+                    "activated" => crate::x11::frame::activate(h),
+                    "fullscreen" => xwm_ask(&mut c, win, "_NET_WM_STATE", [1, full, 0, 1, 0]),
+                    // Its button cannot be reached.
+                    _ => { l.sync_clean()?; }
+                }
+                let before = xwm_is_hidden(&mut c, win)?;
+                c.events.clear();
+                l.sync_clean()?;
+                l.events.clear();
+                crate::gui::input::test_feed_scancodes(&[0x1E, 0x9E]);
+                xwm_click(at, sh as i32 - 20);
+                l.sync_clean()?;
+                let got: alloc::vec::Vec<u8> = l.events.drain(..).map(|e| e[0]).filter(|e| matches!(e, 2..=5)).collect();
+                x11_want!(got == [2, 3, 4, 5], "{}: the locker got {:?}", what, got);
+                x11_want!(xwm_is_hidden(&mut c, win)? == before && !c.events.iter().any(|e| matches!(e[0], 2..=5)), "{}: the window got a click or a key", what);
+                let seen = xwm_screen(&[(400, 280), (at - 25, sh as i32 - 30)]); // not under the pointer
+                x11_want!(seen == [0x553311; 2], "{}: above the locker: {:x?}", what, seen);
+                for mask in [None, Some(4)] {
+                    let status = other.grab(X11_ROOT, false, mask, false, 0)?;
+                    x11_want!(status == 1, "{}: the locker lost a grab", what);
+                }
+            }
+        }
+        desk.clean()
+    }
+    x11_report(NAME, run())
+}
+
+/// The window buttons of the taskbar.
+fn test_xwm_taskbar() -> bool {
+    const NAME: &str = "Taskbar: a click activates, minimizes and restores windows, X and native ones";
+    test_header!(NAME);
+    fn run() -> X11Check {
+        use crate::wm::window::{get_active_window, with_window};
+        let desk = XwmTest::start();
+        {
+            let (sw, sh) = crate::wm::desktop::screen_size();
+            let bar = NativeWindow(crate::gui::desktop::create_taskbar());
+            let a = NativeWindow::new("A", (100, 500), (300, 200), 0);
+            let mut c = x11_open()?;
+            let win = c.show(1, 1, (300, 200), (200, 100), X11_STRUCTURE);
+            let frame = crate::x11::frame::test_frame(win).ok_or("no frame")?;
+            let click = |h: u64| -> X11Check {
+                let x = crate::gui::content::test_button(h).ok_or("no button")?;
+                xwm_click(x, sh as i32 - 20);
+                crate::x11::frame::test_check()?;
+                x11_want!(get_active_window() != Some(bar.0), "the taskbar is active");
+                Ok(())
+            };
+            let hidden = |h: u64| with_window(h, |w| w.minimized);
+            let on_top = || crate::wm::zorder::get_z_order().into_iter().rev().find(|&h| h != bar.0 && with_window(h, |w| w.shown()) == Some(true));
+            crate::gui::content::render_taskbar(bar.0);
+            for round in 0..2 {
+                for (h, next) in [(a.0, frame), (frame, a.0)] {
+                    click(h)?;
+                    x11_want!((get_active_window(), on_top()) == (Some(h), Some(h)), "round {}: not active and on top", round);
+                    x11_want!(c.focus()?.1 == if h == frame { win } else { 0 }, "round {}: the focus", round);
+                    click(h)?;
+                    x11_want!(hidden(h) == Some(true) && get_active_window() == Some(next), "round {}: not minimized", round);
+                    let at = [a.0, frame].map(crate::gui::content::test_button);
+                    x11_want!(at[0].is_some() && at[0] < at[1], "round {}: the buttons changed places", round);
+                    click(h)?;
+                    x11_want!(hidden(h) == Some(false) && get_active_window() == Some(h), "round {}: not restored", round);
+                }
+            }
+            // Elsewhere on the bar, and between two buttons, nothing happens, except that the
+            // bar comes to the front.
+            let x = crate::gui::content::test_button(frame).ok_or("no button")?;
+            let first = crate::gui::content::test_button(a.0).ok_or("no button")?;
+            // The buttons are next to each other: `a` is the window before.
+            for x in [first + (x - first) / 2, x + 61, sw as i32 - 30, 90] {
+                xwm_click(x, sh as i32 - 20);
+                x11_want!((get_active_window(), hidden(frame), hidden(a.0)) == (Some(frame), Some(false), Some(false)), "a click at {}", x);
+            }
+            x11_want!(crate::wm::zorder::get_z_order().last() == Some(&bar.0), "the taskbar is not in front");
+            crate::gui::content::handle_taskbar_click(a.0, x);
+            x11_want!(get_active_window() == Some(frame) && hidden(frame) == Some(false), "a click on a bar that is not drawn");
+            crate::x11::frame::activate(bar.0);
+            x11_want!(get_active_window() == Some(frame), "activated the taskbar");
+
+            // The window goes while its button is clicked, and after it was drawn.
+            for (n, how) in [(2, "withdrawn"), (3, "gone"), (4, "destroyed"), (5, "disconnected")] {
+                for minimized in [false, true] {
+                    let mut d = x11_open()?;
+                    let w = d.show(n, 1, (600, 200), (200, 100), 0);
+                    let native = NativeWindow::new("Going", (600, 500), (200, 100), 0);
+                    let h = if how == "gone" { native.0 } else { crate::x11::frame::test_frame(w).ok_or("no frame")? };
+                    if minimized { crate::x11::frame::minimize(h); }
+                    crate::gui::content::render_taskbar(bar.0);
+                    let x = crate::gui::content::test_button(h).ok_or("no button")?;
+                    match how {
+                        "withdrawn" => *crate::gui::interaction::TEST_MEANWHILE.lock() = Some(crate::x11::frame::test_unmanage),
+                        "gone" => *crate::gui::interaction::TEST_MEANWHILE.lock() = Some(|h| crate::x11::frame::close_native(h)),
+                        "destroyed" => { d.req32(4, 0, &[w]); }
+                        _ => {}
+                    }
+                    let mut d = Some(d);
+                    if how == "disconnected" { d = None; crate::x11::poll(); }
+                    let before = (hidden(frame), hidden(a.0));
+                    xwm_click(x, sh as i32 - 20);
+                    x11_want!(crate::gui::interaction::TEST_MEANWHILE.lock().take().is_none(), "{}: no click", how);
+                    x11_want!((hidden(frame), hidden(a.0)) == before, "{}: another window was clicked", how);
+                    x11_want!(get_active_window() != Some(h) && get_active_window().map_or(true, |h| hidden(h).is_some()), "{}: a window that has gone is active", how);
+                    if let Some(mut d) = d {
+                        if how != "destroyed" { d.req32(4, 0, &[w]); }
+                        d.sync_clean()?;
+                    }
+                    crate::x11::poll();
+                    crate::x11::frame::test_check().map_err(|e| alloc::format!("{}: {}", how, e))?;
+                }
+            }
+
+            // More windows than room: narrower, then the minimized ones first.
+            let many: alloc::vec::Vec<NativeWindow> = (0..60).map(|i| NativeWindow::new("Many", (100 + i, 100), (120, 60), 0)).collect();
+            let shown = |h: u64| crate::gui::content::test_button(h).is_some();
+            crate::gui::content::render_taskbar(bar.0);
+            let count = many.iter().filter(|w| shown(w.0)).count();
+            x11_want!(count > 0 && !shown(many[59].0), "{} of 60 have a button", count);
+            for w in &many { if let Some(x) = crate::gui::content::test_button(w.0) { x11_want!(x > 96 && x + 22 <= sw as i32 - 80, "a button at {}", x); } }
+            crate::x11::frame::minimize(many[59].0);
+            crate::gui::content::render_taskbar(bar.0);
+            x11_want!(shown(many[59].0), "a minimized window is lost");
+            click(many[59].0)?;
+            x11_want!(get_active_window() == Some(many[59].0), "not brought back");
+            for w in &many { crate::x11::frame::minimize(w.0); }
+            crate::gui::content::render_taskbar(bar.0);
+            for _ in 0..60 {
+                if let Some(w) = many.iter().find(|w| hidden(w.0) == Some(true) && shown(w.0)) { click(w.0)?; }
+            }
+            x11_want!(many.iter().all(|w| hidden(w.0) == Some(false)), "some cannot be brought back");
+        }
+        desk.clean()?;
+        // The start menu brings a window back, too, with X windows framed or not.
+        for framing in [true, false] {
+            crate::x11::frame::set_enabled(framing);
+            let native = NativeWindow::new("Native", (700, 300), (300, 200), 0);
+            crate::x11::frame::activate(native.0);
+            crate::x11::frame::minimize(native.0);
+            x11_want!(get_active_window() != Some(native.0), "active although minimized, framing {}", framing);
+            let old = crate::gui::desktop::test_set_explorer(Some(native.0));
+            crate::gui::desktop::focus_app("explorer");
+            crate::gui::desktop::test_set_explorer(old);
+            x11_want!(with_window(native.0, |w| w.shown()) == Some(true) && get_active_window() == Some(native.0), "not back from the start menu, framing {}", framing);
+        }
+        Ok(())
     }
     x11_report(NAME, run())
 }

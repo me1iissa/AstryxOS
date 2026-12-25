@@ -30,6 +30,8 @@ const COLOR_MUTED: u32 = 0xFF808080;
 const COLOR_ACCENT: u32 = 0xFF50C878;
 const COLOR_TASKBAR_BG: u32 = 0xFF1A1A2E;
 const COLOR_TASKBAR_TEXT: u32 = 0xFFCCCCCC;
+/// The title of a minimized window.
+const COLOR_TASKBAR_MINIMIZED: u32 = 0xFF77778C;
 const COLOR_TASKBAR_ACTIVE: u32 = 0xFF2D5AA0;
 const COLOR_TASKBAR_BUTTON: u32 = 0xFF252540;
 const COLOR_SEPARATOR: u32 = 0xFF404040;
@@ -371,17 +373,22 @@ pub fn render_start_menu_to_backbuffer(buf: &mut [u32], sw: u32, sh: u32) {
     }
 }
 
-/// Handle a click on the taskbar at client coordinates (cx, cy).
-/// Returns true if the click was consumed (e.g., start button toggled).
-pub fn handle_taskbar_click(cx: i32, _cy: i32) -> bool {
+/// Handle a click on the taskbar `bar` at this distance from its left edge.
+pub fn handle_taskbar_click(bar: WindowHandle, cx: i32) {
     // Start button area: x 4..84
-    if cx >= 4 && cx < 84 {
-        toggle_start_menu();
-        return true;
-    }
+    if cx >= 4 && cx < 84 { return toggle_start_menu(); }
     // Click somewhere else on the taskbar → close start menu
     close_start_menu();
-    false
+    let window = {
+        let shown = TASKBAR_BUTTONS.lock();
+        let at = cx - BUTTONS_X;
+        if shown.bar != bar || at < 0 || at % shown.pitch >= shown.pitch - BUTTON_GAP { return; }
+        shown.windows.get((at / shown.pitch) as usize).copied()
+    };
+    if let Some(h) = window {
+        crate::x11::frame::taskbar_clicked(h);
+        render_taskbar(bar);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -698,6 +705,41 @@ pub fn render_settings(handle: WindowHandle) {
 // Taskbar
 // ---------------------------------------------------------------------------
 
+/// Where the window buttons begin, the space between two, and the greatest and the
+/// least distance from one to the next.
+const BUTTONS_X: i32 = 96;
+const BUTTON_GAP: i32 = 4;
+const PITCH_MAX: i32 = 124;
+const PITCH_MIN: i32 = 48;
+
+/// The window buttons as they were last drawn.  A click is meant for what the user
+/// sees, whatever windows have come or gone since.
+struct TaskbarButtons { bar: WindowHandle, pitch: i32, windows: Vec<WindowHandle> }
+
+static TASKBAR_BUTTONS: spin::Mutex<TaskbarButtons> =
+    spin::Mutex::new(TaskbarButtons { bar: 0, pitch: PITCH_MAX, windows: Vec::new() });
+
+/// The middle of the button of a window, as it was last drawn.
+#[cfg(feature = "test-mode")]
+pub fn test_button(h: WindowHandle) -> Option<i32> {
+    let shown = TASKBAR_BUTTONS.lock();
+    let i = shown.windows.iter().position(|&w| w == h)?;
+    Some(BUTTONS_X + i as i32 * shown.pitch + (shown.pitch - BUTTON_GAP) / 2)
+}
+
+/// Choose the windows (handle, minimized, title) that get a button in `room` pixels, in
+/// the order they were created, and return the distance from one button to the next.
+///
+/// Many windows make the buttons narrow.  If there are too many even for that, the
+/// minimized ones come first: they can be reached in no other way, and each one
+/// that is brought back makes room for the next.
+fn fit_buttons(windows: &mut Vec<(WindowHandle, bool, String)>, room: i32) -> i32 {
+    windows.sort_unstable_by_key(|w| (!w.1, w.0));
+    windows.truncate((room / PITCH_MIN).max(1) as usize);
+    windows.sort_unstable_by_key(|w| w.0);
+    (room / windows.len().max(1) as i32).min(PITCH_MAX).max(PITCH_MIN)
+}
+
 /// Render the taskbar window content (logo + window buttons).
 pub fn render_taskbar(handle: WindowHandle) {
     let (cw, ch) = match window::with_window(handle, |w| (w.client_width, w.client_height)) {
@@ -718,40 +760,27 @@ pub fn render_taskbar(handle: WindowHandle) {
     draw_filled_rect(&mut surface, stride, 4, 4, start_w, ch - 8, COLOR_TASKBAR_BUTTON);
     draw_text(&mut surface, stride, 14, (ch as i32 - FONT_H as i32) / 2, "AstryxOS", 0xFF50C878, 10);
 
-    // Window buttons (from z-order, skip taskbar itself)
-    let z_order = crate::wm::zorder::get_z_order();
-    let mut btn_x: i32 = start_w as i32 + 16;
-    let btn_h = ch - 8;
-
-    for &wh in z_order.iter() {
-        let info = window::with_window(wh, |w| {
-            (w.title.clone(), w.focused, w.style.has_title_bar || w.content != window::Content::Surface, w.handle)
-        });
-        let (title, focused, has_tb, _h) = match info {
-            Some(i) => i,
-            None => continue,
-        };
-        // Skip the taskbar itself and windows without title bars.
-        if !has_tb {
-            continue;
-        }
-
-        let btn_w: u32 = 120;
-        if btn_x + btn_w as i32 + 8 > cw as i32 - 80 {
-            break;
-        }
-
-        let btn_bg = if focused { COLOR_TASKBAR_ACTIVE } else { COLOR_TASKBAR_BUTTON };
-        draw_filled_rect(&mut surface, stride, btn_x, 4, btn_w, btn_h, btn_bg);
+    let active = window::get_active_window();
+    // Windows without a title bar, like the taskbar itself, get no button.
+    let mut windows: Vec<(WindowHandle, bool, String)> = crate::wm::zorder::get_z_order().into_iter()
+        .filter_map(|h| window::with_window(h, |w| (w.style.visible && (w.style.has_title_bar || w.content != window::Content::Surface))
+            .then(|| (h, w.minimized, w.title.clone()))).flatten())
+        .collect();
+    // Up to the clock.
+    let pitch = fit_buttons(&mut windows, cw as i32 - 80 - 4 - BUTTONS_X);
+    let btn_w = pitch - BUTTON_GAP;
+    for (i, (wh, minimized, title)) in windows.iter().enumerate() {
+        let btn_x = BUTTONS_X + i as i32 * pitch;
+        let btn_bg = if active == Some(*wh) { COLOR_TASKBAR_ACTIVE } else { COLOR_TASKBAR_BUTTON };
+        draw_filled_rect(&mut surface, stride, btn_x, 4, btn_w as u32, ch - 8, btn_bg);
 
         // Title text (clamp to button width)
-        let max_chars = ((btn_w - 10) / FONT_W) as usize;
-        let display = crate::gui::compositor::fit_title(&title, max_chars);
+        let max_chars = ((btn_w - 10) / FONT_W as i32).max(0) as usize;
         let ty = (ch as i32 - FONT_H as i32) / 2;
-        draw_text(&mut surface, stride, btn_x + 6, ty, display, COLOR_TASKBAR_TEXT, max_chars + 1);
-
-        btn_x += btn_w as i32 + 4;
+        let color = if *minimized { COLOR_TASKBAR_MINIMIZED } else { COLOR_TASKBAR_TEXT };
+        draw_text(&mut surface, stride, btn_x + 6, ty, title, color, max_chars);
     }
+    *TASKBAR_BUTTONS.lock() = TaskbarButtons { bar: handle, pitch, windows: windows.iter().map(|w| w.0).collect() };
 
     // Clock area on the right — show HH:MM:SS from uptime
     let snap = crate::perf::snapshot();

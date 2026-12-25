@@ -358,6 +358,9 @@ fn process_mouse(state: &InputState, mx: i32, my: i32, buttons: u8, prev_buttons
 
 /// Handle focus / z-order changes when the user clicks a window.
 fn handle_focus_change(new_handle: WindowHandle) {
+    if window::with_window(new_handle, |w| w.style.no_activate) == Some(true) {
+        return frame::activate(new_handle); // only raises it
+    }
     let current_active = window::get_active_window();
 
     let already_active = match current_active {

@@ -161,7 +161,7 @@ pub(super) fn handle(fd: u64, data: &[u8], seq: u16) -> bool {
         OP_SET_SELECTION_OWNER => set_selection_owner(srv, fd, data),
         OP_GET_SELECTION_OWNER => get_selection_owner(srv, fd, data, seq),
         OP_CONVERT_SELECTION   => convert_selection(srv, fd, data),
-        _                      => send_event(srv, data),
+        _                      => send_event(srv, fd, data),
     };
     if let Err((code, value)) = result {
         if let Some(c) = srv.clients.iter().flatten().find(|c| c.fd == fd) {
@@ -365,7 +365,7 @@ fn convert_selection(srv: &mut Server, fd: u64, data: &[u8]) -> Result<(), Refus
 
 // ── SendEvent ────────────────────────────────────────────────────────────────
 
-fn send_event(srv: &mut Server, data: &[u8]) -> Result<(), Refusal> {
+fn send_event(srv: &mut Server, fd: u64, data: &[u8]) -> Result<(), Refusal> {
     let (propagate, destination, mut mask) = (data[1], r32(data, 4), r32(data, 8));
     let mut ev = [0u8; 32];
     ev.copy_from_slice(&data[12..44]);
@@ -398,8 +398,7 @@ fn send_event(srv: &mut Server, data: &[u8]) -> Result<(), Refusal> {
     // EWMH: what is meant for the window manager goes to the root, for those who
     // select one of these.
     const TO_MANAGER: u32 = proto::EVENT_MASK_SUBSTRUCTURE_NOTIFY | proto::EVENT_MASK_SUBSTRUCTURE_REDIRECT;
-    let asks = destination == proto::ROOT_WINDOW_ID && mask & TO_MANAGER != 0 && srv.manager.is_some()
-        && code == proto::EVENT_CLIENT_MESSAGE && ev[1] == 32;
+    let to_manager = destination == proto::ROOT_WINDOW_ID && mask & TO_MANAGER != 0 && srv.manager.is_some();
 
     if mask == 0 {
         // To the client that created the window; nobody created the root.
@@ -412,6 +411,15 @@ fn send_event(srv: &mut Server, data: &[u8]) -> Result<(), Refusal> {
         mask &= !srv.window(w).map_or(0, |(_, d)| d.do_not_propagate & DEVICE_EVENTS);
         if mask == 0 { break; }
     }
-    if asks { ewmh::request(srv, r32(&ev, 4), r32(&ev, 8), [12, 16, 20, 24, 28].map(|o| r32(&ev, o))); }
+    match code {
+        proto::EVENT_CLIENT_MESSAGE if to_manager && ev[1] == 32 =>
+            ewmh::request(srv, r32(&ev, 4), r32(&ev, 8), [12, 16, 20, 24, 28].map(|o| r32(&ev, o))),
+        // The window the event is about; the one it is reported to is the root.
+        proto::EVENT_UNMAP_NOTIFY if to_manager => {
+            let id = r32(&ev, 8);
+            if srv.clients.iter().flatten().any(|c| c.fd == fd && c.owns_id(id)) { draw::withdraw(srv, id); }
+        }
+        _ => {}
+    }
     Ok(())
 }

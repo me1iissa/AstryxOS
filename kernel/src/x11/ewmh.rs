@@ -13,7 +13,8 @@
 //! frame has no effect.
 //!
 //! The rules are those of the Extended Window Manager Hints (EWMH) and of the
-//! ICCCM: sections 2.8 (manager selections), 4.1.3.1 (WM_STATE) and 4.3.
+//! ICCCM: sections 2.8 (manager selections), 4.1.2.4 (WM_HINTS), 4.1.3.1 (WM_STATE),
+//! 4.1.4 (changes of state) and 4.3.
 //! _MOTIF_WM_HINTS, from the Motif toolkit, is how a client that draws its own title
 //! bar asks for a window without one.
 
@@ -28,10 +29,11 @@ use proto::ROOT_WINDOW_ID as ROOT;
 pub(super) const WM_WINDOW: u32 = 0x100;
 
 /// What the desktop's window manager honours or sets.
-const SUPPORTED: [u32; 11] = [
+const SUPPORTED: [u32; 12] = [
     ATOM_NET_SUPPORTED, ATOM_NET_SUPPORTING_WM_CHECK, ATOM_NET_WM_NAME, ATOM_NET_ACTIVE_WINDOW,
     ATOM_NET_CLOSE_WINDOW, ATOM_NET_FRAME_EXTENTS, ATOM_NET_WM_STATE, ATOM_NET_WM_STATE_MAX_VERT,
-    ATOM_NET_WM_STATE_MAX_HORZ, ATOM_NET_WM_STATE_FULLSCREEN, ATOM_NET_WM_MOVERESIZE,
+    ATOM_NET_WM_STATE_MAX_HORZ, ATOM_NET_WM_STATE_FULLSCREEN, ATOM_NET_WM_STATE_HIDDEN,
+    ATOM_NET_WM_MOVERESIZE,
 ];
 
 /// Whether [`Server::asked`] may hold something: the input pump looks on every pass.
@@ -128,11 +130,21 @@ pub(super) fn first_state(w: &WindowData) -> (bool, bool) {
     meant(|state| list.chunks_exact(4).any(|a| r32(a, 0) == state))
 }
 
-/// Say in _NET_WM_STATE what state a window is in.
-pub(super) fn publish_state(srv: &mut Server, id: u32, (max, full): (bool, bool)) {
-    let mut list = [0; 3];
+/// Whether a client wants its window minimized when it is mapped (initial_state in
+/// WM_HINTS).
+pub(super) fn starts_minimized(w: &WindowData) -> bool {
+    const STATE_HINT: u32 = 1 << 1;
+    matches!(w.properties.get(ATOM_WM_HINTS),
+        Some((_, 32, v)) if v.len() >= 12 && r32(v, 0) & STATE_HINT != 0 && r32(v, 8) == frame::ICONIC)
+}
+
+/// Say in _NET_WM_STATE what state a window is in.  `hidden` means minimized: only the
+/// window manager sets that, and a request of a client for it has no effect (EWMH).
+pub(super) fn publish_state(srv: &mut Server, id: u32, (max, full): (bool, bool), hidden: bool) {
+    let mut list = [0; 4];
     let mut n = 0;
-    for (on, state) in [(max, ATOM_NET_WM_STATE_MAX_VERT), (max, ATOM_NET_WM_STATE_MAX_HORZ), (full, ATOM_NET_WM_STATE_FULLSCREEN)] {
+    for (on, state) in [(max, ATOM_NET_WM_STATE_MAX_VERT), (max, ATOM_NET_WM_STATE_MAX_HORZ), (full, ATOM_NET_WM_STATE_FULLSCREEN),
+        (hidden, ATOM_NET_WM_STATE_HIDDEN)] {
         if on { list[n] = state; n += 1; }
     }
     publish(srv, id, ATOM_NET_WM_STATE, ATOM_ATOM, &list[..n]);
@@ -187,6 +199,7 @@ pub(super) fn request(srv: &mut Server, id: u32, kind: u32, data: [u32; 5]) {
         // A request older than the last change of the focus comes too late, as in
         // SetInputFocus.
         ATOM_NET_ACTIVE_WINDOW => if let Some(time) = input::focus_time(srv, data[1]) { frame::bring_up(srv, id, time); },
+        ATOM_WM_CHANGE_STATE if data[0] == frame::ICONIC => frame::iconify(srv, id),
         ATOM_NET_CLOSE_WINDOW => frame::close(srv, id),
         ATOM_NET_WM_MOVERESIZE => move_resize(srv, id, data[2], data[3]),
         ATOM_NET_WM_STATE => change_state(srv, id, data[0], [data[1], data[2]]),
