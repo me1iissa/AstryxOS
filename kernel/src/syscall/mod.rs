@@ -6242,11 +6242,11 @@ pub(crate) fn sys_sigprocmask(how: u32, new_mask: u64) -> i64 {
 }
 
 /// End the process as signal(7) has it for a signal frame that cannot be
-/// accessed: SIGSEGV, whatever the action or the mask for it.
-fn sigreturn_unreadable(addr: u64) -> ! {
+/// accessed, or leads out of user memory: SIGSEGV, whatever the action or the mask for it.
+fn sigreturn_refused(why: &str, addr: u64) -> ! {
     crate::serial_println!(
-        "[SIGNAL] Process {} sigreturn: cannot read the signal frame at {:#x}; terminating with SIGSEGV",
-        crate::proc::current_pid_lockless(), addr
+        "[SIGNAL] Process {} sigreturn: {} {:#x}; terminating with SIGSEGV",
+        crate::proc::current_pid_lockless(), why, addr
     );
     crate::proc::exit_group_signaled(crate::signal::SIGSEGV, -(crate::signal::SIGSEGV as i64));
 }
@@ -6283,9 +6283,14 @@ pub(crate) fn sys_sigreturn() -> i64 {
         core::slice::from_raw_parts_mut(image.as_mut_ptr() as *mut u8, core::mem::size_of_val(&image))
     };
     if crate::mm::uaccess::copy_in_user(bytes, frame_base).is_err() {
-        sigreturn_unreadable(frame_base);
+        sigreturn_refused("cannot read the signal frame at", frame_base);
     }
-    let frame_ptr = image.as_ptr() as *const crate::signal::SignalFrame;
+    let frame_ptr = image.as_mut_ptr() as *mut crate::signal::SignalFrame;
+    // SAFETY: `image` has the size and alignment of a SignalFrame, which holds
+    // nothing but integers.
+    if !unsafe { (*frame_ptr).load_ucontext(frame_base) } {
+        sigreturn_refused("cannot read the context of the signal frame at", frame_base);
+    }
 
     let (sig_num, saved_mask, saved_rsp, saved_r15, saved_r14, saved_r13,
          saved_r12, saved_rbx, saved_rbp, saved_r11, saved_rcx, saved_rax,
@@ -6328,17 +6333,15 @@ pub(crate) fn sys_sigreturn() -> i64 {
     // Both instructions raise #GP *in the kernel* on a non-canonical target
     // (Intel SDM Vol. 2B SYSRET, Vol. 3A §6.14.4), which unprivileged
     // userspace could otherwise use to force a kernel fault — CWE-617
-    // (reachable assertion) via a crafted signal frame.  Reject the frame
-    // instead; the caller resumes at the trampoline's trap instruction.
+    // (reachable assertion) via a crafted signal frame, or a handler that
+    // changes its ucontext_t.  There is nowhere to go back to: the process ends,
+    // as it would at once if the return were made.
     // Same bound as `signal::is_installable_handler` applies at sigaction(2)
     // registration time — together they keep every value that can reach
     // SYSRETQ/IRETQ inside the canonical user half.
     if saved_rip >= USER_VA_LIMIT || saved_rsp >= USER_VA_LIMIT {
-        crate::serial_println!(
-            "[SIGNAL] sigreturn: rejecting frame with non-user rip={:#x} rsp={:#x}",
-            saved_rip, saved_rsp
-        );
-        return -crate::subsys::linux::errno::EFAULT;
+        let bad = if saved_rip >= USER_VA_LIMIT { saved_rip } else { saved_rsp };
+        sigreturn_refused("the saved RIP or RSP is not a user address:", bad);
     }
 
     // Restore the interrupted FPU/SSE/AVX register file that signal delivery
@@ -6351,7 +6354,7 @@ pub(crate) fn sys_sigreturn() -> i64 {
     // be read ends the process like the frame itself (skip on fpstate == 0: the
     // handler saved none).
     if fpstate != 0 && unsafe { crate::arch::x86_64::fpu_restore_from_user(fpstate) }.is_err() {
-        sigreturn_unreadable(fpstate);
+        sigreturn_refused("cannot read the floating-point state at", fpstate);
     }
 
     crate::serial_println!(

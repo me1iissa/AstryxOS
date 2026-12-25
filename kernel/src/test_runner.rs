@@ -13253,7 +13253,7 @@ fn test_signal_frame_stack_pages() -> bool {
     for case in [
         "untouched", "untouched-siginfo", "untouched-nested", "untouched-fault",
         "shared-child", "shared-parent", "children", "threads",
-        "fault-and-fork", "registers", "unwritable", "unreadable",
+        "fault-and-fork", "registers", "unwritable", "unreadable", "context",
     ] {
         let Some(pid) = blocked_user_process("signal_frame_test", &elf_data, &["signal_frame_test", case]) else {
             test_println!("  {}: cannot start the program", case);

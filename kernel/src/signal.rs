@@ -226,6 +226,44 @@ const _SIGNAL_FRAME_SIZE_CHECK: () = {
     assert!(core::mem::size_of::<SignalFrame>() == 176);
 };
 
+/// In `SignalFrame::sig_num`: a filled-in `ucontext_t` follows, and the context to
+/// go back to is taken from there.
+const HAS_UCONTEXT: u64 = 1 << 32;
+
+impl SignalFrame {
+    /// The handler was installed with SA_SIGINFO: replace the saved registers and
+    /// the saved blocked set by those in the `ucontext_t` it was given, which it
+    /// may have changed (sigaction(2), `<ucontext.h>`).  `base` is the address of
+    /// the frame that `self` is a copy of.  Returns `false` if it is unreadable.
+    ///
+    /// The segment registers are not looked at: a return is always to the user
+    /// segments.  All else comes from the program, like the frame itself, and the
+    /// caller checks it as such.
+    #[inline(never)]
+    pub fn load_ucontext(&mut self, base: u64) -> bool {
+        if self.sig_num & HAS_UCONTEXT == 0 {
+            return true;
+        }
+        self.sig_num &= !HAS_UCONTEXT;
+        let mut uc = [0u64; UCONTEXT_SIZE as usize / 8];
+        // SAFETY: the bytes of a local array of integers.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(uc.as_mut_ptr() as *mut u8, UCONTEXT_SIZE as usize)
+        };
+        if crate::mm::uaccess::copy_in_user(bytes, base.wrapping_add(FRAME_UC_OFFSET)).is_err() {
+            return false;
+        }
+        let gregs = &uc[core::mem::offset_of!(UContext, gregs) / 8..];
+        [self.saved_r8, self.saved_r9, self.saved_r10, self.saved_r11,
+         self.saved_r12, self.saved_r13, self.saved_r14, self.saved_r15,
+         self.saved_rdi, self.saved_rsi, self.saved_rbp, self.saved_rbx,
+         self.saved_rdx, self.saved_rax, self.saved_rcx, self.saved_rsp,
+         self.saved_rip, self.saved_rflags] = core::array::from_fn(|reg| gregs[reg]);
+        self.saved_mask = uc[core::mem::offset_of!(UContext, uc_sigmask) / 8];
+        true
+    }
+}
+
 /// Bytes directly below the interrupted stack pointer that belong to the
 /// interrupted function (System V AMD64 psABI §3.2.2, the red zone).
 const RED_ZONE: u64 = 128;
@@ -1549,6 +1587,7 @@ pub extern "C" fn signal_check_on_syscall_return(frame: *mut u64) -> u64 {
             }
 
             if want_siginfo {
+                image.frame.sig_num |= HAS_UCONTEXT;
                 // ── Write ucontext_t ──────────────────────────────────────
                 // Per x86_64 System V psABI §3.4 and POSIX.1-2017 sigaction(2):
                 // the third argument to an SA_SIGINFO handler is a pointer to a
@@ -1890,6 +1929,7 @@ pub unsafe fn deliver_trap_signal_from_isr(
     // an SA_SIGINFO handler is called as handler(signo, siginfo_t*, ucontext_t*).
     // RDX must point to a valid ucontext_t with the interrupted machine state.
     if want_siginfo {
+        image.frame.sig_num |= HAS_UCONTEXT;
         let uc = &mut image.uc;
         // uc_flags, uc_link, uc_stack — all zero (no alternate signal stack)
         // gregs[]: indices per <sys/ucontext.h> x86_64:
