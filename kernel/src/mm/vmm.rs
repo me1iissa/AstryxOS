@@ -1301,8 +1301,8 @@ pub enum LeafUpgrade {
 /// * another frame: the access succeeds or is decided anew for that frame;
 /// * the right is already there: the access succeeds.  For a write that means
 ///   R/W **and** U/S; an entry that lacks either is upgraded, not refused;
-/// * count above 1: the next decision is to copy.  A count of 0 (device memory,
-///   a shared-memory segment) is not a reason to refuse;
+/// * count above 1: the next decision is to copy.  A count of 0 (device memory)
+///   is not a reason to refuse;
 /// * a large page (none exists in a user address space): the fault handler
 ///   ends such a fault itself.
 ///
@@ -1511,7 +1511,13 @@ pub struct ClearCtx {
     pub rm_hi: u64,
 }
 
-/// Unmap a virtual page in an arbitrary page table.
+/// Unmap a virtual page in an arbitrary page table, and return the frame that its
+/// entry mapped, or `None` if there was no 4 KiB entry.
+///
+/// The entry is read and cleared in one hold of `VMM_LOCK`, so of several CPUs that
+/// give up the same page only one is told the frame.  A caller that drops the
+/// entry's reference must go by this answer: a frame it has looked up before may
+/// have been given up by another thread since.
 ///
 /// See `map_page_in` for the W216 `mm_sem` read-lock invariant.
 ///
@@ -1519,7 +1525,7 @@ pub struct ClearCtx {
 /// requested the unmap rather than this function's own location; see
 /// [`crate::mm::w215_diag::clear_stamp_record`].
 #[track_caller]
-pub fn unmap_page_in(pml4_phys: u64, virt_addr: u64) {
+pub fn unmap_page_in(pml4_phys: u64, virt_addr: u64) -> Option<u64> {
     unmap_page_in_at(
         pml4_phys,
         virt_addr,
@@ -1538,7 +1544,12 @@ fn unmap_page_in_at(
     kind: u8,
     site: &'static core::panic::Location<'static>,
     ctx: Option<ClearCtx>,
-) {
+) -> Option<u64> {
+    // Most pages of a sparse range have no entry: no lock for those.
+    if read_pte(pml4_phys, virt_addr) & PAGE_PRESENT == 0 { return None; }
+    #[cfg(feature = "test-mode")]
+    crate::syscall::map_fixed_test_hook::run(
+        &crate::syscall::map_fixed_test_hook::IN_CLEAR, virt_addr, 0x1000);
     let _mm_guard = crate::mm::vma::mm_sem_for_cr3(pml4_phys);
     let _mm_read = _mm_guard.as_ref().map(|s| s.read());
     let _lock = VMM_LOCK.lock();
@@ -1558,21 +1569,22 @@ fn unmap_page_in_at(
     #[cfg(feature = "firefox-test-core")]
     let old_phys_for_ring = read_pte(pml4_phys, virt_addr) & ADDR_MASK;
 
-    unsafe {
+    let old_pte = unsafe {
         let pml4_entry = *p2v(pml4_phys).add(pml4_idx);
-        if pml4_entry & PAGE_PRESENT == 0 { return; }
+        if pml4_entry & PAGE_PRESENT == 0 { return None; }
 
         let pdpt_entry = *p2v(pml4_entry & ADDR_MASK).add(pdpt_idx);
-        if pdpt_entry & PAGE_PRESENT == 0 { return; }
+        if pdpt_entry & (PAGE_PRESENT | PAGE_HUGE) != PAGE_PRESENT { return None; }
 
         let pd_entry = *p2v(pdpt_entry & ADDR_MASK).add(pd_idx);
-        if pd_entry & PAGE_PRESENT == 0 { return; }
+        if pd_entry & (PAGE_PRESENT | PAGE_HUGE) != PAGE_PRESENT { return None; }
 
         let leaf = p2v(pd_entry & ADDR_MASK).add(pt_idx);
         let old_pte = *leaf;
         *leaf = 0;
         account_leaf_pte(pml4_phys, virt_addr, old_pte, 0);
-    }
+        old_pte
+    };
 
     #[cfg(feature = "firefox-test-core")]
     {
@@ -1595,6 +1607,8 @@ fn unmap_page_in_at(
     }
     #[cfg(not(feature = "firefox-test-core"))]
     let _ = (kind, site, ctx);
+
+    (old_pte & PAGE_PRESENT != 0).then_some(old_pte & ADDR_MASK)
 }
 
 /// Unmap every present page in `[base, base+length)` from an arbitrary page
@@ -1674,7 +1688,7 @@ pub fn unmap_and_free_range_in_ctx(
     //
     // Sized to bound on-stack pressure on the brk-shrink / munmap path, which
     // can be entered on the 4 KiB emergency-fallback kernel stack.  At
-    // `BATCH = 128`, `to_free = [0u64; BATCH]` consumes 1024 bytes — leaving
+    // `BATCH = 128`, `cleared = [0u64; BATCH]` consumes 1024 bytes — leaving
     // headroom for the surrounding call chain (PTE walk, refcount dec, TLB
     // shootdown, PMM free).  An earlier value of 1024 (8192 bytes) was the
     // dominant source of STACK_CANARY_CORRUPT bugchecks under brk(2) shrink
@@ -1712,24 +1726,19 @@ pub fn unmap_and_free_range_in_ctx(
     let end = base.saturating_add(length);
 
     while pg < end {
-        // --- Pass 1: clear PTEs and collect physical addresses to free. ---
-        // Do NOT free frames yet: TLB entries on sibling CPUs still point at
-        // them and must be invalidated first (see invariant above).
+        // --- Pass 1: clear PTEs and collect the frames they mapped. ---
+        // Keep the references for now: TLB entries on sibling CPUs still point
+        // at the frames and must be invalidated first (see invariant above).
         let batch_start = pg;
-        let mut to_free = [0u64; BATCH];
+        let mut cleared = [0u64; BATCH];
         let mut n = 0usize;
 
         while pg < end && n < BATCH {
-            if let Some(phys) = virt_to_phys_in(pml4_phys, pg) {
-                unmap_page_in_at(
-                    pml4_phys, pg,
-                    CLEAR_KIND_BULK_UNMAP, site, ctx,
-                );
-                let new_rc = crate::mm::refcount::page_ref_dec(phys);
-                if new_rc == 0 {
-                    to_free[n] = phys;
-                    n += 1;
-                }
+            if let Some(phys) = unmap_page_in_at(
+                pml4_phys, pg, CLEAR_KIND_BULK_UNMAP, site, ctx)
+            {
+                cleared[n] = phys;
+                n += 1;
             }
             pg += 0x1000;
         }
@@ -1743,7 +1752,8 @@ pub fn unmap_and_free_range_in_ctx(
             let shootdown_clean =
                 crate::mm::tlb::shootdown_range(pml4_phys, batch_start, batch_end);
 
-            // --- Pass 3: return frames to the PMM. ---
+            // --- Pass 3: drop the references, and return the frames that had
+            // no other owner to the PMM (`refcount::page_ref_put`). ---
             //
             // If the shootdown completed cleanly (all ACKs received),
             // every stale TLB entry for [batch_start, batch_end) has
@@ -1758,11 +1768,12 @@ pub fn unmap_and_free_range_in_ctx(
             // (quiescent state), guaranteeing TLB drain before PMM reuse.
             // Per Intel SDM Vol. 3A §4.10.5, page-table writes must be
             // globally visible before the physical frame is repurposed.
-            for i in 0..n {
+            for &phys in &cleared[..n] {
+                if !crate::mm::refcount::page_ref_put(phys) { continue; }
                 if shootdown_clean {
-                    pmm::free_page(to_free[i]);
+                    pmm::free_page(phys);
                 } else {
-                    crate::mm::tlb::quarantine_free(to_free[i]);
+                    crate::mm::tlb::quarantine_free(phys);
                 }
                 freed += 1;
             }
@@ -1846,7 +1857,7 @@ pub fn read_leaf(pml4_phys: u64, virt_addr: u64) -> Option<(u64, LeafSize)> {
 ///
 /// Returns `true` if the entry was written.  `false` means a level was not
 /// present, or `virt_addr` is outside the user half: this per-page rewrite
-/// serves user mappings only (mprotect, madvise, copy-on-write, breakpoints),
+/// serves user mappings only (mprotect, copy-on-write, breakpoints),
 /// and the kernel half is shared by every address space.
 ///
 /// The result is `#[must_use]`: a caller that goes on to move a frame

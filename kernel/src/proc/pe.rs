@@ -524,6 +524,7 @@ pub fn load_pe(data: &[u8], cr3: u64, stub_page_va: u64) -> Result<PeLoadResult,
         if !vmm::map_page_in(cr3, va, phys, vmm::PAGE_PRESENT | vmm::PAGE_USER | vmm::PAGE_WRITABLE) {
             return Err(PeError::MappingFailed);
         }
+        crate::mm::refcount::page_ref_set(phys, 1); // the mapping's reference
     }
 
     // ── 3. Map sections ───────────────────────────────────────────────────────
@@ -576,6 +577,7 @@ pub fn load_pe(data: &[u8], cr3: u64, stub_page_va: u64) -> Result<PeLoadResult,
             if !vmm::map_page_in(cr3, va, phys, flags) {
                 return Err(PeError::MappingFailed);
             }
+            crate::mm::refcount::page_ref_set(phys, 1);
         }
     }
 
@@ -600,6 +602,7 @@ pub fn load_pe(data: &[u8], cr3: u64, stub_page_va: u64) -> Result<PeLoadResult,
             vmm::PAGE_PRESENT | vmm::PAGE_USER | vmm::PAGE_WRITABLE | vmm::PAGE_NO_EXECUTE) {
             return Err(PeError::MappingFailed);
         }
+        crate::mm::refcount::page_ref_set(phys, 1);
     }
     let stack_top = USER_STACK_TOP;
 

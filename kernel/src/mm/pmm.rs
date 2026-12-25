@@ -1032,29 +1032,13 @@ fn free_page_body(phys_addr: u64, wait_for_lock: bool) -> bool {
     }
 
     // Kernel-static-frame free refusal — checked FIRST, before the bitmap is
-    // touched, because every present-PTE-based teardown path funnels through
-    // this one function to actually recycle a frame: process exit's VMA
-    // walk (`proc::free_process_memory`/`free_vm_space`, which DOES consult
-    // VMA backing type), but also `sys_munmap`'s raw-PTE
-    // `vmm::unmap_and_free_range_in` — which runs AFTER the VMA record has
-    // already been dropped (`VmSpace::remove_range`) and so has no backing
-    // type left to consult — plus `mremap` and `madvise(MADV_DONTNEED/FREE)`,
-    // which take the same backing-agnostic raw-PTE path. A kernel-static
-    // frame (e.g. `KUSER_SHARED_DATA`, mapped read-only into every Win32
-    // process at a fixed VA — see `proc::usermode::create_win32_process`)
-    // is present in a user PTE without ever being `page_ref_inc`'d, so its
-    // refcount reads 0 from the moment it is first mapped: to every one of
-    // those raw-PTE paths, "refcount hit zero" is indistinguishable from
-    // "genuinely last reference dropped". Tagging the owning VMA
-    // `VmBacking::Device` (as `sysv_shm` and `kuser_shared`'s installer do)
-    // fixes the VMA-aware paths, but a single enum tag cannot reach a path
-    // that no longer has the VMA to read. This range check is the actual
-    // authority: it refuses the free regardless of which path — existing or
-    // future — reached here, closing the class in one place rather than at
-    // each call site individually. Pure comparison against two relaxed
-    // atomic loads (`is_kernel_static_phys`): no lock is taken and no
-    // freelist state is touched before the refusal, so it cannot introduce
-    // a new interaction with the PMM's free-list/bitmap race surface.
+    // touched.  A frame of the kernel image can be mapped into user space
+    // (`KUSER_SHARED_DATA`, see `proc::usermode::create_win32_process`) but is
+    // never the allocator's to hand out.  The paths that unmap user pages do not
+    // ask for it: a frame whose mappings are not counted is not theirs to free
+    // (`refcount::page_ref_put`).  This check refuses it whoever asks.  Pure
+    // comparison against two relaxed atomic loads: no lock is taken and no
+    // freelist state is touched before the refusal.
     if is_kernel_static_phys(phys_addr) {
         let total = PMM_FREE_KERNEL_STATIC_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
         if total <= 16 || total % 1000 == 0 {
@@ -1073,7 +1057,7 @@ fn free_page_body(phys_addr: u64, wait_for_lock: bool) -> bool {
     // refused free leaves no PMM-side state change.  An out-of-range
     // page (caught above) and a phys backed by a refcount slot whose
     // bookkeeping has never been touched (kernel-static, page-table
-    // levels, sysv_shm Device frames) both load 0 — the assertion is
+    // levels, device frames) both load 0 — the assertion is
     // a no-op for them.
     let residual = crate::mm::refcount::pte_share_count(phys_addr);
     if residual > 0 {

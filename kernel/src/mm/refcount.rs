@@ -174,6 +174,41 @@ pub fn page_ref_inc(phys_addr: u64) {
               information needed to decide when to free the frame; check \
               whether the count reached zero and schedule a shootdown+free"]
 pub fn page_ref_dec(phys_addr: u64) -> u16 {
+    page_ref_try_dec(phys_addr).unwrap_or(0)
+}
+
+/// Drop the reference that a user mapping held on a frame.  `true` if it was the
+/// last one: the caller owns the frame now and must free it.
+///
+/// This is the one rule for every path that takes pages away from an address
+/// space: only a mapping that was counted can be the last owner of its frame.  A
+/// frame with a count of 0 belongs to someone who never counted its mappings (a
+/// device, the kernel image, the signal trampoline), so it is not the mapping's
+/// to free, and the answer is `false` ([`page_ref_dec_underflow_count`] counts
+/// these too).
+///
+/// Call it once no CPU can reach the frame through the mapping any more, that is
+/// after the TLB shootdown (Intel SDM Vol. 3A §4.10.5): until then the
+/// reference keeps every other owner from freeing the frame.
+#[must_use = "true means that the frame is now the caller's to free"]
+pub fn page_ref_put(phys_addr: u64) -> bool {
+    page_ref_try_dec(phys_addr) == Some(0)
+}
+
+/// Take a reference on a frame that someone else keeps allocated, for one more
+/// mapping of it.  `false`, and no reference, if the count has no room for it, or
+/// if it is 0 and nobody does.
+#[must_use = "false means that no reference was taken"]
+pub fn page_ref_share(phys_addr: u64) -> bool {
+    // Far below the end of the count, for the paths that add to it unchecked.
+    const MAX: u16 = u16::MAX / 2;
+    refcounts().get(pfn(phys_addr)).map_or(false, |slot| slot
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rc| (1..MAX).contains(&rc).then_some(rc + 1))
+        .is_ok())
+}
+
+/// The new count, or `None` if it was 0 and there was nothing to drop.
+fn page_ref_try_dec(phys_addr: u64) -> Option<u16> {
     // W215 diagnostic Arm-1: record the REFDEC event.
     #[cfg(feature = "firefox-test-core")]
     crate::mm::w215_diag::prov_record(
@@ -182,16 +217,13 @@ pub fn page_ref_dec(phys_addr: u64) -> u16 {
     let idx = pfn(phys_addr);
     let rc = refcounts();
     if idx >= rc.len() {
-        return 0;
+        return None;
     }
     let slot = &rc[idx];
     let mut cur = slot.load(Ordering::Relaxed);
     loop {
         if cur == 0 {
-            // Refuse the underflow: leave the slot at 0 and return 0 so
-            // the caller's "did we reach zero?" check still fires (it would
-            // already have fired on the legitimate decrement that took the
-            // count to zero; this second call is the bug).
+            // Refuse the underflow and leave the slot at 0.
             #[cfg(feature = "firefox-test-core")]
             {
                 let total = PAGE_REF_DEC_UNDERFLOW
@@ -203,7 +235,7 @@ pub fn page_ref_dec(phys_addr: u64) -> u16 {
                     );
                 }
             }
-            return 0;
+            return None;
         }
         // Try to install `cur - 1`.  On CAS failure (some peer CPU
         // updated the slot between our load and CAS), reload `cur` from
@@ -214,7 +246,7 @@ pub fn page_ref_dec(phys_addr: u64) -> u16 {
             Ordering::Relaxed,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return cur - 1,
+            Ok(_) => return Some(cur - 1),
             Err(observed) => cur = observed,
         }
     }
