@@ -860,6 +860,12 @@ pub fn claims_pointer(x: i32, y: i32) -> bool {
         && (srv.seat.dev[PTR].grab.is_some() || Tree::build(&srv).hit(x, y).len() > 1)
 }
 
+/// Do this unless a client has an active grab.  None can begin meanwhile.
+pub fn unless_grabbed(f: impl FnOnce()) {
+    let srv = SERVER.lock();
+    if srv.seat.dev.iter().all(|dev| dev.grab.is_none()) { f(); }
+}
+
 /// The user has turned to one of the desktop's own windows: X has no focus
 /// until a click on an X window, or a client, sets it again.
 pub fn release_focus() {
@@ -917,12 +923,13 @@ pub(super) fn take_button(srv: &mut Server, top: u32) -> Option<(i32, i32)> {
 }
 
 /// Whether each client whose active grab [`end_grabs`] would interfere with owns one of
-/// these windows.  A grab that ends with the release of a button or key, and freezes
-/// nothing, is not interfered with.
+/// these windows.  A grab that ends with the release of a button or key is not
+/// interfered with, unless it freezes something or will do so with the next event.
 pub(super) fn grabs_belong_to(srv: &Server, windows: &[u32]) -> bool {
     [PTR, KBD].into_iter().all(|d| {
         let Some(g) = &srv.seat.dev[d].grab else { return true };
-        let harmless = g.until != Until::Request && srv.seat.dev.iter().all(|dev| !dev.frozen_by[d]);
+        let harmless = g.until != Until::Request && srv.seat.dev[d].refreeze == Refreeze::No
+            && srv.seat.dev.iter().all(|dev| !dev.frozen_by[d]);
         harmless || srv.clients[g.slot].as_ref().map_or(true, |c| windows.iter().any(|&w| c.owns_id(w)))
     })
 }
@@ -1058,6 +1065,8 @@ pub(super) fn op_grab_device(fd: u64, data: &[u8], seq: u16) {
                     slot, path: t.path(window), owner_events: data[1] != 0,
                     mask: mask as u32, confine_to, until: Until::Request,
                 }, modes, time, None);
+                // The menu does not stay open when a client takes the input.
+                crate::gui::content::close_start_menu();
                 0 // Success
             } else { 2 }; // InvalidTime
         let mut b = [0u8; 32];
