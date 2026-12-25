@@ -8,6 +8,7 @@
  *       Then the mapping, its parts and those of a child must still show FILE.
  *   file_map_test FILE same   Read a page of a mapping, then compare all of it, and a
  *       new mapping, with read(2).
+ *   file_map_test FILE touch  Read a page of a mapping and wait to be killed.
  *
  * Exit status: 0 all right, 1 wrong bytes, 2 a call failed.
  */
@@ -114,10 +115,18 @@ static int same(void) {
     return bad;
 }
 
+static void touch(void) {
+    volatile char *map = mmap(0, NEAR * PG, PROT_READ, MAP_PRIVATE, open(path, O_RDWR), 0);
+    need(map != MAP_FAILED, "mmap");
+    (void)map[0];
+    for (;;) pause();
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     snprintf(path, sizeof path, "%s", argv[1]);
     if (!strcmp(argv[2], "none")) return 0; /* exec has taken the mappings away */
+    if (!strcmp(argv[2], "touch")) touch();
     int r = !strcmp(argv[2], "same") ? same() : gone(argc > 3 && *argv[3] == '1');
     fflush(stdout);
     return r != 0;

@@ -1855,6 +1855,8 @@ pub(crate) mod file_fault_test_hook {
         Size,
         /// The bytes were read.
         Bytes,
+        /// The entry for this frame was made.
+        Mapped(u64),
     }
 
     pub fn set(f: Option<fn(At, u64)>) {
@@ -3492,8 +3494,11 @@ fn resolve_page_fault(
                     if crate::mm::vmm::map_page_in_if_absent(
                         cr3, vaddr, phys, page_flags)
                     {
-                        crate::mm::refcount::page_ref_inc(phys); // PTE reference
-                        crate::mm::cache::release(phys); // the guard reference
+                        #[cfg(feature = "test-mode")]
+                        file_fault_test_hook::fire(file_fault_test_hook::At::Mapped(phys), inode);
+                        // The guard reference is the PTE's from now on.  It must
+                        // not be counted only here: another thread may have
+                        // unmapped the page again, and dropped the PTE's.
                         crate::mm::vmm::invlpg(vaddr);
                     } else {
                         // Lost the race: a sibling already published this VA.
@@ -3912,8 +3917,9 @@ fn resolve_page_fault(
                     if crate::mm::vmm::map_page_in_if_absent(
                         cr3, page_addr, phys, page_flags)
                     {
-                        crate::mm::refcount::page_ref_inc(phys); // PTE reference
-                        crate::mm::cache::release(phys); // the guard reference
+                        #[cfg(feature = "test-mode")]
+                        file_fault_test_hook::fire(file_fault_test_hook::At::Mapped(phys), inode);
+                        // The guard reference is the PTE's from now on.
                         crate::mm::vmm::invlpg(page_addr);
                         return true;
                     }

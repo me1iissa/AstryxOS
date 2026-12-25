@@ -3623,6 +3623,8 @@ pub fn run() -> ! {
     if test_file_changes_during_fault() { passed += 1; }
     total += 1;
     if test_file_read_beside_writers() { passed += 1; }
+    total += 1;
+    if test_file_fault_counts_once() { passed += 1; }
 
     // ── Test 747: vfork range teardown removes records before clearing PTEs ──
     // The two vfork cleanups ran the phases in the inverse order, leaving a
@@ -86948,5 +86950,56 @@ fn test_file_read_beside_writers() -> bool {
         }
         let _ = crate::vfs::remove(OTHER);
         if bad { Err("read too often, or never".into()) } else { Ok(()) }
+    })
+}
+
+/// The frames that a fault has mapped, and the count that the test gives them.
+static FM_FRAMES: spin::Mutex<(alloc::vec::Vec<u64>, u16)> = spin::Mutex::new((alloc::vec::Vec::new(), 0));
+
+/// Put the count of a frame that was just mapped at its end, where one more reference
+/// wraps it, or at its beginning, where one less is refused.  Either way a reference
+/// that comes and goes, or goes and comes, leaves another count.
+fn fm_watch_count(at: crate::arch::x86_64::idt::file_fault_test_hook::At, inode: u64) {
+    let crate::arch::x86_64::idt::file_fault_test_hook::At::Mapped(frame) = at else { return fm_change(at, inode) };
+    if inode != FM_INODE.load(core::sync::atomic::Ordering::SeqCst) { return; }
+    let mut frames = FM_FRAMES.lock();
+    crate::mm::refcount::page_ref_set(frame, frames.1);
+    frames.0.push(frame);
+}
+
+/// Once the entry for a file page can be seen, another thread may unmap the page and
+/// drop the entry's reference; if the page leaves the cache too, the frame gets a new
+/// owner.  So the fault must have counted the entry before, and leave the count alone.
+/// For the pages of the first read, then for the one that is read again.
+fn test_file_fault_counts_once() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    use crate::arch::x86_64::idt::file_fault_test_hook as hook;
+    use crate::mm::refcount;
+    fm_test("a fault leaves the count of a file page alone once it is mapped", || {
+        let mut bad = false;
+        for (changes, pages, count) in [(0, 8, u16::MAX), (0, 8, 0), (1, 1, u16::MAX), (1, 1, 0)] {
+            let (pid, (_, inode)) = fm_start(32768, &["touch"])?;
+            FM_INODE.store(inode, SeqCst);
+            FM_WAY.store(0, SeqCst);
+            FM_CHANGES.store(changes, SeqCst);
+            FM_READS.store(0, SeqCst);
+            *FM_FRAMES.lock() = (alloc::vec::Vec::new(), count);
+            hook::set(Some(fm_watch_count));
+            crate::proc::unblock_process(pid);
+            let _ = yield_until_ticks(1000, || FM_FRAMES.lock().0.len() >= pages);
+            let _ = yield_until_ticks(5, || false);
+            hook::set(None);
+            let frames = core::mem::take(&mut FM_FRAMES.lock().0);
+            let touched = frames.iter().filter(|&&f| refcount::page_ref_count(f) != count).count();
+            // The cache's, the entry's, and the test's.
+            for &frame in &frames { refcount::page_ref_set(frame, 3); }
+            let _ = crate::signal::kill(pid, 9);
+            let _ = fm_finish(pid);
+            for &frame in &frames { crate::mm::cache::release(frame); }
+            test_println!("  {} reads: {} pages mapped, the count {} of {} changed",
+                FM_READS.load(SeqCst), frames.len(), count, touched);
+            bad |= frames.len() != pages || touched != 0;
+        }
+        if bad { Err("a count changed, or not the right pages were mapped".into()) } else { Ok(()) }
     })
 }
