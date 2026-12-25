@@ -10,11 +10,17 @@
  * hold their part of it and nothing else in them changes.  If either page cannot
  * be written, the word is not stored at all.
  *
+ * What the kernel writes to a page of a mapping leaves the rest of the page as
+ * the program would see it: a private file mapping has the file's content, and a
+ * shared mapping stays shared after fork(2) (mmap(2)).
+ *
  * One "[ID_WORD] PASS|FAIL <case>" line per case; the exit status is the number
  * of failed cases.
  */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -159,12 +165,103 @@ static void settid_case(int use_clone3, unsigned long offset, enum second kind) 
     /* The memory stays: a thread that has not ended may still use its stack. */
 }
 
+/* fork(), with the child's ID stored at `word` in the child's memory. */
+static pid_t fork_settid(void *word) {
+    return (pid_t)syscall(SYS_clone, CLONE_CHILD_SETTID | SIGCHLD, 0, 0, word, 0);
+}
+
+static int in_child(pid_t pid) {        /* the exit status of the child, or -1 */
+    int status = -1;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* The kernel writes to a page of a private file mapping that nobody has touched:
+ * the rest of the page is the file's content (mmap(2)).  What is written: a thread
+ * ID, a new process's ID, a child's exit status (wait4) and data (read). */
+static void file_page_cases(void) {
+    static const char *const how[] = { "clone's parent word", "clone's word at page offset 0xffd",
+                                       "clone's word at page offset 0xffe", "clone's word at page offset 0xfff",
+                                       "fork's child word", "wait4's status", "read's buffer" };
+    static const int at[] = { 0x800, 0xFFD, 0xFFE, 0xFFF, 0x800, 0x800, 0x800 };
+    static unsigned char file[2 * PG];
+    int fd = open("/disk/bin/id_word_test", O_RDONLY);
+    if (fd < 0 || pread(fd, file, sizeof file, PG) != sizeof file) {
+        report(0, "file mapping", "cannot read the file");
+        return;
+    }
+    /* A thread ID is small, so the part of a word in the second page is zero.  Only
+     * a page that has something else there can show that this part was stored. */
+    report(file[PG] && file[PG + 1] && file[PG + 2], "file mapping: the second page starts with other bytes", "");
+    for (int i = 0; i < 7; i++) {
+        unsigned char *m = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, PG), want[4];
+        unsigned char *word = m + at[i];
+        char detail[120], what[120];
+        int value = 0, bad = 0;
+        if (m == MAP_FAILED) _exit(102);
+        leave = 1;
+        if (i < 4) {
+            value = (int)new_thread(0, CLONE_PARENT_SETTID, word, NULL, anon(STACK));
+        } else if (i == 4) {
+            pid_t pid = fork_settid(word);
+            if (pid == 0) {             /* the child looks at its own copy */
+                int me = (int)syscall(SYS_gettid);
+                for (size_t k = 0; k < 2 * PG; k++)
+                    if ((m + k < word || m + k >= word + 4) && m[k] != file[k]) _exit(1);
+                _exit(memcmp(word, &me, 4) ? 2 : 0);
+            }
+            bad = in_child(pid);        /* 1: the rest of the page, 2: the word */
+            memcpy(&value, file + (word - m), 4);       /* not stored in the parent */
+        } else if (i == 5) {
+            pid_t pid = fork();
+            if (pid == 0) _exit(7);
+            value = 7 << 8;
+            if (waitpid(pid, (int *)word, 0) != pid) bad = -2;
+        } else {
+            value = 0x464C457F;         /* the first four bytes of an ELF file */
+            if (pread(fd, word, 4, 0) != 4) bad = -3;
+        }
+        memcpy(want, &value, 4);
+        int same = memcmp(word, want, 4) == 0, changed = 0;
+        for (size_t k = 0; k < 2 * PG; k++)
+            if ((m + k < word || m + k >= word + 4) && m[k] != file[k]) changed++;
+        snprintf(what, sizeof what, "%s in an untouched page of a private file mapping", how[i]);
+        snprintf(detail, sizeof detail, "word %s, %d other bytes differ from the file, child %d",
+                 same ? "right" : "WRONG", changed, bad);
+        report(same && !changed && !bad, what, detail);
+    }
+    close(fd);
+}
+
+/* After fork() a shared page is still one page: what the kernel writes for one
+ * process, the other sees (mmap(2)). */
+static void shared_page_cases(void) {
+    int fd = open("/disk/bin/id_word_test", O_RDONLY);
+    volatile int *m = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    char detail[120];
+    if (fd < 0 || m == MAP_FAILED) _exit(103);
+    m[0] = m[1] = 1;
+    m[2] = 2;
+    pid_t pid = fork_settid((void *)m);
+    if (pid == 0) { m[2] = (int)syscall(SYS_gettid); _exit(0); }
+    in_child(pid);
+    snprintf(detail, sizeof detail, "the parent reads %d, want the child's gettid, %d", m[0], m[2]);
+    report(pid > 0 && m[0] == m[2], "fork's child word in a shared page", detail);
+    pid = fork();
+    if (pid == 0) _exit(pread(fd, (void *)(m + 1), 4, 0) != 4);
+    int status = in_child(pid);
+    snprintf(detail, sizeof detail, "child %d, the parent reads %#x, want 0x464c457f", status, m[1]);
+    report(status == 0 && m[1] == 0x464C457F, "a child's read() into a shared page", detail);
+    close(fd);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     for (int use_clone3 = 0; use_clone3 < 2; use_clone3++)
         for (unsigned long offset = 0xFFC; offset < PG; offset++)       /* 0xFFC: in one page */
             for (enum second kind = 0; kind < KINDS; kind++)
                 if (offset > 0xFFC || kind == TOUCHED) settid_case(use_clone3, offset, kind);
+    file_page_cases();
+    shared_page_cases();
     printf("[ID_WORD] done failures=%d\n", failures);
     return failures;
 }

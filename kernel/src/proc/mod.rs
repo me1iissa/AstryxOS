@@ -1221,7 +1221,9 @@ pub(crate) fn restore_thread_cpu_state(s: ThreadCpuState) {
 ///
 /// Used by the `handle_page_fault` acquisitions, by the delivery of a signal for
 /// a fault (`signal::deliver_trap_signal_from_isr`) and by the INT 0x2E gate's
-/// caller-personality check (`nt::dispatch_nt_int2e`), which run with IF=0.
+/// caller-personality check (`nt::dispatch_nt_int2e`), which run with IF=0, and by
+/// `syscall::resolve_user_write_page`, which does if the program entered through
+/// INT 0x80 or INT 0x2E.
 /// Every other `PROCESS_TABLE.lock()` site runs with interrupts enabled, where
 /// a plain blocking acquire cannot produce this deadlock: the shootdown IPI is
 /// still serviceable by the ordinary ISR while that CPU spins.  The common
@@ -5425,8 +5427,10 @@ pub(crate) fn fire_cleartid_for_group(pid: Pid) {
     //     target is genuinely unresolvable (no VMA, non-writable VMA, or the
     //     frame allocation fails).  Fault-immunity comes from the store itself:
     //     it goes through the higher-half direct map at the resolved physical
-    //     address, never through the user VA, so it cannot take a user-VA fault
-    //     regardless of what a sibling CPU does to the mapping.  Giving up on
+    //     address, never through the user VA.  A page of a file that is not
+    //     present yet is read through the user VA first, and may wait for the
+    //     disk, but with a recoverable access and only while this address space
+    //     is in use; otherwise the target counts as unresolvable.  Giving up on
     //     an unresolvable target still matches the "best effort" semantics
     //     `exit_thread` provides for a torn-down VmSpace (clone(2)
     //     CLONE_CHILD_CLEARTID / set_tid_address(2)).

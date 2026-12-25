@@ -780,7 +780,8 @@ pub(crate) fn mm_sem_read_draining(sem: &RwLock<()>) -> RwLockReadGuard<'_, ()> 
 /// break-before-make CoW arm (`vmm::cow_break_if_unchanged`) is the first
 /// writer that acquires from inside the `#PF` handler, i.e. with IF=0 for the
 /// whole acquisition (Intel SDM Vol. 3A §6.8.1/§6.12.1: an interrupt gate
-/// clears IF on entry).
+/// clears IF on entry).  `syscall::resolve_user_write_page` can have IF=0 too,
+/// after INT 0x80 or INT 0x2E.
 ///
 /// That changes the hazard.  While this CPU spins IF=0 on a plain `write()`, a
 /// peer CPU's `shootdown_range` targeting us cannot make progress: IF=0 leaves

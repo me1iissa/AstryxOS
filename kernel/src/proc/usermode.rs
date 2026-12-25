@@ -40,8 +40,9 @@ impl ThreadIdWords {
     }
 
     /// Store `tid` in the caller's address space, which is the new thread's too.
-    /// May allocate a page or break copy-on-write: call with no lock held.  A
-    /// word that cannot be written is left alone, and the thread starts anyway.
+    /// May allocate a page, break copy-on-write or read the page from its file, and
+    /// so wait for the disk: call with no lock held.  A word that cannot be written
+    /// is left alone, and the thread starts anyway.
     fn store(&self, tid: proc::Tid) {
         for addr in [self.parent, self.child] {
             if addr != 0 {

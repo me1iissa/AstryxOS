@@ -7804,7 +7804,10 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     // (write) before it installs: it gives up if the entry has become
     // writable or the address space's generation (bumped above, before this
     // retag) has moved, and the store faults again against the new
-    // protection (`vmm::cow_break_if_unchanged`).  The VMA update above and
+    // protection (`vmm::cow_break_if_unchanged`).  The break for a kernel
+    // store (`syscall::resolve_user_write_page`) has `mm_sem` since before
+    // PROCESS_TABLE was free for this call, so this retag finds its entry.
+    // The VMA update above and
     // this retag are one PROCESS_TABLE critical section, so a sibling's
     // munmap/mmap cannot slip a different mapping between them.  Only pages
     // inside a VMA are visited; absent page-table levels are skipped whole.
