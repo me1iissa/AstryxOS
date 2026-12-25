@@ -871,6 +871,11 @@ pub fn run() -> ! {
     total += 1;
     if test_cleartid_cow_refcount_balance() { passed += 1; }
 
+    // ── A word that spans two pages is stored in both, or in neither ──
+
+    total += 1;
+    if test_word_across_two_pages() { passed += 1; }
+
     // ── Test 15: TTY Subsystem ──────────────────────────────────────
 
     total += 1;
@@ -2269,6 +2274,8 @@ pub fn run() -> ! {
         if test_present_fault_on_large_page_ends() { passed += 1; }
         total += 1;
         if test_cow_race_userspace() { passed += 1; }
+        total += 1;
+        if test_thread_id_words_userspace() { passed += 1; }
     }
 
     // Test 98g3: demand-paging gen-revalidate file-VMA identity predicate
@@ -6706,6 +6713,116 @@ fn test_exec_fork() -> bool {
     }
 
     test_pass!("exec/fork (per-process page tables + CoW)");
+    true
+}
+
+/// A word whose bytes lie in two pages is stored in the frames that back the two,
+/// and in no other; if one of the pages cannot be written, nothing is stored
+/// (clone(2) and set_tid_address(2) for a thread's ID, the ELF gABI's DT_RELR and
+/// the PE format's base relocations for the loaders).
+///
+/// The test owns every frame it looks at: two adjacent ones, of which the first
+/// page gets the lower, and one elsewhere for the second page.  Apart from the
+/// bytes of the word, all three must keep their content.
+fn test_word_across_two_pages() -> bool {
+    use crate::mm::{pmm, refcount::{page_ref_count, page_ref_dec, page_ref_set}};
+    use crate::mm::vmm::{map_page_in, virt_to_phys_in, PAGE_PRESENT, PAGE_USER, PAGE_WRITABLE, PHYS_OFF};
+    const NAME: &str = "a word that spans two pages";
+    const FILL: u8 = 0xA5;
+    const RW: u64 = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE;
+    /// The other page when the word is stored, and whether it can be stored.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Other { Writable, NotPresent, Shared, ReadOnly, Unmapped, FirstReadOnly }
+    use Other::*;
+    test_header!(NAME);
+
+    let frame_bytes = |f: u64| unsafe { core::slice::from_raw_parts((PHYS_OFF + f) as *const u8, 4096) };
+    let fill = |f: u64| unsafe { core::ptr::write_bytes((PHYS_OFF + f) as *mut u8, FILL, 4096) };
+    let mut bad = 0;
+    // The ID word (4 bytes) with each kind of second page; then the 8-byte
+    // operands of the two loaders, which only ever see pages that are mapped.
+    type Store = fn(u64, u64, &[(u64, u64)]);
+    let id_word: Store = |cr3, va, _| crate::syscall::write_u32_to_user(cr3, va, 0x4433_2211);
+    let relr: Store = |_, va, pages| {
+        crate::proc::elf::relr_patch_slot(pages, RELR_BIAS, va.wrapping_sub(RELR_BIAS));
+    };
+    let pe: Store = |cr3, va, _| unsafe { crate::proc::pe::write_u64_virt(cr3, va, 0x8877_6655_4433_2211) };
+    const RELR_BIAS: u64 = 0x0101_0101_0101_0101;
+    let word = 0x8877_6655_4433_2211u64.to_le_bytes();
+    let relocated = u64::from_le_bytes([FILL; 8]).wrapping_add(RELR_BIAS).to_le_bytes();
+    let mut cases: alloc::vec::Vec<(&str, Store, &[u8], Other)> =
+        [Writable, NotPresent, Shared, ReadOnly, Unmapped, FirstReadOnly]
+            .map(|other| ("ID word", id_word, &word[..4], other)).to_vec();
+    cases.push(("DT_RELR slot", relr, &relocated, Writable));
+    cases.push(("PE relocation", pe, &word, Writable));
+
+    for (what, store, want, other) in cases {
+        // From one byte in the second page to one byte in the first.
+        for in_first in 1..want.len() {
+            let va = mf_mmap(0, 2 * MF_PAGE, MF_RW, false);
+            let (Some(pair), Some(apart)) = (pmm::alloc_pages(2), pmm::alloc_page()) else {
+                test_fail!(NAME, "out of memory");
+                return false;
+            };
+            if va <= 0 { test_fail!(NAME, "mmap {}", va); return false; }
+            let (first, second) = (va as u64, va as u64 + MF_PAGE);
+            let spare = pair + 0x1000;
+            for f in [pair, spare, apart] { fill(f); }
+            let cr3 = mf_look(first).0;
+            match other {
+                ReadOnly => { mf_mmap(second, MF_PAGE, MF_RO, true); }
+                Unmapped => mf_munmap(second as i64, MF_PAGE),
+                FirstReadOnly => { mf_mmap(first, MF_PAGE, MF_RO, true); }
+                _ => {}
+            }
+            // One reference each for the test, so that no teardown frees them.
+            page_ref_set(pair, 2);
+            map_page_in(cr3, first, pair, if other == FirstReadOnly { RW & !PAGE_WRITABLE } else { RW });
+            let backed = !matches!(other, NotPresent | Unmapped);
+            page_ref_set(apart, 1 + backed as u16);
+            if backed {
+                let ro = matches!(other, Shared | ReadOnly);
+                map_page_in(cr3, second, apart, if ro { RW & !PAGE_WRITABLE } else { RW });
+            }
+
+            store(cr3, first + 0x1000 - in_first as u64, &[(first, pair), (second, apart)]);
+
+            // What the program sees at the two pages: all of the word or none.
+            let stored = !matches!(other, ReadOnly | Unmapped | FirstReadOnly);
+            let mut expect = alloc::vec![FILL; 2 * 4096];
+            if other == NotPresent { expect[4096..].fill(0); }
+            if stored { expect[4096 - in_first..][..want.len()].copy_from_slice(want); }
+            let see = |va| virt_to_phys_in(cr3, va).map(frame_bytes);
+            let (one, two) = (see(first), see(second));
+            let two_ok = if other == Unmapped { two.is_none() } else { two == Some(&expect[4096..]) };
+            // The other owner of a shared page keeps what it had.
+            let kept = other == Writable || frame_bytes(apart).iter().all(|&b| b == FILL);
+            let unused = &frame_bytes(spare)[..8];
+            if one != Some(&expect[..4096]) || !two_ok || !kept
+                || frame_bytes(spare).iter().any(|&b| b != FILL)
+            {
+                bad += 1;
+                test_println!("  BAD {}, {} byte(s) in the first page, {:?}: first page ends {:02x?}, second \
+                    starts {:02x?}, want {:02x?}; the shared page kept: {}; unused frame {:02x?}",
+                    what, in_first, other, one.map(|b| &b[4096 - in_first..]), two.map(|b| &b[..8]),
+                    stored.then_some(want), kept, unused);
+            }
+
+            mf_munmap(va, 2 * MF_PAGE);
+            for f in [pair, apart] {
+                if page_ref_count(f) != 1 {
+                    bad += 1;
+                    test_println!("  BAD {}, {:?}: {} references left, want the test's own",
+                        what, other, page_ref_count(f));
+                }
+                page_ref_dec(f);
+                pmm::free_page(f);
+            }
+            pmm::free_page(spare);
+        }
+    }
+    if bad != 0 { test_fail!(NAME, "{} wrong results, see above", bad); return false; }
+    test_pass!(NAME);
     true
 }
 
@@ -48547,6 +48664,13 @@ fn test_present_fault_on_large_page_ends() -> bool {
 fn test_cow_race_userspace() -> bool {
     run_case_program("threads that write the same pages right after fork (userspace)",
         &["cow_race_test"], "COW_RACE")
+}
+
+/// Runs /disk/bin/id_word_test (userspace/id_word_test.c): the thread ID words of
+/// clone(2), clone3(2) and thread exit, at every place in memory they can have.
+#[cfg(feature = "test-mode")]
+fn test_thread_id_words_userspace() -> bool {
+    run_case_program("thread ID words that span two pages (userspace)", &["id_word_test"], "ID_WORD")
 }
 
 /// Regression test for the demand-paging generation-revalidation predicate

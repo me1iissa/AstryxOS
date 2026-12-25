@@ -3152,32 +3152,75 @@ pub fn futex_wake_for_exit(pid: u64, uaddr: u64, max_wake: u64) {
 /// anonymous page in, or break COW — before performing the store, mirroring the
 /// page-fault handler's anonymous/COW install logic (Intel SDM Vol. 3A §4.10.5,
 /// §8.2.3 for the ordering used around the install).
+///
+/// The word need not be aligned (clone(2) does not ask for it), so it can span
+/// two pages.  Both must be writable before anything is stored; if one is not,
+/// the word is left alone.
 pub(crate) fn write_u32_to_user(cr3: u64, vaddr: u64, val: u32) {
-    const PHYS_OFF: u64 = 0xFFFF_8000_0000_0000;
-    use crate::mm::vmm::{read_pte, ADDR_MASK, PAGE_PRESENT, PAGE_WRITABLE};
+    use crate::mm::vmm::{operand_frames, read_pte, write_operand, ADDR_MASK, PAGE_PRESENT, PAGE_WRITABLE, PHYS_OFF};
 
-    let mut pte = read_pte(cr3, vaddr);
+    // The frame behind a page that is present and writable.
+    let writable = |page: u64| {
+        let pte = read_pte(cr3, page);
+        (pte & PAGE_PRESENT != 0 && pte & PAGE_WRITABLE != 0).then_some(pte & ADDR_MASK)
+    };
+
+    let page = vaddr & !0xFFF;
+    let last = vaddr.wrapping_add(3);
+    let two_pages = last & !0xFFF != page;
+    // The callers have checked the whole word; the page after the last user page
+    // is not one to store to.
+    if two_pages && last >= USER_VA_LIMIT {
+        return;
+    }
 
     // Slow path: the PTE is non-present (lazily demand-paged) or present but
     // not writable (copy-on-write).  Resolve it through the owning VmSpace so
     // the store below always lands on the exact frame the surviving thread
     // reads.  On any unrecoverable condition (no VMA, non-writable VMA, OOM)
-    // `resolve_user_write_page` returns false and we fall through without
+    // `resolve_user_write_page` returns false and we return without
     // writing — the same observable outcome as the historical no-op, but only
     // for genuinely-unmapped targets rather than every lazily-paged one.
-    if pte & PAGE_PRESENT == 0 || pte & PAGE_WRITABLE == 0 {
-        if !resolve_user_write_page(cr3, vaddr) {
-            return;
-        }
-        pte = read_pte(cr3, vaddr);
-        // If resolution still did not leave us a present, writable PTE, abort
-        // rather than write through a stale/RO translation.
-        if pte & PAGE_PRESENT == 0 || pte & PAGE_WRITABLE == 0 {
-            return;
-        }
+    if writable(page).is_none() && !resolve_user_write_page(cr3, vaddr) {
+        return;
     }
+    if two_pages && writable(last & !0xFFF).is_none() && !resolve_user_write_page(cr3, last) {
+        return;
+    }
+    // If resolution still did not leave us present, writable PTEs, abort rather
+    // than write through a stale/RO translation.  The first page is looked at
+    // again too: it can have changed while the second was resolved.
+    let Some(frames) = operand_frames(vaddr, 4, writable) else { return };
 
-    let phys = (pte & ADDR_MASK) + (vaddr & 0xFFF);
+    note_user_word_store(cr3, vaddr, frames.0, val);
+    if two_pages {
+        let in_first = 0x1000 - (vaddr & 0xFFF);
+        note_user_word_store(cr3, vaddr + in_first, frames.1, val >> (8 * in_first));
+        // SAFETY: both frames were just found present and writable in `cr3`.
+        unsafe { write_operand(frames, &val.to_le_bytes()); }
+    } else {
+        // One store: another thread may read the word meanwhile, and a futex
+        // waiter compares it.
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile((PHYS_OFF + frames.0) as *mut u32, val); }
+    }
+    // Publish the store before any subsequent futex wake.  The dying thread's
+    // CLEARTID write is the userspace unlock the surviving waiter is parked on
+    // (clone(2) CLONE_CHILD_CLEARTID); the waiter re-checks `*addr == val`
+    // after being woken (POSIX futex(2)), so the zero must be globally visible
+    // before `futex_wake_for_exit` runs or the waiter re-parks.  A release
+    // fence orders this store ahead of the wake's queue mutation (Intel SDM
+    // Vol. 3A §8.2.2 — stores are not reordered with older stores, but the
+    // fence also forbids the compiler from sinking the write past the wake).
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+}
+
+/// The diagnostics of [`write_u32_to_user`], for each page it is about to store
+/// to: `vaddr` and `phys` are where the bytes in that page start, `val` holds
+/// them.  Inlined so that the recorded writer is that function's caller.
+#[inline(always)]
+#[allow(unused_variables)]
+fn note_user_word_store(cr3: u64, vaddr: u64, phys: u64, val: u32) {
     // W215 axis-B probe: check if the resolved phys page is cache-resident.
     // This writer hits via PHYS_OFF direct map, bypassing user-PTE permission
     // bits — a candidate W215 corruption path.
@@ -3213,18 +3256,6 @@ pub(crate) fn write_u32_to_user(cr3: u64, vaddr: u64, val: u32) {
     crate::mm::stack_prov::record_top_window_write_cr3(
         vaddr, val as u64, cr3, crate::mm::stack_prov::SITE_CLEARTID,
     );
-    unsafe {
-        core::ptr::write_volatile((PHYS_OFF + phys) as *mut u32, val);
-    }
-    // Publish the store before any subsequent futex wake.  The dying thread's
-    // CLEARTID write is the userspace unlock the surviving waiter is parked on
-    // (clone(2) CLONE_CHILD_CLEARTID); the waiter re-checks `*addr == val`
-    // after being woken (POSIX futex(2)), so the zero must be globally visible
-    // before `futex_wake_for_exit` runs or the waiter re-parks.  A release
-    // fence orders this store ahead of the wake's queue mutation (Intel SDM
-    // Vol. 3A §8.2.2 — stores are not reordered with older stores, but the
-    // fence also forbids the compiler from sinking the write past the wake).
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
 }
 
 /// Demand-fault (or COW-break) the user page containing `vaddr` in the address

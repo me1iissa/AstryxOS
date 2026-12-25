@@ -1206,6 +1206,7 @@ build_test_prog musl wait_deadline_test -pthread
 build_test_prog musl console_tty_test
 build_test_prog musl session_test
 build_test_prog musl pty_test
+build_test_prog musl id_word_test
 build_test_prog musl desktopecho
 build_test_prog musl isatty_test
 build_test_prog musl open_file_test

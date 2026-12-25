@@ -649,39 +649,33 @@ fn rva_to_file_offset(rva: u32, data: &[u8], oh: &ImageOptionalHeader64) -> Opti
     None
 }
 
-/// Apply base relocations after loading at `load_base` instead of `preferred_base`.
-/// Read/write helpers that translate user VAs to physical addresses via PHYS_OFF.
-/// This avoids any need to switch CR3 or face SMAP/page-fault issues in kernel mode.
-/// `virt_to_phys_in` returns physical address including the page offset.
+/// The frames of an operand, for the read/write helpers below, which reach user
+/// memory via PHYS_OFF.  This avoids any need to switch CR3 or face
+/// SMAP/page-fault issues in kernel mode.
+///
+/// A relocation can be at any address, so its operand can span two pages: it is
+/// then read and written in both, or not written at all if one is not mapped.
+fn frames(cr3: u64, va: u64, len: usize) -> Option<(u64, u64)> {
+    vmm::operand_frames(va, len, |page| vmm::virt_to_phys_in(cr3, page))
+}
 
-unsafe fn write_u64_virt(cr3: u64, va: u64, val: u64) {
-    if let Some(phys) = crate::mm::vmm::virt_to_phys_in(cr3, va) {
-        core::ptr::write_unaligned((PHYS_OFF + phys) as *mut u64, val);
-    }
+pub(crate) unsafe fn write_u64_virt(cr3: u64, va: u64, val: u64) {
+    if let Some(f) = frames(cr3, va, 8) { vmm::write_operand(f, &val.to_le_bytes()); }
 }
 
 unsafe fn read_u64_virt(cr3: u64, va: u64) -> u64 {
-    if let Some(phys) = crate::mm::vmm::virt_to_phys_in(cr3, va) {
-        core::ptr::read_unaligned((PHYS_OFF + phys) as *const u64)
-    } else {
-        0
-    }
+    frames(cr3, va, 8).map_or(0, |f| u64::from_le_bytes(vmm::read_operand(f)))
 }
 
 unsafe fn write_u32_virt(cr3: u64, va: u64, val: u32) {
-    if let Some(phys) = crate::mm::vmm::virt_to_phys_in(cr3, va) {
-        core::ptr::write_unaligned((PHYS_OFF + phys) as *mut u32, val);
-    }
+    if let Some(f) = frames(cr3, va, 4) { vmm::write_operand(f, &val.to_le_bytes()); }
 }
 
 unsafe fn read_u32_virt(cr3: u64, va: u64) -> u32 {
-    if let Some(phys) = crate::mm::vmm::virt_to_phys_in(cr3, va) {
-        core::ptr::read_unaligned((PHYS_OFF + phys) as *const u32)
-    } else {
-        0
-    }
+    frames(cr3, va, 4).map_or(0, |f| u32::from_le_bytes(vmm::read_operand(f)))
 }
 
+/// Apply base relocations after loading at `load_base` instead of `preferred_base`.
 fn apply_relocations(
     data:      &[u8],
     oh:        &ImageOptionalHeader64,
