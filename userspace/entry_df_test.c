@@ -13,6 +13,8 @@
  * sets it and clears it inside one asm statement, with no C code in between.
  */
 #define _GNU_SOURCE /* REG_EFL */
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,22 +84,61 @@ static int intact(const uint8_t *p, size_t pages, size_t skip)
     return 1;
 }
 
-/* int $0x80 with DF=1: the registers and DF come back as they were.  The call
- * is number 0, read(-1, NULL, 0), harmless whatever it returns.  No other call
- * is possible and no result can be checked while the gate has a defect of its
- * own: it takes the call number from the wrong stack slot, so every call is
- * number 0 whatever RAX holds, and it drops the result.  Once that is fixed,
- * this case should make a call with a known result, such as getpid. */
+/* A call through int $0x80 with DF=1: the numbers and argument registers of the
+ * syscall instruction, the result in RAX, and every other register, RCX and R11
+ * among them, and DF as they were. */
+static const char *changed;
+static long int80(long nr, long a, long b, long c, long d, long e, long f)
+{
+    long ret = nr, di = a, si = b, dx = c, cx = 0x1111, r11 = 0x2222;
+    unsigned long fl;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("movq %[r11], %%r11\n\tstd\n\tint $0x80\n\tmovq %%r11, %[r11]\n\t" READ_FLAGS("%[fl]") "cld"
+                     : "+a"(ret), "+D"(di), "+S"(si), "+d"(dx), "+c"(cx), "+r"(r10), "+r"(r8), "+r"(r9),
+                       [r11] "+b"(r11), [fl] "=&r"(fl) : : "r11", "memory", "cc");
+    if (di != a || si != b || dx != c || r10 != d || r8 != e || r9 != f) changed = "an argument register changed";
+    if (cx != 0x1111 || r11 != 0x2222) changed = "RCX or R11 changed";
+    if (!(fl & DF)) changed = "DF lost across int 0x80";
+    return ret;
+}
+
 static int case_int80(void)
 {
-    unsigned long fl, bx = 0x1122334455667788ul, r12;
-    long ret = 0, di = -1, si = 0, dx = 0;
-    __asm__ volatile("movq %6, %%r12\n\tstd\n\tint $0x80\n\t" READ_FLAGS("%1") "cld\n\tmovq %%r12, %2"
-                     : "+a"(ret), "=&r"(fl), "=&r"(r12), "+D"(di), "+S"(si), "+d"(dx)
-                     : "b"(bx) : "r12", "memory", "cc");
-    if (r12 != bx || di != -1 || si != 0 || dx != 0) return fail("a register changed");
-    if (!(fl & DF)) return fail("DF lost across int 0x80");
-    return 0;
+    enum { THREAD = 0x10f00 };          /* CLONE_VM|FS|FILES|SIGHAND|THREAD */
+    static char stack[4096] __attribute__((aligned(16)));
+    static uint64_t fork3[8] = { [4] = SIGCHLD };   /* struct clone_args: exit_signal */
+    char *argv[] = { "true", NULL };
+    int fd, st;
+    uint8_t *p;
+    if (int80(SYS_getpid, 0, 0, 0, 0, 0, 0) != getpid()) return fail("getpid");
+    if (int80(SYS_read, -1, 0, 0, 0, 0, 0) != -EBADF) return fail("read(-1)");
+    if (int80(9999, 0, 0, 0, 0, 0, 0) != -ENOSYS) return fail("unknown call");
+    /* Six arguments: the second page of a file. */
+    if ((fd = open("/tmp/int80", O_RDWR | O_CREAT | O_TRUNC, 0600)) < 0
+        || pwrite(fd, "first", 5, 0) != 5 || pwrite(fd, "second", 6, PG) != 6) return fail("file");
+    p = (uint8_t *)int80(SYS_mmap, 0, PG, PROT_READ, MAP_PRIVATE, fd, PG);
+    if ((unsigned long)p >= -4095ul || memcmp(p, "second", 6)) return fail("mmap with an offset");
+    /* These start a process, a thread or an image from the frame of the syscall
+     * instruction.  Refused, and this process goes on. */
+    if (int80(SYS_fork, 0, 0, 0, 0, 0, 0) != -EAGAIN) return fail("fork not refused");
+    if (int80(SYS_vfork, 0, 0, 0, 0, 0, 0) != -EAGAIN) return fail("vfork not refused");
+    if (int80(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0) != -EAGAIN) return fail("clone not refused");
+    if (int80(SYS_clone, THREAD, (long)(stack + sizeof stack), 0, 0, 0, 0) >= 0) return fail("thread not refused");
+    if (int80(SYS_clone3, (long)&fork3, sizeof fork3, 0, 0, 0, 0) >= 0) return fail("clone3 not refused");
+    if (int80(SYS_execve, (long)"/disk/bin/entry_df_test", (long)argv, 0, 0, 0, 0) != -ENOSYS)
+        return fail("execve not refused");
+    if (int80(SYS_execveat, AT_FDCWD, (long)"/disk/bin/entry_df_test", (long)argv, 0, 0, 0) != -ENOSYS)
+        return fail("execveat not refused");
+    /* sigreturn has no frame to resume from either. */
+    pid_t c = fork();
+    if (c == 0) { int80(SYS_rt_sigreturn, 0, 0, 0, 0, 0, 0); _exit(0); }
+    if (waitpid(c, &st, 0) != c || !WIFSIGNALED(st) || WTERMSIG(st) != SIGSEGV) return fail("sigreturn");
+    c = fork();
+    if (c == 0) { int80(SYS_exit_group, 7, 0, 0, 0, 0, 0); _exit(0); }
+    if (waitpid(c, &st, 0) != c || st != 7 << 8) return fail("exit_group");
+    return changed ? fail(changed) : 0;
 }
 
 /* The NT gate refuses this caller with SIGSEGV, DF=1 or not. */

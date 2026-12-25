@@ -65067,7 +65067,11 @@ fn test_int80_clears_syscall_entry_record() -> bool {
         (*pcs).frame_rsp = here;
         (*pcs).user_rip = 0x4010_00;
     }
-    let ret = crate::syscall::dispatch_int80(9999, 0, 0, 0, 0, 0);
+    // The gate disables interrupts; the call itself runs with them enabled.
+    crate::hal::disable_interrupts();
+    let ret = crate::syscall::dispatch_int80(9999, 0, 0, 0, 0, 0, 0);
+    let interrupts = crate::hal::interrupts_enabled();
+    crate::hal::enable_interrupts();
     let (frame_rsp, user_rip) = unsafe {
         (crate::syscall::PER_CPU_SYSCALL[cpu].frame_rsp,
          crate::syscall::PER_CPU_SYSCALL[cpu].user_rip)
@@ -65078,6 +65082,10 @@ fn test_int80_clears_syscall_entry_record() -> bool {
         test_fail!(NAME,
             "record kept after INT 0x80 dispatch: frame_rsp={:#x} user_rip={:#x} fork_regs={} (ret={})",
             frame_rsp, user_rip, regs.is_some(), ret);
+        return false;
+    }
+    if !interrupts {
+        test_fail!(NAME, "INT 0x80 dispatch ran with interrupts disabled");
         return false;
     }
     test_pass!(NAME);
