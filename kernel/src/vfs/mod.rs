@@ -846,8 +846,36 @@ pub fn major_minor(dev: u64) -> (u32, u32) {
     ((dev >> 8 & 0xfff) as u32, (dev & 0xff | dev >> 12 & 0xfff00) as u32)
 }
 
+/// The mounts by number.
+///
+/// Descriptors, mappings, pins, cached pages and more name a file by the number of
+/// its mount.  So a mount keeps its number, and no later one gets it: umount leaves
+/// an empty place.
+pub struct MountTable(Vec<Option<Mount>>);
+
+impl MountTable {
+    pub fn get(&self, number: usize) -> Option<&Mount> {
+        self.0.get(number)?.as_ref()
+    }
+
+    /// The mounts with their numbers, in the order in which they were made.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (usize, &Mount)> {
+        self.0.iter().enumerate().filter_map(|(i, m)| Some((i, m.as_ref()?)))
+    }
+
+    /// The number of the new mount.
+    pub fn push(&mut self, mount: Mount) -> usize {
+        self.0.push(Some(mount));
+        self.0.len() - 1
+    }
+
+    pub fn remove(&mut self, number: usize) -> Option<Mount> {
+        self.0.get_mut(number)?.take()
+    }
+}
+
 /// Mount table.
-pub static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
+pub static MOUNTS: Mutex<MountTable> = Mutex::new(MountTable(Vec::new()));
 
 /// Snapshot `(Arc<dyn FileSystemOps>, root_inode)` for `mount_idx` and
 /// immediately drop the `MOUNTS` lock.  The returned `Arc` keeps the
@@ -863,7 +891,7 @@ pub static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
 /// on `MOUNTS`, monopolising its CPU, and the holder is never rescheduled.
 /// (POSIX fstat(2) / vfork(2) interaction; confirmed via GDB autopsy.)
 ///
-/// Returns `None` when `idx` is out of bounds.
+/// Returns `None` when there is no such mount (any more).
 pub fn fs_at(idx: usize) -> Option<(Arc<dyn FileSystemOps>, u64)> {
     let mounts = MOUNTS.lock();
     mounts.get(idx).map(|m| (m.fs.clone(), m.root_inode))
@@ -1965,11 +1993,11 @@ fn resolve_trace(tctx: &mut ResolveTrace, args: core::fmt::Arguments<'_>) {
 /// starts.  Takes `MOUNTS` once and does not hold it across an FS dispatch (#82).
 fn start_of_walk(path: &str) -> VfsResult<(Resolved, usize)> {
     let mounts = MOUNTS.lock();
-    let (mount, m) = mounts.iter().enumerate()
+    let (mount, m) = mounts.iter()
         .filter(|(_, m)| path.strip_prefix(m.path.as_str())
             .is_some_and(|rest| m.path == "/" || rest.is_empty() || rest.starts_with('/')))
         .max_by_key(|(_, m)| m.path.len())
-        .or_else(|| mounts.iter().enumerate().next()) // no leading slash: from the root
+        .or_else(|| mounts.iter().next()) // no leading slash: from the root
         .ok_or(VfsError::NotFound)?;
     let taken = if path.starts_with(m.path.as_str()) { m.path.len() } else { 0 };
     let at = Resolved {
@@ -2097,7 +2125,7 @@ fn resolve_path_opts(
         let dir_len = cur.path.len();
         if !cur.path.ends_with('/') { cur.path.push('/'); }
         cur.path.push_str(component);
-        let mounted = MOUNTS.lock().iter().enumerate().rev()
+        let mounted = MOUNTS.lock().iter().rev()
             .find(|(_, m)| m.path == cur.path)
             .map(|(i, m)| (i, m.root_inode));
         if let Some((mount, root)) = mounted {
@@ -2676,8 +2704,8 @@ pub fn forget_file_contents(mount_idx: usize, inode: u64) {
     cache.files.retain(|f| (f.0, f.1) != (mount_idx, inode));
 }
 
-/// Drop everything [`read_file`] keeps: the mount table, whose indices are part
-/// of the key, has changed.
+/// Drop everything [`read_file`] keeps: the mount table, whose numbers are part of
+/// the key, has changed.
 fn forget_all_file_contents() {
     let mut cache = FILE_READ_CACHE.lock();
     cache.gen += 1;
@@ -2708,7 +2736,7 @@ pub fn sync_all() {
     // on a kernel buffer (#82 hazard shape).
     let fss: Vec<Arc<dyn FileSystemOps>> = {
         let mounts = MOUNTS.lock();
-        mounts.iter().map(|m| m.fs.clone()).collect()
+        mounts.iter().map(|(_, m)| m.fs.clone()).collect()
     };
     for fs in fss.iter() {
         let _ = fs.sync();
@@ -2737,14 +2765,14 @@ fn directory_moved(old: &str, new: Option<&str>) {
             .for_each(|f| update(&mut f.open_path));
     }
     if new.is_some() {
-        MOUNTS.lock().iter_mut().for_each(|m| update(&mut m.path));
+        MOUNTS.lock().0.iter_mut().flatten().for_each(|m| update(&mut m.path));
     }
 }
 
 /// Is something mounted on the directory with this canonical name?  Its name is
 /// then in use: rmdir and rename fail with EBUSY (POSIX).
 fn is_mount_point(path: &str) -> bool {
-    MOUNTS.lock().iter().any(|m| m.path == path)
+    MOUNTS.lock().iter().any(|(_, m)| m.path == path)
 }
 
 /// Rename (move) a file or directory: [`rename_opts`] that may replace.
@@ -3900,15 +3928,11 @@ pub fn sys_mount(
 /// filesystem and all its in-memory data are freed when the last `Arc<dyn
 /// FileSystemOps>` reference is dropped.
 ///
-/// # Busy check
-/// A proper EBUSY check would require scanning all open file descriptors for
-/// any `mount_idx` that resolves to the target mount.  That is correct but
-/// expensive.  For v1 we perform a conservative check: if any process has an
-/// open fd or mapping whose `mount_idx` matches the target mount, we return -EBUSY.
+/// Its number stays unused ([`MountTable`]), so whatever still has it finds no mount.
 ///
 /// Returns 0 on success, or a negative errno on failure:
 ///   -ENOENT  (2)  — no mount at target
-///   -EBUSY   (16) — files still open on this mount
+///   -EBUSY   (16) — a file of it is open, mapped, in a message or used by a call
 ///   -EINVAL  (22) — trying to umount "/" or other protected mounts
 pub fn sys_umount(target: &str, _flags: u64) -> i64 {
     if target.is_empty() {
@@ -3922,76 +3946,35 @@ pub fn sys_umount(target: &str, _flags: u64) -> i64 {
         return -22; // EINVAL — cannot umount root
     }
 
-    // Find the mount index for this target: of several mounts on one directory
-    // the last, which is the one that names lead to (umount(2)).
-    let mount_idx = {
-        let mounts = MOUNTS.lock();
-        mounts.iter().rposition(|m| m.path == *target)
-    };
-
-    let mount_idx = match mount_idx {
-        Some(i) => i,
-        None => {
+    // Pre-flush: bracket the mount-table mutation (see the mount() bracket note).
+    // Outside the locks below: the path-cache lock is a leaf.
+    path_cache::flush();
+    forget_killed_holders();
+    let (mount_idx, gone) = {
+        // Nobody opens or maps a file of the mount between the look and the removal.
+        let procs = crate::proc::PROCESS_TABLE.lock();
+        let mut mounts = MOUNTS.lock();
+        // Of several mounts on one directory the last, which is the one that names
+        // lead to (umount(2)).
+        let Some(mount_idx) = mounts.iter().rev().find(|(_, m)| m.path == *target).map(|(i, _)| i) else {
             crate::serial_println!("[VFS] umount: no mount at '{}'", target);
             return -2; // ENOENT
-        }
-    };
-
-    // EBUSY check: scan all process fd tables for fds on this mount.
-    {
-        let procs = crate::proc::PROCESS_TABLE.lock();
-        let busy = procs.iter().any(|p| {
-            p.file_descriptors.iter().any(|fdo| {
-                fdo.as_ref().map(|f| f.mount_idx == mount_idx).unwrap_or(false)
-            })
-        }) || PINNED_INODES.lock().keys().any(|&(m, _)| m == mount_idx); // mapped, or in a message
+        };
+        let busy = procs.iter().any(|p| p.file_descriptors.iter().flatten().any(|f| f.mount_idx == mount_idx))
+            || PINNED_INODES.lock().keys().any(|&(m, _)| m == mount_idx) // mapped, or in a message
+            || HELD_INODES.lock().iter().any(|h| h.1 == mount_idx);
         if busy {
             crate::serial_println!("[VFS] umount: '{}' is busy", target);
             return -16; // EBUSY
         }
-    }
-
-    // Pre-flush BEFORE the `MOUNTS` mutation (bracket — see the mount() bracket
-    // note).  This is done OUTSIDE the `MOUNTS` lock to keep the path-cache lock
-    // a leaf (never nested under `MOUNTS`).  It closes the shifted-index window:
-    // once `Vec::remove` shifts the indices, a resolver on the cache-HIT path
-    // never re-validates the mount index (the hit needs no FS handle), so a
-    // surviving entry could resolve against a *different* filesystem's index.
-    // Pre-flush removes every such entry; the post-flush sweeps re-inserts.
+        (mount_idx, mounts.remove(mount_idx))
+    };
+    // The file system is freed here, with no lock held, unless a call in another
+    // thread still has it.
+    drop(gone);
     path_cache::flush();
-
-    // Remove the mount.  The dropped Arc<dyn FileSystemOps> frees the FS
-    // memory once the last outstanding reference (e.g. an in-flight FS
-    // dispatch from another thread that snapshotted the Arc) is released.
-    {
-        let mut mounts = MOUNTS.lock();
-        if mount_idx >= mounts.len() {
-            return -2; // ENOENT — raced with another umount
-        }
-        mounts.remove(mount_idx);
-    }
-    // Mount-table change: `Vec::remove` SHIFTED every mount index above
-    // `mount_idx`, and the path cache keys entries by mount index — a flush is
-    // mandatory, not just hygienic (stale keys would alias other mounts).
-    path_cache::flush();
-
-    // Any remaining open-fd mount_idx values that were above `mount_idx` are
-    // now off-by-one.  Fix them up so existing fds stay valid.
-    //
-    // This is safe because we just confirmed no fds are on the removed mount,
-    // so only fds with mount_idx > removed_mount_idx need patching.
-    {
-        let mut procs = crate::proc::PROCESS_TABLE.lock();
-        for proc in procs.iter_mut() {
-            for fdo in proc.file_descriptors.iter_mut() {
-                if let Some(fd) = fdo {
-                    if fd.mount_idx != usize::MAX && fd.mount_idx > mount_idx {
-                        fd.mount_idx -= 1;
-                    }
-                }
-            }
-        }
-    }
+    // Nothing can ask for its pages any more.
+    crate::mm::cache::forget_mount(mount_idx);
 
     crate::serial_println!("[VFS] umount: '{}' removed from mount table", target);
     0

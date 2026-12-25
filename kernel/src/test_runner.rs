@@ -3625,6 +3625,8 @@ pub fn run() -> ! {
     if test_file_read_beside_writers() { passed += 1; }
     total += 1;
     if test_file_fault_counts_once() { passed += 1; }
+    total += 1;
+    if test_umount_keeps_mount_numbers() { passed += 1; }
 
     // ── Test 747: vfork range teardown removes records before clearing PTEs ──
     // The two vfork cleanups ran the phases in the inverse order, leaving a
@@ -40990,7 +40992,7 @@ fn test_vfs_unlink_last_close() -> bool {
         };
         if mi != usize::MAX {
             let mounts = crate::vfs::MOUNTS.lock();
-            mounts[mi].fs.read(ino, 0, &mut buf).unwrap_or(0)
+            mounts.get(mi).map_or(0, |m| m.fs.read(ino, 0, &mut buf).unwrap_or(0))
         } else { 0 }
     };
     if n > 0 && &buf[..n] == b"still alive" {
@@ -57015,17 +57017,14 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
 
     // Register the fake mount.  The path doesn't have to be reachable from
     // resolve_path — we only need the mount index for the cache key.
-    let mount_idx = {
-        let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.push(crate::vfs::Mount::new("/__failingread__", fs.clone(), 1));
-        mounts.len() - 1
-    };
+    let mount_idx = crate::vfs::MOUNTS.lock()
+        .push(crate::vfs::Mount::new("/__failingread__", fs.clone(), 1));
     test_println!("  Mounted FailingReadFs at idx={} ✓", mount_idx);
 
     // Cache must be clean for our key before the simulated fault.
     if crate::mm::cache::lookup(mount_idx, fake_inode, 0).is_some() {
         test_fail!("pf_no_cache_poison", "stale cache entry before test setup");
-        crate::vfs::MOUNTS.lock().pop();
+        crate::vfs::MOUNTS.lock().remove(mount_idx);
         return false;
     }
 
@@ -57037,7 +57036,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
         Some(p) => p,
         None => {
             test_fail!("pf_no_cache_poison", "alloc_page OOM");
-            crate::vfs::MOUNTS.lock().pop();
+            crate::vfs::MOUNTS.lock().remove(mount_idx);
             return false;
         }
     };
@@ -57053,7 +57052,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
         test_fail!("pf_no_cache_poison",
             "FailingReadFs.read() returned Ok({:?}) — stub broken", read_result);
         crate::mm::pmm::free_page(phys);
-        crate::vfs::MOUNTS.lock().pop();
+        crate::vfs::MOUNTS.lock().remove(mount_idx);
         return false;
     }
     test_println!("  fs.read returned Err({:?}) ✓",
@@ -57070,7 +57069,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
             "cache poisoned after failed read: phys={:#x}", p);
         // Best-effort cleanup
         let _ = crate::mm::cache::evict(mount_idx, fake_inode, 0);
-        crate::vfs::MOUNTS.lock().pop();
+        crate::vfs::MOUNTS.lock().remove(mount_idx);
         return false;
     }
     test_println!("  page cache lookup({}, {:#x}, 0) → None ✓",
@@ -57083,7 +57082,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
         Some(p) => p,
         None => {
             test_fail!("pf_no_cache_poison", "alloc_page OOM (control)");
-            crate::vfs::MOUNTS.lock().pop();
+            crate::vfs::MOUNTS.lock().remove(mount_idx);
             return false;
         }
     };
@@ -57099,7 +57098,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
                 other, ctrl_phys);
             let _ = crate::mm::cache::evict(mount_idx, fake_inode, 0x1000);
             crate::mm::pmm::free_page(ctrl_phys);
-            crate::vfs::MOUNTS.lock().pop();
+            crate::vfs::MOUNTS.lock().remove(mount_idx);
             return false;
         }
     }
@@ -57107,7 +57106,7 @@ fn test_pf_failed_read_no_cache_poison() -> bool {
     // Cleanup
     let _ = crate::mm::cache::evict(mount_idx, fake_inode, 0x1000);
     crate::mm::pmm::free_page(ctrl_phys);
-    crate::vfs::MOUNTS.lock().pop();
+    crate::vfs::MOUNTS.lock().remove(mount_idx);
 
     test_pass!("PF handler — failed FS read does not poison page cache");
     true
@@ -81784,10 +81783,8 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
     test_println!("  mounted tmpfs at {}", MOUNT_PATH);
 
     // ── Step 2: find its mount index ──────────────────────────────────────
-    let mount_idx = {
-        let mounts = crate::vfs::MOUNTS.lock();
-        mounts.iter().position(|m| m.path == MOUNT_PATH)
-    };
+    let mount_idx = crate::vfs::MOUNTS.lock().iter()
+        .find(|(_, m)| m.path == MOUNT_PATH).map(|(i, _)| i);
     let mount_idx = match mount_idx {
         Some(i) => i,
         None => {
@@ -81870,7 +81867,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
         test_fail!("VFS MOUNTS-lock deadlock regression",
             "open({}, O_WRONLY|O_CREAT) failed: {}", FILE_PATH, wfd);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
     let n = crate::syscall::sys_write_test(
@@ -81881,7 +81878,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
         test_fail!("VFS MOUNTS-lock deadlock regression",
             "write returned {}, expected {}", n, file_content_len);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
 
@@ -81891,7 +81888,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
         test_fail!("VFS MOUNTS-lock deadlock regression",
             "open({}, O_RDWR) failed: {}", FILE_PATH, rfd);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
     test_println!("  opened {} as fd={}", FILE_PATH, rfd);
@@ -81908,7 +81905,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
             "sys_fstat(fd={}) returned {} (expected 0)", rfd, fstat_ret);
         let _ = crate::syscall::sys_close_test(rfd as usize);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
 
@@ -81931,7 +81928,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
             "sys_fstat reported size={}, expected {}", reported_size, file_content_len);
         let _ = crate::syscall::sys_close_test(rfd as usize);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
     test_println!("  sys_fstat: size={} correct, MOUNTS free after dispatch ✓", reported_size);
@@ -81950,7 +81947,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
             rfd, seek_ret, file_content_len);
         let _ = crate::syscall::sys_close_test(rfd as usize);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
 
@@ -81971,7 +81968,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
             seek_ret, file_content_len);
         let _ = crate::syscall::sys_close_test(rfd as usize);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
     test_println!("  sys_lseek SEEK_END: offset={} = file_size, MOUNTS free after dispatch ✓",
@@ -81986,7 +81983,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
             cur_ret, file_content_len);
         let _ = crate::syscall::sys_close_test(rfd as usize);
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
         return false;
     }
     test_println!("  SEEK_CUR after SEEK_END: offset={} persisted ✓", cur_ret);
@@ -81996,7 +81993,7 @@ fn test_278_mounts_lock_not_held_across_fs_dispatch() -> bool {
     // ── Cleanup: remove the test mount ───────────────────────────────────
     {
         let mut mounts = crate::vfs::MOUNTS.lock();
-        mounts.retain(|m| m.path != MOUNT_PATH);
+        mounts.remove(mount_idx);
     }
     test_println!("  cleaned up test mount");
 
@@ -87001,5 +86998,52 @@ fn test_file_fault_counts_once() -> bool {
             bad |= frames.len() != pages || touched != 0;
         }
         if bad { Err("a count changed, or not the right pages were mapped".into()) } else { Ok(()) }
+    })
+}
+
+/// umount(2) of one file system changes nothing for the others: a mapped file of a
+/// later mount keeps its number and its pins, so that it outlives its name.  The
+/// number that is free is not used again, and nothing is cached under it.
+fn test_umount_keeps_mount_numbers() -> bool {
+    use crate::vfs;
+    const DIRS: [&str; 3] = ["/tmp/umount_a", "/tmp/umount_b", "/tmp/umount_c"];
+    fm_test("umount leaves the files of other mounts alone", || {
+        let mount = |dir| -> Result<(usize, u64), alloc::string::String> {
+            let _ = vfs::mkdir(dir);
+            if vfs::sys_mount("none", dir, "tmpfs", 0, "") != 0 { return Err("mount failed".into()); }
+            let file = alloc::format!("{}/f", dir);
+            let _ = vfs::create_file(&file);
+            let _ = vfs::write_file(&file, &[7; 4096]);
+            vfs::resolve_path(&file).map_err(|e| alloc::format!("{}: {:?}", file, e))
+        };
+        let numbers = || -> alloc::vec::Vec<usize> { vfs::MOUNTS.lock().iter().map(|(i, _)| i).collect() };
+        let size = |f: (usize, u64)| vfs::fs_at(f.0).and_then(|(fs, _)| fs.stat(f.1).ok()).map(|s| s.size);
+        let before = numbers();
+        let (a, b) = (mount(DIRS[0])?, mount(DIRS[1])?);
+        if let Some(frame) = crate::mm::pmm::alloc_page() { crate::mm::cache::insert(a.0, a.1, 0, frame); crate::mm::cache::release(frame); }
+        let cached = crate::mm::cache::lookup(a.0, a.1, 0).is_some();
+        vfs::pin_inode(b.0, b.1); // as a mapping does
+        let held = { let _hold = vfs::InodeHold::new(a.0, a.1); vfs::sys_umount(DIRS[0], 0) };
+        let first = vfs::sys_umount(DIRS[0], 0);
+        let after = vfs::resolve_path("/tmp/umount_b/f").ok();
+        let _ = vfs::remove("/tmp/umount_b/f");
+        let unlinked = size(b);
+        let c = mount(DIRS[2])?;
+        let busy = vfs::sys_umount(DIRS[1], 0);
+        vfs::unpin_inode(b.0, b.1);
+        let left = size(b);
+        let ends = [vfs::sys_umount(DIRS[1], 0), vfs::sys_umount(DIRS[2], 0)];
+        for dir in DIRS { let _ = vfs::remove(dir); }
+        test_println!("  umount while held {}, then {}: files {:?} {:?}, then {:?}; size without a name {:?}, unpinned {:?}",
+            held, first, a, b, after, unlinked, left);
+        test_println!("  next mount {}; umount: while pinned {}, then {:?}", c.0, busy, ends);
+        if after != Some(b) || unlinked != Some(4096) { return Err("a mapped file was lost".into()); }
+        if (held, first, busy, ends) != (-16, 0, -16, [0, 0]) || left == Some(4096) || numbers() != before {
+            return Err("umount took or left the wrong thing".into());
+        }
+        if !cached || c.0 <= b.0 || crate::mm::cache::lookup(a.0, a.1, 0).is_some() {
+            return Err("the number was used again, or its pages stayed".into());
+        }
+        Ok(())
     })
 }
