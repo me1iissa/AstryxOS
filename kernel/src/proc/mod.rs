@@ -6334,7 +6334,7 @@ pub fn fork_process_share_vm(
 pub fn alloc_vfork_child_stack(
     parent_pid: Pid, parent_new_stack: u64,
 ) -> Option<(u64, VforkRange)> {
-    use crate::mm::vma::{VmArea, VmBacking, VmaError,
+    use crate::mm::vma::{VmArea, VmBacking,
                          PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS, MAP_STACK,
                          page_align_up};
     use crate::mm::vmm::{PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER, PAGE_NO_EXECUTE};
@@ -6411,7 +6411,7 @@ pub fn alloc_vfork_child_stack(
             backing: VmBacking::Anonymous,
             name: "[vfork-stack]",
         };
-        if let Err(VmaError::Overlap) = space.insert_vma(vma) {
+        if space.insert_vma(vma).is_err() {
             // Should never happen — find_free_range just told us this range
             // was clear.  Bail rather than corrupting the VMA list.
             return None;
@@ -6682,7 +6682,7 @@ pub fn teardown_unaccounted_count() -> u64 {
 /// * Intel SDM Vol. 3A §3.4.4 (FS / GS segment base in 64-bit mode)
 /// * Intel SDM Vol. 3A §4.6 (SMAP semantics)
 pub fn alloc_vfork_child_tls(parent_pid: Pid) -> Option<u64> {
-    use crate::mm::vma::{VmArea, VmBacking, VmaError,
+    use crate::mm::vma::{VmArea, VmBacking,
                          PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS,
                          page_align_up};
     use crate::mm::vmm::{PAGE_PRESENT, PAGE_WRITABLE, PAGE_USER, PAGE_NO_EXECUTE};
@@ -6720,7 +6720,7 @@ pub fn alloc_vfork_child_tls(parent_pid: Pid) -> Option<u64> {
             backing: VmBacking::Anonymous,
             name: "[vfork-tls]",
         };
-        if let Err(VmaError::Overlap) = space.insert_vma(vma) {
+        if space.insert_vma(vma).is_err() {
             return None;
         }
         (space.cr3, base)

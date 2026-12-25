@@ -17,6 +17,7 @@
  *
  * Compile: musl-gcc -static -no-pie -O2 -o mprotect_test mprotect_test.c
  */
+#define _GNU_SOURCE /* mremap */
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>
@@ -251,13 +252,21 @@ static void case_hole(void)
     munmap((void *)(p + 2 * PG), PG);
     report(ok, name, why);
 
-    /* The signal-return trampoline the kernel maps at the top of the user
-     * half is no mapping of this process: it is one frame shared by every
-     * process.  R|X leaves its entry as it was on a kernel that retags it. */
+    /* The signal-return trampoline the kernel maps in the page above
+     * the highest one a program can map is no mapping of this process: it is one
+     * frame shared by every process.  R|X leaves its entry as it was on a kernel that retags it. */
     name = "kernel-installed page with no mapping: ENOMEM";
     errno = 0;
-    r = mprotect((void *)0x7ffffffff000UL, PG, PROT_READ | PROT_EXEC);
-    report(r == -1 && errno == ENOMEM, name, "mprotect of the unmapped top page did not fail with ENOMEM");
+    r = mprotect((void *)0x7fffffffe000UL, PG, PROT_READ | PROT_EXEC);
+    report(r == -1 && errno == ENOMEM, name, "mprotect of the trampoline page did not fail with ENOMEM");
+
+    /* Nor can a mapping grow over it. */
+    name = "mremap does not grow into the kernel-installed page";
+    void *top = mmap((void *)0x7fffffffd000UL, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    errno = 0;
+    void *q = mremap(top, PG, 2 * PG, 0);
+    report(top != MAP_FAILED && q == MAP_FAILED && errno == ENOMEM, name, "it did, or the page below cannot be mapped");
+    munmap(top, PG);
 }
 
 int main(void)

@@ -343,9 +343,48 @@ pub fn init() {
 // Exception handlers (naked functions to properly save state)
 // ============================================================
 
+/// Make a fault taken by an IRETQ to ring 3 a fault of the ring-3 context.
+///
+/// IRETQ to a non-canonical RIP raises #GP before it leaves ring 0, on the
+/// kernel stack, with RSP still at the five words it was to pop (Intel SDM
+/// Vol. 2A IRET, Vol. 3A §6.14.4).  By then every general register holds the
+/// user's value again, so with those words put in place of the exception frame
+/// this is the exception the same context would have raised one step later, in
+/// ring 3, and it ends as that one does: the program is killed or signalled.
+/// This covers every IRETQ in the kernel (system-call epilogue, INT gates,
+/// exceptions, interrupts, first entry to ring 3) without a check on any of
+/// those paths.  A faulting IRETQ to ring 0 is left alone: a kernel bug.
+fn attribute_iretq_fault_to_user(vector: u64, frame: &mut InterruptFrame) {
+    extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+    }
+    const IRETQ: [u8; 2] = [0x48, 0xCF];
+    // #NP, #SS, #GP: what IRETQ can raise about the context it returns to.
+    if !(11..=13).contains(&vector) || frame.cs & 3 != 0 {
+        return;
+    }
+    let (text, text_end) = (&raw const __text_start as u64, &raw const __text_end as u64);
+    if frame.rip < text || frame.rip > text_end - 2 || frame.rsp < astryx_shared::KERNEL_VIRT_BASE {
+        return;
+    }
+    // SAFETY: RIP is inside the kernel's own text.  If the instruction there is
+    // IRETQ, RSP is its kernel stack, from which it has just read these words.
+    unsafe {
+        if *(frame.rip as *const [u8; 2]) != IRETQ {
+            return;
+        }
+        let target = core::ptr::read(frame.rsp as *const InterruptFrame);
+        if target.cs & 3 == 3 {
+            *frame = target;
+        }
+    }
+}
+
 /// Common exception handler called from stubs.
 #[no_mangle]
 extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut InterruptFrame) {
+    attribute_iretq_fault_to_user(vector, frame);
     note_entry_direction_flag(vector as u8);
     note_interrupted_direction_flag(vector as u8, frame);
     // W215 Arm-1 diagnostic: a `#DB` (vector 1) trap may originate from the
@@ -480,7 +519,9 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
             let rsp = frame.rsp;
             crate::serial_println!("[GPF-DBG] tid={} RSP={:#x} CR3={:#x}", tid, rsp, cr3);
             for i in 0..8usize {
-                let addr = rsp + (i * 8) as u64;
+                // RSP is whatever ring 3 loaded: read user memory only.
+                let addr = rsp.wrapping_add((i * 8) as u64);
+                if addr >= crate::syscall::USER_VA_LIMIT { break; }
                 if let Some(phys) = crate::mm::vmm::virt_to_phys_in(cr3, addr) {
                     let val = unsafe {
                         core::ptr::read_volatile(
@@ -1005,7 +1046,9 @@ extern "C" fn exception_handler(vector: u64, error_code: u64, frame: &mut Interr
                 unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)); }
                 crate::serial_println!("  Stack dump (RSP={:#x} CR3={:#x}):", rsp, cr3);
                 for i in 0..16usize {
-                    let addr = rsp + (i * 8) as u64;
+                    // RSP is whatever ring 3 loaded: read user memory only.
+                    let addr = rsp.wrapping_add((i * 8) as u64);
+                    if addr >= crate::syscall::USER_VA_LIMIT { break; }
                     if let Some(phys) = crate::mm::vmm::virt_to_phys_in(cr3, addr) {
                         let virt = phys + astryx_shared::KERNEL_VIRT_BASE;
                         let val = unsafe { core::ptr::read_volatile(virt as *const u64) };

@@ -392,13 +392,12 @@ pub(crate) fn is_linux_abi() -> bool {
 /// `stat` (and other pathname-bearing syscalls) so that an out-of-range
 /// pathname is rejected with `-EFAULT` BEFORE `UserCStr::copy_in` even
 /// runs.  Stricter than `validate_user_ptr(ptr, 1)` because it additionally
-/// rejects the non-canonical hole (`[USER_PTR_MAX, KERNEL_VIRT_BASE)`).
+/// rejects the non-canonical hole (`[USER_VA_LIMIT, KERNEL_VIRT_BASE)`).
 ///
 /// CWE-823 (Out-of-range pointer offset) / CWE-119 (improper memory bounds).
 #[inline]
 pub(crate) fn user_path_ptr_ok(ptr: u64) -> bool {
-    const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
-    ptr != 0 && ptr < USER_PTR_MAX
+    ptr != 0 && ptr < crate::syscall::USER_VA_LIMIT
 }
 
 // ── pathname copy-in ─────────────────────────────────────────────────────────
@@ -4186,10 +4185,9 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         158 => {
             const ARCH_GET_FS: u64 = 0x1003;
             const ARCH_GET_GS: u64 = 0x1004;
-            const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
             if !crate::syscall::user_ptr_check_bypassed()
                 && (arg1 == ARCH_GET_FS || arg1 == ARCH_GET_GS)
-                && (arg2 >= USER_PTR_MAX
+                && (arg2 >= crate::syscall::USER_VA_LIMIT
                     || !crate::syscall::validate_user_ptr(arg2, 8))
             {
                 return -14;
@@ -4260,13 +4258,12 @@ fn dispatch_body(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64
         // return TID — observationally indistinguishable from a thread
         // that never registered a CLEAR_TID slot.
         218 => {
-            const USER_PTR_MAX: u64 = 0x0000_8000_0000_0000;
             // Decline side effect on any bad ptr (kernel-VA, non-canonical
             // hole, or wrap-around).  Still return TID per the ABI.
             // In-kernel test callers (via dispatch_linux_kernel) bypass.
             if !crate::syscall::user_ptr_check_bypassed()
                 && arg1 != 0
-                && (arg1 >= USER_PTR_MAX
+                && (arg1 >= crate::syscall::USER_VA_LIMIT
                     || !crate::syscall::validate_user_ptr(arg1, 4))
             {
                 return crate::proc::current_tid() as i64;
@@ -5915,7 +5912,7 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
     // A destination that overlaps the source is EINVAL too: mapping it would
     // replace source pages before they are copied.
     if flags & MREMAP_FIXED != 0 {
-        match crate::syscall::user_page_range(new_addr, new_size) {
+        match crate::syscall::user_mapping_range(new_addr, new_size) {
             Ok(new) if new.1 <= old.0 || old.1 <= new.0 => {}
             _ => return -22, // EINVAL
         }

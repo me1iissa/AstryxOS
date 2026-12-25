@@ -473,7 +473,7 @@ pub fn load_pe(data: &[u8], cr3: u64, stub_page_va: u64) -> Result<PeLoadResult,
     let image_size = oh.size_of_image as u64;
 
     // The image, and below each section, must lie in the user half.
-    let outside_user = |va: u64, len: u64| crate::syscall::user_page_range(va, len).is_err();
+    let outside_user = |va: u64, len: u64| crate::syscall::user_mapping_range(va, len).is_err();
     if outside_user(preferred_base, image_size.max(oh.size_of_headers as u64)) {
         return Err(PeError::BadImageBase);
     }

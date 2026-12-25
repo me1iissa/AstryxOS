@@ -229,12 +229,24 @@ pub mod map_fixed_test_hook {
 /// audit's C2 finding (iovec kernel-VA, closed in PR #242), generalised
 /// from "kernel half" to "anything outside the user canonical half".
 ///
-/// The strict bound is now `ptr < USER_VA_LIMIT` and `end <= USER_VA_LIMIT`,
-/// where `USER_VA_LIMIT = 0x0000_8000_0000_0000`.  No legitimate user
-/// process can hold a mapping in `[USER_VA_LIMIT, KERNEL_VIRT_BASE)` —
-/// the CPU itself rejects loads/stores there — so the tighter bound has
-/// no false-positive surface.
-pub const USER_VA_LIMIT: u64 = 0x0000_8000_0000_0000;
+/// The strict bound is now `ptr < USER_VA_LIMIT` and `end <= USER_VA_LIMIT`.
+///
+/// # The last page of the user half is never mapped
+///
+/// `USER_VA_LIMIT` is one page below the end of the canonical user half: the
+/// highest address at which anything user code can reach may end, and so also the
+/// bound for user pointers.  An instruction
+/// that ends exactly at the end of the half has a non-canonical address as its
+/// return address, and SYSRETQ and IRETQ may fault on that in ring 0 (Intel
+/// SDM Vol. 2B SYSRET, Vol. 2A IRET).  With the last page unmapped, no user
+/// instruction can end there.  The return paths do not rely on it: see step 6b
+/// of `syscall_entry` and `idt::attribute_iretq_fault_to_user`.
+///
+/// `USER_VA_LIMIT` itself is a canonical address, so a user RIP or RSP equal to
+/// it is harmless: using it is an ordinary page fault in ring 3.
+///
+/// The page below it is the signal trampoline's: see [`user_mapping_range`].
+pub const USER_VA_LIMIT: u64 = 0x0000_7FFF_FFFF_F000;
 
 #[inline]
 pub(crate) fn validate_user_ptr(ptr: u64, len: usize) -> bool {
@@ -285,6 +297,19 @@ pub(crate) fn user_range_end(addr: u64, len: u64) -> Result<u64, UserRangeError>
 pub(crate) fn user_page_range(addr: u64, len: u64) -> Result<(u64, u64), UserRangeError> {
     let end = user_range_end(addr, len)?;
     Ok((addr & !0xFFF, (end + 0xFFF) & !0xFFF))
+}
+
+/// [`user_page_range`] for a range that a mapping is to occupy, whichever call or
+/// loader creates or moves it.  The highest page below the limit holds the
+/// signal trampoline.  The kernel maps it there without a `VmArea`, again in
+/// each child of fork(2), so a program's page at that address would be lost.
+#[inline]
+pub(crate) fn user_mapping_range(addr: u64, len: u64) -> Result<(u64, u64), UserRangeError> {
+    let (base, end) = user_page_range(addr, len)?;
+    if end > crate::signal::TRAMPOLINE_VADDR {
+        return Err(UserRangeError::OutsideUserHalf);
+    }
+    Ok((base, end))
 }
 
 /// User-buffer gate for syscall arms that in-kernel test dispatch legitimately
@@ -1910,7 +1935,15 @@ extern "C" fn syscall_entry() {
         "xor r11, [rsp + 72]",      //   ^ interrupted RIP
         "mov rcx, [rsp + 48]",      // user R11 slot
         "xor rcx, [rsp + 80]",      //   ^ interrupted RFLAGS
-        "or  r11, rcx",             // ZF = 1 iff both pairs coincide
+        "or  r11, rcx",
+        // SYSRETQ to a non-canonical RIP raises #GP in ring 0 on some
+        // processors, with the user's RSP already loaded (Intel SDM Vol. 2B,
+        // SYSRET; on others the fault is taken in ring 3, AMD APM Vol. 3).
+        // Such a RIP goes to IRETQ, which faults on the kernel stack.
+        "mov rcx, [rsp + 72]",
+        "shr rcx, 47",
+        "or  r11, rcx",             // ZF = 1 iff both pairs coincide and
+                                    // RIP is in the canonical user half
 
         // ── Step 7: Restore user context ────────────────────────────
         "pop r15",
@@ -1922,7 +1955,7 @@ extern "C" fn syscall_entry() {
         // RSP now points at the R11 slot; the remaining five slots are
         //   [rsp]=R11  [rsp+8]=RCX  [rsp+16]=user RSP  [rsp+24]=RIP
         //   [rsp+32]=RFLAGS
-        "jnz 4f",           // RCX/R11 diverge from RIP/RFLAGS → IRETQ
+        "jnz 4f",           // not expressible, or not safe, as SYSRETQ → IRETQ
 
         // ── Step 8a: Return to Ring 3 via SYSRETQ (fast path) ───────
         "pop r11",          // RFLAGS for SYSRETQ
@@ -4362,7 +4395,7 @@ pub(crate) fn sys_mmap(addr_hint: u64, length: u64, prot: u32, flags: u32, fd: u
     // the MAP_FIXED replacement below would unmap-and-free kernel-half entries.
     // A non-fixed hint is never honoured outside the user half: placement
     // below chooses the address itself.
-    if is_fixed && user_page_range(page_align_down(addr_hint), length).is_err() {
+    if is_fixed && user_mapping_range(page_align_down(addr_hint), length).is_err() {
         return -12; // ENOMEM
     }
 
@@ -5180,7 +5213,7 @@ pub(crate) fn sys_brk(new_brk: u64) -> i64 {
     // failure: the current break is returned unchanged.  Treating it as the
     // query form keeps the heap record from ever describing kernel-half
     // addresses (which a later shrink would hand to the unmap walker).
-    let new_brk = if user_page_range(0, new_brk).is_ok() { new_brk } else { 0 };
+    let new_brk = if user_mapping_range(0, new_brk).is_ok() { new_brk } else { 0 };
 
     // ── kstack-depth probe at brk entry ──────────────────────────────
     // The STACK_CANARY_CORRUPT investigation (post-task #229) needs to
@@ -6344,11 +6377,10 @@ pub(crate) fn sys_sigreturn() -> i64 {
     // (reachable assertion) via a crafted signal frame, or a handler that
     // changes its ucontext_t.  There is nowhere to go back to: the process ends,
     // as it would at once if the return were made.
-    // Same bound as `signal::is_installable_handler` applies at sigaction(2)
-    // registration time — together they keep every value that can reach
-    // SYSRETQ/IRETQ inside the canonical user half.
-    if saved_rip >= USER_VA_LIMIT || saved_rsp >= USER_VA_LIMIT {
-        let bad = if saved_rip >= USER_VA_LIMIT { saved_rip } else { saved_rsp };
+    // `USER_VA_LIMIT` itself is canonical, and is the RSP of an empty stack that
+    // ends at the highest mapping.
+    if saved_rip > USER_VA_LIMIT || saved_rsp > USER_VA_LIMIT {
+        let bad = if saved_rip > USER_VA_LIMIT { saved_rip } else { saved_rsp };
         sigreturn_refused("the saved RIP or RSP is not a user address:", bad);
     }
 
