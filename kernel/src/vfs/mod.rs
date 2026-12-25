@@ -2584,6 +2584,7 @@ pub fn readdir(path: &str) -> VfsResult<Vec<(String, FileType)>> {
 /// Write data to a file (overwrite from beginning).
 pub fn write_file(path: &str, data: &[u8]) -> VfsResult<usize> {
     let (mount_idx, inode) = resolve_path(path)?;
+    let write_turn = write_turn(mount_idx, inode);
     let (old_size, n) = {
         let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
         let old_size = fs.stat(inode).map(|s| s.size).unwrap_or(0);
@@ -2601,6 +2602,7 @@ pub fn write_file(path: &str, data: &[u8]) -> VfsResult<usize> {
     if n > 0 {
         crate::mm::cache::update_range(mount_idx, inode, 0, &data[..n]);
     }
+    drop(write_turn);
     // Fire IN_MODIFY so inotify watchers (and poll/epoll) see the update.
     // This mirrors the notification in the fd-based write() syscall path.
     let (parent_dir, filename) = split_parent_name(path);
@@ -2686,6 +2688,7 @@ fn forget_all_file_contents() {
 pub fn append_file(path: &str, data: &[u8]) -> VfsResult<usize> {
     let (mount_idx, inode) = resolve_path(path)?;
     let fs = fs_at(mount_idx).ok_or(VfsError::NotFound)?.0;
+    let _write_turn = write_turn(mount_idx, inode);
     let stat = fs.stat(inode)?;
     let append_off = stat.size;
     let n = fs.write(inode, append_off, data)?;

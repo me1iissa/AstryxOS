@@ -6,6 +6,8 @@
  *       it, close it, take its name away (WAY 0: unlink, 1: rename another file over
  *       it), and make new files, which may get its inode number and its blocks.
  *       Then the mapping, its parts and those of a child must still show FILE.
+ *   file_map_test FILE same   Read a page of a mapping, then compare all of it, and a
+ *       new mapping, with read(2).
  *
  * Exit status: 0 all right, 1 wrong bytes, 2 a call failed.
  */
@@ -19,7 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { PG = 4096, PAGES = 128, WORDS = PG / 8 };
+enum { PG = 4096, PAGES = 128, WORDS = PG / 8, NEAR = 32 };
 
 static char path[256];
 static uint64_t words[PAGES * WORDS];
@@ -93,11 +95,30 @@ static int gone(int way) {
     return bad || status;
 }
 
+/* The kernel test changes the file while the first access reads it from the disk. */
+static int same(void) {
+    static char now[NEAR * PG];
+    int fd = open(path, O_RDWR);
+    char *before = mmap(0, NEAR * PG, PROT_READ, MAP_PRIVATE, fd, 0);
+    need(fd >= 0 && before != MAP_FAILED, "open or mmap");
+    (void)*(volatile char *)before;
+    ssize_t n = pread(fd, now, sizeof now, 0);
+    char *after = mmap(0, NEAR * PG, PROT_READ, MAP_PRIVATE, fd, 0);
+    need(n > 0 && after != MAP_FAILED, "pread or mmap");
+    int bad = 0;
+    for (int at = 0; at < n; at += PG) {
+        size_t len = n - at < PG ? n - at : PG;
+        bad += memcmp(after + at, now + at, len) != 0 || memcmp(before + at, now + at, len) != 0;
+    }
+    if (bad) printf("[FILE_MAP] %d pages of a mapping are not like the file\n", bad);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     snprintf(path, sizeof path, "%s", argv[1]);
     if (!strcmp(argv[2], "none")) return 0; /* exec has taken the mappings away */
-    int r = strcmp(argv[2], "gone") ? 2 : gone(argc > 3 && *argv[3] == '1');
+    int r = !strcmp(argv[2], "same") ? same() : gone(argc > 3 && *argv[3] == '1');
     fflush(stdout);
     return r != 0;
 }
