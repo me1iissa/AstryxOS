@@ -639,7 +639,8 @@ fn acquire_slot() -> Option<usize> {
 }
 
 /// [`acquire_slot`], and if there is none, look for slots that nobody will
-/// release: quarantined ones that the device has returned by now.
+/// release: quarantined ones that the device has returned by now, and those of
+/// threads that were killed while they waited.
 fn acquire_or_reclaim_slot() -> Option<usize> {
     acquire_slot().or_else(|| {
         let qs = IRQ_QUEUE_SIZE.load(Ordering::Acquire);
@@ -647,8 +648,28 @@ fn acquire_or_reclaim_slot() -> Option<usize> {
         if qs != 0 && vq_virt != 0 {
             drain_used_ring(qs, vq_virt, true);
         }
+        release_slots_of_killed_threads();
         acquire_slot()
     })
+}
+
+/// A thread that is killed while it waits never comes back from `schedule()` to
+/// release its slot.  Do it for those whose request the device has completed;
+/// without this, [`MAX_INFLIGHT`] such kills would end all disk I/O.
+fn release_slots_of_killed_threads() {
+    for (i, c) in COMPLETIONS.iter().enumerate() {
+        let tid = c.waiter_tid.load(Ordering::Acquire);
+        if tid != NO_WAITER
+            && c.done.load(Ordering::Acquire)
+            && crate::proc::never_runs_again(tid)
+            // Whoever takes the tid out releases the slot, so it is done once.
+            && c.waiter_tid
+                .compare_exchange(tid, NO_WAITER, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            release_slot(i);
+        }
+    }
 }
 
 /// Count how many of the `MAX_INFLIGHT` slots are currently quarantined
@@ -1161,13 +1182,30 @@ pub fn test_completion_protocol() -> Result<(), &'static str> {
     check(!slots[3].in_use.load(Ordering::Acquire) && !slots[3].quarantined.load(Ordering::Acquire),
         "reclaimed slot not free")?;
 
-    // A request that has completed is not given up.
-    let s = acquire_slot().ok_or("no slot")?;
-    COMPLETIONS[s].done.store(true, Ordering::Release);
-    let gave_up = give_up(s, IRQ_QUEUE_SIZE.load(Ordering::Acquire),
+    // A reset ends the request of a waiter that is still there, and leaves the
+    // slot to it; a slot that is only acquired is not touched.
+    let (waiting, acquired) = (acquire_slot().ok_or("no slot")?, acquire_slot().ok_or("no slot")?);
+    COMPLETIONS[waiting].inflight.store(true, Ordering::Release);
+    let restarted = restart_device();
+    let (w, a) = (&COMPLETIONS[waiting], &COMPLETIONS[acquired]);
+    let kept = w.in_use.load(Ordering::Acquire) && a.in_use.load(Ordering::Acquire);
+    let failed = w.done.load(Ordering::Acquire) && !a.done.load(Ordering::Acquire)
+        && w.status.load(Ordering::Acquire) == VIRTIO_BLK_S_IOERR;
+    let gave_up = give_up(waiting, IRQ_QUEUE_SIZE.load(Ordering::Acquire),
         IRQ_VQ_VIRT.load(Ordering::Acquire));
-    release_slot(s);
-    check(!gave_up, "completed request quarantined")?;
+    release_slot(acquired);
+    // The waiter is killed instead of releasing its slot: a tid that no thread has
+    // (the idle threads have the highest ones).
+    w.waiter_tid.store(NO_WAITER / 2, Ordering::Release);
+    release_slots_of_killed_threads();
+    let released = !w.in_use.load(Ordering::Acquire);
+    if !released { release_slot(waiting); }
+    if restarted { // else there is no device
+        check(kept, "reset released a slot that is in use")?;
+        check(failed, "reset did not end the request in flight")?;
+        check(!gave_up, "completed request quarantined")?;
+        check(released, "slot of a killed waiter not released")?;
+    }
     Ok(())
 }
 
@@ -1398,7 +1436,7 @@ pub fn init() -> bool {
 }
 
 /// Publish the device's invariant fields into the ISR-visible snapshot.
-/// Called from [`init`], and after a reset.
+/// Called from [`init`], before the first request.
 fn publish_irq_snapshot(io_base: u16, queue_size: u16, vq_phys: u64) {
     IRQ_VQ_VIRT.store(PHYS_OFFSET + vq_phys, Ordering::Release);
     IRQ_QUEUE_SIZE.store(queue_size, Ordering::Release);
@@ -2911,6 +2949,12 @@ pub fn restart_device() -> bool {
         }
     };
 
+    // Reset first: until then the device may still write to the ring.  And keep
+    // everyone from walking it until ring, cursor and slots fit together again.
+    let mut cursor = USED_CURSOR.lock();
+    // SAFETY: I/O port of the discovered virtio-blk device.
+    unsafe { hal::outb(dev.io_base + VIRTIO_REG_DEVICE_STATUS, 0) };
+
     // Zero the virtqueue region — stale descriptor/used-ring bytes from
     // before the reset would confuse the device after re-enable.
     let vq_virt = phys_to_virt::<u8>(dev.vq_phys);
@@ -2920,11 +2964,11 @@ pub fn restart_device() -> bool {
     unsafe {
         core::ptr::write_bytes(vq_virt, 0, total_bytes);
     }
+    *cursor = 0;
 
     // SAFETY: Writing I/O ports of the discovered virtio-blk device.
     unsafe {
         // Re-run the device-init handshake (§4.1.4.1 after status=0 reset).
-        hal::outb(dev.io_base + VIRTIO_REG_DEVICE_STATUS, 0);
         hal::outb(dev.io_base + VIRTIO_REG_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
         hal::outb(
             dev.io_base + VIRTIO_REG_DEVICE_STATUS,
@@ -2961,38 +3005,19 @@ pub fn restart_device() -> bool {
         );
     }
 
-    // Reset our cached used-ring index — the device's used idx is 0 again
-    // after reset, and we just zeroed the used ring.
     dev.last_used_idx = 0;
 
-    // A hard reset drops every in-flight request: the device no longer owns
-    // any descriptor chain, so any quarantined slots (abandoned on a wait
-    // timeout, awaiting their used-ring entry) will NEVER be reclaimed by
-    // `drain_used_ring` — the used ring restarts from 0.  Fully release all
-    // slots here so they are reusable; doing this now (with no in-flight
-    // requests after the reset) is safe.
-    //
-    // Releasing a slot must also drop the DMA pin `submit_request` took on its
-    // data buffer: after the reset the device owns nothing, so any buffer a
-    // stalled caller freed on its error path (a deferred free held by the pin)
-    // becomes due.  This is the bound on the "device never completes" leak — a
-    // quarantined slot whose completion never arrives is recovered here.  Unpin
-    // with `can_free = false` so no `pmm::free_page` runs while VIRTIO_BLK.lock()
-    // is held (avoids a lock-order coupling); the deferred ring is drained just
-    // after the guard is dropped, below.
-    for i in 0..MAX_INFLIGHT {
-        slot_unpin_dma(i, false);
-        COMPLETIONS[i].waiter_tid.store(NO_WAITER, Ordering::Release);
-        COMPLETIONS[i].inflight.store(false, Ordering::Release);
-        COMPLETIONS[i].done.store(false, Ordering::Release);
-        COMPLETIONS[i].status.store(0xFF, Ordering::Relaxed);
-        COMPLETIONS[i].quarantined.store(false, Ordering::Release);
-        COMPLETIONS[i].in_use.store(false, Ordering::Release);
+    // The reset dropped every request in flight: no used entry will come for them,
+    // and the device no longer owns their buffers.  End them as failed.  That
+    // releases the quarantined slots with their DMA pins; a slot whose waiter is
+    // still there is released by that waiter, which would otherwise take the next
+    // user's completion for its own.
+    for c in COMPLETIONS.iter() {
+        if c.inflight.swap(false, Ordering::AcqRel) {
+            complete_slot(c, VIRTIO_BLK_S_IOERR);
+        }
     }
-
-    let io_base_snap = dev.io_base;
-    let qs_snap = dev.queue_size;
-    let vq_phys_snap = dev.vq_phys;
+    drop(cursor);
 
     let flush_supported_snap =
         (dev.negotiated_features & (1u32 << VIRTIO_BLK_F_FLUSH)) != 0;
@@ -3001,13 +3026,9 @@ pub fn restart_device() -> bool {
     let blk_size_snap = dev.blk_size;
 
     drop(guard);
-    // Complete any deferred frees the slot-release loop posted while the device
-    // mutex was held (now in a PMM-lock-safe context, guard dropped).
+    // Complete the deferred frees of the buffers released above (now in a
+    // PMM-lock-safe context, guard dropped).
     crate::mm::dma_pin::drain_deferred();
-    // Refresh the lock-free ISR snapshot — the device fields have not
-    // changed but `USED_CURSOR` must be reset to 0 to match the
-    // post-reset device state.
-    publish_irq_snapshot(io_base_snap, qs_snap, vq_phys_snap);
     VIRTIO_BLK_FLUSH_SUPPORTED.store(flush_supported_snap, Ordering::Release);
     VIRTIO_BLK_READONLY.store(readonly_snap, Ordering::Release);
     VIRTIO_BLK_LOGICAL_BLOCK_SIZE.store(blk_size_snap, Ordering::Release);
