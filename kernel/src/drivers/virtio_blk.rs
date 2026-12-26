@@ -16,7 +16,7 @@
 //!
 //! * **Poll fallback** — used during early boot before the IO-APIC and the
 //!   scheduler are ready (mount of root FS happens in this window).  The
-//!   submitter spins on its slot's status byte after writing the doorbell.
+//!   submitter walks the used ring itself until its request is in it.
 //!
 //! * **IRQ-driven** — armed once the APIC is up via [`arm_irq`].  Each
 //!   submission allocates one of [`MAX_INFLIGHT`] completion slots, publishes
@@ -115,7 +115,7 @@ const VIRTIO_BLK_F_FLUSH:    u32 = 9;
 // in virtio 1.2 §5.2.6.
 
 #[allow(dead_code)] const VIRTIO_BLK_S_OK:     u8 = 0;
-#[allow(dead_code)] const VIRTIO_BLK_S_IOERR:  u8 = 1;
+const VIRTIO_BLK_S_IOERR:  u8 = 1;
 #[allow(dead_code)] const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 // ── Block Device Config Offsets (Legacy) ────────────────────────────────────
@@ -270,7 +270,7 @@ static VIRTIO_BLK_LOGICAL_BLOCK_SIZE: core::sync::atomic::AtomicU32 =
 //
 // `IRQS_ARMED` gates the entire path: until `arm_irq()` has registered the
 // IO-APIC route the driver falls back to spin-polling on the slot's
-// virtqueue status byte.  This keeps the early-boot mount sequence
+// `done` flag, walking the used ring itself.  This keeps the early-boot mount sequence
 // (which runs before APIC init) working.
 
 /// Set to `true` by [`arm_irq`] once the IO-APIC route is live; the submit
@@ -328,6 +328,10 @@ struct Completion {
     /// `Err` — quarantine does NOT own that frame.  Its device-ownership is held
     /// instead by a DMA pin (`dma_phys`/`dma_len` below); see [`submit_request`].
     quarantined: AtomicBool,
+    /// The device owns this slot's chain: set just before the chain goes into
+    /// the available ring, cleared by the walk that finds it in the used ring.
+    /// A used entry for a slot without it completes nothing.
+    inflight: AtomicBool,
     /// Base physical address of the DMA data buffer this slot pinned at submit,
     /// or 0 when the slot has no pinned buffer (unallocated, flush, or already
     /// released).  Read-and-cleared with an atomic swap by [`slot_unpin_dma`] so
@@ -348,6 +352,7 @@ impl Completion {
             waiter_tid: AtomicU64::new(NO_WAITER),
             submit_ns: AtomicU64::new(0),
             quarantined: AtomicBool::new(false),
+            inflight: AtomicBool::new(false),
             dma_phys: AtomicU64::new(0),
             dma_len: AtomicU32::new(0),
         }
@@ -370,6 +375,10 @@ static TOTAL_IRQS: AtomicU64 = AtomicU64::new(0);
 /// ISR did.  Zero in steady state means IRQ delivery is working as
 /// designed and the schedule() yield happens once per request.
 static POLLED_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Used-ring entries that named no slot in flight.  They are ignored; any at
+/// all means that driver and device disagree about the ring.
+static STRAY_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Total `VIRTIO_BLK_T_FLUSH` requests submitted (diagnostic).  Bumped
 /// once per `do_flush` call, regardless of completion path.
@@ -629,6 +638,19 @@ fn acquire_slot() -> Option<usize> {
     None
 }
 
+/// [`acquire_slot`], and if there is none, look for slots that nobody will
+/// release: quarantined ones that the device has returned by now.
+fn acquire_or_reclaim_slot() -> Option<usize> {
+    acquire_slot().or_else(|| {
+        let qs = IRQ_QUEUE_SIZE.load(Ordering::Acquire);
+        let vq_virt = IRQ_VQ_VIRT.load(Ordering::Acquire);
+        if qs != 0 && vq_virt != 0 {
+            drain_used_ring(qs, vq_virt, true);
+        }
+        acquire_slot()
+    })
+}
+
 /// Count how many of the `MAX_INFLIGHT` slots are currently quarantined
 /// (timed-out, device-owned, awaiting reclaim).  Used by `do_io`'s
 /// acquire-slot deadline path to distinguish a self-inflicted slot-exhaustion
@@ -682,11 +704,15 @@ fn release_slot(slot_idx: usize) {
 /// `true` in thread context (safe to take the PMM lock), `false` from the
 /// completion ISR.
 fn slot_unpin_dma(slot_idx: usize, can_free_now: bool) {
-    let base = COMPLETIONS[slot_idx].dma_phys.swap(0, Ordering::AcqRel);
+    unpin_dma(&COMPLETIONS[slot_idx], can_free_now);
+}
+
+fn unpin_dma(c: &Completion, can_free_now: bool) {
+    let base = c.dma_phys.swap(0, Ordering::AcqRel);
     if base == 0 {
         return;
     }
-    let len = COMPLETIONS[slot_idx].dma_len.swap(0, Ordering::AcqRel) as usize;
+    let len = c.dma_len.swap(0, Ordering::AcqRel) as usize;
     if len == 0 {
         return;
     }
@@ -706,6 +732,9 @@ fn slot_unpin_dma(slot_idx: usize, can_free_now: bool) {
 /// reclaimed (its `in_use` cleared) by [`drain_used_ring`] when the device
 /// finally retires the chain.  Until then it counts against `MAX_INFLIGHT`,
 /// which is exactly the back-pressure that keeps in-flight bounded.
+///
+/// Waiters come here through [`give_up`], which rules out that the request
+/// completes just now.
 ///
 /// Quarantine deliberately does NOT touch the slot's DMA pin: the data buffer
 /// is STILL device-owned (that is the whole reason for quarantining), so its
@@ -1052,6 +1081,96 @@ pub fn test_slot_dma_pin_isr_deferred_free() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Test-only: the walk of the used ring, on a ring and slots of its own, then what
+/// a reset and a killed waiter do to the driver's slots.
+#[cfg(any(test, feature = "test-mode", feature = "firefox-test-core"))]
+pub fn test_completion_protocol() -> Result<(), &'static str> {
+    const QS: u16 = 256;
+    let check = |ok: bool, why: &'static str| if ok { Ok(()) } else { Err(why) };
+
+    for (used_idx, cursor, want) in [
+        (5, 5, 0), (7, 5, 2), (5, 7, 0), (65535, 65535, 0),
+        (1, 65534, 3), (0, 65535, 1), (65534, 1, 0), (65535, 0, 0),
+    ] {
+        check(new_used_entries(used_idx, cursor) == want, "wrong number of new entries")?;
+    }
+
+    let mut ring = alloc::vec![0u64; virtqueue_total_bytes(QS) / 8 + 1];
+    let base = ring.as_mut_ptr() as *mut u8;
+    // SAFETY (all three): within `ring`, which outlives them.
+    let entry = |idx: u16, id: u32| unsafe {
+        let at = used_ring_offset(QS) + 4 + (idx % QS) as usize * 8;
+        (base.add(at) as *mut u32).write_volatile(id)
+    };
+    let used = |idx: u16| unsafe {
+        (base.add(used_ring_offset(QS) + 2) as *mut u16).write_volatile(idx)
+    };
+    let answer = |slot: usize, status: u8| unsafe {
+        base.add(status_array_offset(QS) + slot).write_volatile(status)
+    };
+    let slots = [const { Completion::new() }; 4];
+    let submit = |slot: usize| {
+        slots[slot].in_use.store(true, Ordering::Release);
+        slots[slot].done.store(false, Ordering::Release);
+        slots[slot].inflight.store(true, Ordering::Release);
+        answer(slot, 0xFF);
+    };
+    let done = |slot: usize| slots[slot].done.load(Ordering::Acquire);
+    let status = |slot: usize| slots[slot].status.load(Ordering::Acquire);
+    let walk = |cursor: &mut u16| walk_used_ring(QS, base as u64, cursor, &slots);
+
+    // The cursor is one past the index, and slot 2 is in flight.  Old entries all
+    // over the ring name it, but the device has not returned it.
+    (0..QS).for_each(|i| entry(i, 6));
+    submit(2);
+    used(11);
+    let mut cursor = 12;
+    check(walk(&mut cursor) == (0, 0) && cursor == 12, "walked old entries")?;
+    check(!done(2) && slots[2].inflight.load(Ordering::Acquire),
+        "request in flight reported as completed")?;
+
+    // Three entries across the wrap of the index, not in the order of submission.
+    (0..2).for_each(submit);
+    (0..3).for_each(|i| answer(i, i as u8));
+    (0..3u16).for_each(|i| entry(65534u16.wrapping_add(i), [3, 6, 0][i as usize]));
+    used(1);
+    cursor = 65534;
+    check(walk(&mut cursor) == (3, 0) && cursor == 1, "wrong walk across the wrap")?;
+    check((0..3).all(|i| done(i) && status(i) == i as u8), "wrong result across the wrap")?;
+
+    // Slot 0 again, acquired but not submitted yet: a second entry for it, and
+    // entries that are no head of ours, complete nothing.
+    slots[0].done.store(false, Ordering::Release);
+    let strays = stray_completions();
+    [0, 1, 3 * 4, u32::MAX].iter().zip(1..).for_each(|(&id, i)| entry(i, id));
+    used(5);
+    check(walk(&mut cursor) == (0, 0) && cursor == 5, "completed a slot not in flight")?;
+    check(!done(0) && slots[0].in_use.load(Ordering::Acquire), "slot not in flight touched")?;
+    check(stray_completions() >= strays + 4, "stray entries not counted")?;
+    STRAY_COMPLETIONS.fetch_sub(4, Ordering::Relaxed);
+
+    // A quarantined slot is released by its entry, and only by that.
+    submit(3);
+    slots[3].quarantined.store(true, Ordering::Release);
+    check(walk(&mut cursor) == (0, 0) && slots[3].in_use.load(Ordering::Acquire),
+        "quarantined slot released early")?;
+    entry(5, 9);
+    used(6);
+    check(walk(&mut cursor) == (1, 1), "quarantined slot not reclaimed")?;
+    RECLAIMED_QUARANTINES.fetch_sub(1, Ordering::Relaxed);
+    check(!slots[3].in_use.load(Ordering::Acquire) && !slots[3].quarantined.load(Ordering::Acquire),
+        "reclaimed slot not free")?;
+
+    // A request that has completed is not given up.
+    let s = acquire_slot().ok_or("no slot")?;
+    COMPLETIONS[s].done.store(true, Ordering::Release);
+    let gave_up = give_up(s, IRQ_QUEUE_SIZE.load(Ordering::Acquire),
+        IRQ_VQ_VIRT.load(Ordering::Acquire));
+    release_slot(s);
+    check(!gave_up, "completed request quarantined")?;
+    Ok(())
+}
+
 // ── Lock-Free Snapshot for the ISR ──────────────────────────────────────────
 //
 // The submit path holds `VIRTIO_BLK.lock()` only during descriptor build +
@@ -1074,11 +1193,15 @@ pub fn armed_irq_line() -> u8 {
     ARMED_IRQ_LINE.load(Ordering::Acquire)
 }
 
-/// Last-used-ring index observed by the ISR.  The submit path reads it via
-/// [`Ordering::Acquire`] after waking to confirm a completion happened, and
-/// the ISR uses it to detect newly-completed requests across IRQ events.
-/// At init time this is 0, matching the device's reset state.
-static IRQ_LAST_USED_IDX: AtomicU16 = AtomicU16::new(0);
+/// Index of the next used-ring entry to look at.  Whoever walks the ring holds
+/// the lock from reading the device's index to completing the last slot, so an
+/// entry is handled once, and the cursor never passes the index it is compared
+/// with.
+///
+/// The interrupt handler and the waiters only try the lock: whoever holds it
+/// does their work, and a waiter comes back.  Only [`give_up`] and the reset
+/// wait for it, in thread context, and nothing in a walk waits for another lock.
+static USED_CURSOR: Mutex<u16> = Mutex::new(0);
 
 /// IRQ vector assigned to virtio-blk in the IDT.  Vectors 32-44 are taken by
 /// the timer (32), keyboard (33), e1000 (43) and mouse (44) — pick the next
@@ -1275,13 +1398,12 @@ pub fn init() -> bool {
 }
 
 /// Publish the device's invariant fields into the ISR-visible snapshot.
-/// Called from [`init`] and [`restart_device`].  Resets `IRQ_LAST_USED_IDX`
-/// to 0 because the device's used.idx is also 0 after a reset.
+/// Called from [`init`], and after a reset.
 fn publish_irq_snapshot(io_base: u16, queue_size: u16, vq_phys: u64) {
     IRQ_VQ_VIRT.store(PHYS_OFFSET + vq_phys, Ordering::Release);
     IRQ_QUEUE_SIZE.store(queue_size, Ordering::Release);
     IRQ_IO_BASE.store(io_base, Ordering::Release);
-    IRQ_LAST_USED_IDX.store(0, Ordering::Release);
+    *USED_CURSOR.lock() = 0;
 }
 
 // ── IRQ Wiring ──────────────────────────────────────────────────────────────
@@ -1355,10 +1477,8 @@ pub fn arm_irq() {
         }
     }
 
-    // `IRQ_LAST_USED_IDX` is kept current by the poll-fallback path in
-    // `submit_request`, which advances it on every completion.  By the
-    // time `arm_irq` runs it already matches the device's `used.idx`,
-    // so the ISR's first walk starts from the correct cursor.
+    // The poll fallback walks the used ring like everyone else, so the cursor
+    // is up to date and the ISR's first walk starts at the right entry.
 
     IRQS_ARMED.store(true, Ordering::Release);
     crate::serial_println!(
@@ -1440,7 +1560,7 @@ pub fn quarantine_counts() -> (u64, u64) {
 /// The handler must:
 ///   1. Read `ISR_STATUS` to clear the device's INTx assertion (virtio 1.0
 ///      §4.1.4.5 — read-to-clear).
-///   2. Walk used.ring from `IRQ_LAST_USED_IDX` to the device's current
+///   2. Walk used.ring from [`USED_CURSOR`] to the device's current
 ///      `used.idx`, demultiplexing each completed chain to its owning slot
 ///      (slot N's head descriptor is index `3*N`, virtio 1.0 §2.4.8).
 ///   3. Copy each completed slot's status byte from the per-slot virtqueue
@@ -1501,138 +1621,126 @@ pub(crate) fn service_irq() {
     }
 }
 
-/// Walk the used ring from `IRQ_LAST_USED_IDX` to the device's current
-/// `used.idx`, marking every completed slot's `COMPLETIONS[slot].done`
-/// and waking its registered TID.  Returns the number of entries
-/// processed.
+/// How many used-ring entries are new, given the device's index and the cursor.
 ///
-/// Used by both [`handle_irq`] and the polled fallback inside
-/// [`wait_completion`] to keep the ISR's view of the ring consistent
-/// with the polled view.  Per virtio 1.0 §2.4.8 each used-ring entry's
-/// `id` is the head descriptor index — slot N's head is descriptor `3*N`.
+/// Both run freely modulo 2^16.  A cursor AHEAD of the index is not "65,000 new
+/// entries": there are none, and walking them would complete requests that the
+/// device still works on.
+fn new_used_entries(used_idx: u16, cursor: u16) -> u16 {
+    match used_idx.wrapping_sub(cursor) {
+        n if n > 0x8000 => 0,
+        n => n,
+    }
+}
+
+/// Complete the requests that the device has returned since the last walk, and
+/// wake their waiters.  Returns how many.  Does nothing if a walk is under way:
+/// a waiter has to look again.
 ///
-/// Concurrent walks (ISR vs polled fallback on another CPU) are
-/// serialised by a CAS on the cursor: each entry index is processed
-/// by exactly one caller.  This avoids the race where a stale read of
-/// a long-since-recycled ring slot would incorrectly flip a freshly-
-/// reused completion slot's `done` flag.
-///
-/// `can_free` selects the deferred-free release context for a reclaimed
-/// quarantined slot's DMA pin (see [`slot_unpin_dma`]): thread-context callers
-/// (the waiter's poll fallback, the acquire loop) pass `true` so a due
-/// deferred free returns the frame to the PMM directly; [`handle_irq`] passes
-/// `false` so the free is posted to the lock-free deferred ring instead of
-/// taking the PMM spinlock from hard-IRQ context.
+/// `can_free`: the caller is in thread context, so frames whose free was put off
+/// until the device had returned them can go back to the PMM.  In interrupt
+/// context they wait for the next such caller (see [`crate::mm::dma_pin`]).
 fn drain_used_ring(qs: u16, vq_virt: u64, can_free: bool) -> u32 {
-    // SAFETY: `vq_virt` is the kernel higher-half mapping of the
-    // virtqueue PFN we passed to QUEUE_ADDRESS; valid until
-    // `restart_device` republishes it (in which case IRQS_ARMED gating
-    // prevents new requests from racing with the republish).
+    let Some(mut cursor) = USED_CURSOR.try_lock() else { return 0 };
+    let (completed, reclaimed) = walk_used_ring(qs, vq_virt, &mut cursor, &COMPLETIONS);
+    drop(cursor);
+    if can_free && reclaimed > 0 {
+        crate::mm::dma_pin::drain_deferred();
+    }
+    completed
+}
+
+/// The walk of [`drain_used_ring`].  Returns how many slots it completed, and how
+/// many of them were quarantined.
+///
+/// Per virtio 1.2 §2.7.8 an entry's `id` is the head descriptor of the returned
+/// chain: `3*N` for slot N.
+fn walk_used_ring(qs: u16, vq_virt: u64, cursor: &mut u16, slots: &[Completion]) -> (u32, u32) {
+    let (mut completed, mut reclaimed) = (0, 0);
+    // SAFETY: `vq_virt` is the kernel's mapping of the virtqueue, which is never
+    // given back; so are the ring entries and status bytes below.
     let used_ring_base = unsafe { (vq_virt as *const u8).add(used_ring_offset(qs)) };
-    let cur_used = unsafe {
-        let used_idx_ptr = used_ring_base.add(2) as *const u16;
-        used_idx_ptr.read_volatile()
-    };
-    let mut count: u32 = 0;
-    loop {
-        // Take a single ring index for this iteration.  CAS guarantees
-        // that exactly one caller observes each index value, even when
-        // the ISR runs while a polled-fallback walk is in progress on
-        // a different CPU.
-        let last_seen = IRQ_LAST_USED_IDX.load(Ordering::Acquire);
-        if last_seen == cur_used {
-            break;
-        }
-        let next = last_seen.wrapping_add(1);
-        if IRQ_LAST_USED_IDX
-            .compare_exchange(last_seen, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            // Another walker advanced the cursor — retry from the new
-            // baseline.  This is rare in practice (one IRQ + at most
-            // one polled walker per CPU).
-            continue;
-        }
+    for _ in 0..new_used_entries(device_used_idx(qs, vq_virt), *cursor) {
+        // The entry, and the status byte, only after the index that covers them
+        // (virtio 1.2 §2.7.14).
+        core::sync::atomic::fence(Ordering::Acquire);
+        let entry_off = 4 + (*cursor % qs) as usize * 8;
+        // SAFETY: as above.
+        let head_id = unsafe { (used_ring_base.add(entry_off) as *const u32).read_volatile() };
+        *cursor = cursor.wrapping_add(1);
 
-        // used.ring is at +4 from used_ring_base; each entry is 8 bytes
-        // (`u32 id`, `u32 len`).  See virtio 1.0 §2.4.8.
-        let slot_in_ring = (last_seen as usize) % (qs as usize);
-        let entry_off = 4 + slot_in_ring * 8;
-        let head_id = unsafe {
-            let p = used_ring_base.add(entry_off) as *const u32;
-            p.read_volatile()
-        };
-        // Recover slot index from head descriptor index.  Slot N's head
-        // is descriptor 3N (see `submit_request`); any other id value
-        // means the device returned a chain we did not submit (spec
-        // violation), skip rather than indexing out of range.
         let slot_idx = (head_id / 3) as usize;
-        if (head_id % 3) == 0 && slot_idx < MAX_INFLIGHT {
-            let status_off = status_array_offset(qs) + slot_idx;
-            // SAFETY: Device writes the status byte into the slot's
-            // scratch before it advances used.idx (virtio 1.0 §2.4.7.2).
-            //
-            // QEMU's virtio-blk-pci-legacy backend can advance used.idx
-            // before the status-byte write has propagated to guest-visible
-            // memory.  Spin briefly on the 0xFF sentinel until the real
-            // status arrives so the wake doesn't carry a phantom value.
-            // In practice the window is < 1000 spin iterations on KVM.
-            let status_byte = unsafe {
-                let p = (vq_virt as *const u8).add(status_off);
-                let mut s = p.read_volatile();
-                let mut spins = 0u32;
-                while s == 0xFF && spins < 100_000 {
-                    core::hint::spin_loop();
-                    s = p.read_volatile();
-                    spins += 1;
-                }
-                s
-            };
-            COMPLETIONS[slot_idx].status.store(status_byte, Ordering::Relaxed);
-            COMPLETIONS[slot_idx].done.store(true, Ordering::Release);
+        let slot = slots.get(slot_idx).filter(|_| head_id % 3 == 0);
+        let Some(c) = slot.filter(|c| c.inflight.swap(false, Ordering::AcqRel)) else {
+            STRAY_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        // The device wrote the status before it returned the chain (virtio 1.2
+        // §5.2.6).  If it is still the 0xFF put there at submission, the request
+        // failed; the buffers are the driver's again all the same (§2.7.14).
+        // SAFETY: as above.
+        let status = unsafe {
+            (vq_virt as *const u8).add(status_array_offset(qs) + slot_idx).read_volatile()
+        };
+        if complete_slot(c, status) {
+            reclaimed += 1;
+        }
+        completed += 1;
+    }
+    (completed, reclaimed)
+}
 
-            // If this slot was quarantined (its waiter timed out while the
-            // request was still owned by the device — see `quarantine_slot`),
-            // the device has now retired the chain, so the descriptors and the
-            // data buffer are no longer device-owned: reclaim the slot for
-            // reuse.  There is no waiter to wake.  The reclaim must happen
-            // AFTER the status read above so the device's status byte is fully
-            // consumed first.  Release ordering pairs with `acquire_slot`'s
-            // AcqRel CAS so the next acquirer observes the cleared state.
-            if COMPLETIONS[slot_idx].quarantined.load(Ordering::Acquire) {
-                // The device has retired this quarantined slot's chain, so its
-                // DMA data buffer is no longer device-owned: release the pin the
-                // submit took.  A caller that already freed the buffer on its
-                // error path had that free DEFERRED; dropping the last pin now
-                // completes it.  `can_free` routes the deferred free to a
-                // PMM-lock-safe context (see `drain_used_ring` / `slot_unpin_dma`).
-                slot_unpin_dma(slot_idx, can_free);
-                COMPLETIONS[slot_idx].quarantined.store(false, Ordering::Release);
-                COMPLETIONS[slot_idx].in_use.store(false, Ordering::Release);
-                RECLAIMED_QUARANTINES.fetch_add(1, Ordering::Relaxed);
-                count += 1;
-                continue;
-            }
-
-            // Wake the registered waiter, if any.  `try_lock` only — if
-            // THREAD_TABLE is contended, the slot's `done` flag is
-            // already set, so the waiter's polled fallback inside
-            // `wait_completion` picks the completion up next iteration.
-            let waker = COMPLETIONS[slot_idx].waiter_tid.load(Ordering::Acquire);
-            if waker != NO_WAITER {
-                if let Some(mut threads) = crate::proc::THREAD_TABLE.try_lock() {
-                    if let Some(t) = threads.iter_mut().find(|t| t.tid == waker) {
-                        if t.state == crate::proc::ThreadState::Blocked {
-                            t.state = crate::proc::ThreadState::Ready;
-                            t.wake_tick = 0;
-                        }
-                    }
+/// Report the request of slot `c`, which the device no longer owns, as ended with
+/// `status`.  With [`USED_CURSOR`] held.  A live waiter releases the slot itself;
+/// a quarantined one has none, and is released here (the result is then `true`).
+fn complete_slot(c: &Completion, status: u8) -> bool {
+    c.status.store(status, Ordering::Relaxed);
+    if c.quarantined.load(Ordering::Acquire) {
+        // The buffer's pin goes too.  If its frame was freed meanwhile, that free
+        // is due now, but the PMM lock is not for this context: it is put off.
+        unpin_dma(c, false);
+        c.quarantined.store(false, Ordering::Release);
+        RECLAIMED_QUARANTINES.fetch_add(1, Ordering::Relaxed);
+        c.in_use.store(false, Ordering::Release);
+        return true;
+    }
+    // From `done` on, the slot can be released and used for another request.
+    let waker = c.waiter_tid.load(Ordering::Acquire);
+    c.done.store(true, Ordering::Release);
+    if waker != NO_WAITER {
+        // `try_lock` only: a waiter polls `done` and does not depend on this.
+        if let Some(mut threads) = crate::proc::THREAD_TABLE.try_lock() {
+            if let Some(t) = threads.iter_mut().find(|t| t.tid == waker) {
+                if t.state == crate::proc::ThreadState::Blocked {
+                    t.state = crate::proc::ThreadState::Ready;
+                    t.wake_tick = 0;
                 }
             }
-            count += 1;
         }
     }
-    count
+    false
+}
+
+/// The waiter of `slot` has waited long enough.  Look at the ring once more, and
+/// if the request is still not completed, quarantine the slot.  Returns whether
+/// it did; if not, the request has completed.
+///
+/// All under the lock: a request that completed between the look and the
+/// quarantine would never be reclaimed, since its used entry is consumed.
+fn give_up(slot: usize, qs: u16, vq_virt: u64) -> bool {
+    let mut cursor = USED_CURSOR.lock();
+    let (_, reclaimed) = walk_used_ring(qs, vq_virt, &mut cursor, &COMPLETIONS);
+    let lost = !COMPLETIONS[slot].done.load(Ordering::Acquire);
+    if lost {
+        // The request is still the device's (virtio 1.2 §2.7.13.3), and so are the
+        // slot's descriptors and, held by its DMA pin, the data buffer.
+        quarantine_slot(slot);
+    }
+    drop(cursor);
+    if reclaimed > 0 {
+        crate::mm::dma_pin::drain_deferred();
+    }
+    lost
 }
 
 // ── PCI Discovery ───────────────────────────────────────────────────────────
@@ -1834,6 +1942,8 @@ fn submit_request(
             .store(crate::proc::vdso::monotonic_ns(), Ordering::Relaxed);
     }
 
+    COMPLETIONS[slot].inflight.store(true, Ordering::Release);
+
     // ── Submit to Available Ring ────────────────────────────────────
 
     // avail ring layout: flags(u16), idx(u16), ring[qs](u16 each)
@@ -1876,48 +1986,41 @@ fn submit_request(
     // Used whenever the IRQ path is unavailable: during early boot
     // before `arm_irq` (FAT32 mount at Phase 7), and between `arm_irq`
     // and `sched::enable` (the FFTEST `prepopulate_file` path runs
-    // hundreds of disk reads here on the BSP idle thread).  We poll
-    // the slot's status byte directly: the device writes the real
-    // status (0 = OK, non-zero = err) before advancing used.idx, so
-    // any value other than the 0xFF sentinel means the request retired.
-    //
-    // We also keep `IRQ_LAST_USED_IDX` in step with the device's
-    // `used.idx` on every completion so the first post-poll IRQ-path
-    // request does not start from a stale cursor and find hundreds of
-    // phantom completed entries from this poll-fallback era.
-    let mut timeout = 10_000_000u32;
-    let used_idx_ptr = unsafe {
-        (vq_base as *const u8).add(used_ring_offset(qs) + 2) as *const u16
-    };
-    loop {
-        // SAFETY: Reading the per-slot status byte from our virtqueue memory.
-        let s = unsafe { status_virt.read_volatile() };
-        if s != 0xFF {
-            // SAFETY: Reading the device's used.idx from owned VQ memory.
-            let cur_used = unsafe { used_idx_ptr.read_volatile() };
-            IRQ_LAST_USED_IDX.store(cur_used, Ordering::Release);
-            // Release the slot now since the caller won't enter wait_completion.
-            // Safe: the device retired this chain (`s != 0xFF`), so it no longer
-            // owns the descriptors or the data buffer.
-            release_slot(slot);
-            if s != 0 {
-                crate::serial_println!("[VIRTIO-BLK] Request failed: status={}", s);
-                return Err(BlockError::IoError);
-            }
-            return Ok(SubmitOutcome::PollDone);
+    // hundreds of disk reads here on the BSP idle thread).
+    poll_completion(slot, qs, vq_base as u64, 10_000_000)?;
+    Ok(SubmitOutcome::PollDone)
+}
+
+/// Poll for the end of the request on `slot`, at most `budget` times, without
+/// giving up the CPU.  Releases or quarantines the slot.
+///
+/// The used ring says when a request has ended, here as everywhere.  The status
+/// byte alone does not: the device writes it before it returns the chain, so the
+/// slot would be in use again when its used entry comes, and that entry would
+/// complete the next request.
+fn poll_completion(slot: usize, qs: u16, vq_virt: u64, budget: u32) -> Result<(), BlockError> {
+    for _ in 0..budget {
+        drain_used_ring(qs, vq_virt, true);
+        if COMPLETIONS[slot].done.load(Ordering::Acquire) {
+            return finish_request(slot);
         }
-        // Timed out before the device retired the chain — it is still device-owned
-        // (published to the avail ring, no used-ring entry yet).  Quarantine, not
-        // release, so the descriptors are not recycled under the device (VIRTIO
-        // 1.2 §2.7.13.3); the data buffer stays held by its DMA pin.
-        // `drain_used_ring` reclaims the slot (and drops the pin) when the device
-        // finally retires it.
-        timeout = timeout.checked_sub(1).ok_or_else(|| {
-            quarantine_slot(slot);
-            BlockError::IoError
-        })?;
         core::hint::spin_loop();
     }
+    if give_up(slot, qs, vq_virt) {
+        return Err(BlockError::IoError);
+    }
+    finish_request(slot)
+}
+
+/// Release the slot of a completed request, and return the request's result.
+fn finish_request(slot: usize) -> Result<(), BlockError> {
+    let status = COMPLETIONS[slot].status.load(Ordering::Relaxed);
+    release_slot(slot);
+    if status != 0 {
+        crate::serial_println!("[VIRTIO-BLK] Request failed: status={}", status);
+        return Err(BlockError::IoError);
+    }
+    Ok(())
 }
 
 /// Submit a `VIRTIO_BLK_T_FLUSH` request and ring the device doorbell.
@@ -2010,6 +2113,8 @@ fn submit_flush_request(
             .store(crate::proc::vdso::monotonic_ns(), Ordering::Relaxed);
     }
 
+    COMPLETIONS[slot].inflight.store(true, Ordering::Release);
+
     // Publish into the available ring.
     // SAFETY: writing within our owned virtqueue page.
     unsafe {
@@ -2035,36 +2140,10 @@ fn submit_flush_request(
         return Ok(SubmitOutcome::IrqWait { slot });
     }
 
-    // Poll fallback — same shape as submit_request's poll loop.  Flushes
-    // can take longer than reads (the host must commit cached writes), so
-    // we use a wider budget than the data-path's 10M-iter loop.
-    let mut timeout = 50_000_000u32;
-    let used_idx_ptr = unsafe {
-        (vq_base as *const u8).add(used_ring_offset(qs) + 2) as *const u16
-    };
-    loop {
-        // SAFETY: reading the per-slot status byte in owned VQ memory.
-        let s = unsafe { status_virt.read_volatile() };
-        if s != 0xFF {
-            // SAFETY: reading the device's used.idx in owned VQ memory.
-            let cur_used = unsafe { used_idx_ptr.read_volatile() };
-            IRQ_LAST_USED_IDX.store(cur_used, Ordering::Release);
-            // Safe: the device retired this chain, so it no longer owns it.
-            release_slot(slot);
-            if s != 0 {
-                crate::serial_println!("[VIRTIO-BLK] Flush failed: status={}", s);
-                return Err(BlockError::IoError);
-            }
-            return Ok(SubmitOutcome::PollDone);
-        }
-        // Still device-owned on timeout — quarantine, not release (see the read
-        // path's poll fallback; VIRTIO 1.2 §2.7.13.3).
-        timeout = timeout.checked_sub(1).ok_or_else(|| {
-            quarantine_slot(slot);
-            BlockError::IoError
-        })?;
-        core::hint::spin_loop();
-    }
+    // Poll fallback, as in `submit_request`.  Flushes can take longer than
+    // reads (the host must commit cached writes), so the budget is wider.
+    poll_completion(slot, qs, vq_base as u64, 50_000_000)?;
+    Ok(SubmitOutcome::PollDone)
 }
 
 /// Diagnostic: number of times we entered wait_completion (one per IRQ-path
@@ -2200,13 +2279,7 @@ fn wait_completion(slot: usize) -> Result<(), BlockError> {
     // Record one wait-amplification sample (out-of-band ring, no VM-exit).
     record_completion_sample(slot, yields);
 
-    let status = COMPLETIONS[slot].status.load(Ordering::Relaxed);
-    release_slot(slot);
-    if status != 0 {
-        crate::serial_println!("[VIRTIO-BLK] Request failed: status={}", status);
-        return Err(BlockError::IoError);
-    }
-    Ok(())
+    finish_request(slot)
 }
 
 /// Compute and record the per-round-trip wait sample for `slot`.  Reads the
@@ -2260,7 +2333,7 @@ const ADAPTIVE_CHUNK: u32 = 4096;
 ///   * No lost wakeups: the thread never sleeps `Blocked`, so there is no wake
 ///     to lose; completion is always discovered by the next ring walk.
 ///   * SMP (smp=2): `drain_used_ring` serialises the used-ring walk between this
-///     waiter and any peer/ISR walker via the `IRQ_LAST_USED_IDX` CAS cursor, so
+///     waiter and any peer/ISR walker via the [`USED_CURSOR`] lock, so
 ///     each used-ring entry is consumed exactly once.
 ///   * Liveness: a hard ~1 s deadline fails-fast a genuinely wedged device.
 ///
@@ -2312,42 +2385,14 @@ fn wait_adaptive(slot: usize) -> Result<u16, BlockError> {
             deadline = now.saturating_add(NO_PROGRESS_TICKS);
         }
         if now >= deadline {
-            // FINAL-DRAIN re-check before quarantining (closes the spurious-
-            // quarantine TOCTOU that leaks slots under load).  Between the last
-            // `drain_used_ring` at the top of this loop and the deadline test,
-            // the device may have retired THIS slot's chain — advancing its own
-            // `used.idx` for our entry — but the global `used.idx` re-arm above
-            // only sees aggregate progress, so our slot's completion can be
-            // missed and the slot needlessly quarantined.  A quarantined slot is
-            // reclaimed ONLY when a future used-ring entry appears for it; once
-            // the device's queue empties (every other slot is also pinned) that
-            // entry never comes and the slot leaks, exhausting MAX_INFLIGHT and
-            // wedging all further I/O.  This is the GUI fork-storm cascade: the
-            // device retires requests in <2 ms (per the wait-amplification
-            // histogram) yet slots accumulate as quarantined-and-leaked.  So
-            // before giving up, walk the ring one last time and re-test `done`:
-            // if our completion has in fact landed, release the slot normally
-            // instead of leaking it via quarantine.  Per VIRTIO 1.2 §2.7.13 the
-            // device retires a chain by appending it to the used ring; this
-            // re-drain consumes exactly that.
-            if qs != 0 && vq_virt != 0 {
-                drain_used_ring(qs, vq_virt, true);
-            }
-            if COMPLETIONS[slot].done.load(Ordering::Acquire) {
+            // Look once more, and quarantine the slot only if the request is still
+            // the device's: a slot that is quarantined although its request has
+            // completed is lost until the next reset.
+            if !give_up(slot, qs, vq_virt) {
                 POLLED_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
                 return Ok(yields);
             }
             crate::serial_println!("[VIRTIO-BLK] wait_completion timeout (slot={})", slot);
-            // The request really is still owned by the device (it is in the avail
-            // ring but the device has not retired it).  Quarantine — do NOT
-            // release — so its descriptor chain is not recycled under the device.
-            // Releasing the slot here is the bug that let in-flight escape
-            // MAX_INFLIGHT and wedged the device (VIRTIO 1.2 §2.7.13.3).  The
-            // DATA BUFFER is held separately by the DMA pin `submit_request`
-            // took (`slot_unpin_dma` is deliberately NOT called here): the frame
-            // stays device-owned and the caller's error-path `free_page` on it
-            // is deferred until `drain_used_ring` reclaims the slot.
-            quarantine_slot(slot);
             return Err(BlockError::IoError);
         }
 
@@ -2424,21 +2469,11 @@ fn wait_legacy_yield(slot: usize) -> Result<u16, BlockError> {
             deadline = now.saturating_add(NO_PROGRESS_DEADLINE_TICKS);
         }
         if now >= deadline {
-            // FINAL-DRAIN re-check before quarantining — see the matching
-            // comment in `wait_adaptive`.  The device may have retired our chain
-            // since the last ring walk; re-draining and re-testing `done` here
-            // avoids needlessly quarantining (and leaking) a slot whose
-            // completion has already landed.  VIRTIO 1.2 §2.7.13.
-            if qs != 0 && vq_virt != 0 {
-                drain_used_ring(qs, vq_virt, true);
-            }
-            if COMPLETIONS[slot].done.load(Ordering::Acquire) {
+            if !give_up(slot, qs, vq_virt) { // as in `wait_adaptive`
                 POLLED_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
                 return Ok(yields);
             }
             crate::serial_println!("[VIRTIO-BLK] wait_completion timeout (slot={})", slot);
-            // Quarantine, not release — the request really is still device-owned.
-            quarantine_slot(slot);
             return Err(BlockError::IoError);
         }
         crate::sched::schedule();
@@ -2651,13 +2686,8 @@ fn do_io(req_type: u32, lba: u64, count: u32, buf: *mut u8) -> Result<(), BlockE
         // triggers it and a truly dead device still fails after the reset.
         let mut reset_recovered = false;
         let slot = loop {
-            if let Some(s) = acquire_slot() {
+            if let Some(s) = acquire_or_reclaim_slot() {
                 break s;
-            }
-            // Walk the used ring so quarantined slots get reclaimed promptly even
-            // if no other waiter is currently draining it.
-            if acq_qs != 0 && acq_vq != 0 {
-                drain_used_ring(acq_qs, acq_vq, true);
             }
             let now = crate::arch::x86_64::irq::get_ticks();
             let cur_used = device_used_idx(acq_qs, acq_vq);
@@ -2679,7 +2709,7 @@ fn do_io(req_type: u32, lba: u64, count: u32, buf: *mut u8) -> Result<(), BlockE
                          resetting device to recover the queue",
                         quarantined_count(), MAX_INFLIGHT);
                     // `restart_device` takes VIRTIO_BLK.lock() (not held here)
-                    // and releases ALL slots after the reset.  Re-snapshot the
+                    // and gives back every slot that was in flight.  Re-snapshot the
                     // ISR virtqueue handles afterwards: the reset zeroes the
                     // used ring and resets `used.idx`, so our cached cursor must
                     // restart too.
@@ -2787,7 +2817,7 @@ fn do_flush() -> Result<(), BlockError> {
     // Slot acquisition mirrors do_io — yield to the scheduler if every
     // slot is currently in flight rather than busy-spinning the CPU.
     let slot = loop {
-        if let Some(s) = acquire_slot() {
+        if let Some(s) = acquire_or_reclaim_slot() {
             break s;
         }
         if crate::sched::is_active() {
@@ -2953,6 +2983,7 @@ pub fn restart_device() -> bool {
     for i in 0..MAX_INFLIGHT {
         slot_unpin_dma(i, false);
         COMPLETIONS[i].waiter_tid.store(NO_WAITER, Ordering::Release);
+        COMPLETIONS[i].inflight.store(false, Ordering::Release);
         COMPLETIONS[i].done.store(false, Ordering::Release);
         COMPLETIONS[i].status.store(0xFF, Ordering::Relaxed);
         COMPLETIONS[i].quarantined.store(false, Ordering::Release);
@@ -2974,7 +3005,7 @@ pub fn restart_device() -> bool {
     // mutex was held (now in a PMM-lock-safe context, guard dropped).
     crate::mm::dma_pin::drain_deferred();
     // Refresh the lock-free ISR snapshot — the device fields have not
-    // changed but `IRQ_LAST_USED_IDX` must be reset to 0 to match the
+    // changed but `USED_CURSOR` must be reset to 0 to match the
     // post-reset device state.
     publish_irq_snapshot(io_base_snap, qs_snap, vq_phys_snap);
     VIRTIO_BLK_FLUSH_SUPPORTED.store(flush_supported_snap, Ordering::Release);
@@ -3020,6 +3051,12 @@ pub fn logical_block_size() -> u32 {
 /// call actually reached the device.
 pub fn flush_submitted() -> u64 {
     FLUSH_SUBMITTED.load(Ordering::Relaxed)
+}
+
+/// Diagnostic: used-ring entries since boot that named no slot in flight.
+/// Anything but 0 means that driver and device disagree about the ring.
+pub fn stray_completions() -> u64 {
+    STRAY_COMPLETIONS.load(Ordering::Relaxed)
 }
 
 /// Diagnostic: total per-round-trip wait samples recorded into the

@@ -766,6 +766,10 @@ pub fn run() -> ! {
     total += 1;
     if test_virtio_blk_slot_dma_pin_isr_deferred_free() { passed += 1; }
 
+    // ── Test 0e7: virtio-blk completion protocol ─────────────────────────
+    total += 1;
+    if test_virtio_blk_completion_protocol() { passed += 1; }
+
     // ── Test 0f: AHCI per-port mutex topology ───────────────────────────
     total += 1;
     if test_ahci_per_port_mutex() { passed += 1; }
@@ -59819,6 +59823,31 @@ fn test_virtio_blk_slot_dma_pin_isr_deferred_free() -> bool {
         }
         Err(why) => {
             test_fail!("virtio_blk_slot_dma_pin_isr_deferred_free", "{}", why);
+            false
+        }
+    }
+}
+
+// ── Test 0e7: virtio-blk completion protocol ────────────────────────────────
+//
+// A request may be reported as completed only when the device has returned its
+// chain in the used ring (VIRTIO 1.2 §2.7.14).  A walk that started from a cursor
+// ahead of the device's index went once round the 16-bit counter and completed
+// whatever the old entries named, requests in flight included.
+fn test_virtio_blk_completion_protocol() -> bool {
+    test_header!("virtio-blk completion protocol (Test 0e7)");
+    match crate::drivers::virtio_blk::test_completion_protocol() {
+        Ok(()) if crate::drivers::virtio_blk::stray_completions() == 0 => {
+            test_pass!("virtio-blk completion protocol (Test 0e7)");
+            true
+        }
+        Ok(()) => {
+            test_fail!("virtio_blk_completion_protocol", "{} used entries since boot for no request",
+                crate::drivers::virtio_blk::stray_completions());
+            false
+        }
+        Err(why) => {
+            test_fail!("virtio_blk_completion_protocol", "{}", why);
             false
         }
     }
