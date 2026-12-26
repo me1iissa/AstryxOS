@@ -1,5 +1,5 @@
 {
-  "min_total": 753,
+  "min_total": 754,
   "doc": "Minimum number of tests a test-mode suite must report ('Test Results: P/T passed', T >= min_total) for scripts/ci_verdict.py to call the run a pass. Catches a suite that silently stops registering tests (a cfg change, an early return in test_runner::run). Ratchet it up when tests are added: set it to the T the required kernel-smoke job reports, minus a small margin. Lower it only together with the change that removes tests, and say why in that commit.",
-  "evidence": "Ratcheted 2026-12-26: suite runs with these changes on 1 CPU and on 2, with the data disk that scripts/create-data-disk.sh builds, report T=759. 759 less the usual margin of 6. The previous floor was 712."
+  "evidence": "Ratcheted 2026-12-26: suite runs with these changes on 1 CPU and on 2, with the data disk that scripts/create-data-disk.sh builds, report T=760. 760 less the usual margin of 6. The previous floor was 712."
 }
